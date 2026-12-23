@@ -71,6 +71,9 @@ system on Slint's linuxkms backend, see its README.
   `bind-wayland-display` feature the protocol of drivers that have their own (Vivante).
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window.
+- Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
+  rendered, or after a moment if there is none, and about once per second while minimized. With
+  renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
 
 Tested with Slint 1.19 on a desktop, and without a windowing system on:
 
