@@ -350,6 +350,119 @@ fn socket_goes_away_with_the_compositor() {
     assert_eq!(Fixture::new().compositor.socket_name(), name);
 }
 
+/// Whether the compositor has closed a connection, without letting the event loop run.
+fn is_closed(mut stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::io::Read;
+    stream.set_nonblocking(true).unwrap();
+    loop {
+        match stream.read(&mut [0; 256]) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(error) => return error.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
+/// A connection the compositor has accepted and answered on.
+fn answered_connection(path: &std::path::Path) -> std::os::unix::net::UnixStream {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(path).expect("connecting to the compositor");
+    // wl_display.sync with 2 as the id of the callback: object, size and opcode, argument.
+    let sync: Vec<u8> = [1u32, 12 << 16, 2].iter().flat_map(|word| word.to_ne_bytes()).collect();
+    stream.write_all(&sync).unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stream.read(&mut [0; 256]).is_ok_and(|length| length > 0) {
+        assert!(Instant::now() < deadline, "timed out waiting for an answer");
+        run_event_loop_for(Duration::from_millis(5));
+    }
+    stream
+}
+
+fn socket_path(compositor: &Compositor) -> std::path::PathBuf {
+    std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap()).join(compositor.socket_name())
+}
+
+fn socket_and_connections_end_with_the_last_handle() {
+    let compositor = Compositor::new().expect("a compositor");
+    let path = socket_path(&compositor);
+    let lock = path.with_extension("lock");
+    let connected = answered_connection(&path);
+    // Still in the queue of the socket, as the event loop does not get to run.
+    let waiting = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    assert!(path.exists() && lock.exists());
+
+    drop(compositor);
+    assert!(!path.exists() && !lock.exists());
+    assert!(is_closed(&connected), "the client is still connected");
+    assert!(is_closed(&waiting), "the client that was not accepted yet is still connected");
+}
+
+fn socket_stays_while_there_is_another_handle() {
+    let compositor = Compositor::new().expect("a compositor");
+    let path = socket_path(&compositor);
+    let connected = answered_connection(&path);
+
+    let other = compositor.clone();
+    drop(compositor);
+    run_event_loop_for(Duration::from_millis(50));
+    assert!(path.exists());
+    assert!(!is_closed(&connected));
+    answered_connection(&path);
+
+    drop(other);
+    assert!(!path.exists());
+    assert!(is_closed(&connected));
+}
+
+fn socket_goes_away_when_an_event_handler_drops_the_compositor() {
+    let compositor = Compositor::new().expect("a compositor");
+    let path = socket_path(&compositor);
+    let connected = answered_connection(&path);
+    let client = Client::connect(compositor.socket_name());
+
+    // The handler runs within a task of the compositor, which is busy with a request.
+    let last = Rc::new(RefCell::new(None));
+    let handle = last.clone();
+    compositor.set_event_handler(move |event| {
+        if let Event::ToplevelChanged(_) = event {
+            drop(handle.take());
+        }
+    });
+    last.replace(Some(compositor));
+    client.run(|state, qh| state.show(qh, "one", 50, 50, RED));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while last.borrow().is_some() {
+        assert!(Instant::now() < deadline, "timed out waiting for the toplevel");
+        run_event_loop_for(Duration::from_millis(5));
+    }
+    assert!(!path.exists());
+    assert!(is_closed(&connected));
+}
+
+fn socket_and_other_file_descriptors_are_closed() {
+    let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let make_and_drop = |run: bool| {
+        let compositor = Compositor::new().expect("a compositor");
+        if run {
+            answered_connection(&socket_path(&compositor));
+        }
+    };
+    // What the process opens once and keeps is there after the first one.
+    make_and_drop(true);
+    let before = open();
+    // The tasks of some never got to run, those of others wait when their compositor goes.
+    for run in [false, true] {
+        for _ in 0..10 {
+            make_and_drop(run);
+        }
+        // Fewer is fine: clients of earlier tests are threads that may end only now.
+        let after = open();
+        assert!(after <= before, "{before} file descriptors before, {after} after, event loop running: {run}");
+    }
+}
+
 fn pointer_reaches_the_client() {
     let fixture = Fixture::new();
     let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
@@ -2528,6 +2641,13 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("idle_is_inhibited_by_a_popup", idle_is_inhibited_by_a_popup),
     ("socket_goes_away_with_the_compositor", socket_goes_away_with_the_compositor),
+    ("socket_and_connections_end_with_the_last_handle", socket_and_connections_end_with_the_last_handle),
+    ("socket_stays_while_there_is_another_handle", socket_stays_while_there_is_another_handle),
+    (
+        "socket_goes_away_when_an_event_handler_drops_the_compositor",
+        socket_goes_away_when_an_event_handler_drops_the_compositor,
+    ),
+    ("socket_and_other_file_descriptors_are_closed", socket_and_other_file_descriptors_are_closed),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("keys_reach_the_active_window", keys_reach_the_active_window),

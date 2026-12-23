@@ -62,6 +62,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use async_io::Async;
@@ -324,13 +325,17 @@ struct Inner {
     /// Makes the window the compositor is bound to render again.
     redraw: RefCell<Option<Box<dyn Fn()>>>,
     socket_name: String,
-    /// Not owned by the task that waits for it: Slint drops an aborted task only when
-    /// something wakes it up, and the socket would be there until then.
     socket: ListeningSocket,
+    /// Duplicates of the file descriptors of the display and the socket, to wait for them.
+    /// Not owned by the tasks that wait, which Slint may keep for longer than the compositor.
+    display_ready: Async<std::os::fd::OwnedFd>,
+    socket_ready: Async<std::os::fd::OwnedFd>,
     /// Runs while a client is waiting for something that `State::send_frames()` does.
     frame_timer: slint::Timer,
     /// Keeps the output in sync with the window the compositor is bound to.
     window_timer: slint::Timer,
+    /// Keeps the tasks from being dropped on the thread of async-io, which wakes them, while
+    /// the compositor exists: their weak references to it are not made for other threads.
     tasks: RefCell<Vec<slint::JoinHandle<()>>>,
 }
 
@@ -386,12 +391,26 @@ impl Inner {
     }
 }
 
-impl Drop for Inner {
-    fn drop(&mut self) {
-        for task in self.tasks.take() {
-            task.abort();
+/// Waits until there is something to read, for a task that does not keep the compositor alive.
+/// `None` ends the task. When the compositor is dropped while the task waits, nothing wakes
+/// it: its waker goes with the `Async`, and the task with its waker and its handle in `Inner`.
+///
+/// Being woken counts as there being something to read, `poll_readable()` is not asked again:
+/// it would not count an event that came from a wait of the reactor that was going on already
+/// when the waker was registered, and register once more, so that requests stay unhandled.
+/// Being woken for nothing does no harm, as neither dispatching nor accepting blocks.
+async fn readable(weak: &Weak<Inner>, source: fn(&Inner) -> &Async<std::os::fd::OwnedFd>) -> Option<Rc<Inner>> {
+    let mut registered = false;
+    std::future::poll_fn(|cx| {
+        let Some(inner) = weak.upgrade() else { return Poll::Ready(None) };
+        if registered {
+            return Poll::Ready(Some(inner));
         }
-    }
+        let polled = source(&inner).poll_readable(cx);
+        registered = polled.is_pending();
+        polled.map(|result| result.is_ok().then_some(inner))
+    })
+    .await
 }
 
 /// A Wayland server whose clients are shown by a Slint UI.
@@ -442,6 +461,8 @@ impl Compositor {
             redraw: RefCell::new(None),
             socket_name,
             socket,
+            display_ready,
+            socket_ready,
             frame_timer: slint::Timer::default(),
             window_timer: slint::Timer::default(),
             tasks: RefCell::new(Vec::new()),
@@ -449,8 +470,7 @@ impl Compositor {
 
         let weak = Rc::downgrade(&inner);
         let requests = slint::spawn_local(async move {
-            while display_ready.readable().await.is_ok() {
-                let Some(inner) = weak.upgrade() else { break };
+            while let Some(inner) = readable(&weak, |inner| &inner.display_ready).await {
                 inner.with(|display, state| {
                     // Fails for misbehaving clients only, which get disconnected.
                     let _ = display.dispatch_clients(state);
@@ -461,8 +481,7 @@ impl Compositor {
 
         let weak = Rc::downgrade(&inner);
         let connections = slint::spawn_local(async move {
-            while socket_ready.readable().await.is_ok() {
-                let Some(inner) = weak.upgrade() else { break };
+            while let Some(inner) = readable(&weak, |inner| &inner.socket_ready).await {
                 inner.with(|display, _| {
                     while let Ok(Some(stream)) = inner.socket.accept() {
                         let _ = display.handle().insert_client(stream, Arc::new(ClientState::default()));
