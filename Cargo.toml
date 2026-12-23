@@ -22,8 +22,14 @@ categories = ["gui"]
 include = ["/src", "/ui", "/tests", "/build.rs", "/README.md", "/LICENSE"]
 version.workspace = true
 edition.workspace = true
+# The highest `rust-version` any dependency declares: that of Slint 1.19.
+rust-version = "1.95"
 license.workspace = true
 repository.workspace = true
+
+# docs.rs would build for macOS and Windows as well, where there is no Wayland server to build.
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 ## Show the GPU buffers of clients whose driver hands them over with a protocol of its own
