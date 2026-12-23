@@ -1923,6 +1923,278 @@ fn activating_a_window_that_is_gone_changes_nothing() {
     fixture.wait("the keys", || client.log(|log| log.keys.len() == 2));
 }
 
+/// A window that has the keyboard, and one that another client wants to be activated.
+struct Handover {
+    fixture: Fixture,
+    first: Client,
+    one: Toplevel,
+    second: Client,
+    two: Toplevel,
+}
+
+impl Handover {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let (first, one) = fixture.client_with_window("one", 200, 100, RED);
+        let (second, two) = fixture.client_with_window("two", 200, 100, BLUE);
+        let handover = Self { fixture, first, one, second, two };
+        handover.activate_first();
+        handover
+    }
+
+    fn activate_first(&self) {
+        self.fixture.compositor.activate(self.one.id);
+        self.fixture.wait_for_toplevel("one", |t| t.activated);
+        self.fixture.wait("the keyboard focus", || {
+            self.first.log(|log| log.keyboard_focus) && !self.second.log(|log| log.keyboard_focus)
+        });
+    }
+
+    /// Presses the button in the first window and keeps it down.
+    fn press_in_first(&self) {
+        self.fixture.compositor.pointer_motion(self.one.id, 10.0, 10.0);
+        self.fixture.compositor.pointer_button(BTN_LEFT, true);
+        let pressed = PointerEvent::Button(BTN_LEFT, true);
+        self.fixture.wait("the button", || self.first.log(|log| log.pointer.contains(&pressed)));
+    }
+
+    /// The token a client gets with a serial it picks. It always gets one.
+    fn token(&self, client: &Client, serial: impl FnOnce(&client::State) -> Option<u32> + Send + 'static) -> String {
+        let count = client.log(|log| log.activation_tokens.len());
+        client.run(move |state, qh| {
+            let serial = serial(state);
+            state.request_activation_token(qh, serial);
+        });
+        self.fixture.wait("a token", || client.log(|log| log.activation_tokens.len() > count));
+        let token = client.log(|log| log.activation_tokens.last().cloned().unwrap());
+        assert!(!token.is_empty());
+        token
+    }
+
+    /// A token that hands over the focus.
+    fn valid_token(&self) -> String {
+        self.token(&self.first, |state| Some(state.keyboard_serial))
+    }
+
+    fn activate_second(&self, token: String) {
+        self.second.run(move |state, _| state.activate(token));
+    }
+
+    fn expect_second_active(&self) {
+        self.fixture.wait_for_toplevel("two", |t| t.activated && !t.minimized);
+        self.fixture.wait_for_toplevel("one", |t| !t.activated);
+        self.fixture.wait("the keyboard focus to move", || {
+            self.second.log(|log| log.keyboard_focus) && !self.first.log(|log| log.keyboard_focus)
+        });
+    }
+
+    fn expect_first_active(&self) {
+        self.fixture.settle();
+        assert!(self.fixture.toplevel("one").unwrap().activated);
+        assert!(!self.fixture.toplevel("two").unwrap().activated);
+        assert!(self.first.log(|log| log.keyboard_focus));
+        assert!(!self.second.log(|log| log.keyboard_focus));
+    }
+}
+
+fn activation_token_hands_over_the_focus() {
+    let handover = Handover::new();
+    let token = handover.valid_token();
+    handover.activate_second(token);
+    handover.expect_second_active();
+
+    // The serial of a button is as good as that of the focus.
+    handover.activate_first();
+    handover.press_in_first();
+    handover.fixture.compositor.pointer_button(BTN_LEFT, false);
+    let token = handover.token(&handover.first, |state| Some(state.button_serial()));
+    handover.activate_second(token);
+    handover.expect_second_active();
+}
+
+fn activation_token_brings_back_a_minimized_toplevel() {
+    let handover = Handover::new();
+    handover.fixture.compositor.set_minimized(handover.two.id, true);
+    handover.fixture.wait_for_toplevel("two", |t| t.minimized);
+    let token = handover.valid_token();
+    handover.activate_second(token);
+    handover.expect_second_active();
+}
+
+fn activation_token_needs_the_focus() {
+    let handover = Handover::new();
+    // A click in a window that does not get the keyboard for it: the serial is a recent one.
+    handover.fixture.compositor.pointer_motion(handover.two.id, 10.0, 10.0);
+    handover.fixture.compositor.pointer_button(BTN_LEFT, true);
+    handover.fixture.compositor.pointer_button(BTN_LEFT, false);
+    handover.fixture.wait("the button", || handover.second.log(|log| log.pointer.len() == 3));
+    let token = handover.token(&handover.second, |state| Some(state.button_serial()));
+    handover.activate_second(token);
+    handover.expect_first_active();
+
+    // Nor does it help to have had the keyboard when nobody has it anymore.
+    let compositor = &handover.fixture.compositor;
+    compositor.set_minimized(handover.two.id, true);
+    compositor.set_minimized(handover.one.id, true);
+    handover.fixture.wait("the keyboard focus to go", || !handover.first.log(|log| log.keyboard_focus));
+    let token = handover.valid_token();
+    handover.activate_second(token);
+    handover.fixture.settle();
+    assert!(handover.fixture.toplevel("two").unwrap().minimized);
+    assert!(!handover.second.log(|log| log.keyboard_focus));
+}
+
+fn activation_token_needs_a_serial_of_the_client() {
+    let handover = Handover::new();
+    let token = handover.token(&handover.first, |_| None);
+    handover.activate_second(token);
+    handover.expect_first_active();
+
+    // Made up ones, and one from the future.
+    for serial in [0, u32::MAX, u32::MAX / 2] {
+        let token = handover.token(&handover.first, move |_| Some(serial));
+        handover.activate_second(token);
+    }
+    let token = handover.token(&handover.first, |state| Some(state.keyboard_serial + 10_000));
+    handover.activate_second(token);
+    handover.expect_first_active();
+
+    // One from before the keyboard was elsewhere.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    handover.first.run(move |state, _| sender.send(state.keyboard_serial).unwrap());
+    // The client may be waiting for the compositor, which runs on this thread.
+    let old = std::cell::Cell::new(0);
+    handover.fixture.wait("the serial", || receiver.try_recv().map(|serial| old.set(serial)).is_ok());
+    let old = old.get();
+    handover.fixture.compositor.activate(handover.two.id);
+    handover.expect_second_active();
+    handover.activate_first();
+    let token = handover.token(&handover.first, move |_| Some(old));
+    handover.activate_second(token);
+    handover.expect_first_active();
+}
+
+fn activation_token_works_once() {
+    let handover = Handover::new();
+    let token = handover.valid_token();
+    handover.activate_second(token.clone());
+    handover.expect_second_active();
+    handover.activate_first();
+    handover.activate_second(token);
+    handover.expect_first_active();
+}
+
+fn activation_token_that_is_invented_does_nothing() {
+    let handover = Handover::new();
+    // There is a valid one, which is not the one that is used.
+    let token = handover.valid_token();
+    handover.activate_second("invented".into());
+    handover.activate_second(String::new());
+    handover.activate_second(token.to_lowercase() + "x");
+    handover.expect_first_active();
+}
+
+fn activation_tokens_are_limited_in_number() {
+    let handover = Handover::new();
+    let first = handover.valid_token();
+    let mut last = String::new();
+    for _ in 0..32 {
+        last = handover.valid_token();
+    }
+    handover.activate_second(first);
+    handover.expect_first_active();
+    handover.activate_second(last);
+    handover.expect_second_active();
+}
+
+fn activation_token_waits_for_the_window_to_show() {
+    let handover = Handover::new();
+    let token = handover.valid_token();
+    // What a program that was started with a token does, except that it takes its time to
+    // draw. Until then the keyboard stays where it is.
+    let third = handover.fixture.client();
+    third.run(move |state, qh| {
+        state.show(qh, "three", 100, 100, BLUE);
+        state.withhold_content();
+        state.activate(token);
+    });
+    handover.fixture.wait("a configure", || third.log(|log| !log.configures.is_empty()));
+    handover.expect_first_active();
+    third.run(|state, qh| state.paint(qh, 100, 100, BLUE));
+    handover.fixture.wait_for_toplevel("three", |t| t.activated);
+    handover.fixture.wait("the keyboard focus", || third.log(|log| log.keyboard_focus));
+}
+
+fn activation_token_does_not_end_the_grab_of_a_popup() {
+    let handover = Handover::new();
+    handover.press_in_first();
+    handover.fixture.compositor.pointer_button(BTN_LEFT, false);
+    handover.first.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 20, 30, 40, 20, BLUE);
+    });
+    handover.fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    let token = handover.token(&handover.first, |state| Some(state.button_serial()));
+    handover.activate_second(token);
+    handover.expect_first_active();
+    assert_eq!(handover.fixture.toplevel("one").unwrap().views.len(), 2);
+
+    // Without any input in between.
+    handover.first.run(|state, _| state.close_popup());
+    handover.fixture.wait_for_toplevel("two", |t| t.activated);
+    // The first client is not told that the keyboard left a surface it has destroyed.
+    handover.fixture.wait("the keyboard focus", || handover.second.log(|log| log.keyboard_focus));
+    handover.fixture.compositor.key("a", true);
+    handover.fixture.compositor.key("a", false);
+    handover.fixture.wait("the keys", || handover.second.log(|log| log.keys.len() == 2));
+}
+
+fn activation_token_does_not_end_a_move_or_resize() {
+    let handover = Handover::new();
+    let compositor = &handover.fixture.compositor;
+    handover.press_in_first();
+    let token = handover.valid_token();
+    handover.first.run(|state, _| state.start_move(0));
+    handover.fixture.wait_for_toplevel("one", |t| t.moving);
+    handover.activate_second(token);
+    handover.expect_first_active();
+    assert!(handover.fixture.toplevel("one").unwrap().moving);
+    compositor.pointer_button(BTN_LEFT, false);
+    handover.expect_second_active();
+
+    handover.activate_first();
+    let token = handover.valid_token();
+    compositor.pointer_button(BTN_LEFT, true);
+    handover.first.run(|state, _| state.start_resize(ResizeEdge::BottomRight));
+    handover.fixture.wait_for_toplevel("one", |t| t.resizing);
+    handover.activate_second(token);
+    handover.expect_first_active();
+    compositor.resize_drag(handover.one.id, 50.0, 30.0);
+    handover.fixture.wait_for_toplevel("one", |t| t.resizing && t.width == 250.0);
+    compositor.pointer_button(BTN_LEFT, false);
+    handover.expect_second_active();
+}
+
+fn activation_token_does_not_end_a_drag() {
+    let handover = Handover::new();
+    let compositor = &handover.fixture.compositor;
+    let token = handover.valid_token();
+    handover.press_in_first();
+    handover.first.run(|state, qh| state.start_drag(qh, "dragged"));
+    let left = || handover.first.log(|log| log.pointer.last() == Some(&PointerEvent::Leave));
+    handover.fixture.wait("the drag to begin", left);
+    handover.activate_second(token);
+    handover.expect_first_active();
+
+    compositor.pointer_motion(handover.two.id, 20.0, 20.0);
+    handover.fixture.wait("the drag over the target", || handover.second.log(|log| !log.drag.is_empty()));
+    // As in `text_is_dragged_from_window_to_window`.
+    handover.fixture.settle();
+    compositor.pointer_button(BTN_LEFT, false);
+    handover.fixture.wait("the drop", || handover.second.log(|log| !log.dropped.is_empty()));
+    handover.expect_second_active();
+}
+
 fn last_window_takes_the_keyboard_with_it() {
     let fixture = Fixture::new();
     let (first, one) = fixture.client_with_window("one", 100, 100, RED);
@@ -2304,6 +2576,17 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_icon_counts_towards_the_limit_of_shared_memory", drag_icon_counts_towards_the_limit_of_shared_memory),
     ("keys_are_released_when_the_keyboard_goes_elsewhere", keys_are_released_when_the_keyboard_goes_elsewhere),
     ("activating_a_window_that_is_gone_changes_nothing", activating_a_window_that_is_gone_changes_nothing),
+    ("activation_token_hands_over_the_focus", activation_token_hands_over_the_focus),
+    ("activation_token_brings_back_a_minimized_toplevel", activation_token_brings_back_a_minimized_toplevel),
+    ("activation_token_needs_the_focus", activation_token_needs_the_focus),
+    ("activation_token_needs_a_serial_of_the_client", activation_token_needs_a_serial_of_the_client),
+    ("activation_token_works_once", activation_token_works_once),
+    ("activation_token_that_is_invented_does_nothing", activation_token_that_is_invented_does_nothing),
+    ("activation_tokens_are_limited_in_number", activation_tokens_are_limited_in_number),
+    ("activation_token_waits_for_the_window_to_show", activation_token_waits_for_the_window_to_show),
+    ("activation_token_does_not_end_the_grab_of_a_popup", activation_token_does_not_end_the_grab_of_a_popup),
+    ("activation_token_does_not_end_a_move_or_resize", activation_token_does_not_end_a_move_or_resize),
+    ("activation_token_does_not_end_a_drag", activation_token_does_not_end_a_drag),
     ("last_window_takes_the_keyboard_with_it", last_window_takes_the_keyboard_with_it),
     ("button_reported_twice_is_down_once", button_reported_twice_is_down_once),
     ("client_with_an_impossible_buffer_is_disconnected", client_with_an_impossible_buffer_is_disconnected),

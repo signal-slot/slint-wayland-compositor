@@ -72,6 +72,8 @@ system on Slint's linuxkms backend, see its README.
   shown and clicked like others. They never take the keyboard focus from the text field, and a
   click on them does not close the popup it may be in.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
+- xdg-activation: the client that has the keyboard can hand the focus to another window, such as
+  the first one of a program it starts. Others cannot take it.
 - Clipboard, primary selection and drag and drop between clients. What is dragged follows the
   pointer: put a `DragIcon` on top of everything in the window.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on

@@ -37,6 +37,7 @@
 //! }
 //! ```
 
+mod activation;
 mod buffer;
 mod frames;
 mod gpu;

@@ -50,6 +50,7 @@ use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
+use crate::activation::Activation;
 use crate::buffer::{image_from_buffer, image_from_single_pixel, shm_bytes, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS};
 use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
@@ -141,6 +142,8 @@ pub struct State {
     xdg_shell_state: XdgShellState,
     #[allow(dead_code)] // keeps the global alive
     xdg_decoration_state: XdgDecorationState,
+    /// Tokens clients hand the focus over with, see `crate::activation`.
+    pub activation: Activation,
     #[allow(dead_code)] // keeps the global alive
     cursor_shape_state: CursorShapeManagerState,
     #[allow(dead_code)] // keeps the global alive
@@ -258,6 +261,7 @@ impl State {
             compositor_state: CompositorState::new::<State>(dh),
             xdg_shell_state: XdgShellState::new::<State>(dh),
             xdg_decoration_state: XdgDecorationState::new::<State>(dh),
+            activation: Activation::new(dh),
             cursor_shape_state: CursorShapeManagerState::new::<State>(dh),
             fractional_scale_state: FractionalScaleManagerState::new::<State>(dh),
             viewporter_state: ViewporterState::new::<State>(dh),
@@ -321,7 +325,7 @@ impl State {
     }
 
     /// The toplevel a surface belongs to, be it as subsurface or through a popup.
-    fn toplevel_of(&self, surface: &WlSurface) -> Option<u32> {
+    pub fn toplevel_of(&self, surface: &WlSurface) -> Option<u32> {
         let mut root = root_surface(surface);
         if let Some(popup) = self.popups.find_popup(&root) {
             root = find_popup_root_surface(&popup).ok()?;
@@ -478,6 +482,7 @@ impl State {
     /// Turns everything that changed since the last call into events for the UI.
     pub fn refresh(&mut self) {
         self.popups.cleanup();
+        self.follow_activation();
         if std::mem::take(&mut self.shm_freed) {
             self.retry_refused();
         }
@@ -1248,6 +1253,28 @@ impl State {
         }
     }
 
+    /// Activates the toplevel a client asked for with a valid token, once it has something to
+    /// show and nothing is going on that needs the focus to stay where it is.
+    fn follow_activation(&mut self) {
+        self.activation.forget_expired();
+        let Some(id) = self.activation.requested() else { return };
+        let has_content = self.entry(id).is_some_and(|entry| self.images.contains_key(&entry.surface().id()));
+        let busy = self.dragging || self.resize.is_some() || self.toplevels.iter().any(|entry| entry.moving);
+        if !has_content || busy {
+            return;
+        }
+        if let Some(keyboard) = self.seat.get_keyboard().filter(|keyboard| keyboard.is_grabbed()) {
+            if self.toplevels.iter().any(|t| PopupManager::popups_for_surface(t.surface()).next().is_some()) {
+                return;
+            }
+            // The popup is gone, which smithay notices with the next input only. Until then
+            // activate() would leave the keyboard where it is.
+            keyboard.unset_grab(self);
+        }
+        self.activation.done();
+        self.activate(id);
+    }
+
     pub fn close(&mut self, id: u32) {
         if let Some(entry) = self.entry(id) {
             entry.toplevel().send_close();
@@ -1665,6 +1692,7 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
+        self.activation.set_focused_client(client.as_ref().map(|client| client.id()));
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
         self.text_inputs.set_focus(focused);
