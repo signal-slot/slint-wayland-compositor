@@ -86,6 +86,19 @@ export global WaylandCompositor {
     in property <string> text-input-purpose: "normal";
     // The text is a secret: do not show or remember what is typed.
     in property <bool> text-input-sensitive;
+    // A client drags something, which lasts until the button is released. DragIcon shows
+    // what the client wants to follow the pointer meanwhile.
+    in property <bool> drag-active;
+    // What follows the pointer, with a size of zero if there is nothing to show.
+    in property <image> drag-icon;
+    in property <length> drag-icon-width;
+    in property <length> drag-icon-height;
+    // Where the top left corner of the image is relative to the pointer.
+    in property <length> drag-icon-offset-x;
+    in property <length> drag-icon-offset-y;
+    // Where the pointer is in the window during a drag, whatever is there.
+    in property <length> drag-x;
+    in property <length> drag-y;
 
     // Makes a toplevel the active one, which is where key events go.
     callback activate(id: int);
@@ -431,6 +444,27 @@ export component ShellSurfaceItem {
         width: WaylandCompositor.cursor-width;
         height: WaylandCompositor.cursor-height;
         source: WaylandCompositor.cursor-image;
+        image-fit: fill;
+    }
+}
+
+// Shows what a client drags at the pointer, for as long as the drag lasts.
+//
+// One of these goes on top of everything else in the window: what is dragged out of a
+// toplevel is to be seen above the others as well. It takes no space and no input, and it
+// does not matter where in the window it is.
+export component DragIcon {
+    x: 0;
+    y: 0;
+    width: 0;
+    height: 0;
+
+    if WaylandCompositor.drag-active && WaylandCompositor.drag-icon-width > 0: Image {
+        x: WaylandCompositor.drag-x + WaylandCompositor.drag-icon-offset-x - root.absolute-position.x;
+        y: WaylandCompositor.drag-y + WaylandCompositor.drag-icon-offset-y - root.absolute-position.y;
+        width: WaylandCompositor.drag-icon-width;
+        height: WaylandCompositor.drag-icon-height;
+        source: WaylandCompositor.drag-icon;
         image-fit: fill;
     }
 }

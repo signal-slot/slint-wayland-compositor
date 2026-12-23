@@ -144,6 +144,22 @@ pub enum Event {
     /// A text field of the client with the keyboard focus takes text from now on, does not
     /// anymore, or is a different one. [`Compositor::commit_text`] types into it.
     TextInputChanged(TextInput),
+    /// A client started or stopped to drag something, or what it looks like changed.
+    DragChanged {
+        /// The drag goes on. It lasts until the button is released.
+        active: bool,
+        /// What is to follow the pointer, if the client has something to show.
+        icon: Option<DragIcon>,
+    },
+    /// The pointer moved while a client drags something. The position is relative to the
+    /// window of the UI, whatever toplevel is there, and is told only if the UI tells where
+    /// its items are, see [`Compositor::set_item_position`].
+    DragMoved {
+        /// Horizontal position in logical pixels.
+        x: f32,
+        /// Vertical position in logical pixels.
+        y: f32,
+    },
     /// A buffer of a client is not shown. The client is not told: to it, its commit went
     /// through. This is for the log of whoever wonders where a window went.
     BufferRefused(BufferRefusal),
@@ -193,6 +209,23 @@ pub enum Cursor {
     },
 }
 
+/// What follows the pointer while a client drags something, see [`Event::DragChanged`].
+#[derive(Clone, Debug)]
+pub struct DragIcon {
+    /// The picture.
+    pub image: slint::Image,
+    /// Horizontal position of the left edge of the image relative to the pointer, in
+    /// logical pixels.
+    pub offset_x: f32,
+    /// Vertical position of the top edge of the image relative to the pointer, in logical
+    /// pixels.
+    pub offset_y: f32,
+    /// Width to show the image in, in logical pixels.
+    pub width: f32,
+    /// Height to show the image in, in logical pixels.
+    pub height: f32,
+}
+
 /// Reasons for [`Compositor::new`] to fail.
 #[derive(Debug)]
 pub enum Error {
@@ -234,6 +267,8 @@ type EventHandler = Box<dyn FnMut(Event)>;
 type CursorSetter = Box<dyn Fn(Cursor)>;
 type IdleSetter = Box<dyn Fn(bool)>;
 type TextInputSetter = Box<dyn Fn(TextInput)>;
+type DragSetter = Box<dyn Fn(bool, Option<DragIcon>)>;
+type DragPositionSetter = Box<dyn Fn(f32, f32)>;
 
 struct Core {
     display: Display<State>,
@@ -645,6 +680,10 @@ struct ToplevelModel {
     idle_inhibited: RefCell<Option<IdleSetter>>,
     /// Tells about the text field that is typed into.
     text_input: RefCell<Option<TextInputSetter>>,
+    /// Shows what is dragged.
+    drag: RefCell<Option<DragSetter>>,
+    /// Shows it at another place.
+    drag_position: RefCell<Option<DragPositionSetter>>,
 }
 
 impl ToplevelModel {
@@ -726,6 +765,16 @@ impl ToplevelModel {
             Event::TextInputChanged(text_input) => {
                 if let Some(show) = &*self.text_input.borrow() {
                     show(text_input);
+                }
+            }
+            Event::DragChanged { active, icon } => {
+                if let Some(show) = &*self.drag.borrow() {
+                    show(active, icon);
+                }
+            }
+            Event::DragMoved { x, y } => {
+                if let Some(show) = &*self.drag_position.borrow() {
+                    show(x, y);
                 }
             }
             Event::BufferRefused(refusal) => {
@@ -869,6 +918,32 @@ impl Compositor {
             global.set_text_input_purpose(text_input.purpose.name().into());
             global.set_text_input_sensitive(text_input.is_sensitive());
             global.set_text_input_active(text_input.enabled);
+        })));
+        let weak = component.as_weak();
+        model.drag.replace(Some(Box::new(move |active, icon| {
+            let Some(component) = weak.upgrade() else { return };
+            let global = component.global::<ui::WaylandCompositor>();
+            // Without an icon there is an empty image, which also lets go of the last one.
+            let icon = icon.unwrap_or_else(|| DragIcon {
+                image: slint::Image::default(),
+                offset_x: 0.0,
+                offset_y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            });
+            global.set_drag_icon(icon.image);
+            global.set_drag_icon_offset_x(icon.offset_x);
+            global.set_drag_icon_offset_y(icon.offset_y);
+            global.set_drag_icon_width(icon.width);
+            global.set_drag_icon_height(icon.height);
+            global.set_drag_active(active);
+        })));
+        let weak = component.as_weak();
+        model.drag_position.replace(Some(Box::new(move |x, y| {
+            let Some(component) = weak.upgrade() else { return };
+            let global = component.global::<ui::WaylandCompositor>();
+            global.set_drag_x(x);
+            global.set_drag_y(y);
         })));
 
         let weak = component.as_weak();

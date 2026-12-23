@@ -27,7 +27,7 @@ use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward, CompositorClientState,
-    CompositorHandler, CompositorState, TraversalAction,
+    CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -54,7 +54,7 @@ use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
 use crate::text_input::TextInputs;
-use crate::{BufferRefusal, Cursor, Event, RefusalReason, Toplevel, View};
+use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, View};
 
 /// Per client data required by smithay.
 #[derive(Default)]
@@ -171,6 +171,14 @@ pub struct State {
     activation_order: Vec<u32>,
     /// A client drags something around.
     dragging: bool,
+    /// The surface that follows the pointer meanwhile, and where its top left corner is
+    /// relative to the pointer.
+    drag_icon: Option<(WlSurface, Point<i32, Logical>)>,
+    /// The UI has to be told about the drag or its icon.
+    drag_changed: bool,
+    /// Where the pointer was last reported in the window of the UI, if the UI told where
+    /// the item is that it was reported for.
+    pointer_position: Option<(f32, f32)>,
     /// The buttons that are down. A set, so that a press or release that is reported twice
     /// or not at all cannot leave a move or resize going forever.
     buttons_down: HashSet<u32>,
@@ -255,6 +263,9 @@ impl State {
             item_stacking: HashMap::new(),
             activation_order: Vec::new(),
             dragging: false,
+            drag_icon: None,
+            drag_changed: false,
+            pointer_position: None,
             buttons_down: HashSet::new(),
             toplevels: Vec::new(),
             next_id: 1,
@@ -333,7 +344,8 @@ impl State {
         }
     }
 
-    /// The surfaces at the root of everything that is shown: toplevels, popups, the cursor.
+    /// The surfaces at the root of everything that is shown: toplevels, popups, the cursor,
+    /// the icon of a drag.
     fn all_root_surfaces(&self) -> Vec<WlSurface> {
         let mut surfaces = Vec::new();
         for entry in &self.toplevels {
@@ -342,6 +354,9 @@ impl State {
                 .extend(PopupManager::popups_for_surface(entry.surface()).map(|(popup, _)| popup.wl_surface().clone()));
         }
         if let CursorImageStatus::Surface(surface) = &self.cursor {
+            surfaces.push(surface.clone());
+        }
+        if let Some((surface, _)) = &self.drag_icon {
             surfaces.push(surface.clone());
         }
         surfaces
@@ -397,11 +412,48 @@ impl State {
         matches!(&self.cursor, CursorImageStatus::Surface(cursor) if cursor == surface)
     }
 
+    /// What follows the pointer while something is dragged. Nothing while the surface has
+    /// no buffer, or one that is not shown.
+    fn describe_drag_icon(&self) -> Option<DragIcon> {
+        let (surface, offset) = self.drag_icon.as_ref()?;
+        let (_, image) = self.images.get(&surface.id())?;
+        let size = with_states(surface, |states| {
+            let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+            let view = data.lock().unwrap().view()?;
+            Some(view.dst)
+        })?;
+        Some(DragIcon {
+            image: image.clone(),
+            offset_x: offset.x as f32,
+            offset_y: offset.y as f32,
+            width: size.w as f32,
+            height: size.h as f32,
+        })
+    }
+
+    fn is_drag_icon(&self, surface: &WlSurface) -> bool {
+        self.drag_icon.as_ref().is_some_and(|(icon, _)| icon == surface)
+    }
+
+    /// Moves the icon of a drag by what the client asked for with its last commit.
+    fn commit_drag_icon(&mut self, surface: &WlSurface) {
+        let Some((_, offset)) = self.drag_icon.as_mut().filter(|(icon, _)| icon == surface) else { return };
+        let delta = with_states(surface, |states| {
+            states.cached_state.get::<SurfaceAttributes>().current().buffer_delta.take().unwrap_or_default()
+        });
+        offset.x = offset.x.saturating_add(delta.x);
+        offset.y = offset.y.saturating_add(delta.y);
+        self.drag_changed = true;
+    }
+
     /// Turns everything that changed since the last call into events for the UI.
     pub fn refresh(&mut self) {
         self.popups.cleanup();
         if std::mem::take(&mut self.shm_freed) {
             self.retry_refused();
+        }
+        if std::mem::take(&mut self.drag_changed) {
+            self.events.push(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
         }
         let mut dirty: Vec<u32> = self.dirty.drain().collect();
         dirty.sort_unstable();
@@ -557,6 +609,7 @@ impl State {
             self.images.remove(&surface.id());
             self.shm_memory.remove(&surface.id());
             self.refuse(&surface, RefusalReason::MemoryLimit);
+            self.drag_changed |= self.is_drag_icon(&surface);
         }
         self.mark_all_dirty();
         self.shm_freed |= more;
@@ -592,6 +645,7 @@ impl State {
             if surface.is_alive() {
                 self.update_images(&surface);
                 self.dirty.extend(self.toplevel_of(&surface));
+                self.drag_changed |= self.is_drag_icon(&surface);
             }
         }
     }
@@ -750,6 +804,7 @@ impl State {
             if surface.is_alive() {
                 self.update_images(&surface);
                 self.dirty.extend(self.toplevel_of(&surface));
+                self.drag_changed |= self.is_drag_icon(&surface);
                 if self.is_cursor(&surface) {
                     self.events.push(Event::CursorChanged(self.describe_cursor()));
                 }
@@ -767,6 +822,7 @@ impl State {
             // The textures are gone, and with them what the images refer to.
             self.images.retain(|_, (_, image)| image.to_rgba8_premultiplied().is_some());
             self.mark_all_dirty();
+            self.drag_changed |= self.drag_icon.is_some();
             self.gpu_unavailable = Some("Slint has stopped to render".into());
         }
         self.pending_imports.clear();
@@ -792,6 +848,12 @@ impl State {
             }
         }
         if let CursorImageStatus::Surface(surface) = &self.cursor {
+            let output = &self.output;
+            smithay::desktop::utils::send_frames_surface_tree(surface, output, time, Some(Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
+        }
+        if let Some((surface, _)) = &self.drag_icon {
             let output = &self.output;
             smithay::desktop::utils::send_frames_surface_tree(surface, output, time, Some(Duration::ZERO), |_, _| {
                 Some(output.clone())
@@ -841,6 +903,10 @@ impl State {
     }
 
     pub fn pointer_motion(&mut self, mut id: u32, mut x: f32, mut y: f32) {
+        self.pointer_position = self.item_positions.get(&id).map(|(left, top)| (left + x, top + y));
+        if self.dragging {
+            self.tell_drag_position();
+        }
         // While a button is down, the UI reports the pointer to the toplevel the button
         // went down in. What is dragged is meant for the toplevel the pointer is over.
         if self.dragging {
@@ -863,6 +929,13 @@ impl State {
             .surface_under(location + offset, WindowSurfaceType::ALL)
             .map(|(surface, origin)| (surface, origin.to_f64() - offset));
         self.move_pointer(focus, location);
+    }
+
+    /// Tells the UI where in its window to draw what is dragged.
+    fn tell_drag_position(&mut self) {
+        if let Some((x, y)) = self.pointer_position {
+            self.events.push(Event::DragMoved { x, y });
+        }
     }
 
     pub fn pointer_leave(&mut self) {
@@ -1200,6 +1273,7 @@ impl CompositorHandler for State {
         if self.is_cursor(surface) {
             self.events.push(Event::CursorChanged(self.describe_cursor()));
         }
+        self.commit_drag_icon(surface);
 
         if let Some(entry) = self.toplevels.iter().find(|t| t.surface() == surface) {
             entry.window.on_commit();
@@ -1228,6 +1302,10 @@ impl CompositorHandler for State {
         if self.is_cursor(surface) {
             self.cursor = CursorImageStatus::default_named();
             self.events.push(Event::CursorChanged(self.describe_cursor()));
+        }
+        if self.is_drag_icon(surface) {
+            self.drag_icon = None;
+            self.drag_changed = true;
         }
         // The surface cannot be traced back to its toplevel anymore.
         self.mark_all_dirty();
@@ -1531,12 +1609,22 @@ impl DataDeviceHandler for State {
 }
 
 impl ClientDndGrabHandler for State {
-    fn started(&mut self, _source: Option<WlDataSource>, _icon: Option<WlSurface>, _seat: Seat<Self>) {
+    fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
         self.dragging = true;
+        if let Some(icon) = &icon {
+            self.send_scale(icon);
+        }
+        // The icon starts at the pointer, whatever was committed to the surface before.
+        self.drag_icon = icon.map(|icon| (icon, Point::default()));
+        self.drag_changed = true;
+        // The pointer may not move for a while.
+        self.tell_drag_position();
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.dragging = false;
+        self.drag_icon = None;
+        self.drag_changed = true;
     }
 }
 impl ServerDndGrabHandler for State {}
