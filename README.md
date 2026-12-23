@@ -59,6 +59,9 @@ system on Slint's linuxkms backend, see its README.
 
 - xdg-shell windows with subsurfaces and popups, server side and client side decoration.
 - Pointer and keyboard, the cursor of clients, moving and resizing started by clients.
+- Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
+  keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
+  about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
 - Clipboard, primary selection and drag and drop between clients.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on

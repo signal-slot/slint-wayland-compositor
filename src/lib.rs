@@ -42,6 +42,7 @@ mod gpu;
 mod idle;
 mod keymap;
 mod state;
+mod text_input;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -55,6 +56,7 @@ use slint::{Model, VecModel};
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 
 use state::{ClientState, State};
+pub use text_input::{TextCursor, TextInput, TextInputHints, TextInputPurpose};
 
 /// The Rust side of what `@wayland_compositor` offers to `.slint` code.
 pub mod ui {
@@ -139,6 +141,9 @@ pub enum Event {
     /// Whether a visible client inhibits idling is now different, see
     /// [`Compositor::idle_inhibited`].
     IdleInhibitedChanged(bool),
+    /// A text field of the client with the keyboard focus takes text from now on, does not
+    /// anymore, or is a different one. [`Compositor::commit_text`] types into it.
+    TextInputChanged(TextInput),
     /// A buffer of a client is not shown. The client is not told: to it, its commit went
     /// through. This is for the log of whoever wonders where a window went.
     BufferRefused(BufferRefusal),
@@ -228,6 +233,7 @@ fn pixels(length: f32) -> i32 {
 type EventHandler = Box<dyn FnMut(Event)>;
 type CursorSetter = Box<dyn Fn(Cursor)>;
 type IdleSetter = Box<dyn Fn(bool)>;
+type TextInputSetter = Box<dyn Fn(TextInput)>;
 
 struct Core {
     display: Display<State>,
@@ -591,6 +597,40 @@ impl Compositor {
     pub fn key(&self, text: &str, pressed: bool) {
         self.inner.with(|_, state| state.key(text, pressed));
     }
+
+    /// Inserts text at the cursor of the text field [`Event::TextInputChanged`] told about,
+    /// in place of what is selected there and of any preedit text.
+    ///
+    /// This is how an on-screen keyboard types characters, also those no key exists for. It
+    /// is meant for what somebody types: like with everything a Wayland server sends, a client
+    /// that does not keep up with reading a very long text gets disconnected. NUL characters
+    /// are left out. Without a text field this does nothing.
+    pub fn commit_text(&self, text: &str) {
+        self.inner.with(|_, state| state.text_inputs.commit_text(text));
+    }
+
+    /// Shows text at the cursor of the text field that is still being composed. It replaces
+    /// the preedit text before it, an empty one just removes that, and so do
+    /// [`Compositor::commit_text`] and [`Compositor::delete_surrounding_text`].
+    ///
+    /// `cursor` is where the cursor is in this text, counted in characters (`char`, that is
+    /// Unicode code points), or `None` to not show one. What is beyond the 4000 bytes the
+    /// protocol allows is cut off. Without a text field this does nothing.
+    pub fn set_preedit_text(&self, text: &str, cursor: Option<usize>) {
+        self.inner.with(|_, state| state.text_inputs.set_preedit_text(text, cursor));
+    }
+
+    /// Deletes that many characters before and after the cursor of the text field, or before
+    /// and after what is selected, which stays. Characters are `char`s, that is Unicode code
+    /// points: what looks like one character can be several.
+    ///
+    /// The protocol counts in bytes, so this takes a client that tells which text is around
+    /// the cursor, and deletes at most what it told. With other clients, and without a text
+    /// field, this does nothing. A Backspace key is better off with [`Compositor::key`], which
+    /// every client understands and which deletes the selection.
+    pub fn delete_surrounding_text(&self, before: u32, after: u32) {
+        self.inner.with(|_, state| state.text_inputs.delete_surrounding_text(before, after));
+    }
 }
 
 /// Keeps the model of toplevels a UI shows in sync with a [`Compositor`].
@@ -603,6 +643,8 @@ struct ToplevelModel {
     cursor: RefCell<Option<CursorSetter>>,
     /// Shows whether idling is inhibited.
     idle_inhibited: RefCell<Option<IdleSetter>>,
+    /// Tells about the text field that is typed into.
+    text_input: RefCell<Option<TextInputSetter>>,
 }
 
 impl ToplevelModel {
@@ -679,6 +721,11 @@ impl ToplevelModel {
             Event::IdleInhibitedChanged(inhibited) => {
                 if let Some(show) = &*self.idle_inhibited.borrow() {
                     show(inhibited);
+                }
+            }
+            Event::TextInputChanged(text_input) => {
+                if let Some(show) = &*self.text_input.borrow() {
+                    show(text_input);
                 }
             }
             Event::BufferRefused(refusal) => {
@@ -809,6 +856,20 @@ impl Compositor {
                 }
             }
         })));
+        let weak = component.as_weak();
+        model.text_input.replace(Some(Box::new(move |text_input| {
+            let Some(component) = weak.upgrade() else { return };
+            let global = component.global::<ui::WaylandCompositor>();
+            let cursor = text_input.cursor.unwrap_or_default();
+            global.set_text_input_toplevel(text_input.toplevel.unwrap_or(0) as i32);
+            global.set_text_input_x(cursor.x);
+            global.set_text_input_y(cursor.y);
+            global.set_text_input_width(cursor.width);
+            global.set_text_input_height(cursor.height);
+            global.set_text_input_purpose(text_input.purpose.name().into());
+            global.set_text_input_sensitive(text_input.is_sensitive());
+            global.set_text_input_active(text_input.enabled);
+        })));
 
         let weak = component.as_weak();
         model.idle_inhibited.replace(Some(Box::new(move |inhibited| {
@@ -849,6 +910,14 @@ impl Compositor {
         global.on_pointer_scrolled(move |dx, dy| c.pointer_axis(dx, dy));
         let c = self.clone();
         global.on_key(move |text, pressed| c.key(&text, pressed));
+        let c = self.clone();
+        global.on_commit_text(move |text| c.commit_text(&text));
+        let c = self.clone();
+        global.on_set_preedit_text(move |text, cursor| c.set_preedit_text(&text, usize::try_from(cursor).ok()));
+        let c = self.clone();
+        global.on_delete_surrounding_text(move |before, after| {
+            c.delete_surrounding_text(before.max(0) as u32, after.max(0) as u32)
+        });
         let c = self.clone();
         global.on_launch_shell_command(move |command| {
             if let Err(error) = c.spawn_shell_command(&command) {

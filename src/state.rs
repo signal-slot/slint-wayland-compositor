@@ -52,6 +52,7 @@ use crate::buffer::{image_from_buffer, shm_bytes, DEFAULT_SHM_MEMORY_LIMIT, SHM_
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
+use crate::text_input::TextInputs;
 use crate::{BufferRefusal, Cursor, Event, RefusalReason, Toplevel, View};
 
 /// Per client data required by smithay.
@@ -156,6 +157,8 @@ pub struct State {
     keymap: Option<Keymap>,
     /// Keys that are down, by the text Slint reported when they went down.
     pressed_keys: HashMap<String, Keycode>,
+    /// The text fields of clients.
+    pub text_inputs: TextInputs,
     /// Where the item of each toplevel is in the window of the UI, if the UI told.
     item_positions: HashMap<u32, (f32, f32)>,
     /// How near to the user each toplevel is, if the UI told. Only of toplevels that exist.
@@ -243,6 +246,7 @@ impl State {
             needs_redraw: false,
             keymap,
             pressed_keys: HashMap::new(),
+            text_inputs: TextInputs::new(dh),
             item_positions: HashMap::new(),
             item_stacking: HashMap::new(),
             activation_order: Vec::new(),
@@ -412,6 +416,9 @@ impl State {
         if let Some(inhibited) = self.idle.update(inhibited) {
             self.events.push(Event::IdleInhibitedChanged(inhibited));
         }
+        // What a text field is relative to changes without its client saying a word about it.
+        let place = self.text_inputs.active().and_then(|(surface, _)| self.position_in_toplevel(surface));
+        self.events.extend(self.text_inputs.changes(place).map(Event::TextInputChanged));
     }
 
     /// Whether a surface is on display: it has content, as has every surface it is a part
@@ -426,6 +433,23 @@ impl State {
         }
         let entry = self.toplevel_of(surface).and_then(|id| self.entry(id));
         entry.is_some_and(|entry| entry.announced && !entry.minimized)
+    }
+
+    /// The toplevel that a toplevel's or popup's surface belongs to, and where the surface is
+    /// relative to it.
+    fn position_in_toplevel(&self, surface: &WlSurface) -> Option<(u32, Point<i32, Logical>)> {
+        let entry = self.entry(self.toplevel_of(surface)?)?;
+        if entry.surface() == surface {
+            return Some((entry.id, Point::default() - entry.window.geometry().loc));
+        }
+        let (popup, location) =
+            PopupManager::popups_for_surface(entry.surface()).find(|(popup, _)| popup.wl_surface() == surface)?;
+        let mut geometry = popup.geometry();
+        if geometry.size.w <= 0 || geometry.size.h <= 0 {
+            // The same as in describe(), which places what the popup shows.
+            geometry = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
+        }
+        Some((entry.id, location - geometry.loc))
     }
 
     fn describe(&self, entry: &ToplevelEntry) -> Toplevel {
@@ -1103,6 +1127,8 @@ impl State {
         if let Some(keyboard) = self.seat.get_keyboard() {
             if !keyboard.is_grabbed() {
                 keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+                // smithay calls focus_changed() only when there is a new focus.
+                self.text_inputs.set_focus(None);
             }
         }
     }
@@ -1180,6 +1206,7 @@ impl CompositorHandler for State {
         self.shm_freed |= self.shm_memory.remove(&surface.id()).is_some();
         self.refused.remove(&surface.id());
         self.idle.forget(surface);
+        self.text_inputs.surface_destroyed(surface);
         self.pending_imports.retain(|pending| pending != surface);
         if self.is_cursor(surface) {
             self.cursor = CursorImageStatus::default_named();
@@ -1446,6 +1473,7 @@ impl SeatHandler for State {
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client);
+        self.text_inputs.set_focus(focused);
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
