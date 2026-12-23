@@ -10,8 +10,8 @@ use std::time::Duration;
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
-    wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
-    wl_surface,
+    wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
+    wl_subsurface, wl_surface,
 };
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
@@ -751,6 +751,49 @@ impl State {
     }
 }
 
+/// What the tests with requests no proper client sends are made of.
+impl State {
+    pub fn compositor(&self) -> &wl_compositor::WlCompositor {
+        self.compositor.as_ref().expect("wl_compositor")
+    }
+
+    /// Draws a square in the window. The damage is up to the caller, sizes are in pixels.
+    pub fn paint_with_damage(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        size: i32,
+        color: u32,
+        damage: impl FnOnce(&wl_surface::WlSurface),
+    ) {
+        let buffer = self.buffer(qh, size, size, color);
+        let surface = self.surface();
+        surface.attach(Some(&buffer), 0, 0);
+        damage(surface);
+        surface.commit();
+    }
+
+    /// A subsurface of the window that is above all others, without content.
+    pub fn empty_subsurface(&self, qh: &QueueHandle<Self>) -> (wl_surface::WlSurface, wl_subsurface::WlSubsurface) {
+        let surface = self.compositor().create_surface(qh, ());
+        let subcompositor = self.subcompositor.as_ref().expect("wl_subcompositor");
+        let subsurface = subcompositor.get_subsurface(&surface, self.surface(), qh, ());
+        (surface, subsurface)
+    }
+
+    /// Creates a pool of shared memory and says it has another size now.
+    pub fn resize_pool(&self, qh: &QueueHandle<Self>, size: i32) {
+        // SAFETY: plain libc calls on a file descriptor that is owned right away.
+        let fd = unsafe {
+            let fd = libc::memfd_create(c"test-pool".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "memfd_create failed");
+            assert_eq!(libc::ftruncate(fd, 4096), 0, "ftruncate failed");
+            OwnedFd::from_raw_fd(fd)
+        };
+        let pool = self.shm.as_ref().expect("wl_shm").create_pool(fd.as_fd(), 4096, qh, ());
+        pool.resize(size);
+    }
+}
+
 type Command = Box<dyn FnOnce(&mut State, &QueueHandle<State>) + Send>;
 
 /// The handle a test has on a client.
@@ -1216,6 +1259,7 @@ delegate_noop!(State: ignore wp_viewport::WpViewport);
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State: ignore wl_region::WlRegion);
 
 impl Dispatch<wl_surface::WlSurface, ()> for State {
     fn event(

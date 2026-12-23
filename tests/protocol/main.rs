@@ -8,6 +8,7 @@ mod activation_order;
 mod client;
 mod hostile_moves;
 mod hostile_popups;
+mod hostile_requests;
 mod hostile_selection;
 
 use std::cell::RefCell;
@@ -3360,6 +3361,18 @@ const TESTS: &[(&str, fn())] = &[
     ("last_window_takes_the_keyboard_with_it", last_window_takes_the_keyboard_with_it),
     ("button_reported_twice_is_down_once", button_reported_twice_is_down_once),
     ("client_with_an_impossible_buffer_is_disconnected", client_with_an_impossible_buffer_is_disconnected),
+    ("hostile_pool_size_ends_only_the_client", hostile_requests::hostile_pool_size_ends_only_the_client),
+    (
+        "hostile_stacking_on_itself_ends_only_the_client",
+        hostile_requests::hostile_stacking_on_itself_ends_only_the_client,
+    ),
+    ("hostile_negative_damage_is_ignored", hostile_requests::hostile_negative_damage_is_ignored),
+    ("hostile_regions_are_ignored_or_clipped", hostile_requests::hostile_regions_are_ignored_or_clipped),
+    ("hostile_damage_with_a_transform_does_no_harm", hostile_requests::hostile_damage_with_a_transform_does_no_harm),
+    (
+        "hostile_damage_limit_leaves_everything_damaged",
+        hostile_requests::hostile_damage_limit_leaves_everything_damaged,
+    ),
     ("subsurface_is_a_view_of_its_window", subsurface_is_a_view_of_its_window),
     ("single_pixel_window_has_the_size_of_its_viewport", single_pixel_window_has_the_size_of_its_viewport),
     ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),

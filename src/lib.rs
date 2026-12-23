@@ -62,6 +62,8 @@ mod text_input;
 
 // Stands in for two of the delegate macros of smithay.
 mod selection;
+// Stands in for two of the `delegate_*!` macros of smithay.
+mod requests;
 
 use std::cell::RefCell;
 use std::fmt;

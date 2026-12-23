@@ -99,6 +99,14 @@ This relies on the `experimental-module-builds` feature of slint-build, in the l
 - **`Inner::with_deferred()`** is used from the rendering notifier's setup and teardown. Updating models from there makes Slint panic (`RefCell already mutably borrowed` in the winit backend), so the UI is told from a zero-length timer instead.
 - **`ToplevelModel`** (`src/lib.rs`) turns events into the model of `WaylandToplevel`. Rows and the nested model of views are updated in place and never replaced, so that the item showing a toplevel survives every update with its state (position, pointer grab, focus).
 
+### Requests that are checked before smithay sees them (`src/requests.rs`)
+
+smithay 0.7.0 panics over some values a client can send, and a panic in a request handler ends the compositor with all its clients. `src/requests.rs` therefore takes the place of `delegate_compositor!` and `delegate_shm!`: it implements `Dispatch` by hand for the interfaces to be checked and forwards to smithay's implementation, and has the lines the macros stand for for the others. `destroyed()` has to be forwarded as well.
+
+- `wl_shm_pool.resize` to zero or less, and `wl_subsurface.place_above`/`place_below` with the surface itself, are protocol errors: post it and do not forward.
+- Rectangles of `wl_surface.damage`, `damage_buffer`, `wl_region.add` and `subtract` are ignored when their size is negative, and otherwise cut down to 0..`MAX_EXTENT` (2^24) in both directions. smithay asserts and overflows on them only in debug builds, but in release builds, too, damage of `INT32_MAX` by `INT32_MAX`, which clients send for "everything", came to nothing with a buffer scale and a transform.
+- The tests are in `tests/protocol/hostile_requests.rs`, with `hostile` in their names.
+
 ### Geometry and input
 
 - A toplevel is a list of views (main surface, subsurfaces, popups), bottom most first, positioned relative to the origin of the xdg window geometry. Client side shadows therefore end up outside of the item.

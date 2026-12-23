@@ -1954,8 +1954,7 @@ impl ClientDndGrabHandler for State {
 impl ServerDndGrabHandler for State {}
 impl OutputHandler for State {}
 
-smithay::delegate_compositor!(State);
-smithay::delegate_shm!(State);
+// wl_compositor and wl_shm are in `crate::requests`.
 smithay::delegate_dmabuf!(State);
 // xdg_shell is in `crate::xdg_requests`.
 smithay::delegate_xdg_decoration!(State);
