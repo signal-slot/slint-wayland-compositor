@@ -61,6 +61,8 @@ system on Slint's linuxkms backend, see its README.
 - Pointer and keyboard, the cursor of clients, moving and resizing started by clients.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
 - Clipboard, primary selection and drag and drop between clients.
+- idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
+  (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and on the GPU without a copy: linux-dmabuf, and with the
   `bind-wayland-display` feature the protocol of drivers that have their own (Vivante).
 - An output that follows the size and scale of the Slint window.

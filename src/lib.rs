@@ -39,6 +39,7 @@
 
 mod buffer;
 mod gpu;
+mod idle;
 mod keymap;
 mod state;
 
@@ -135,6 +136,9 @@ pub enum Event {
     ToplevelRemoved(u32),
     /// The pointer is to look different while it is over a toplevel.
     CursorChanged(Cursor),
+    /// Whether a visible client inhibits idling is now different, see
+    /// [`Compositor::idle_inhibited`].
+    IdleInhibitedChanged(bool),
     /// A buffer of a client is not shown. The client is not told: to it, its commit went
     /// through. This is for the log of whoever wonders where a window went.
     BufferRefused(BufferRefusal),
@@ -223,6 +227,7 @@ fn pixels(length: f32) -> i32 {
 
 type EventHandler = Box<dyn FnMut(Event)>;
 type CursorSetter = Box<dyn Fn(Cursor)>;
+type IdleSetter = Box<dyn Fn(bool)>;
 
 struct Core {
     display: Display<State>,
@@ -423,6 +428,15 @@ impl Compositor {
         self.inner.core.borrow().state.gpu_unavailable.clone()
     }
 
+    /// Whether a client wants the screen to stay on: one of its toplevels that is not
+    /// minimized, or a subsurface or popup of it, is shown and has an idle inhibitor.
+    ///
+    /// The compositor does nothing about idling itself. Whatever blanks the screen or
+    /// suspends the machine is to hold off while this is `true`.
+    pub fn idle_inhibited(&self) -> bool {
+        self.inner.core.borrow().state.idle.inhibited()
+    }
+
     /// Sets the size clients believe the screen to have, in logical pixels.
     /// [`Compositor::bind`] keeps this and the scale what they are for the window.
     pub fn set_output_size(&self, width: u32, height: u32) {
@@ -559,6 +573,8 @@ struct ToplevelModel {
     rows: RefCell<Vec<(u32, Rc<VecModel<ui::WaylandView>>)>>,
     /// Shows what the pointer is to look like.
     cursor: RefCell<Option<CursorSetter>>,
+    /// Shows whether idling is inhibited.
+    idle_inhibited: RefCell<Option<IdleSetter>>,
 }
 
 impl ToplevelModel {
@@ -630,6 +646,11 @@ impl ToplevelModel {
             Event::CursorChanged(cursor) => {
                 if let Some(show) = &*self.cursor.borrow() {
                     show(cursor);
+                }
+            }
+            Event::IdleInhibitedChanged(inhibited) => {
+                if let Some(show) = &*self.idle_inhibited.borrow() {
+                    show(inhibited);
                 }
             }
             Event::BufferRefused(refusal) => {
@@ -758,6 +779,13 @@ impl Compositor {
                     global.set_cursor_width(width);
                     global.set_cursor_height(height);
                 }
+            }
+        })));
+
+        let weak = component.as_weak();
+        model.idle_inhibited.replace(Some(Box::new(move |inhibited| {
+            if let Some(component) = weak.upgrade() {
+                component.global::<ui::WaylandCompositor>().set_idle_inhibited(inhibited);
             }
         })));
 
