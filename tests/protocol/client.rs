@@ -109,6 +109,8 @@ pub struct State {
     /// Draw in the size the compositor asks for, like a real client. Tests that ask for
     /// sizes nobody could draw turn this off.
     pub follow_size: bool,
+    /// Ask for the next frame callback in each one, without drawing anything new.
+    pub keep_asking: bool,
     /// A popup and the size and color it draws once it is configured.
     popup: Option<(wl_surface::WlSurface, i32, i32, u32)>,
     idle_manager: Option<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>,
@@ -489,6 +491,7 @@ impl Client {
             decoration_manager: None,
             decoration: None,
             follow_size: true,
+            keep_asking: false,
             popup: None,
             idle_manager: None,
             inhibitors: Vec::new(),
@@ -730,10 +733,14 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
         event: wl_callback::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
             state.log.lock().unwrap().frames += 1;
+            if let (true, Some(surface)) = (state.keep_asking, &state.surface) {
+                surface.frame(qh, ());
+                surface.commit();
+            }
         }
     }
 }

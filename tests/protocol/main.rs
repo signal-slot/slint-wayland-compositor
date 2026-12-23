@@ -126,17 +126,6 @@ fn color_of(toplevel: &Toplevel) -> u32 {
     u32::from_be_bytes([pixel.a, pixel.r, pixel.g, pixel.b])
 }
 
-/// A dropped compositor keeps its socket until the task that waits for clients on it is
-/// woken, and there are only so many socket names. A connection to each of them wakes the
-/// tasks, which then end. Only to be called while there is no compositor.
-fn free_sockets(runtime_dir: &std::path::Path) {
-    for entry in std::fs::read_dir(runtime_dir).unwrap().flatten() {
-        // Fails for the lock files next to the sockets.
-        let _ = std::os::unix::net::UnixStream::connect(entry.path());
-    }
-    run_event_loop_for(Duration::from_millis(10));
-}
-
 const RED: u32 = 0xffff0000;
 const BLUE: u32 = 0xff0000ff;
 /// Linux input event codes.
@@ -270,6 +259,75 @@ fn idle_is_inhibited_by_a_popup() {
 
     fixture.compositor.set_minimized(toplevel.id, true);
     assert!(!fixture.compositor.idle_inhibited());
+}
+
+/// A client with a window that asks for a frame callback whenever it got one.
+fn client_that_keeps_asking(fixture: &Fixture) -> (Client, Toplevel) {
+    let client = fixture.client();
+    client.run(|state, qh| {
+        state.keep_asking = true;
+        state.show(qh, "one", 50, 50, RED);
+    });
+    let toplevel = fixture.wait_for_toplevel("one", |t| !t.views.is_empty());
+    (client, toplevel)
+}
+
+fn frame_callbacks_go_on_without_rendering() {
+    let fixture = Fixture::new();
+    let (client, _) = client_that_keeps_asking(&fixture);
+    fixture.wait("frame callbacks", || client.log(|log| log.frames >= 10));
+
+    // Also when nobody has asked for a while.
+    client.run(|state, _| state.keep_asking = false);
+    fixture.settle();
+    let before = client.log(|log| log.frames);
+    client.run(|state, qh| state.paint(qh, 50, 50, BLUE));
+    fixture.wait("another frame callback", || client.log(|log| log.frames > before));
+}
+
+fn minimized_window_gets_few_frame_callbacks() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = client_that_keeps_asking(&fixture);
+    let frames = || client.log(|log| log.frames);
+    let frames_in_a_while = || {
+        let before = frames();
+        run_event_loop_for(Duration::from_millis(1200));
+        frames() - before
+    };
+    fixture.wait("a frame callback", || frames() >= 1);
+    let visible = frames_in_a_while();
+
+    fixture.compositor.set_minimized(toplevel.id, true);
+    fixture.settle();
+    let minimized = frames_in_a_while();
+    assert!(minimized * 4 < visible, "{minimized} callbacks while minimized, {visible} while visible");
+    // Few, but it is not left waiting.
+    let before = frames();
+    fixture.wait("a frame callback while minimized", || frames() > before);
+
+    // Visible again, it does not have to wait for its turn as a minimized one.
+    let before = frames();
+    let activated = Instant::now();
+    fixture.compositor.activate(toplevel.id);
+    fixture.wait("frame callbacks after activation", || frames() >= before + 5);
+    assert!(activated.elapsed() < Duration::from_secs(2), "took {:?}", activated.elapsed());
+}
+
+fn configure_nobody_answered_is_sent_without_a_frame() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 50, 50, RED);
+    let has_state = |state: u32| client.log(|log| log.configures.last().is_some_and(|c| c.2.contains(&state)));
+
+    // Nobody waits for a callback anymore when the client asks.
+    fixture.settle();
+    client.run(|state, _| state.toplevel().set_maximized());
+    fixture.wait("the client to be told", || has_state(STATE_MAXIMIZED));
+
+    // The slow pace of a minimized window is that of its callbacks only.
+    fixture.compositor.set_minimized(toplevel.id, true);
+    fixture.settle();
+    client.run(|state, _| state.toplevel().set_fullscreen(None));
+    fixture.wait("the minimized client to be told", || has_state(STATE_FULLSCREEN));
 }
 
 fn window_goes_away() {
@@ -1624,10 +1682,30 @@ fn programs_are_started_without_a_shell() {
     assert!(fixture.compositor.spawn_program("/nonexistent/program", [""; 0]).is_err());
 }
 
+fn dropped_compositor_frees_its_socket() {
+    // More than there are socket names, and without the event loop getting to run.
+    let name = Compositor::new().expect("a compositor").socket_name().to_string();
+    for _ in 0..40 {
+        assert_eq!(Compositor::new().expect("a compositor").socket_name(), name);
+    }
+    // One that has served a client goes away just the same.
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    drop(fixture);
+    let fixture = Fixture::new();
+    assert_eq!(fixture.compositor.socket_name(), name);
+    drop(client);
+    // The name leads to the new one.
+    fixture.client_with_window("two", 50, 50, RED);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("window_appears_with_its_content", window_appears_with_its_content),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
+    ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
+    ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
+    ("configure_nobody_answered_is_sent_without_a_frame", configure_nobody_answered_is_sent_without_a_frame),
     ("window_goes_away", window_goes_away),
     ("idle_inhibitor_of_a_visible_toplevel_is_told", idle_inhibitor_of_a_visible_toplevel_is_told),
     ("idle_inhibitor_counts_once_its_window_shows", idle_inhibitor_counts_once_its_window_shows),
@@ -1684,12 +1762,15 @@ const TESTS: &[(&str, fn())] = &[
     ("limit_of_shared_memory_can_be_changed", limit_of_shared_memory_can_be_changed),
     ("sizes_that_are_no_sizes_do_no_harm", sizes_that_are_no_sizes_do_no_harm),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),
+    ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),
 ];
 
 fn main() {
     // Sockets of the tests do not belong next to those of a session.
     let runtime_dir = std::env::temp_dir().join(format!("slint-wayland-compositor-test-{}", std::process::id()));
     std::fs::create_dir_all(&runtime_dir).unwrap();
+    // SAFETY: no other thread is running yet.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
     i_slint_backend_testing::init_integration_test_with_system_time();
 
     let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
@@ -1700,13 +1781,6 @@ fn main() {
             continue;
         }
         count += 1;
-        // A directory for each test: a compositor that was dropped keeps its socket until
-        // something wakes the tasks that own it, and there are only 33 socket names.
-        let test_dir = runtime_dir.join(count.to_string());
-        std::fs::create_dir_all(&test_dir).unwrap();
-        // SAFETY: the only other threads are clients of earlier tests, which read the
-        // environment when they connect and never again.
-        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &test_dir) };
         match std::panic::catch_unwind(test) {
             Ok(()) => println!("test {name} ... ok"),
             Err(_) => {
@@ -1714,7 +1788,6 @@ fn main() {
                 failed.push(*name);
             }
         }
-        free_sockets(&runtime_dir);
     }
     let _ = std::fs::remove_dir_all(&runtime_dir);
 
