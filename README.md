@@ -102,6 +102,8 @@ system on Slint's linuxkms backend, see its README.
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
+- presentation-time: clients learn which of their commits were shown and which were not. The time
+  is when Slint had rendered the frame, see below.
 
 Tested with Slint 1.19 (see [Slint versions](#slint-versions)) on a desktop, and without a
 windowing system on:
@@ -127,6 +129,10 @@ windowing system on:
   property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
   `Compositor::set_stacking_order()`. A UI that says nothing leaves it to a guess: the window that
   was activated last.
+- What presentation-time tells is not when a frame reached the display, as Slint does not say:
+  the time is taken before the frame is handed to the display, without refresh rate, counter and
+  the flags that would promise more. With renderers of Slint that do not tell when they have
+  rendered, no commit is ever said to have been shown.
 - No layer-shell, no XWayland, one output.
 - Client buffers go through the GPU. Showing them on hardware planes needs support in Slint's
   linuxkms backend that does not exist yet.

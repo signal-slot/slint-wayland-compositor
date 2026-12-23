@@ -14,6 +14,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1 as primary_manager, zwp_primary_selection_device_v1 as primary_device,
     zwp_primary_selection_offer_v1 as primary_offer, zwp_primary_selection_source_v1 as primary_source,
@@ -64,6 +65,11 @@ pub struct Log {
     pub frames: u32,
     /// How many popups were closed by the compositor.
     pub popups_done: u32,
+    /// The clock presentation feedback refers to.
+    pub presentation_clock: Option<u32>,
+    /// What became of the commits feedback was asked for: their labels, and whether they
+    /// were presented.
+    pub presentation: Vec<(u32, bool)>,
     /// The scale the output was last said to have.
     pub output_scale: i32,
     /// Every selection another client offered and that was read.
@@ -137,6 +143,11 @@ pub struct State {
     inhibitors: Vec<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
     /// Popups take the keyboard, like menus do.
     pub grab_popups: bool,
+    presentation: Option<wp_presentation::WpPresentation>,
+    /// The subsurface made last.
+    subsurface: Option<wl_surface::WlSurface>,
+    /// The subsurface that one is in, if it is not in the window itself.
+    outer_subsurface: Option<wl_surface::WlSurface>,
 }
 
 /// Marks the xdg_surface of a popup.
@@ -382,6 +393,56 @@ impl State {
         surface.commit();
         // Position and stacking of a subsurface are state of its parent.
         parent.commit();
+        self.subsurface = Some(surface);
+    }
+
+    /// Asks when the next commit of the window is shown. The label is for the log.
+    pub fn ask_for_feedback(&self, qh: &QueueHandle<Self>, label: u32) {
+        self.ask_for_feedback_of(qh, self.surface.as_ref().expect("a window"), label);
+    }
+
+    fn ask_for_feedback_of(&self, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, label: u32) {
+        self.presentation.as_ref().expect("wp_presentation").feedback(surface, qh, label);
+    }
+
+    /// Asks when a commit is shown of a surface that is no part of anything.
+    pub fn commit_stray_surface(&self, qh: &QueueHandle<Self>, label: u32) {
+        let surface = self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ());
+        self.ask_for_feedback_of(qh, &surface, label);
+        surface.commit();
+    }
+
+    /// Commits the subsurface, with or without asking when that is shown.
+    pub fn commit_subsurface(&self, qh: &QueueHandle<Self>, label: Option<u32>) {
+        let surface = self.subsurface.as_ref().expect("a subsurface");
+        if let Some(label) = label {
+            self.ask_for_feedback_of(qh, surface, label);
+        }
+        surface.commit();
+    }
+
+    /// Puts another subsurface, without content, into the one made last.
+    pub fn nest_subsurface(&mut self, qh: &QueueHandle<Self>) {
+        let parent = self.subsurface.take().expect("a subsurface");
+        let surface = self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ());
+        self.subcompositor.as_ref().expect("wl_subcompositor").get_subsurface(&surface, &parent, qh, ());
+        self.subsurface = Some(surface);
+        self.outer_subsurface = Some(parent);
+    }
+
+    /// Commits the subsurface the last one was put into.
+    pub fn commit_outer_subsurface(&self) {
+        self.outer_subsurface.as_ref().expect("a nested subsurface").commit();
+    }
+
+    /// Destroys the surface of the subsurface made last.
+    pub fn destroy_subsurface(&mut self) {
+        self.subsurface.take().expect("a subsurface").destroy();
+    }
+
+    /// Commits the window without changing anything.
+    pub fn commit(&self) {
+        self.surface.as_ref().expect("a window").commit();
     }
 
     /// Opens a popup of one color at a position relative to the window.
@@ -583,6 +644,9 @@ impl Client {
             idle_manager: None,
             inhibitors: Vec::new(),
             grab_popups: false,
+            presentation: None,
+            subsurface: None,
+            outer_subsurface: None,
         };
         std::thread::spawn(move || {
             let mut queue = connection.new_event_queue::<State>();
@@ -655,6 +719,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "zwp_idle_inhibit_manager_v1" => state.idle_manager = Some(registry.bind(name, 1, qh, ())),
             "zwp_text_input_manager_v3" => state.text_input_manager = Some(registry.bind(name, 1, qh, ())),
             "zwp_input_method_manager_v2" => state.input_method_manager = Some(registry.bind(name, 1, qh, ())),
+            "wp_presentation" => state.presentation = Some(registry.bind(name, version.min(2), qh, ())),
             "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
             "wl_output" => {
                 registry.bind::<wl_output::WlOutput, _, _>(name, version.min(2), qh, ());
@@ -888,6 +953,38 @@ impl Dispatch<input_method_grab::ZwpInputMethodKeyboardGrabV2, ()> for State {
 
 delegate_noop!(State: ignore input_method_manager::ZwpInputMethodManagerV2);
 delegate_noop!(State: ignore input_popup::ZwpInputPopupSurfaceV2);
+impl Dispatch<wp_presentation::WpPresentation, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            state.log.lock().unwrap().presentation_clock = Some(clk_id);
+        }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, u32> for State {
+    fn event(
+        state: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        label: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let presented = match event {
+            wp_presentation_feedback::Event::Presented { .. } => true,
+            wp_presentation_feedback::Event::Discarded => false,
+            _ => return,
+        };
+        state.log.lock().unwrap().presentation.push((*label, presented));
+    }
+}
 
 impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(
