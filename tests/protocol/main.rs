@@ -143,6 +143,75 @@ fn client_gets_frame_callbacks() {
     fixture.wait("a frame callback", || client.log(|log| log.frames >= 1));
 }
 
+/// A client with a window that asks for a frame callback whenever it got one.
+fn client_that_keeps_asking(fixture: &Fixture) -> (Client, Toplevel) {
+    let client = fixture.client();
+    client.run(|state, qh| {
+        state.keep_asking = true;
+        state.show(qh, "one", 50, 50, RED);
+    });
+    let toplevel = fixture.wait_for_toplevel("one", |t| !t.views.is_empty());
+    (client, toplevel)
+}
+
+fn frame_callbacks_go_on_without_rendering() {
+    let fixture = Fixture::new();
+    let (client, _) = client_that_keeps_asking(&fixture);
+    fixture.wait("frame callbacks", || client.log(|log| log.frames >= 10));
+
+    // Also when nobody has asked for a while.
+    client.run(|state, _| state.keep_asking = false);
+    fixture.settle();
+    let before = client.log(|log| log.frames);
+    client.run(|state, qh| state.paint(qh, 50, 50, BLUE));
+    fixture.wait("another frame callback", || client.log(|log| log.frames > before));
+}
+
+fn minimized_window_gets_few_frame_callbacks() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = client_that_keeps_asking(&fixture);
+    let frames = || client.log(|log| log.frames);
+    let frames_in_a_while = || {
+        let before = frames();
+        run_event_loop_for(Duration::from_millis(1200));
+        frames() - before
+    };
+    fixture.wait("a frame callback", || frames() >= 1);
+    let visible = frames_in_a_while();
+
+    fixture.compositor.set_minimized(toplevel.id, true);
+    fixture.settle();
+    let minimized = frames_in_a_while();
+    assert!(minimized * 4 < visible, "{minimized} callbacks while minimized, {visible} while visible");
+    // Few, but it is not left waiting.
+    let before = frames();
+    fixture.wait("a frame callback while minimized", || frames() > before);
+
+    // Visible again, it does not have to wait for its turn as a minimized one.
+    let before = frames();
+    let activated = Instant::now();
+    fixture.compositor.activate(toplevel.id);
+    fixture.wait("frame callbacks after activation", || frames() >= before + 5);
+    assert!(activated.elapsed() < Duration::from_secs(2), "took {:?}", activated.elapsed());
+}
+
+fn configure_nobody_answered_is_sent_without_a_frame() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 50, 50, RED);
+    let has_state = |state: u32| client.log(|log| log.configures.last().is_some_and(|c| c.2.contains(&state)));
+
+    // Nobody waits for a callback anymore when the client asks.
+    fixture.settle();
+    client.run(|state, _| state.toplevel().set_maximized());
+    fixture.wait("the client to be told", || has_state(STATE_MAXIMIZED));
+
+    // The slow pace of a minimized window is that of its callbacks only.
+    fixture.compositor.set_minimized(toplevel.id, true);
+    fixture.settle();
+    client.run(|state, _| state.toplevel().set_fullscreen(None));
+    fixture.wait("the minimized client to be told", || has_state(STATE_FULLSCREEN));
+}
+
 fn window_goes_away() {
     let fixture = Fixture::new();
     let (client, _) = fixture.client_with_window("one", 50, 50, RED);
@@ -798,6 +867,9 @@ const TESTS: &[(&str, fn())] = &[
     ("window_appears_with_its_content", window_appears_with_its_content),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
+    ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
+    ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
+    ("configure_nobody_answered_is_sent_without_a_frame", configure_nobody_answered_is_sent_without_a_frame),
     ("window_goes_away", window_goes_away),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),

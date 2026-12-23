@@ -49,6 +49,7 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::buffer::{image_from_buffer, shm_bytes, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS};
+use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::keymap::Keymap;
 use crate::{BufferRefusal, Cursor, Event, RefusalReason, Toplevel, View};
@@ -81,8 +82,9 @@ struct ToplevelEntry {
     /// The edges (values of `xdg_toplevel.resize_edge`) that follow the pointer, and after
     /// that until the client has caught up with the last size it was asked for.
     resize_edges: u32,
-    /// Frames left for the client to catch up with the size the resize ended with.
-    resize_settling: Option<(Size<i32, Logical>, u32)>,
+    /// The size the resize ended with, and until when the client may catch up with it.
+    resize_settling: Option<(Size<i32, Logical>, Duration)>,
+    frame: FrameWait,
 }
 
 /// The user is resizing a toplevel at the request of its client.
@@ -96,8 +98,8 @@ const EDGE_TOP: u32 = 1;
 const EDGE_BOTTOM: u32 = 2;
 const EDGE_LEFT: u32 = 4;
 const EDGE_RIGHT: u32 = 8;
-/// How many frames a client has to draw in the size a resize ended with.
-const RESIZE_SETTLE_FRAMES: u32 = 30;
+/// How long a client has to draw in the size a resize ended with.
+const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
 
 impl ToplevelEntry {
     fn toplevel(&self) -> &ToplevelSurface {
@@ -133,6 +135,9 @@ pub struct State {
     scale: f64,
     /// What clients want the pointer to look like.
     cursor: CursorImageStatus,
+    cursor_frame: FrameWait,
+    /// Slint tells when it has rendered a frame, which is known once it did.
+    follows_rendering: bool,
     resize: Option<ResizeGrab>,
 
     dmabuf_state: DmabufState,
@@ -226,6 +231,8 @@ impl State {
             output_size: (1920, 1080),
             scale: 1.0,
             cursor: CursorImageStatus::default_named(),
+            cursor_frame: FrameWait::default(),
+            follows_rendering: false,
             resize: None,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
@@ -694,6 +701,8 @@ impl State {
 
     /// Stops to take buffers on the GPU, because the OpenGL context is about to go away.
     pub fn rendering_teardown(&mut self) {
+        // Until the next frame, if there is one.
+        self.follows_rendering = false;
         if let Some(global) = self.dmabuf_global.take() {
             self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
         }
@@ -707,23 +716,54 @@ impl State {
         self.dead_buffers.clear();
     }
 
-    /// Tells clients that it is a good time to draw the next frame.
-    pub fn send_frames(&mut self) {
-        let time = self.start.elapsed();
+    /// Slint begins to render a frame, which shows the toplevels the UI knows by now. One
+    /// that is announced while Slint renders gets its item in the frame after.
+    pub fn begin_frame(&mut self) {
         for entry in &mut self.toplevels {
-            entry.window.send_frame(&self.output, time, Some(Duration::ZERO), |_, _| Some(self.output.clone()));
+            entry.frame.in_frame = entry.announced && !entry.minimized;
+        }
+        self.cursor_frame.in_frame = true;
+    }
+
+    /// Whether there is anything for `send_frames()` to do, now or later. This is also what
+    /// notes since when callbacks are waiting.
+    pub fn frames_waiting(&mut self) -> bool {
+        let now = self.start.elapsed();
+        let mut waiting = false;
+        for entry in &mut self.toplevels {
+            let callbacks = has_callbacks(entry.surface())
+                || PopupManager::popups_for_surface(entry.surface())
+                    .any(|(popup, _)| has_callbacks(popup.wl_surface()));
+            waiting |= entry.frame.note(callbacks, now);
+            waiting |= entry.resize_settling.is_some();
+            waiting |= entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
+        }
+        let callbacks = matches!(&self.cursor, CursorImageStatus::Surface(surface) if has_callbacks(surface));
+        waiting | self.cursor_frame.note(callbacks, now)
+    }
+
+    /// Tells the clients whose turn it is that it is a good time to draw the next frame.
+    pub fn send_frames(&mut self, occasion: Occasion) {
+        let time = self.start.elapsed();
+        self.follows_rendering |= occasion == Occasion::Rendered;
+        for entry in &mut self.toplevels {
+            if entry.frame.is_due(time, occasion, self.follows_rendering, entry.minimized) {
+                entry.window.send_frame(&self.output, time, Some(Duration::ZERO), |_, _| Some(self.output.clone()));
+            }
             // What a client asked for and the UI did not answer with a size of its own.
             if entry.toplevel().is_initial_configure_sent() {
                 entry.toplevel().send_pending_configure();
             }
-            if let Some((size, frames)) = &mut entry.resize_settling {
-                *frames = frames.saturating_sub(1);
-                if *frames == 0 || entry.window.geometry().size == *size {
+            if let Some((size, deadline)) = entry.resize_settling {
+                if time >= deadline || entry.window.geometry().size == size {
                     entry.resize_settling = None;
                     entry.resize_edges = 0;
                     self.dirty.insert(entry.id);
                 }
             }
+        }
+        if !self.cursor_frame.is_due(time, occasion, self.follows_rendering, false) {
+            return;
         }
         if let CursorImageStatus::Surface(surface) = &self.cursor {
             let output = &self.output;
@@ -870,7 +910,7 @@ impl State {
         // client has drawn in the last size.
         match size {
             Some(size) if entry.window.geometry().size != size => {
-                entry.resize_settling = Some((size, RESIZE_SETTLE_FRAMES));
+                entry.resize_settling = Some((size, self.start.elapsed() + RESIZE_SETTLE_TIME));
             }
             _ => entry.resize_edges = 0,
         }
@@ -1210,6 +1250,7 @@ impl XdgShellHandler for State {
             minimized: false,
             resize_edges: 0,
             resize_settling: None,
+            frame: FrameWait::default(),
         });
     }
 

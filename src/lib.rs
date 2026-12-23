@@ -38,6 +38,7 @@
 //! ```
 
 mod buffer;
+mod frames;
 mod gpu;
 mod keymap;
 mod state;
@@ -53,6 +54,7 @@ use async_io::Async;
 use slint::{Model, VecModel};
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 
+use frames::Occasion;
 use state::{ClientState, State};
 
 /// The Rust side of what `@wayland_compositor` offers to `.slint` code.
@@ -237,6 +239,7 @@ struct Inner {
     /// Makes the window the compositor is bound to render again.
     redraw: RefCell<Option<Box<dyn Fn()>>>,
     socket_name: String,
+    /// Runs while a client is waiting for something that `State::send_frames()` does.
     frame_timer: slint::Timer,
     /// Keeps the output in sync with the window the compositor is bound to.
     window_timer: slint::Timer,
@@ -246,15 +249,18 @@ struct Inner {
 impl Inner {
     /// Runs `f` on the compositor state and takes care of everything that results from it.
     fn with<R>(&self, f: impl FnOnce(&mut Display<State>, &mut State) -> R) -> R {
-        let (result, redraw) = {
+        let (result, redraw, waiting) = {
             let mut core = self.core.borrow_mut();
             let Core { display, state } = &mut *core;
             let result = f(display, state);
             state.refresh();
             // Fails for clients that are gone, which the next dispatch cleans up.
             let _ = display.flush_clients();
-            (result, std::mem::take(&mut state.needs_redraw))
+            (result, std::mem::take(&mut state.needs_redraw), state.frames_waiting())
         };
+        if waiting && !self.frame_timer.running() {
+            self.frame_timer.restart();
+        }
         self.deliver_events();
         if redraw {
             if let Some(redraw) = &*self.redraw.borrow() {
@@ -362,11 +368,17 @@ impl Compositor {
         .map_err(Error::EventLoop)?;
         inner.tasks.borrow_mut().extend([requests, connections]);
 
-        // Clients draw when they are told to, which is at about the rate a display refreshes.
+        // Clients draw when they are told to. Where Slint does not tell when it has rendered,
+        // this does it at about the rate a display refreshes. Where it does, this is for the
+        // surfaces that no frame shows. It sleeps when nobody waits, until `Inner::with()`
+        // finds that somebody does.
         let weak = Rc::downgrade(&inner);
         inner.frame_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
-            if let Some(inner) = Weak::upgrade(&weak) {
-                inner.with(|_, state| state.send_frames());
+            let Some(inner) = Weak::upgrade(&weak) else { return };
+            if inner.core.borrow_mut().state.frames_waiting() {
+                inner.with(|_, state| state.send_frames(Occasion::Timer));
+            } else {
+                inner.frame_timer.stop();
             }
         });
 
@@ -704,6 +716,7 @@ impl Compositor {
                 slint::RenderingState::BeforeRendering => {
                     inner.delivered.set(false);
                     inner.with(|display, state| {
+                        state.begin_frame();
                         follow_window(state);
                         // What clients have drawn since the last frame belongs into this
                         // one, also when the event loop did not get to read it yet.
@@ -729,10 +742,9 @@ impl Compositor {
                     }
                 }
                 slint::RenderingState::AfterRendering => {
-                    // What clients draw now can be in the next frame. The timer alone
-                    // would make them wait for the event loop to get around to it, which
-                    // takes several frames while the UI animates.
-                    inner.with(|_, state| state.send_frames());
+                    // What clients draw now can be in the next frame. This is also what
+                    // keeps them from drawing more often than Slint does.
+                    inner.with(|_, state| state.send_frames(Occasion::Rendered));
                 }
                 slint::RenderingState::RenderingTeardown => {
                     inner.with_deferred(|state| state.rendering_teardown());
