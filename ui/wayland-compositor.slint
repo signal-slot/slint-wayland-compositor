@@ -27,6 +27,9 @@ export struct WaylandToplevel {
     height: length,
     // The toplevel is the one that got activated last.
     activated: bool,
+    // The toplevel is that of an input method, like an on-screen keyboard. It types into the
+    // others and leaves the keyboard focus to them, so it is never activated.
+    input-method: bool,
     // The client agreed to not draw a title bar and borders itself.
     server-decorated: bool,
     // The user is dragging the window around at the request of the client.
@@ -156,7 +159,8 @@ export global WaylandCompositor {
 
 // Shows a toplevel and lets the user interact with it.
 //
-// The item has the size of the toplevel. It takes the keyboard focus when it is clicked,
+// The item has the size of the toplevel. It takes the keyboard focus when it is clicked
+// (unless the toplevel is that of an input method, which leaves the focus where it is),
 // follows the pointer when the client asks for the window to be moved, and keeps the
 // edges in place that are not dragged when the client asks for the window to be resized.
 // Maximized, fullscreen and minimized toplevels are for the user of the item to deal with.
@@ -312,7 +316,10 @@ export component ShellSurfaceItem {
     }
 
     public function activate() {
-        scope.focus();
+        // The keyboard stays with the toplevel that an input method types into.
+        if !root.toplevel.input-method {
+            scope.focus();
+        }
         WaylandCompositor.activate(root.toplevel.id);
     }
 

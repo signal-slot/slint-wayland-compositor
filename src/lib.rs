@@ -41,13 +41,17 @@ mod buffer;
 mod frames;
 mod gpu;
 mod idle;
+mod input_method;
 mod keymap;
+mod popup_grab;
 mod state;
 mod text_input;
 
 use std::cell::RefCell;
 use std::fmt;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,6 +104,10 @@ pub struct Toplevel {
     pub height: f32,
     /// The toplevel is the one that got activated last.
     pub activated: bool,
+    /// The toplevel is that of an input method, like an on-screen keyboard, see
+    /// [`Compositor::spawn_input_method`]. It is there to type into the others, so it never
+    /// is the active one.
+    pub input_method: bool,
     /// The client agreed to not draw a title bar and borders itself.
     pub server_decorated: bool,
     /// The user is dragging the window around at the request of the client.
@@ -461,12 +469,79 @@ impl Compositor {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        let mut child =
-            std::process::Command::new(program).args(arguments).env("WAYLAND_DISPLAY", self.socket_name()).spawn()?;
+        let mut command = std::process::Command::new(program);
+        command.args(arguments);
+        self.spawn(command)
+    }
+
+    fn spawn(&self, mut command: std::process::Command) -> std::io::Result<u32> {
+        let mut child = command.env("WAYLAND_DISPLAY", self.socket_name()).spawn()?;
         let pid = child.id();
         // Nobody is interested in how it ends, but it has to be reaped.
         std::thread::spawn(move || child.wait());
         Ok(pid)
+    }
+
+    /// Starts a program that may be the input method: an on-screen keyboard, for example,
+    /// that types into the text fields of the other clients with input-method-v2. Like
+    /// [`Compositor::spawn_program`], this runs no shell and returns the id of the process.
+    ///
+    /// An input method learns what is in the text fields the user types into, passwords
+    /// included, and can type anything. Clients therefore cannot be one just by asking: the
+    /// protocol is offered only on the connection the program gets here (in `WAYLAND_SOCKET`)
+    /// and to clients added with [`Compositor::add_input_method`]. Further connections it
+    /// opens by itself, and the programs it starts, are clients like any other.
+    ///
+    /// One input method is in use at a time, the first one that asks for it. Others are told
+    /// that they are unavailable. [`Compositor::commit_text`] and its neighbours work with
+    /// and without one.
+    ///
+    /// Toplevels of such a client have [`Toplevel::input_method`] set. They are shown and get
+    /// the pointer like others, but [`Compositor::activate`] leaves the keyboard focus where
+    /// it is for them, as the text field that is typed into would lose it otherwise. A click
+    /// on them does not close a popup of another client that grabs the pointer, as the text
+    /// field may be in there. Until that popup is gone, menus of the input method that ask
+    /// for a grab as well are closed right away.
+    ///
+    /// Popups made for input methods (`zwp_input_popup_surface_v2`) are not shown, and an
+    /// input method that grabs the keyboard gets no keys: they go on to the client with the
+    /// focus.
+    pub fn spawn_input_method<I, S>(&self, program: impl AsRef<std::ffi::OsStr>, arguments: I) -> std::io::Result<u32>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let (ours, theirs) = UnixStream::pair()?;
+        let fd = theirs.as_raw_fd();
+        let mut command = std::process::Command::new(program);
+        command.args(arguments).env("WAYLAND_SOCKET", fd.to_string());
+        // The descriptor is closed when a program is started, like all others. Changing that
+        // in the new process keeps it from programs that are started at the same time.
+        // SAFETY: fcntl() is among what may be called between fork and exec.
+        unsafe {
+            command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let pid = self.spawn(command)?;
+        // The connection would name this process, which is the one that made it.
+        self.insert_input_method(ours, Some(pid))?;
+        Ok(pid)
+    }
+
+    /// Adds a client that may be the input method, by our end of the connection to it. This
+    /// is for clients that are not started with [`Compositor::spawn_input_method`], which
+    /// says what such a client can do, such as one that runs on a thread of the application.
+    ///
+    /// Only pass on the other end of the connection to what may read everything that is typed.
+    pub fn add_input_method(&self, stream: UnixStream) -> std::io::Result<()> {
+        self.insert_input_method(stream, None)
+    }
+
+    fn insert_input_method(&self, stream: UnixStream, pid: Option<u32>) -> std::io::Result<()> {
+        let data = Arc::new(ClientState::for_input_method(pid));
+        self.inner.with(|display, _| display.handle().insert_client(stream, data)).map(|_| ())
     }
 
     /// Sets the function that is told about toplevels. See [`Compositor::bind`] for the usual way.
@@ -555,7 +630,11 @@ impl Compositor {
         self.inner.with(|_, state| state.release_keys());
     }
 
-    /// Makes a toplevel the active one, which is where key events go.
+    /// Makes a toplevel the active one, which is where key events go. One that is minimized
+    /// is not anymore after that.
+    ///
+    /// The toplevels of an input method are an exception ([`Toplevel::input_method`]): they
+    /// stop being minimized, and the one that is active and has the keyboard stays that.
     pub fn activate(&self, id: u32) {
         self.inner.with(|_, state| state.activate(id));
     }
@@ -737,6 +816,7 @@ impl ToplevelModel {
                     width: toplevel.width,
                     height: toplevel.height,
                     activated: toplevel.activated,
+                    input_method: toplevel.input_method,
                     server_decorated: toplevel.server_decorated,
                     moving: toplevel.moving,
                     maximized: toplevel.maximized,

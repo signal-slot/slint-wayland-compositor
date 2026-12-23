@@ -4,11 +4,14 @@
 //! sends it text with [`TextInputs::edit`]. It does not care where the text comes from.
 //!
 //! smithay has this protocol too, but only as a companion of its input-method-v2: it ignores
-//! what clients say while no input method client runs, while here it is the UI that types.
+//! what clients say while no input method client runs, while here the UI types as well.
 
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::{
     zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
     zwp_text_input_v3::{self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3},
+};
+use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::server::{
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2, zwp_input_method_v2::ZwpInputMethodV2,
 };
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -17,6 +20,7 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::utils::{Logical, Point};
 
+use crate::input_method::{InputMethod, Typed};
 use crate::state::State;
 
 /// The text field of a client that is typed into, see [`Event::TextInputChanged`].
@@ -234,6 +238,29 @@ impl SurroundingText {
         )
     }
 
+    /// As much of a deletion, in bytes, as there is text for, without cutting a character in
+    /// two.
+    fn deletable(&self, before: usize, after: usize) -> (usize, usize) {
+        let (start, end) = self.selection();
+        let mut from = start.saturating_sub(before);
+        while !self.text.is_char_boundary(from) {
+            from += 1;
+        }
+        (start - from, char_boundary(&self.text, end.saturating_add(after)) - end)
+    }
+
+    /// The text with the positions of cursor and anchor in it, cut to what fits into a message.
+    pub fn excerpt(&self) -> (&str, usize, usize) {
+        if self.text.len() <= MAX_TEXT {
+            return (&self.text, self.cursor, self.anchor);
+        }
+        // Clients cannot send that much. It is this long because of what was typed since,
+        // which leaves nothing selected.
+        let from = char_boundary(&self.text, self.cursor.saturating_sub(MAX_TEXT / 2));
+        let to = char_boundary(&self.text, from + MAX_TEXT);
+        (&self.text[from..to], self.cursor - from, self.anchor.clamp(from, to) - from)
+    }
+
     /// Does what the client is about to do with `delete_surrounding_text`.
     fn delete(&mut self, before: usize, after: usize) {
         let (start, end) = self.selection();
@@ -282,11 +309,12 @@ struct Instance {
 /// The text input that is enabled and what its client has committed.
 pub struct ActiveTextInput {
     object: ZwpTextInputV3,
+    /// Tells it from every other one, also of the same object.
+    pub session: u64,
     /// `None` if the client does not tell.
     pub surrounding: Option<SurroundingText>,
     /// Who changed the surrounding text, as of the last commit.
-    #[allow(dead_code)] // of interest to input methods with a state of their own
-    pub cause: ChangeCause,
+    cause: ChangeCause,
     pub hint: ContentHint,
     pub purpose: ContentPurpose,
     /// Position relative to the surface, width and height.
@@ -316,15 +344,27 @@ pub struct TextInputs {
     focus: Option<WlSurface>,
     instances: Vec<Instance>,
     active: Option<ActiveTextInput>,
+    /// How many text inputs have been active so far.
+    sessions: u64,
     /// What the UI knows.
     told: TextInput,
+    /// The client that types, next to the UI. Whatever changes `active` tells it.
+    pub input_method: InputMethod,
 }
 
 impl TextInputs {
     pub fn new(display: &DisplayHandle) -> Self {
         // Version 2 has requests for the input panel and actions nobody here would act on.
         display.create_global::<State, ZwpTextInputManagerV3, _>(1, ());
-        Self { focus: None, instances: Vec::new(), active: None, told: TextInput::default() }
+        display.create_global::<State, ZwpInputMethodManagerV2, _>(1, ());
+        Self {
+            focus: None,
+            instances: Vec::new(),
+            active: None,
+            sessions: 0,
+            told: TextInput::default(),
+            input_method: InputMethod::default(),
+        }
     }
 
     /// Follows the keyboard focus. The active text input is not active anymore after that.
@@ -332,7 +372,7 @@ impl TextInputs {
         if self.focus.as_ref() == focus {
             return;
         }
-        self.active = None;
+        self.deactivate();
         // A surface that is gone cannot be named in an event.
         if let Some(old) = self.focus.take().filter(|surface| surface.is_alive()) {
             for instance in self.instances.iter().filter(|i| i.object.id().same_client_as(&old.id())) {
@@ -350,8 +390,18 @@ impl TextInputs {
     pub fn surface_destroyed(&mut self, surface: &WlSurface) {
         if self.focus.as_ref() == Some(surface) {
             self.focus = None;
-            self.active = None;
+            self.deactivate();
         }
+    }
+
+    fn deactivate(&mut self) {
+        self.active = None;
+        self.input_method.update(None, false);
+    }
+
+    /// A client offers to type, and learns about the text input that is active.
+    pub fn add_input_method(&mut self, object: ZwpInputMethodV2) {
+        self.input_method.add(object, self.active.as_ref());
     }
 
     /// The text input that takes text, and the surface it is on.
@@ -424,6 +474,21 @@ impl TextInputs {
         }
     }
 
+    /// Does what an input method has committed. It counts in bytes as the client does, but may
+    /// delete no more than what the client told is there.
+    pub fn apply_typed(&mut self, typed: Typed) {
+        let surrounding = self.active.as_ref().and_then(|active| active.surrounding.as_ref());
+        let (delete_before, delete_after) = surrounding.map_or((0, 0), |surrounding| {
+            surrounding.deletable(typed.delete_before as usize, typed.delete_after as usize)
+        });
+        let preedit = typed.preedit.as_ref().map(|(text, begin, end)| Preedit {
+            text,
+            // Negative numbers are for no cursor.
+            cursor: usize::try_from(*begin).ok().zip(usize::try_from(*end).ok()),
+        });
+        self.edit(Edit { delete_before, delete_after, commit: &typed.commit, preedit });
+    }
+
     /// Inserts text at the cursor.
     pub fn commit_text(&mut self, text: &str) {
         let text = without_nul(text);
@@ -464,7 +529,7 @@ impl TextInputs {
     fn destroyed(&mut self, object: &ZwpTextInputV3) {
         self.instances.retain(|instance| instance.object != *object);
         if self.active.as_ref().is_some_and(|active| active.object == *object) {
-            self.active = None;
+            self.deactivate();
         }
     }
 
@@ -516,8 +581,10 @@ impl TextInputs {
         }
         match pending.enable {
             Some(true) => {
+                self.sessions += 1;
                 self.active = Some(ActiveTextInput {
                     object: object.clone(),
+                    session: self.sessions,
                     surrounding: None,
                     cause: ChangeCause::InputMethod,
                     hint: ContentHint::empty(),
@@ -525,7 +592,7 @@ impl TextInputs {
                     rectangle: None,
                 });
             }
-            Some(false) => self.active = None,
+            Some(false) => self.deactivate(),
             None => {}
         }
         let Some(active) = &mut self.active else { return };
@@ -540,6 +607,8 @@ impl TextInputs {
             // An empty area is what the protocol has for a client that does not know.
             active.rectangle = Some(rectangle).filter(|(_, width, height)| (*width, *height) != (0, 0));
         }
+        let interrupted = active.cause != ChangeCause::InputMethod;
+        self.input_method.update(self.active.as_ref(), interrupted);
     }
 }
 

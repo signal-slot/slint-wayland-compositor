@@ -6,6 +6,8 @@
 mod client;
 
 use std::cell::RefCell;
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,7 @@ use slint_wayland_compositor::{
     BufferRefusal, Compositor, Cursor, DragIcon, Event, RefusalReason, TextCursor, TextInput, TextInputHints,
     TextInputPurpose, Toplevel,
 };
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 /// A compositor without UI, and what it would have told one.
@@ -787,6 +789,543 @@ fn text_input_takes_no_harm_from_odd_values() {
     fixture.compositor.commit_text("ok");
     wait_for_text_input(&fixture, &client, &["commit ok", "done 3"]);
     assert_eq!(told().toplevel, Some(toplevel.id));
+}
+
+/// A client that may be the input method, and is it if there is no other.
+fn input_method_client(fixture: &Fixture) -> Client {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    fixture.compositor.add_input_method(ours).unwrap();
+    let client = Client::from_stream(theirs);
+    client.run(|state, qh| state.add_input_method(qh));
+    client
+}
+
+/// Waits until this is all the input methods of a client were told, and forgets it.
+fn wait_for_input_method(fixture: &Fixture, client: &Client, expected: &[&str]) {
+    let told = || client.log(|log| log.input_method.iter().map(|(_, event)| event.clone()).collect::<Vec<_>>());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while told().len() < expected.len() && Instant::now() < deadline {
+        run_event_loop_for(Duration::from_millis(5));
+    }
+    fixture.settle();
+    assert_eq!(told(), expected);
+    client.log.lock().unwrap().input_method.clear();
+}
+
+/// Waits until this is all the text inputs of a client were told, and forgets it.
+fn take_text_input(fixture: &Fixture, client: &Client, expected: &[&str]) {
+    wait_for_text_input(fixture, client, expected);
+    client.log.lock().unwrap().text_input.clear();
+}
+
+fn input_method_types_into_the_text_field() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let typist = input_method_client(&fixture);
+    // The text field was there first.
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+
+    // Nothing happens before the commit, and all of it at once then, in the order of the
+    // protocol. Of two requests of a kind, the last one counts.
+    typist.run(|state, _| {
+        state.input_methods[0].set_preedit_string("日本".into(), 0, 3);
+        state.input_methods[0].commit_string("nothing".into());
+        state.input_methods[0].commit_string("hé".into());
+    });
+    fixture.settle();
+    take_text_input(&fixture, &client, &[]);
+    typist.run(|state, _| state.input_methods[0].commit(1));
+    take_text_input(&fixture, &client, &["commit hé", "preedit \"日本\" 0 3", "done 1"]);
+
+    // None of it is left for the next one, which takes the preedit text away.
+    typist.run(|state, _| state.input_methods[0].commit(1));
+    take_text_input(&fixture, &client, &["done 1"]);
+
+    // Cursors that are none, or are inside of a character.
+    typist.run(|state, _| {
+        for (begin, end) in [(-1, -1), (i32::MIN, 2), (4, i32::MAX)] {
+            state.input_methods[0].set_preedit_string("日本".into(), begin, end);
+            state.input_methods[0].commit(1);
+        }
+    });
+    take_text_input(
+        &fixture,
+        &client,
+        &["preedit \"日本\" -1 -1", "done 1", "preedit \"日本\" -1 -1", "done 1", "preedit \"日本\" 3 6", "done 1"],
+    );
+
+    // Nobody knows what would be deleted.
+    typist.run(|state, _| {
+        state.input_methods[0].delete_surrounding_text(1, 1);
+        state.input_methods[0].commit_string("a".into());
+        state.input_methods[0].commit(1);
+    });
+    take_text_input(&fixture, &client, &["commit a", "done 1"]);
+
+    // "aé日|ñb": lengths are in bytes, end where the text does, and leave characters whole.
+    client.run(|state, _| {
+        state.text_inputs[0].set_surrounding_text("aé日ñb".into(), 6, 6);
+        state.text_inputs[0].commit();
+    });
+    wait_for_input_method(
+        &fixture,
+        &typist,
+        &["surrounding \"aé日ñb\" 6 6", "cause InputMethod", "type 0 Normal", "done"],
+    );
+    typist.run(|state, _| {
+        state.input_methods[0].commit_string("x".into());
+        state.input_methods[0].delete_surrounding_text(3, 2);
+        state.input_methods[0].commit(2);
+        // Now it is "aéx|b".
+        state.input_methods[0].delete_surrounding_text(2, 0);
+        state.input_methods[0].commit(2);
+        state.input_methods[0].delete_surrounding_text(u32::MAX, u32::MAX);
+        state.input_methods[0].commit(2);
+    });
+    take_text_input(
+        &fixture,
+        &client,
+        &["delete 3 2", "commit x", "done 2", "delete 1 0", "done 2", "delete 3 1", "done 2"],
+    );
+}
+
+fn input_method_is_told_about_the_text_field() {
+    let fixture = Fixture::new();
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &[]);
+
+    let (client, one) = client_with_text_field(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+    client.run(|state, _| {
+        state.text_inputs[0].set_surrounding_text("some text".into(), 5, 9);
+        state.text_inputs[0].set_text_change_cause(ChangeCause::Other);
+        state.text_inputs[0].set_content_type(ContentHint::Latin, ContentPurpose::Email);
+        state.text_inputs[0].commit();
+    });
+    let all = |cause| ["surrounding \"some text\" 5 9", cause, "type 256 Email", "done"];
+    wait_for_input_method(&fixture, &typist, &all("cause Other"));
+
+    // Where the cursor is on the screen does not concern it, and would only make what it is
+    // about to commit obsolete.
+    client.run(|state, _| {
+        state.text_inputs[0].set_cursor_rectangle(5, 6, 1, 10);
+        state.text_inputs[0].commit();
+    });
+    wait_for_input_method(&fixture, &typist, &[]);
+    // That the user did something does, also with the same text around the cursor.
+    client.run(|state, _| {
+        state.text_inputs[0].set_text_change_cause(ChangeCause::Other);
+        state.text_inputs[0].commit();
+    });
+    wait_for_input_method(&fixture, &typist, &all("cause Other"));
+
+    // Another text field of the same client.
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+    client.run(|state, _| {
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+    });
+    wait_for_input_method(&fixture, &typist, &["deactivate", "done"]);
+
+    // The focus takes the text field with it, also when nobody gets the focus.
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+    fixture.compositor.set_minimized(one.id, true);
+    wait_for_input_method(&fixture, &typist, &["deactivate", "done"]);
+
+    // More text than fits into a message, as typing makes it, is told in part.
+    fixture.compositor.activate(one.id);
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].set_surrounding_text("é".repeat(2000), 0, 0);
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text", || typist.log(|log| log.input_method.len() == 5));
+    fixture.compositor.commit_text(&"日".repeat(1500));
+    client.run(|state, _| state.text_inputs[0].commit());
+    fixture.wait("the text", || typist.log(|log| log.input_method.len() == 9));
+    let told = typist.log(|log| log.input_method[5].1.clone());
+    let (text, positions) = told.strip_prefix("surrounding \"").unwrap().split_once("\" ").unwrap();
+    assert!(text.len() <= 4000);
+    let cursor: usize = positions.split(' ').next().unwrap().parse().unwrap();
+    assert!(text[..cursor].chars().all(|c| c == '日') && text[cursor..].chars().all(|c| c == 'é'));
+    assert!(cursor > 1000 && text.len() - cursor > 1000);
+}
+
+fn input_method_commit_with_another_serial_is_dropped() {
+    let fixture = Fixture::new();
+    let typist = input_method_client(&fixture);
+    let type_with = |text: &'static str, serial: u32| {
+        typist.run(move |state, _| {
+            state.input_methods[0].commit_string(text.into());
+            state.input_methods[0].commit(serial);
+        })
+    };
+    // What is typed without a text field does not turn up in the next one.
+    type_with("early", 0);
+    typist.run(|state, _| state.input_methods[0].commit_string("pending".into()));
+    fixture.settle();
+    let (client, _) = client_with_text_field(&fixture);
+    fixture.wait("the activation", || typist.log(|log| log.input_method.len() == 3));
+    typist.run(|state, _| state.input_methods[0].commit(1));
+    take_text_input(&fixture, &client, &["done 1"]);
+
+    // Neither does what was meant for the state before, or for one that is made up.
+    type_with("old", 0);
+    type_with("new", 2);
+    type_with("odd", u32::MAX);
+    take_text_input(&fixture, &client, &[]);
+    type_with("right", 1);
+    take_text_input(&fixture, &client, &["commit right", "done 1"]);
+
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("another text field", || typist.log(|log| log.input_method.len() == 6));
+    type_with("for the first", 1);
+    type_with("for the second", 2);
+    take_text_input(&fixture, &client, &["commit for the second", "done 2"]);
+}
+
+fn second_input_method_is_unavailable() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let first = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &first, &["activate", "type 0 Normal", "done"]);
+    let second = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &second, &["unavailable"]);
+    first.run(|state, qh| state.add_input_method(qh));
+    fixture.wait("the answer", || first.log(|log| log.input_method == [(1, "unavailable".to_string())]));
+
+    // It has no say, whatever serial it tries, and does not disturb the first when it goes.
+    second.run(|state, qh| {
+        state.add_input_popup(qh, false);
+        state.grab_keyboard(qh);
+        for serial in 0..3 {
+            state.input_methods[0].commit_string("no".into());
+            state.input_methods[0].commit(serial);
+        }
+        state.input_methods[0].destroy();
+    });
+    first.run(|state, _| state.input_methods[1].destroy());
+    fixture.settle();
+    first.run(|state, _| {
+        state.input_methods[0].commit_string("yes".into());
+        state.input_methods[0].commit(1);
+    });
+    take_text_input(&fixture, &client, &["commit yes", "done 1"]);
+
+    // Whoever asks after the first is gone is the next one.
+    first.run(|state, _| state.input_methods[0].destroy());
+    fixture.settle();
+    second.log.lock().unwrap().input_method.clear();
+    second.run(|state, qh| state.add_input_method(qh));
+    wait_for_input_method(&fixture, &second, &["activate", "type 0 Normal", "done"]);
+}
+
+fn input_method_is_only_who_was_chosen() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &[]);
+    let is_offered = |client: &Client| {
+        assert!(client.log(|log| log.globals.iter().any(|name| name == "zwp_text_input_manager_v3")));
+        client.log(|log| log.globals.iter().any(|name| name == "zwp_input_method_manager_v2"))
+    };
+    assert!(!is_offered(&client));
+    assert!(is_offered(&typist));
+    assert!(!toplevel.input_method);
+}
+
+fn input_method_that_disconnects_leaves_typing_to_the_ui() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+    fixture.compositor.commit_text("both");
+    take_text_input(&fixture, &client, &["commit both", "done 1"]);
+
+    typist.run(|state, _| {
+        state.input_methods[0].set_preedit_string("unfinished".into(), 0, 0);
+        state.input_methods[0].commit(1);
+    });
+    take_text_input(&fixture, &client, &["preedit \"unfinished\" 0 0", "done 1"]);
+    // What it was composing goes with it.
+    drop(typist);
+    take_text_input(&fixture, &client, &["done 1"]);
+    assert!(fixture.text_input.borrow().enabled);
+    fixture.compositor.commit_text("alone");
+    take_text_input(&fixture, &client, &["commit alone", "done 1"]);
+
+    let next = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &next, &["activate", "type 0 Normal", "done"]);
+}
+
+fn input_method_window_leaves_the_focus_to_the_text_field() {
+    let fixture = Fixture::new();
+    let compositor = &fixture.compositor;
+    let (client, one) = client_with_text_field(&fixture);
+    let typist = input_method_client(&fixture);
+    typist.run(|state, qh| state.show(qh, "keys", 300, 80, BLUE));
+    let keys = fixture.wait_for_toplevel("keys", |t| !t.views.is_empty());
+    assert!(keys.input_method);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+
+    let type_and_check = |text: &'static str| {
+        typist.run(move |state, _| {
+            state.input_methods[0].commit_string(text.into());
+            state.input_methods[0].commit(1);
+        });
+        take_text_input(&fixture, &client, &[&format!("commit {text}"), "done 1"]);
+        assert!(client.log(|log| log.keyboard_focus) && !typist.log(|log| log.keyboard_focus));
+        assert_eq!(fixture.text_input.borrow().toplevel, Some(one.id));
+        assert!(fixture.toplevel("one").unwrap().activated);
+        assert!(!fixture.toplevel("keys").unwrap().activated);
+    };
+
+    // What ShellSurfaceItem does when it appears and when it is pressed.
+    compositor.activate(keys.id);
+    type_and_check("a");
+    compositor.activate(keys.id);
+    compositor.pointer_motion(keys.id, 10.0, 20.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait("the click", || typist.log(|log| log.pointer.len() == 3));
+    assert_eq!(
+        typist.log(|log| log.pointer.clone()),
+        [PointerEvent::Enter(10.0, 20.0), PointerEvent::Button(BTN_LEFT, true), PointerEvent::Button(BTN_LEFT, false),]
+    );
+    type_and_check("b");
+    // The keys of a real keyboard go on to the text field as well.
+    compositor.key("a", true);
+    compositor.key("a", false);
+    fixture.wait("the key", || client.log(|log| log.keys == [(KEY_A, true), (KEY_A, false)]));
+
+    // A menu of it does not take the keyboard either.
+    compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the button", || typist.log(|log| log.pointer.len() == 4));
+    typist.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 20, 10, 40, 20, RED);
+    });
+    fixture.wait_for_toplevel("keys", |t| t.views.len() == 2);
+    compositor.pointer_button(BTN_LEFT, false);
+    type_and_check("c");
+
+    compositor.set_minimized(keys.id, true);
+    fixture.wait_for_toplevel("keys", |t| t.minimized);
+    type_and_check("d");
+    compositor.activate(keys.id);
+    fixture.wait_for_toplevel("keys", |t| !t.minimized);
+    type_and_check("e");
+    // It is not what the focus falls back to.
+    compositor.set_minimized(one.id, true);
+    fixture.wait("the focus to go", || !client.log(|log| log.keyboard_focus));
+    assert!(!fixture.toplevel("keys").unwrap().activated);
+    let (other, two) = fixture.client_with_window("two", 50, 50, RED);
+    compositor.activate(two.id);
+    fixture.wait("the focus", || other.log(|log| log.keyboard_focus));
+    other.run(|state, _| state.close());
+    fixture.wait("the toplevel to be removed", || fixture.toplevel("two").is_none());
+    fixture.settle();
+    assert!(!typist.log(|log| log.keyboard_focus));
+    assert!(!fixture.toplevel("keys").unwrap().activated);
+}
+
+fn input_method_window_leaves_the_popup_with_the_text_field_open() {
+    let fixture = Fixture::new();
+    let compositor = &fixture.compositor;
+    let (client, one) = client_with_text_field(&fixture);
+    let (other, two) = fixture.client_with_window("two", 50, 50, RED);
+    let typist = input_method_client(&fixture);
+    typist.run(|state, qh| state.show(qh, "keys", 300, 80, BLUE));
+    let keys = fixture.wait_for_toplevel("keys", |t| !t.views.is_empty());
+    compositor.activate(one.id);
+
+    // A popover with a text field, opened by a click.
+    compositor.pointer_motion(one.id, 10.0, 10.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the button", || client.log(|log| log.pointer.len() == 2));
+    client.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 30, 40, 100, 60, BLUE);
+    });
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait("the focus of the popup", || {
+        client.log(|log| log.text_input.last().is_some_and(|(_, event)| event == "enter another surface"))
+    });
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    fixture.settle();
+    client.log.lock().unwrap().text_input.clear();
+    let type_and_check = |text: &'static str| {
+        let serial = typist.log(|log| log.input_method.iter().filter(|(_, event)| event == "done").count() as u32);
+        typist.run(move |state, _| {
+            state.input_methods[0].commit_string(text.into());
+            state.input_methods[0].commit(serial);
+        });
+        fixture.wait("the text", || {
+            client.log(|log| log.text_input.iter().any(|(_, event)| *event == format!("commit {text}")))
+        });
+        assert_eq!(client.log(|log| log.popups_done), 0);
+        assert_eq!(fixture.toplevel("one").unwrap().views.len(), 2);
+    };
+
+    // Other windows do not get the pointer meanwhile, the on-screen keyboard does.
+    compositor.pointer_motion(two.id, 5.0, 5.0);
+    fixture.settle();
+    assert_eq!(other.log(|log| log.pointer.clone()), []);
+    compositor.activate(keys.id);
+    compositor.pointer_motion(keys.id, 10.0, 20.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait("the click", || typist.log(|log| log.pointer.len() == 3));
+    assert_eq!(
+        typist.log(|log| log.pointer.clone()),
+        [PointerEvent::Enter(10.0, 20.0), PointerEvent::Button(BTN_LEFT, true), PointerEvent::Button(BTN_LEFT, false)]
+    );
+    type_and_check("a");
+
+    // There is one grab, so a menu of the keyboard does not get another, and no error for it.
+    compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the button", || typist.log(|log| log.pointer.len() == 4));
+    typist.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 20, 10, 40, 20, RED);
+    });
+    fixture.wait("the menu to be closed", || typist.log(|log| log.popups_done == 1));
+    compositor.pointer_button(BTN_LEFT, false);
+    type_and_check("b");
+    assert!(typist.is_connected());
+
+    // The keyboard can be moved and resized.
+    compositor.pointer_button(BTN_LEFT, true);
+    typist.run(|state, _| state.start_move(0));
+    fixture.wait_for_toplevel("keys", |t| t.moving);
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait_for_toplevel("keys", |t| !t.moving);
+    type_and_check("c");
+    compositor.pointer_motion(keys.id, 10.0, 20.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    typist.run(|state, _| state.start_resize(ResizeEdge::Right));
+    fixture.wait_for_toplevel("keys", |t| t.resizing);
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait_for_toplevel("keys", |t| !t.resizing);
+    type_and_check("d");
+
+    // A click into any other window still closes the popup.
+    compositor.pointer_motion(two.id, 5.0, 5.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the popup to be closed", || client.log(|log| log.popups_done == 1));
+    compositor.pointer_button(BTN_LEFT, false);
+}
+
+fn popup_opened_while_the_input_method_has_a_menu_is_closed() {
+    let fixture = Fixture::new();
+    let compositor = &fixture.compositor;
+    let (client, one) = client_with_text_field(&fixture);
+    let typist = input_method_client(&fixture);
+    typist.run(|state, qh| state.show(qh, "keys", 300, 80, BLUE));
+    let keys = fixture.wait_for_toplevel("keys", |t| !t.views.is_empty());
+    compositor.pointer_motion(keys.id, 10.0, 20.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the button", || typist.log(|log| log.pointer.len() == 2));
+    typist.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 20, 10, 40, 20, RED);
+    });
+    fixture.wait_for_toplevel("keys", |t| t.views.len() == 2);
+    compositor.pointer_button(BTN_LEFT, false);
+
+    // The text field has the keyboard all the time, so its client may well open something.
+    client.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 30, 40, 100, 60, BLUE);
+    });
+    fixture.wait("the popup to be closed", || client.log(|log| log.popups_done == 1));
+    fixture.settle();
+    assert!(client.is_connected());
+    assert_eq!(typist.log(|log| log.popups_done), 0);
+    // A click elsewhere closes the menu like any other.
+    compositor.pointer_motion(one.id, 10.0, 10.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the menu to be closed", || typist.log(|log| log.popups_done == 1));
+    compositor.pointer_button(BTN_LEFT, false);
+}
+
+fn input_method_popup_and_keyboard_grab_do_nothing() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+    typist.run(|state, qh| {
+        state.add_input_popup(qh, false);
+        state.grab_keyboard(qh);
+    });
+    wait_for_input_method(&fixture, &typist, &["repeat 0 0"]);
+    assert_eq!(fixture.toplevels.borrow().len(), 1);
+    fixture.compositor.key("a", true);
+    fixture.compositor.key("a", false);
+    fixture.wait("the key", || client.log(|log| log.keys == [(KEY_A, true), (KEY_A, false)]));
+    wait_for_input_method(&fixture, &typist, &[]);
+
+    // The surface of a window cannot be a popup, too.
+    typist.run(|state, qh| state.show(qh, "keys", 300, 80, BLUE));
+    fixture.wait_for_toplevel("keys", |t| !t.views.is_empty());
+    typist.run(|state, qh| state.add_input_popup(qh, true));
+    fixture.wait("the client to be disconnected", || !typist.is_connected());
+    fixture.wait("its window to go", || fixture.toplevel("keys").is_none());
+    fixture.compositor.commit_text("fine");
+    take_text_input(&fixture, &client, &["commit fine", "done 1"]);
+}
+
+/// The argument that makes this program the client that a test starts.
+const AS_INPUT_METHOD: &str = "--as-input-method";
+
+fn input_method_is_started_with_its_own_connection() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let program = std::env::current_exe().unwrap();
+    let pid = fixture.compositor.spawn_input_method(program, [AS_INPUT_METHOD]).unwrap();
+    take_text_input(&fixture, &client, &["commit from afar", "done 1"]);
+    let toplevel = fixture.wait_for_toplevel("keys", |_| true);
+    assert_eq!((toplevel.pid, toplevel.input_method), (pid, true));
+    assert_ne!(pid, std::process::id());
+    assert!(fixture.compositor.spawn_input_method("/nonexistent/program", [""; 0]).is_err());
+}
+
+/// What the process does that the test above starts.
+fn run_as_input_method() {
+    let fd: i32 = std::env::var("WAYLAND_SOCKET").expect("a connection").parse().expect("a file descriptor");
+    // SAFETY: the descriptor was opened for this, and nobody else in this process knows it.
+    let client = Client::from_stream(unsafe { UnixStream::from_raw_fd(fd) });
+    client.run(|state, qh| {
+        state.show(qh, "keys", 300, 80, BLUE);
+        state.add_input_method(qh);
+    });
+    let mut typed = false;
+    while client.is_connected() {
+        if !typed && client.log(|log| log.input_method.last().is_some_and(|(_, event)| event == "done")) {
+            typed = true;
+            client.run(|state, _| {
+                state.input_methods[0].commit_string("from afar".into());
+                state.input_methods[0].commit(1);
+            });
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn only_one_window_is_active() {
@@ -1728,6 +2267,23 @@ const TESTS: &[(&str, fn())] = &[
     ("text_input_deletes_characters", text_input_deletes_characters),
     ("text_input_that_is_disabled_gets_nothing", text_input_that_is_disabled_gets_nothing),
     ("text_input_takes_no_harm_from_odd_values", text_input_takes_no_harm_from_odd_values),
+    ("input_method_types_into_the_text_field", input_method_types_into_the_text_field),
+    ("input_method_is_told_about_the_text_field", input_method_is_told_about_the_text_field),
+    ("input_method_commit_with_another_serial_is_dropped", input_method_commit_with_another_serial_is_dropped),
+    ("second_input_method_is_unavailable", second_input_method_is_unavailable),
+    ("input_method_is_only_who_was_chosen", input_method_is_only_who_was_chosen),
+    ("input_method_that_disconnects_leaves_typing_to_the_ui", input_method_that_disconnects_leaves_typing_to_the_ui),
+    ("input_method_window_leaves_the_focus_to_the_text_field", input_method_window_leaves_the_focus_to_the_text_field),
+    (
+        "input_method_window_leaves_the_popup_with_the_text_field_open",
+        input_method_window_leaves_the_popup_with_the_text_field_open,
+    ),
+    (
+        "popup_opened_while_the_input_method_has_a_menu_is_closed",
+        popup_opened_while_the_input_method_has_a_menu_is_closed,
+    ),
+    ("input_method_popup_and_keyboard_grab_do_nothing", input_method_popup_and_keyboard_grab_do_nothing),
+    ("input_method_is_started_with_its_own_connection", input_method_is_started_with_its_own_connection),
     ("only_one_window_is_active", only_one_window_is_active),
     ("compositor_sizes_and_closes_windows", compositor_sizes_and_closes_windows),
     ("client_asks_to_be_moved", client_asks_to_be_moved),
@@ -1766,6 +2322,9 @@ const TESTS: &[(&str, fn())] = &[
 ];
 
 fn main() {
+    if std::env::args().any(|argument| argument == AS_INPUT_METHOD) {
+        return run_as_input_method();
+    }
     // Sockets of the tests do not belong next to those of a session.
     let runtime_dir = std::env::temp_dir().join(format!("slint-wayland-compositor-test-{}", std::process::id()));
     std::fs::create_dir_all(&runtime_dir).unwrap();
