@@ -23,6 +23,7 @@ use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3 as text_input_manager, zwp_text_input_v3 as text_input,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -44,6 +45,8 @@ pub struct Log {
     pub close_requested: bool,
     /// How many single pixel buffers the compositor gave back.
     pub single_pixel_releases: u32,
+    /// Every activation token the client got, whatever it is good for.
+    pub activation_tokens: Vec<String>,
     pub pointer: Vec<PointerEvent>,
     /// Key code and whether it was pressed.
     pub keys: Vec<(u32, bool)>,
@@ -73,6 +76,8 @@ pub struct State {
     surface: Option<wl_surface::WlSurface>,
     xdg_surface: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
+    /// What makes the surface of the popup one.
+    popup_role: Option<(xdg_surface::XdgSurface, xdg_popup::XdgPopup)>,
     /// Size and color to draw when the compositor has configured the toplevel.
     content: Option<(i32, i32, u32)>,
     /// Draw the window as a single pixel buffer that a viewport scales to its size.
@@ -87,6 +92,9 @@ pub struct State {
     /// Serial of the last time the pointer entered.
     pointer_serial: u32,
     cursor: Option<wl_surface::WlSurface>,
+    /// Serial of the last time the keyboard came to the window.
+    pub keyboard_serial: u32,
+    activation: Option<xdg_activation_v1::XdgActivationV1>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
     /// What this client offers as selection.
@@ -151,6 +159,31 @@ impl State {
     pub fn set_title(&mut self, title: &str) {
         self.toplevel.as_ref().expect("a window").set_title(title.into());
         self.surface.as_ref().expect("a window").commit();
+    }
+
+    /// Leaves the window without content until it is painted.
+    pub fn withhold_content(&mut self) {
+        self.content = None;
+    }
+
+    /// Asks for a token to hand over the focus with, which ends up in the log.
+    pub fn request_activation_token(&mut self, qh: &QueueHandle<Self>, serial: Option<u32>) {
+        let token = self.activation.as_ref().expect("xdg_activation_v1").get_activation_token(qh, ());
+        if let Some(serial) = serial {
+            token.set_serial(serial, self.seat.as_ref().expect("wl_seat"));
+        }
+        token.set_surface(self.surface.as_ref().expect("a window"));
+        token.commit();
+    }
+
+    /// The serial of the last button press or release.
+    pub fn button_serial(&self) -> u32 {
+        self.button_serial
+    }
+
+    /// Asks for the window to be activated.
+    pub fn activate(&mut self, token: String) {
+        self.activation.as_ref().expect("xdg_activation_v1").activate(token, self.surface.as_ref().expect("a window"));
     }
 
     /// Asks the compositor to move the window with the pointer.
@@ -331,6 +364,14 @@ impl State {
         positioner.destroy();
         surface.commit();
         self.popup = Some((surface, width, height, color));
+        self.popup_role = Some((xdg_surface, popup));
+    }
+
+    pub fn close_popup(&mut self) {
+        let (xdg_surface, popup) = self.popup_role.take().expect("a popup");
+        popup.destroy();
+        xdg_surface.destroy();
+        self.popup.take().expect("a popup").0.destroy();
     }
 
     /// Puts one more idle inhibitor on the surface of the window.
@@ -467,6 +508,7 @@ impl Client {
             surface: None,
             xdg_surface: None,
             toplevel: None,
+            popup_role: None,
             content: None,
             single_pixel: false,
             single_pixel_manager: None,
@@ -476,6 +518,8 @@ impl Client {
             pointer: None,
             pointer_serial: 0,
             cursor: None,
+            keyboard_serial: 0,
+            activation: None,
             data_device_manager: None,
             data_device: None,
             selection: None,
@@ -555,6 +599,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "wp_single_pixel_buffer_manager_v1" => state.single_pixel_manager = Some(registry.bind(name, 1, qh, ())),
             "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
             "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(3), qh, ())),
+            "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
             "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
             "zwp_primary_selection_device_manager_v1" => state.primary_manager = Some(registry.bind(name, 1, qh, ())),
             "zxdg_decoration_manager_v1" => state.decoration_manager = Some(registry.bind(name, 1, qh, ())),
@@ -676,6 +721,24 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     }
 }
 
+delegate_noop!(State: ignore xdg_activation_v1::XdgActivationV1);
+
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        activation_token: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            activation_token.destroy();
+            state.log.lock().unwrap().activation_tokens.push(token);
+        }
+    }
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(
         state: &mut Self,
@@ -687,7 +750,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         let mut log = state.log.lock().unwrap();
         match event {
-            wl_keyboard::Event::Enter { .. } => log.keyboard_focus = true,
+            wl_keyboard::Event::Enter { serial, .. } => {
+                state.keyboard_serial = serial;
+                log.keyboard_focus = true;
+            }
             wl_keyboard::Event::Leave { .. } => log.keyboard_focus = false,
             wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
                 log.keys.push((key, key_state == wl_keyboard::KeyState::Pressed));

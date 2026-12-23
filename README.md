@@ -63,6 +63,8 @@ system on Slint's linuxkms backend, see its README.
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
+- xdg-activation: the client that has the keyboard can hand the focus to another window, such as
+  the first one of a program it starts. Others cannot take it.
 - Clipboard, primary selection and drag and drop between clients. What is dragged follows the
   pointer: put a `DragIcon` on top of everything in the window.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
