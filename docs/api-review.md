@@ -1,0 +1,531 @@
+# Review of the public API before 0.1.0
+
+For the owner, to decide from before publishing. **Nothing proposed here has been applied**: the
+sources, the examples and the tests are unchanged.
+
+It describes commit `e5a787f` with Slint 1.19.0; line numbers are those of that commit. "Tests" are
+`tests/protocol/main.rs`. *Tried* means that the change was compiled or run in a copy outside of
+the repository, see [What was tried](#what-was-tried).
+
+Cargo treats 0.1 to 0.2 as a breaking step, so nothing here is final after 0.1.0. What a later
+change costs is a 0.2.0 and an edit in every application.
+
+## Decisions worth making before publishing
+
+Most important first. The numbers lead to the details below.
+
+1. **Mark enums and structs `#[non_exhaustive]`** ([Q1](#q1-non_exhaustive)). Without it, every new
+   event, field or error is a breaking release. Costs the examples nothing.
+2. **Let an application use `bind()` and get events too, and let `bind()` fail**
+   ([Q2](#q2-bind-and-set_event_handler)). Today it is one or the other, and a second `bind()`
+   silently shows no window until that window changes.
+3. **A type for the id of a toplevel** ([Q3](#q3-raw-u32-ids)). Can only be introduced by breaking
+   every signature that has one. Costs the examples one line.
+4. **Remove two `From` implementations on protocol types** ([Q4](#q4-from-for-protocol-types)). They
+   make the version of `wayland-protocols` part of this API by accident. Costs nothing.
+5. **Say which part of the module `ui` is API** ([Q5](#q5-the-module-ui)). It exposes internals of
+   Slint that can be neither hidden nor kept stable. Needs a paragraph of documentation.
+6. **A type for the edges of a resize** ([Q6](#q6-edges-as-a-bit-mask)). `.slint` cannot take a bit
+   mask apart.
+7. **One name for one thing** ([Q7](#q7-names-that-differ-between-rust-and-slint)). Renaming the
+   `.slint` callbacks costs the examples nothing, or one line if `launch-program` is included.
+
+The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible answer to each.
+
+## All items
+
+*keep*: nothing found that calls for a breaking change. *Qn*: questionable, see there.
+
+### Rust: types
+
+| Item | Verdict |
+|---|---|
+| `View` | Q1 |
+| `View::x`, `y`, `width`, `height`, `image`, `popup` | keep |
+| `Toplevel` | Q1 |
+| `Toplevel::id` | Q3 |
+| `Toplevel::pid` | Q12 |
+| `Toplevel::title`, `app_id`, `width`, `height` | keep |
+| `Toplevel::activated`, `input_method`, `server_decorated`, `moving`, `maximized`, `fullscreen`, `minimized`, `resizing` | keep |
+| `Toplevel::resize_edges` | Q6 |
+| `Toplevel::input_x`, `input_y`, `input_width`, `input_height` | keep |
+| `Toplevel::views` | keep |
+| `Event` | Q1 |
+| `Event::ToplevelChanged` | keep |
+| `Event::ToplevelRemoved` | Q3 |
+| `Event::CursorChanged`, `IdleInhibitedChanged`, `TextInputChanged` | keep |
+| `Event::DragChanged` with `active`, `icon` | Q1 (fields of a variant) |
+| `Event::DragMoved` with `x`, `y` | Q1 (fields of a variant) |
+| `Event::BufferRefused` | Q2 (does not reach an application that uses `bind()`) |
+| `BufferRefusal` | Q1 |
+| `BufferRefusal::toplevel` | Q3 |
+| `BufferRefusal::reason` | keep |
+| `RefusalReason` with `TooLarge`, `MemoryLimit` | Q1 |
+| `Cursor` with `Hidden`, `Named` | Q1; the variants themselves: keep |
+| `Cursor::Image` with `image`, `hotspot_x`, `hotspot_y`, `width`, `height` | Q1 (fields of a variant) |
+| `DragIcon` | Q1, and Q5 for its name |
+| `DragIcon::image`, `offset_x`, `offset_y`, `width`, `height` | keep |
+| `TextInput` | Q1 |
+| `TextInput::toplevel` | Q3 |
+| `TextInput::enabled`, `cursor`, `purpose`, `hints`, `is_sensitive()` | keep |
+| `TextCursor` with `x`, `y`, `width`, `height` | keep, also without `#[non_exhaustive]`: a rectangle is complete |
+| `TextInputPurpose` with `Normal`, `Alpha`, `Digits`, `Number`, `Phone`, `Url`, `Email`, `Name`, `Password`, `Pin`, `Date`, `Time`, `DateTime`, `Terminal` | Q1, Q4 |
+| `TextInputPurpose::name()` | keep |
+| `TextInputHints` with `completion`, `spellcheck`, `auto_capitalization`, `lowercase`, `uppercase`, `titlecase`, `hidden_text`, `sensitive_data`, `latin`, `multiline` | Q1, Q4 |
+| `Error` with `Display`, `Socket`, `EventLoop` | Q1, Q11 |
+| `MAX_SIZE` | Q10 |
+
+### Rust: `Compositor`
+
+`Compositor` itself (`Clone`, `Debug`, bound to its thread): keep.
+
+| Method | Verdict |
+|---|---|
+| `new()` | keep; options can come as another constructor |
+| `socket_name()` | keep |
+| `bind()` | Q2 |
+| `set_event_handler()` | Q2 |
+| `spawn_program()`, `spawn_shell_command()`, `spawn_input_method()` | Q12 |
+| `add_input_method()` | keep; `UnixStream` is from the standard library |
+| `gpu_buffers_unavailable_reason()` | Q8 |
+| `idle_inhibited()` | keep |
+| `set_output_size()` | Q10 |
+| `set_output_scale()` | keep |
+| `set_shm_memory_limit()`, `set_gpu_memory_limit()` | keep; getters can be added |
+| `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13 |
+| `resize_drag()` | Q3, Q7 |
+| `set_item_position()` | Q3, Q7, Q13 (keeps unknown ids) |
+| `set_item_stacking()` | Q3, Q7, Q9 |
+| `set_stacking_order()` | Q3 |
+| `pointer_motion()` | Q3, Q7 |
+| `pointer_leave()`, `pointer_axis()`, `release_keys()` | Q7 |
+| `pointer_button()` | Q14 |
+| `key()` | Q14 |
+| `commit_text()`, `set_preedit_text()`, `delete_surrounding_text()` | keep |
+
+### Rust: the module `ui`
+
+| Item | Verdict |
+|---|---|
+| `ui` | Q5 |
+| `ui::WaylandCompositor`, with `get_*`, `set_*`, `on_*` and `invoke_*` for each property and callback below | Q5 |
+| `ui::WaylandToplevel`, `ui::WaylandView` | Q5 |
+| `ui::DragIcon` | Q5 |
+| `ui::InnerWaylandCompositor`, `ui::InnerFluentPalette_3`, `ui::wayland_compositorSharedGlobals` | Q5 |
+
+`ShellSurfaceItem` has no Rust type there.
+
+### `.slint`: structs
+
+| Item | Verdict |
+|---|---|
+| `WaylandView` with `x`, `y`, `width`, `height`, `image`, `popup` | keep |
+| `WaylandToplevel` | keep; new fields break no `.slint` code |
+| `WaylandToplevel.id` | keep as `int`, see Q3 |
+| `WaylandToplevel.pid` | keep |
+| `WaylandToplevel.title`, `app-id`, `width`, `height` | keep |
+| `WaylandToplevel.activated`, `input-method`, `server-decorated`, `moving`, `maximized`, `fullscreen`, `minimized`, `resizing` | keep |
+| `WaylandToplevel.resize-edges` | Q6 |
+| `WaylandToplevel.input-x`, `input-y`, `input-width`, `input-height` | keep |
+| `WaylandToplevel.views` | keep |
+
+### `.slint`: the global `WaylandCompositor`
+
+| Property | Verdict |
+|---|---|
+| `socket-name`, `toplevels`, `idle-inhibited` | keep |
+| `cursor-name`, `cursor-image`, `cursor-hotspot-x`, `cursor-hotspot-y`, `cursor-width`, `cursor-height` | keep |
+| `text-input-active`, `text-input-toplevel`, `text-input-x`, `text-input-y`, `text-input-width`, `text-input-height`, `text-input-sensitive` | keep |
+| `text-input-purpose` | Q15 |
+| `drag-active`, `drag-icon`, `drag-icon-width`, `drag-icon-height`, `drag-icon-offset-x`, `drag-icon-offset-y`, `drag-x`, `drag-y` | keep |
+
+All of them are `in`, so `.slint` code of an application can overwrite them (tried). `out` would
+prevent that, but makes the setters in Rust private, and `bind()` no longer compiles (tried).
+Keep `in`; the comment in the file already says that applications only read them.
+
+| Callback | Verdict |
+|---|---|
+| `activate`, `close`, `resize`, `set-fullscreen`, `set-maximized`, `set-minimized` | keep |
+| `launch-program`, `launch-shell-command` | Q7, Q12 |
+| `pointer-moved`, `pointer-left`, `pointer-scrolled` | Q7; being in this global: Q14 |
+| `pointer-button`, `key` | Q14 |
+| `item-moved`, `item-stacked`, `keys-released`, `resize-dragged` | Q7; being in this global: Q14 |
+| `commit-text`, `set-preedit-text`, `delete-surrounding-text` | keep |
+
+### `.slint`: components
+
+| Item | Verdict |
+|---|---|
+| `ShellSurfaceItem` | keep |
+| `ShellSurfaceItem.toplevel`, `move-enabled`, `has-focus` | keep |
+| `ShellSurfaceItem.focus-on-create` | keep; note that by default every new window takes the focus, while xdg-activation makes other windows earn it with a token |
+| `ShellSurfaceItem.stacking` | Q9 |
+| `ShellSurfaceItem.pressed()` | Q15 |
+| `ShellSurfaceItem.dragged()` | keep |
+| `ShellSurfaceItem.activate()` | keep |
+| `DragIcon` | keep; no properties, callbacks or functions of its own |
+
+## What breaks whom
+
+| Change | `.slint` code of users | Rust code of users |
+|---|---|---|
+| A field added to a `.slint` struct | no, a literal may leave fields out (tried) | only literals of `ui::Wayland…` without `..Default::default()` |
+| A property or callback added to `WaylandCompositor` | no | no |
+| Anything public added to `ShellSurfaceItem` | **yes**, if the user declared the same name on the item or in a component that inherits it: "Cannot override property" (tried) | no |
+| A private property of `ShellSurfaceItem` | no, users may use the same name (tried) | no |
+| An argument added to a callback users handle, like `dragged` | no, handlers may take fewer (tried) | no Rust side |
+| An argument added to a callback users call | **yes** (tried) | **yes** |
+| A return value added to a callback users call | no (tried as a statement, as the last expression and behind an alias) | only if they set a handler, which `bind()` replaces |
+| A component exported after `DragIcon` | no | **yes**, `ui::DragIcon` goes away, see Q5 (tried) |
+| A field or variant added to a Rust type | no Rust side | **yes** without `#[non_exhaustive]` |
+| A return value added to a Rust method | no Rust side | **yes** for closures that end in the call (tried) |
+
+So `.slint` structs and the global can grow freely. `ShellSurfaceItem` and the Rust types cannot.
+
+## Questionable items
+
+### Q1: `#[non_exhaustive]`
+
+**Problem.** All structs have public fields only, and all enums can be matched without a wildcard.
+Each addition is therefore breaking. Additions are likely: the parent of a dialog, minimum and
+maximum size, the request for a window menu, whether buffers on the GPU can be used (Q8), a reason
+of its own for a buffer that cannot be read (now part of `TooLarge`).
+
+**Proposal.** `#[non_exhaustive]` on `Event`, `Error`, `RefusalReason`, `Cursor`,
+`TextInputPurpose`, `Toplevel`, `View`, `BufferRefusal`, `DragIcon`, `TextInput` and
+`TextInputHints`. The attribute on an enum does not cover the fields of its variants. For
+`Event::DragChanged`, `Event::DragMoved` and `Cursor::Image`, put it on the variants too.
+
+Users can then no longer build these structs, only read them. `TextInput` and `TextInputHints`
+still have `Default`. A `.slint` struct cannot have the attribute: with
+`@rust-attr(non_exhaustive)`, literals in the user's `.slint` code no longer compile (tried).
+
+**Breaks.**
+- `examples/`: nothing (tried).
+- Tests: the `match` at 59 needs a wildcard, the literals at 518, 529, 545, 751 and 2393 have to
+  become comparisons of fields (tried). With `TextCursor` marked as well, also 531, 537 and 583
+  (tried). With the variants marked, the patterns at 66, 70 and 1501 need `..` (not tried).
+
+### Q2: `bind()` and `set_event_handler()`
+
+**Problem.**
+- There is one handler, and `bind()` takes it (`src/lib.rs:1136`). An application that uses `bind()`
+  cannot get events. `BufferRefused` goes to standard error (949), and the hints of a text field
+  other than "sensitive" go nowhere.
+- `set_event_handler()` after `bind()` stops the updates of the UI, without an error.
+- A handler that is set later does not learn about toplevels that exist. A second handler was told
+  about none, until the client drew again (tried). A second `bind()` starts with an empty model for
+  the same reason. No method lists the toplevels.
+- `bind()` returns nothing. It drops the error of `set_rendering_notifier()` (1020), so an
+  application with a notifier of its own is not told about the conflict. With FemtoVG its notifier is
+  replaced, with Skia that of the compositor is refused, and clients get no buffers on the GPU (both
+  read in the sources of the renderers). A `Result` later would be a breaking change.
+
+**Proposal.**
+
+```rust
+/// Err if the compositor is bound already, or the window has a rendering notifier.
+/// A renderer without notifier is no error: clients use shared memory then.
+pub fn bind<C>(&self, component: &C) -> Result<(), BindError>;
+
+#[non_exhaustive]
+pub enum BindError { AlreadyBound, RenderingNotifierTaken }
+
+/// Told in addition to the UI that bind() keeps up to date.
+pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static);
+```
+
+Taking the notifier is acceptable: Slint has only one, and buffers on the GPU need it. A way to
+pass it on to the application can be added without breaking. So can `toplevels() -> Vec<Toplevel>`.
+
+**Breaks.**
+- `examples/minimal/src/main.rs:11` and `examples/launcher/src/main.rs:139` need a `?`. Without it
+  they still compile, with a warning that CI turns into an error. The examples in `README.md` and at
+  `src/lib.rs:40` need it too.
+- Tests: nothing. They use no `bind()`, and the handler at 57 stays as it is.
+
+### Q3: raw `u32` ids
+
+**Problem.** An id is a `u32` like a process id, a button code and a number of characters. The
+launcher has both ids and process ids of clients, and the compiler does not tell them apart. "No
+toplevel" is `None` in `TextInput::toplevel` and zero in `text-input-toplevel`.
+
+The cast to `int` in `.slint` is no problem in practice. Ids count up from 1, so they stay positive
+for two billion windows, and the cast back restores the value.
+
+**Proposal.** Keep `int` in `.slint`, which has no such types. In Rust:
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ToplevelId(u32);
+impl From<ToplevelId> for i32 { … }  // for what .slint calls id
+impl From<i32> for ToplevelId { … }  // an id that does not exist is fine, see Q13
+```
+
+in `Toplevel::id`, `Event::ToplevelRemoved`, `BufferRefusal::toplevel`, `TextInput::toplevel` and
+all methods that take an id; `set_stacking_order(&self, ids: &[ToplevelId])`.
+
+**Breaks.**
+- `examples/launcher/src/main.rs:167`: `toplevel.id as u32` becomes `toplevel.id.into()` (tried, the
+  only place).
+- Tests: 1715, 1716, 1724 and 1917, which make up ids (tried).
+
+### Q4: `From` for protocol types
+
+**Problem.** `impl From<ContentPurpose> for TextInputPurpose` and
+`impl From<ContentHint> for TextInputHints` (`src/text_input.rs:114` and `160`) are public. The
+source types belong to `wayland-protocols`, as smithay re-exports them. A new version of either is
+then a breaking change of this crate. They are the only place where smithay shows in the API.
+
+**Proposal.** Private functions instead, for example
+`pub(crate) fn from_protocol(purpose: ContentPurpose) -> Self`.
+
+**Breaks.** Nothing in `examples/` or the tests. Only `TextInputs::changes()` uses them.
+
+The types of Slint in the API (`Image`, `EventLoopError`, `ComponentHandle`, `Global`) are there on
+purpose. They tie the major version of this crate to that of Slint, which the generated code does
+anyway.
+
+### Q5: the module `ui`
+
+**Problem.**
+- It has everything Slint generates. `InnerWaylandCompositor`, `InnerFluentPalette_3` and
+  `wayland_compositorSharedGlobals` are internals with public fields, and their names may change with
+  any release of Slint.
+- They cannot be made private: the code Slint generates for the user's crate names
+  `ui::InnerWaylandCompositor` and `ui::wayland_compositorSharedGlobals`.
+- `ui::DragIcon` is an accident. Slint generates a Rust type for the last exported component of the
+  file. An export added after it replaces the type with its own (tried). It also has the name of the
+  unrelated struct `DragIcon` in the root of the crate.
+- `ui::WaylandToplevel` and `ui::WaylandView` can be built by users, so a new field breaks literals.
+
+**Proposal.** Document at `pub mod ui`:
+
+> Covered by semantic versioning are `WaylandCompositor` with its `get_`, `on_` and `invoke_`
+> methods, and reading `WaylandToplevel` and `WaylandView`. Fields may be added to these two: build
+> them with `..Default::default()`. Everything else is there for generated code only.
+
+Optionally rename the Rust struct to `DragImage`, which leaves `DragIcon` to the component.
+
+**Breaks.** The documentation breaks nothing. The rename breaks no example, and lines 16 and 38 of
+the tests.
+
+### Q6: edges as a bit mask
+
+**Problem.** `resize_edges: u32` and `resize-edges: int` are the numbers of
+`xdg_toplevel.resize_edge`. `.slint` has no bit operators, so `ShellSurfaceItem` compares with every
+sum that contains an edge (`ui/wayland-compositor.slint:373` and `379`). Everybody who writes an item
+of their own has to do the same.
+
+**Proposal.**
+
+```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResizeEdges { pub top: bool, pub bottom: bool, pub left: bool, pub right: bool }
+```
+
+```slint
+export struct WaylandResizeEdges { top: bool, bottom: bool, left: bool, right: bool }
+```
+
+**Breaks.** Nothing in `examples/`, which leave this to `ShellSurfaceItem`. Tests: 1423, 1433, 1443,
+1447 and 1448.
+
+### Q7: names that differ between Rust and `.slint`
+
+**Problem.** The same operation has two names:
+
+| Rust | `.slint` |
+|---|---|
+| `pointer_motion` | `pointer-moved` |
+| `pointer_leave` | `pointer-left` |
+| `pointer_axis` | `pointer-scrolled` |
+| `release_keys` | `keys-released` |
+| `resize_drag` | `resize-dragged` |
+| `set_item_position` | `item-moved` |
+| `set_item_stacking` | `item-stacked` |
+| `spawn_program` | `launch-program` |
+| `spawn_shell_command` | `launch-shell-command` |
+
+The past tense reads like something the global tells the UI. It is the UI that calls these, like
+`activate` and `resize`.
+
+**Proposal.** Give the `.slint` callbacks the names of the Rust methods: `pointer-motion`,
+`pointer-leave`, `pointer-axis`, `release-keys`, `resize-drag`, `set-item-position`,
+`set-item-stacking`, `spawn-program`, `spawn-shell-command`.
+
+**Breaks.** The first seven break nothing in `examples/` or the tests: only `ShellSurfaceItem` calls
+them. `spawn-program` breaks `examples/minimal/ui/main.slint:223`. The other way round, renaming the
+Rust methods would change some 70 lines of the tests.
+
+### Q8: `gpu_buffers_unavailable_reason()`
+
+**Problem.** A question answered with "why not", as text only a person can use. It is not known
+before the first frame, and no event tells when it is. Both examples therefore guess a time and ask
+once.
+
+**Proposal.**
+
+```rust
+pub fn gpu_buffers(&self) -> GpuBuffers;
+#[non_exhaustive]
+pub enum GpuBuffers { NotKnownYet, Available, Unavailable(String) }
+// and Event::GpuBuffersChanged(GpuBuffers)
+```
+
+With Q1 decided, this can also be added later next to the old method.
+
+**Breaks.** If the old method is removed: `examples/minimal/src/main.rs:21` and
+`examples/launcher/src/main.rs:143`. `examples/launcher/README.md` mentions it. Tests: nothing.
+
+### Q9: stacking that cannot be taken back
+
+**Problem.** A negative `stacking` of `ShellSurfaceItem` means "not told", and going back to one does
+not take back what was told. In Rust, a negative `z` is a valid one: the tests use `i32::MIN` as the
+lowest. For a single toplevel there is no way back at all, only `set_stacking_order()` for all.
+
+**Proposal.** `pub fn set_item_stacking(&self, id: ToplevelId, z: Option<i32>)`. The item always
+tells, and `bind()` turns a negative value into `None`. In `.slint` only the behaviour changes.
+
+**Breaks.** Nothing in `examples/`: their values are never negative. Tests: 1674, 1676, 1678, 1681,
+1683, 1705, 1716, 1725 and 1729.
+
+### Q10: `MAX_SIZE` and `set_output_size()`
+
+**Problem.** Three types for a length: `resize()` takes `f32`, `set_output_size()` takes `u32`, and
+`MAX_SIZE` is an `i32` that has to be cast for either. As a public constant its value is a promise,
+but nobody needs it, as both methods clamp.
+
+**Proposal.** `pub fn set_output_size(&self, width: f32, height: f32)`, and `pub(crate)` for
+`MAX_SIZE` with the number in the documentation.
+
+**Breaks.** Nothing: neither is used in `examples/` or the tests.
+
+### Q11: what `Error` tells
+
+**Problem.** `Display` and `Socket` hold text. That keeps the types of smithay out of the API, which
+is good, but a program cannot tell a missing `XDG_RUNTIME_DIR` from 33 taken names. `source()` is not
+implemented for `EventLoop`, though there is a source.
+
+**Proposal.** Keep the text and add `#[non_exhaustive]` (Q1), so that a variant can be split off
+later. `source()` can be added at any time.
+
+**Breaks.** Nothing in `examples/` or the tests, which only pass errors on.
+
+### Q12: starting programs
+
+**Problem.**
+- The `spawn_*` methods return a process id and nothing else. Whether the program still runs cannot
+  be asked, so the launcher looks into `/proc` (`examples/launcher/src/main.rs:171`).
+- Environment and working directory cannot be set, so the launcher starts `env` (176 to 179).
+- No arguments has to be written `[""; 0]`.
+- `Toplevel::pid` is zero if unknown, where the other fields have an `Option`.
+- `launch-program` returns nothing. `.slint` code cannot find the window of what it started, or
+  learn that it did not start.
+
+**Proposal.**
+
+```rust
+pub fn spawn(&self, command: std::process::Command) -> std::io::Result<u32>;
+pub pid: Option<u32>,  // in Toplevel
+```
+
+```slint
+callback launch-program(program: string, arguments: [string]) -> int;  // process id, or zero
+```
+
+Only `pid` is breaking. The rest can come later.
+
+**Breaks.** `pid`: nothing in `examples/`, which read the `int` of `.slint`. Tests: 149 and 1304. The
+return value breaks no `.slint` code (tried).
+
+### Q13: ids of toplevels that are gone
+
+**Problem.** Methods return nothing, so a caller does not learn that an id is unknown. For a UI this
+is right: a window can close at any moment, and there is nothing to do about it. Returning `bool`
+later would break closures such as `move |id| compositor.activate(id)` (tried).
+
+There is one bug: `set_item_position()` keeps the position of an unknown id (`src/state.rs:941`),
+although the documentation says such calls do nothing. It is never freed, and the toplevel that gets
+the id later starts with it. `set_item_stacking()` checks for this.
+
+**Proposal.** Keep the signatures. Add `toplevel(id) -> Option<Toplevel>` when somebody needs to ask.
+Fix `set_item_position()`, which is not breaking.
+
+**Breaks.** Nothing in `examples/` or the tests.
+
+### Q14: raw input in the global
+
+**Problem.**
+- Of the input callbacks, applications need only `key`, for an on-screen keyboard
+  (`examples/minimal/ui/keyboard.slint:42` and `43`). The others are for `ShellSurfaceItem`, and look
+  as if applications should call them.
+- `pointer-button` casts an `int` to `u32` without a check. A button of -1 reaches the client as
+  4294967295 (tried).
+- `key` takes the text of a Slint key event, including Slint's private characters for special keys.
+  Keys without such a text cannot be sent.
+
+**Proposal.** Keep all of them: an item other than `ShellSurfaceItem` needs them. Move the
+callbacks that only an item calls to a section of their own with a comment saying so. Ignore
+negative buttons in `bind()`. Button codes are what Wayland uses, and a type for them would only
+wrap the number. A method for key codes can be added next to `key()`.
+
+A second global, `WaylandInput`, works too (tried), but `bind()` then no longer compiles for a UI
+that does not use it, for example one without `ShellSurfaceItem` (tried). That is not worth it.
+
+**Breaks.** Nothing in `examples/` or the tests. The second global would not break them either.
+
+### Q15: two smaller names in `.slint`
+
+**`text-input-purpose` is a string.** A misspelled purpose is never equal, and nobody is told. An
+enum works through the library import (tried):
+
+```slint
+export enum WaylandTextInputPurpose { normal, alpha, digits, number, phone, url, email, name,
+    password, pin, date, time, datetime, terminal }
+in property <WaylandTextInputPurpose> text-input-purpose;
+```
+
+Breaks `examples/minimal/ui/keyboard.slint:23` and `24`. Tests: nothing.
+
+**`ShellSurfaceItem.pressed()` is a callback.** In `TouchArea`, `pressed` is a property that says
+whether a button is down. The item cannot get such a property later, and users cannot declare one
+(tried). Proposal: `callback pointer-pressed();`. Breaks `examples/minimal/ui/main.slint:168` and
+`examples/launcher/ui/launcher.slint:274`. Tests: nothing.
+
+## What can be added later without a break
+
+- Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
+  connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel.
+- Another constructor with options: the name of the socket, the keyboard layout.
+- `.slint`: fields of the structs, properties and callbacks of the global, return values.
+- Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
+
+## Documentation that is wrong or missing
+
+Found on the way, not corrected here:
+
+- `src/lib.rs:404`: methods with an unknown id "do nothing". `set_item_position()` does (Q13).
+- `src/lib.rs:599`: events that happened before "are not lost". Those that went to an earlier handler
+  are (Q2).
+- `src/lib.rs:959`: the component "has to export the global". With Slint 1.19 it is enough that the
+  UI uses it (tried). Exporting it is still good advice: Rust code needs it to name the global.
+- Missing: a `.slint` file must import everything from `@wayland_compositor` in one statement. With
+  two, the code Slint 1.19 generates does not compile ("field … is already declared", tried).
+- `ui/wayland-compositor.slint:115`: `resize()` leaves the size to the client also for negative
+  values, not only for zero.
+- `examples/launcher/src/main.rs:125`: "Quotes a word for the shell." is above `main()`.
+
+## What was tried
+
+In copies outside of the repository, with Slint 1.19.0:
+
+- `.slint` files compiled with slint-build against changed versions of the library: added fields,
+  members, arguments and return values, `out` properties, one more exported component.
+- `cargo check` of the examples, and for Q1 and Q3 also of the tests, with: `#[non_exhaustive]` on all
+  types, `ToplevelId`, `@rust-attr(non_exhaustive)`, `out` properties, an enum in the library, a
+  second global, the global not exported, two import statements.
+- A test against a real client: a button of -1, and an event handler set while a window exists.
+- A closure that ends in a call whose return type changes, compiled with rustc.
+
+Everything else comes from reading the sources. Buffers on the GPU were not part of this.
