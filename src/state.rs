@@ -223,6 +223,12 @@ pub struct State {
     /// The buttons that are down. A set, so that a press or release that is reported twice
     /// or not at all cannot leave a move or resize going forever.
     buttons_down: HashSet<u32>,
+    /// The toplevel that got the press the buttons that are down began with, be it in a
+    /// popup or a subsurface. Only this one can be moved or resized by its client.
+    pressed_toplevel: Option<u32>,
+    /// The toplevel the pointer was taken from for a move or resize, until the pointer is
+    /// reported anywhere again.
+    pointer_taken_from: Option<u32>,
 
     toplevels: Vec<ToplevelEntry>,
     next_id: u32,
@@ -312,6 +318,8 @@ impl State {
             drag_changed: false,
             pointer_position: None,
             buttons_down: HashSet::new(),
+            pressed_toplevel: None,
+            pointer_taken_from: None,
             toplevels: Vec::new(),
             next_id: 1,
             images: HashMap::new(),
@@ -1046,6 +1054,7 @@ impl State {
     }
 
     fn move_pointer(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
+        self.pointer_taken_from = None;
         let Some(pointer) = self.seat.get_pointer() else { return };
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
         pointer.motion(self, focus, &event);
@@ -1069,6 +1078,7 @@ impl State {
             pointer.unset_grab(self, serial, time);
         }
         self.pointer_leave();
+        self.pointer_taken_from = self.toplevel_of(surface);
     }
 
     pub fn pointer_button(&mut self, button: u32, pressed: bool) {
@@ -1083,7 +1093,15 @@ impl State {
         pointer.button(self, &event);
         pointer.frame(self);
 
+        if pressed && self.buttons_down.len() == 1 {
+            // Asked for after the press, which may have ended the grab of a popup and so have
+            // given the pointer to another surface. Nobody has it when the button goes down
+            // again after a move or resize without any motion in between.
+            let focus = pointer.current_focus();
+            self.pressed_toplevel = focus.map_or(self.pointer_taken_from, |surface| self.toplevel_of(&surface));
+        }
         if self.buttons_down.is_empty() {
+            self.pressed_toplevel = None;
             for entry in self.toplevels.iter_mut().filter(|t| t.moving) {
                 entry.moving = false;
                 self.dirty.insert(entry.id);
@@ -1116,7 +1134,7 @@ impl State {
             (current.min_size, current.max_size)
         });
         let limit = |length: i32, min: i32, max: i32| {
-            let length = length.clamp(min.max(1), crate::MAX_SIZE);
+            let length = length.clamp(min.clamp(1, crate::MAX_SIZE), crate::MAX_SIZE);
             if max > 0 {
                 length.min(max)
             } else {
@@ -1394,6 +1412,15 @@ impl State {
         self.dirty.insert(id);
     }
 
+    /// Whether the press that is going on was given to this toplevel, its popups or subsurfaces.
+    /// All of those are of one client, so this also tells that no other client is asking.
+    ///
+    /// The serial of the request is not looked at: smithay only compares it with that of the
+    /// grab, which is another one while a popup has the grab and gone after a move.
+    fn has_press(&self, toplevel: &ToplevelSurface) -> bool {
+        self.pressed_toplevel.is_some() && self.pressed_toplevel == self.id_of(toplevel)
+    }
+
     fn id_of(&self, toplevel: &ToplevelSurface) -> Option<u32> {
         self.toplevels.iter().find(|t| t.toplevel() == toplevel).map(|t| t.id)
     }
@@ -1608,7 +1635,7 @@ impl XdgShellHandler for State {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, _seat: WlSeat, _serial: Serial) {
-        if self.buttons_down.is_empty() {
+        if !self.has_press(&surface) {
             return;
         }
         let Some(entry) = self.toplevels.iter_mut().find(|t| *t.toplevel() == surface) else { return };
@@ -1628,7 +1655,7 @@ impl XdgShellHandler for State {
         edges: xdg_toplevel::ResizeEdge,
     ) {
         let edges = edges as u32;
-        if self.buttons_down.is_empty() || edges == 0 || self.resize.is_some() {
+        if !self.has_press(&surface) || edges == 0 || self.resize.is_some() {
             return;
         }
         let Some(entry) = self.toplevels.iter_mut().find(|t| *t.toplevel() == surface) else { return };

@@ -4,6 +4,7 @@
 //! only those whose name contains the argument.
 
 mod client;
+mod hostile_moves;
 
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
@@ -2786,6 +2787,11 @@ const TESTS: &[(&str, fn())] = &[
     ("compositor_sizes_and_closes_windows", compositor_sizes_and_closes_windows),
     ("client_asks_to_be_moved", client_asks_to_be_moved),
     ("client_asks_to_be_resized", client_asks_to_be_resized),
+    ("hostile_client_cannot_move_its_window", hostile_moves::hostile_client_cannot_move_its_window),
+    ("hostile_client_cannot_resize_its_window", hostile_moves::hostile_client_cannot_resize_its_window),
+    ("hostile_move_of_a_window_without_the_press", hostile_moves::hostile_move_of_a_window_without_the_press),
+    ("hostile_checks_let_subsurfaces_and_popups_move", hostile_moves::hostile_checks_let_subsurfaces_and_popups_move),
+    ("hostile_minimum_size_does_no_harm", hostile_moves::hostile_minimum_size_does_no_harm),
     ("client_asks_to_be_maximized", client_asks_to_be_maximized),
     ("client_sets_the_cursor", client_sets_the_cursor),
     ("clients_draw_for_the_scale_of_the_output", clients_draw_for_the_scale_of_the_output),
