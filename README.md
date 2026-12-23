@@ -42,6 +42,17 @@ The crate and the build script of its user need the `experimental-module-builds`
 `slint-build`, which is what makes `@wayland_compositor` importable. It is experimental in Slint,
 and so is this crate.
 
+## Requirements
+
+The crate is for Linux and needs Rust 1.95 or newer, as Slint 1.19 does. To build it you need a C
+compiler, `pkg-config` and two system libraries, here with their Debian package names:
+`libfontconfig1-dev` and `libxkbcommon-dev`.
+
+Optional features need more. Slint's linuxkms backend, which runs a compositor without a windowing
+system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`, `libgbm-dev` and
+`libseat-dev`, the last one not in the `noseat` variant. For `bind-wayland-display` install
+`libwayland-dev`.
+
 ## Slint versions
 
 The crate works with Slint 1.19. The workspace build (the library and the examples, which import
@@ -90,13 +101,15 @@ system on Slint's linuxkms backend, see its README.
   click on them does not close the popup it may be in.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
 - xdg-activation: the client that has the keyboard can hand the focus to another window, such as
-  the first one of a program it starts. Others cannot take it.
+  the first one of a program it starts. Others cannot take it that way. A new window still gets the
+  focus, unless `focus-on-create` of its `ShellSurfaceItem` is false.
 - Clipboard, primary selection and drag and drop between clients. What is dragged follows the
   pointer: put a `DragIcon` on top of everything in the window.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
-- Client buffers in shared memory, and on the GPU without a copy: linux-dmabuf, and with the
-  `bind-wayland-display` feature the protocol of drivers that have their own (Vivante).
+- Client buffers in shared memory, and, where Slint renders with OpenGL ES on EGL, on the GPU
+  without a copy: linux-dmabuf, and with the `bind-wayland-display` feature the protocol of drivers
+  that have their own (Vivante).
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window.
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
