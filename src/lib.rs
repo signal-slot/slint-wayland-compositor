@@ -52,6 +52,7 @@ mod idle;
 mod input_method;
 mod keymap;
 mod popup_grab;
+mod presentation;
 mod state;
 mod text_input;
 
@@ -1075,6 +1076,7 @@ impl Compositor {
                         // one, also when the event loop did not get to read it yet.
                         let _ = display.dispatch_clients(state);
                         state.before_rendering();
+                        state.note_shown_commits();
                         // Slint is about to render anyway.
                         state.needs_redraw = false;
                     });

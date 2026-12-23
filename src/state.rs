@@ -60,6 +60,7 @@ use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
 use crate::popup_grab::PointerGrabOfPopup;
+use crate::presentation::{track_surface, Presentation};
 use crate::text_input::TextInputs;
 use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, View};
 
@@ -121,6 +122,8 @@ struct ToplevelEntry {
     /// The size the resize ended with, and until when the client may catch up with it.
     resize_settling: Option<(Size<i32, Logical>, Duration)>,
     frame: FrameWait,
+    /// How many views the UI knows.
+    told_views: usize,
 }
 
 /// The user is resizing a toplevel at the request of its client.
@@ -215,6 +218,8 @@ pub struct State {
     /// relative to the pointer.
     drag_icon: Option<(WlSurface, Point<i32, Logical>)>,
     drag_icon_frame: FrameWait,
+    /// Commits whose clients want to know when they are shown.
+    pub presentation: Presentation,
     /// The UI has to be told about the drag or its icon.
     drag_changed: bool,
     /// Where the pointer was last reported in the window of the UI, if the UI told where
@@ -315,6 +320,7 @@ impl State {
             dragging: false,
             drag_icon: None,
             drag_icon_frame: FrameWait::default(),
+            presentation: Presentation::new(dh),
             drag_changed: false,
             pointer_position: None,
             buttons_down: HashSet::new(),
@@ -517,6 +523,7 @@ impl State {
             if mapped {
                 let info = self.describe(&self.toplevels[index]);
                 self.toplevels[index].announced = true;
+                self.toplevels[index].told_views = info.views.len();
                 self.events.push(Event::ToplevelChanged(info));
             } else if std::mem::take(&mut self.toplevels[index].announced) {
                 self.events.push(Event::ToplevelRemoved(id));
@@ -572,7 +579,7 @@ impl State {
         // Everything is positioned relative to the origin of the window geometry, so that
         // client side shadows end up outside of the item showing the toplevel.
         let mut views = Vec::new();
-        self.collect_views(surface, Point::default() - geometry.loc, false, &mut views);
+        self.collect_views(surface, Point::default() - geometry.loc, false, &mut |_, view| views.push(view));
         let mut input = Rectangle::from_size(geometry.size);
         for (popup, location) in PopupManager::popups_for_surface(surface) {
             let mut popup_geometry = popup.geometry();
@@ -580,7 +587,8 @@ impl State {
                 // A popup without window geometry is what its surfaces cover.
                 popup_geometry = smithay::desktop::utils::bbox_from_surface_tree(popup.wl_surface(), (0, 0));
             }
-            self.collect_views(popup.wl_surface(), location - popup_geometry.loc, true, &mut views);
+            let origin = location - popup_geometry.loc;
+            self.collect_views(popup.wl_surface(), origin, true, &mut |_, view| views.push(view));
             input = input.merge(Rectangle::new(location, popup_geometry.size));
         }
 
@@ -620,8 +628,14 @@ impl State {
         }
     }
 
-    /// Appends the surfaces of a surface tree, bottom most first.
-    fn collect_views(&self, surface: &WlSurface, origin: Point<i32, Logical>, popup: bool, views: &mut Vec<View>) {
+    /// Hands out the surfaces of a surface tree, bottom most first.
+    fn collect_views(
+        &self,
+        surface: &WlSurface,
+        origin: Point<i32, Logical>,
+        popup: bool,
+        add: &mut dyn FnMut(&WlSurface, View),
+    ) {
         let view_of = |states: &smithay::wayland::compositor::SurfaceData| {
             states.data_map.get::<RendererSurfaceStateUserData>().and_then(|data| data.lock().unwrap().view())
         };
@@ -637,14 +651,15 @@ impl State {
                     return;
                 };
                 let location = *location + view.offset;
-                views.push(View {
+                let view = View {
                     x: location.x as f32,
                     y: location.y as f32,
                     width: view.dst.w as f32,
                     height: view.dst.h as f32,
                     image: image.clone(),
                     popup,
-                });
+                };
+                add(surface, view);
             },
             |_, _, _| true,
         );
@@ -912,13 +927,46 @@ impl State {
         }
         self.cursor_frame.in_frame = true;
         self.drag_icon_frame.in_frame = self.drag_icon.is_some();
+        self.presentation.cursor_in_frame = matches!(self.describe_cursor(), Cursor::Image { .. });
+        self.presentation.drag_icon_in_frame = self.dragging && self.describe_drag_icon().is_some();
+    }
+
+    /// Works out which commits the frame shows that Slint is rendering, for the clients that
+    /// want to know. This comes after everything that can change what the frame shows, and
+    /// before `refresh()` tells the UI about it: a view the UI did not know before gets its
+    /// element in the frame after.
+    pub fn note_shown_commits(&mut self) {
+        if !self.presentation.is_waiting() {
+            return;
+        }
+        self.popups.cleanup();
+        let mut shown = Vec::new();
+        for entry in self.toplevels.iter().filter(|entry| entry.frame.in_frame && !entry.minimized) {
+            // In the order of describe(): views have no identity but their place in it.
+            let mut surfaces = Vec::new();
+            let mut add = |surface: &WlSurface, _| surfaces.push(surface.id());
+            self.collect_views(entry.surface(), Point::default(), false, &mut add);
+            for (popup, _) in PopupManager::popups_for_surface(entry.surface()) {
+                self.collect_views(popup.wl_surface(), Point::default(), true, &mut add);
+            }
+            shown.extend(surfaces.into_iter().take(entry.told_views));
+        }
+        if let (true, CursorImageStatus::Surface(surface)) = (self.presentation.cursor_in_frame, &self.cursor) {
+            shown.extend(self.images.contains_key(&surface.id()).then(|| surface.id()));
+        }
+        if let (true, Some((surface, _))) = (self.presentation.drag_icon_in_frame, &self.drag_icon) {
+            shown.extend(self.images.contains_key(&surface.id()).then(|| surface.id()));
+        }
+        // These still show what was committed before.
+        let not_yet: Vec<ObjectId> = self.pending_imports.iter().map(|surface| surface.id()).collect();
+        self.presentation.set_frame_content(&shown, &not_yet);
     }
 
     /// Whether there is anything for `send_frames()` to do, now or later. This is also what
     /// notes since when callbacks are waiting.
     pub fn frames_waiting(&mut self) -> bool {
         let now = self.start.elapsed();
-        let mut waiting = false;
+        let mut waiting = self.presentation.is_waiting();
         for entry in &mut self.toplevels {
             let callbacks = has_callbacks(entry.surface())
                 || PopupManager::popups_for_surface(entry.surface())
@@ -935,6 +983,10 @@ impl State {
 
     /// Tells the clients whose turn it is that it is a good time to draw the next frame.
     pub fn send_frames(&mut self, occasion: Occasion) {
+        match occasion {
+            Occasion::Rendered => self.presentation.rendered(&self.output),
+            Occasion::Timer => self.presentation.discard_expired(),
+        }
         let time = self.start.elapsed();
         self.follows_rendering |= occasion == Occasion::Rendered;
         for entry in &mut self.toplevels {
@@ -1445,7 +1497,12 @@ impl CompositorHandler for State {
         &client.get_data::<ClientState>().expect("clients are created with ClientState").compositor_state
     }
 
+    fn new_surface(&mut self, surface: &WlSurface) {
+        track_surface(surface);
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
+        self.presentation.commit(surface);
         on_commit_buffer_handler::<Self>(surface);
         // The state of a synchronized subsurface is applied when its parent commits.
         if !is_sync_subsurface(surface) {
@@ -1480,6 +1537,7 @@ impl CompositorHandler for State {
         self.shm_freed |= self.shm_memory.remove(&surface.id()).is_some();
         self.refused.remove(&surface.id());
         self.idle.forget(surface);
+        self.presentation.forget(surface);
         self.text_inputs.surface_destroyed(surface);
         self.pending_imports.retain(|pending| pending != surface);
         if self.is_cursor(surface) {
@@ -1564,6 +1622,7 @@ impl XdgShellHandler for State {
             resize_edges: 0,
             resize_settling: None,
             frame: FrameWait::default(),
+            told_views: 0,
         });
     }
 

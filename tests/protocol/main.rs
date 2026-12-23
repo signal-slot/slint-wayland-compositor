@@ -322,6 +322,169 @@ fn minimized_window_gets_few_frame_callbacks() {
     assert!(activated.elapsed() < Duration::from_secs(2), "took {:?}", activated.elapsed());
 }
 
+fn presentation_clock_is_told() {
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    fixture.wait("the clock", || client.log(|log| log.presentation_clock.is_some()));
+    assert_eq!(client.log(|log| log.presentation_clock), Some(libc::CLOCK_MONOTONIC as u32));
+}
+
+/// Waits for the first feedback, which is to be that the commit with label 1 was not shown.
+/// Whoever waits for its frame for too long is told the same, so tests that expect this for
+/// another reason commit something else first, that would be told before.
+fn expect_first_to_be_discarded(fixture: &Fixture, client: &Client) {
+    fixture.wait("feedback", || client.log(|log| !log.presentation.is_empty()));
+    assert_eq!(client.log(|log| log.presentation.clone()), [(1, false)]);
+}
+
+fn presentation_of_a_replaced_commit_is_discarded() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.commit_stray_surface(qh, 3);
+        state.ask_for_feedback(qh, 1);
+        state.paint(qh, 50, 50, BLUE);
+        state.ask_for_feedback(qh, 2);
+        state.paint(qh, 50, 50, RED);
+    });
+    expect_first_to_be_discarded(&fixture, &client);
+}
+
+fn presentation_of_a_commit_replaced_without_asking_is_discarded() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.commit_stray_surface(qh, 2);
+        state.ask_for_feedback(qh, 1);
+        state.paint(qh, 50, 50, BLUE);
+        state.paint(qh, 50, 50, RED);
+    });
+    expect_first_to_be_discarded(&fixture, &client);
+}
+
+fn presentation_is_discarded_with_the_surface() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.commit_stray_surface(qh, 2);
+        state.ask_for_feedback(qh, 1);
+        state.paint(qh, 50, 50, BLUE);
+        state.close();
+    });
+    expect_first_to_be_discarded(&fixture, &client);
+}
+
+fn presentation_asked_for_without_a_commit_is_discarded_with_the_surface() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.ask_for_feedback(qh, 1);
+        state.close();
+    });
+    expect_first_to_be_discarded(&fixture, &client);
+}
+
+fn presentation_of_a_subsurface_goes_by_its_own_commits() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.add_subsurface(qh, 10, 10, 20, 20, BLUE);
+        state.commit_stray_surface(qh, 2);
+        state.commit_subsurface(qh, Some(1));
+        state.commit();
+        // The parent applies the state of the subsurface, in which there is nothing new.
+        state.commit();
+    });
+    fixture.settle();
+    assert_eq!(client.log(|log| log.presentation.clone()), []);
+
+    // Replaced before it was applied.
+    client.run(|state, qh| {
+        state.commit_subsurface(qh, Some(3));
+        state.commit_subsurface(qh, None);
+        state.commit();
+    });
+    fixture.wait("feedback", || client.log(|log| log.presentation.len() >= 2));
+    let mut told = client.log(|log| log.presentation.clone());
+    told.sort_unstable();
+    assert_eq!(told, [(1, false), (3, false)]);
+}
+
+/// The commits of a synchronized subsurface wait for its parent to commit.
+fn presentation_of_an_unapplied_commit_is_discarded_with_the_surface() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.add_subsurface(qh, 10, 10, 20, 20, BLUE);
+        state.commit_stray_surface(qh, 2);
+        state.commit_subsurface(qh, Some(1));
+        state.destroy_subsurface();
+    });
+    expect_first_to_be_discarded(&fixture, &client);
+}
+
+fn presentation_of_all_unapplied_commits_is_discarded_with_the_surface() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.add_subsurface(qh, 10, 10, 20, 20, BLUE);
+        state.nest_subsurface(qh);
+        state.commit_stray_surface(qh, 100);
+        // Each commit of the parent, which is not applied either, keeps the one before it
+        // from being replaced by the next.
+        for label in 0..3 {
+            state.commit_subsurface(qh, Some(label));
+            state.commit_outer_subsurface();
+        }
+        state.commit_subsurface(qh, Some(3));
+    });
+    client.run(|state, _| state.destroy_subsurface());
+    fixture.wait("feedback", || client.log(|log| log.presentation.len() >= 4));
+    assert_eq!(client.log(|log| log.presentation.clone()), (0..4).map(|label| (label, false)).collect::<Vec<_>>());
+}
+
+fn presentation_of_an_unapplied_commit_is_discarded_after_the_parent_is_gone() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.add_subsurface(qh, 10, 10, 20, 20, BLUE);
+        state.commit_stray_surface(qh, 2);
+        state.commit_subsurface(qh, Some(1));
+        state.close();
+        state.destroy_subsurface();
+    });
+    expect_first_to_be_discarded(&fixture, &client);
+}
+
+fn presentation_is_not_claimed_without_rendering() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        (0..100).for_each(|label| state.ask_for_feedback(qh, label));
+        state.paint(qh, 50, 50, BLUE);
+    });
+    fixture.wait("feedback", || client.log(|log| log.presentation.len() >= 100));
+    let told = client.log(|log| log.presentation.clone());
+    assert_eq!(told, (0..100).map(|label| (label, false)).collect::<Vec<_>>());
+}
+
+fn presentation_does_not_pile_up_while_minimized() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 50, 50, RED);
+    fixture.compositor.set_minimized(toplevel.id, true);
+    client.run(|state, qh| {
+        state.commit_stray_surface(qh, 100);
+        for label in 0..10 {
+            state.ask_for_feedback(qh, label);
+            state.paint(qh, 50, 50, BLUE);
+        }
+    });
+    fixture.wait("feedback", || client.log(|log| log.presentation.len() >= 9));
+    // One commit is left, which is the only one that can still be shown.
+    assert_eq!(client.log(|log| log.presentation.clone()), (0..9).map(|label| (label, false)).collect::<Vec<_>>());
+    fixture.wait("the last feedback", || client.log(|log| log.presentation.contains(&(9, false))));
+}
+
 fn configure_nobody_answered_is_sent_without_a_frame() {
     let fixture = Fixture::new();
     let (client, toplevel) = fixture.client_with_window("one", 50, 50, RED);
@@ -2901,6 +3064,32 @@ const TESTS: &[(&str, fn())] = &[
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
     ("configure_nobody_answered_is_sent_without_a_frame", configure_nobody_answered_is_sent_without_a_frame),
+    ("presentation_clock_is_told", presentation_clock_is_told),
+    ("presentation_of_a_replaced_commit_is_discarded", presentation_of_a_replaced_commit_is_discarded),
+    (
+        "presentation_of_a_commit_replaced_without_asking_is_discarded",
+        presentation_of_a_commit_replaced_without_asking_is_discarded,
+    ),
+    ("presentation_is_discarded_with_the_surface", presentation_is_discarded_with_the_surface),
+    (
+        "presentation_asked_for_without_a_commit_is_discarded_with_the_surface",
+        presentation_asked_for_without_a_commit_is_discarded_with_the_surface,
+    ),
+    ("presentation_of_a_subsurface_goes_by_its_own_commits", presentation_of_a_subsurface_goes_by_its_own_commits),
+    (
+        "presentation_of_an_unapplied_commit_is_discarded_with_the_surface",
+        presentation_of_an_unapplied_commit_is_discarded_with_the_surface,
+    ),
+    (
+        "presentation_of_all_unapplied_commits_is_discarded_with_the_surface",
+        presentation_of_all_unapplied_commits_is_discarded_with_the_surface,
+    ),
+    (
+        "presentation_of_an_unapplied_commit_is_discarded_after_the_parent_is_gone",
+        presentation_of_an_unapplied_commit_is_discarded_after_the_parent_is_gone,
+    ),
+    ("presentation_is_not_claimed_without_rendering", presentation_is_not_claimed_without_rendering),
+    ("presentation_does_not_pile_up_while_minimized", presentation_does_not_pile_up_while_minimized),
     ("window_goes_away", window_goes_away),
     ("idle_inhibitor_of_a_visible_toplevel_is_told", idle_inhibitor_of_a_visible_toplevel_is_told),
     ("idle_inhibitor_counts_once_its_window_shows", idle_inhibitor_counts_once_its_window_shows),
