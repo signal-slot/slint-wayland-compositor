@@ -1,10 +1,11 @@
-// The Slint side of slint-wayland-compositor.
+// The Slint side of slint-wayland-compositor. Lengths are logical pixels.
 //
 // import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
 
 // One surface of a toplevel: its main surface, a subsurface or a popup.
 export struct WaylandView {
-    // Position relative to the top left corner of the toplevel.
+    // Position relative to the top left corner of the toplevel, which is that of the window:
+    // shadows the client draws have a negative position.
     x: length,
     y: length,
     width: length,
@@ -16,7 +17,7 @@ export struct WaylandView {
 
 // A window of a client.
 export struct WaylandToplevel {
-    // Identifies the toplevel in the callbacks of WaylandCompositor.
+    // Identifies the toplevel in the callbacks of WaylandCompositor. Never zero.
     id: int,
     // The process of the client, zero if it is not known.
     pid: int,
@@ -32,7 +33,8 @@ export struct WaylandToplevel {
     input-method: bool,
     // The client agreed to not draw a title bar and borders itself.
     server-decorated: bool,
-    // The user is dragging the window around at the request of the client.
+    // The user is dragging the window around at the request of the client, until the button
+    // is released.
     moving: bool,
     // The client or the UI want the toplevel to fill what the screen has to offer. It is
     // up to the UI to place it and to ask for that size with WaylandCompositor.resize().
@@ -44,7 +46,8 @@ export struct WaylandToplevel {
     // The user is resizing the window at the request of the client.
     resizing: bool,
     // The edges that are dragged meanwhile: 1 top, 2 bottom, 4 left, 8 right, and their
-    // sums. ShellSurfaceItem keeps the opposite edges where they are.
+    // sums, otherwise zero. ShellSurfaceItem keeps the opposite edges where they are. This
+    // stays set after resizing ended until the client has caught up with the last size.
     resize-edges: int,
     // The area in which pointer events are of interest: the window and its popups.
     input-x: length,
@@ -55,11 +58,13 @@ export struct WaylandToplevel {
     views: [WaylandView],
 }
 
-// The compositor. Its Rust counterpart is connected with Compositor::bind().
+// The compositor. Its Rust counterpart is connected with Compositor::bind(), which sets the
+// properties and handles the callbacks: the application only reads the former and calls the
+// latter. A callback with the id of a toplevel does nothing if there is no such toplevel.
 export global WaylandCompositor {
     // The value of WAYLAND_DISPLAY with which clients reach the compositor.
     in property <string> socket-name;
-    // The windows of all clients, oldest first.
+    // The windows of all clients that have something to show, in the order they showed up.
     in property <[WaylandToplevel]> toplevels;
     // What clients want the pointer to look like while it is over a toplevel: the CSS
     // name of a pointer ("none" for no pointer), or nothing when it is cursor-image.
@@ -76,7 +81,7 @@ export global WaylandCompositor {
     // The client with the keyboard focus has a text field that takes text: the moment to
     // show an on-screen keyboard. The rest is about that text field.
     in property <bool> text-input-active;
-    // The id of the toplevel it is in.
+    // The id of the toplevel it is in, zero while there is none.
     in property <int> text-input-toplevel;
     // The area around the text cursor, relative to the top left corner of the toplevel. Width
     // and height are zero if the client does not tell.
@@ -107,7 +112,8 @@ export global WaylandCompositor {
     callback activate(id: int);
     // Asks the client to close a toplevel.
     callback close(id: int);
-    // Asks the client to give a toplevel this size. A size of zero leaves it to the client.
+    // Asks the client to give a toplevel this size. If the width or the height is zero, the
+    // size is left to the client.
     callback resize(id: int, width: length, height: length);
     // Tells the client that a toplevel fills the screen, upon which clients usually drop
     // their decoration. The size to fill is asked for with resize().
@@ -165,11 +171,14 @@ export global WaylandCompositor {
 // edges in place that are not dragged when the client asks for the window to be resized.
 // Maximized, fullscreen and minimized toplevels are for the user of the item to deal with.
 export component ShellSurfaceItem {
+    // What to show, an element of WaylandCompositor.toplevels.
     in property <WaylandToplevel> toplevel;
     // Take the keyboard focus and activate the toplevel as soon as it shows up.
     in property <bool> focus-on-create: true;
     // Follow the pointer when the client asks for the window to be moved, which is what
-    // dragging a title bar drawn by the client does.
+    // dragging a title bar drawn by the client does, and keep the other edges in place when
+    // it is resized by its top or left edge. The item does this by changing its x and y.
+    // Without it, only dragged() tells.
     in property <bool> move-enabled: true;
     // The z of the item, or of what it is part of, among the toplevels of the UI: higher is
     // nearer to the user. Something a client drags over toplevels that overlap arrives in the
@@ -177,6 +186,7 @@ export component ShellSurfaceItem {
     // those that told, and among such ones the one activated last is taken to be on top.
     // Going back to a negative value does not take back what was told before.
     in property <int> stacking: -1;
+    // The item has the keyboard focus: keys go to the client.
     out property <bool> has-focus: scope.has-focus;
 
     // The user pressed a button on the toplevel, which is a good moment to raise it.
@@ -315,6 +325,7 @@ export component ShellSurfaceItem {
         return MouseCursor.default;
     }
 
+    // Takes the keyboard focus and makes the toplevel the active one.
     public function activate() {
         // The keyboard stays with the toplevel that an input method types into.
         if !root.toplevel.input-method {
