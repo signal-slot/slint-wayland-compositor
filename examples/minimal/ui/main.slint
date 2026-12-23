@@ -250,8 +250,8 @@ export component MainWindow inherits Window {
         }
     }
 
-    // Above fullscreen windows as well.
-    if WaylandCompositor.text-input-active: Keyboard {
+    // Above fullscreen windows as well. An input method client brings its own keyboard.
+    if WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected: Keyboard {
         x: (parent.width - self.width) / 2;
         y: parent.height - 44px - self.height;
         z: 2500000;

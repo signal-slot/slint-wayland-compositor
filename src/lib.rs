@@ -175,6 +175,9 @@ pub enum Event {
     /// anymore, is a different one, or something about it changed, like where its cursor
     /// is. [`Compositor::commit_text`] types into it.
     TextInputChanged(TextInput),
+    /// An input method that is a client is now there to type, or is gone, see
+    /// [`Compositor::input_method_connected`].
+    InputMethodConnectedChanged(bool),
     /// A client started or stopped to drag something, or what it looks like changed.
     DragChanged {
         /// The drag goes on. It lasts until the button is released.
@@ -310,6 +313,7 @@ type CursorSetter = Box<dyn Fn(Cursor)>;
 type IdleSetter = Box<dyn Fn(bool)>;
 type TextInputSetter = Box<dyn Fn(TextInput)>;
 type DragSetter = Box<dyn Fn(bool, Option<DragIcon>)>;
+type InputMethodSetter = Box<dyn Fn(bool)>;
 type DragPositionSetter = Box<dyn Fn(f32, f32)>;
 
 struct Core {
@@ -613,6 +617,16 @@ impl Compositor {
         self.inner.with(|display, _| display.handle().insert_client(stream, data)).map(|_| ())
     }
 
+    /// Whether a client is the input method: one that was added with
+    /// [`Compositor::spawn_input_method`] or [`Compositor::add_input_method`] has asked to be
+    /// it, and has neither destroyed that object nor disconnected. A client that is told that
+    /// it is unavailable, as there is one already, does not count.
+    ///
+    /// A UI with an on-screen keyboard of its own is to leave it away while this is `true`.
+    pub fn input_method_connected(&self) -> bool {
+        self.inner.core.borrow().state.text_inputs.input_method.connected()
+    }
+
     /// Sets the function that is told about toplevels. See [`Compositor::bind`] for the usual way.
     ///
     /// Events that happened before are not lost, they are delivered right away.
@@ -861,6 +875,8 @@ struct ToplevelModel {
     cursor: RefCell<Option<CursorSetter>>,
     /// Shows whether idling is inhibited.
     idle_inhibited: RefCell<Option<IdleSetter>>,
+    /// Shows whether an input method client is there.
+    input_method_connected: RefCell<Option<InputMethodSetter>>,
     /// Tells about the text field that is typed into.
     text_input: RefCell<Option<TextInputSetter>>,
     /// Shows what is dragged.
@@ -944,6 +960,11 @@ impl ToplevelModel {
             Event::IdleInhibitedChanged(inhibited) => {
                 if let Some(show) = &*self.idle_inhibited.borrow() {
                     show(inhibited);
+                }
+            }
+            Event::InputMethodConnectedChanged(connected) => {
+                if let Some(show) = &*self.input_method_connected.borrow() {
+                    show(connected);
                 }
             }
             Event::TextInputChanged(text_input) => {
@@ -1149,6 +1170,13 @@ impl Compositor {
         model.idle_inhibited.replace(Some(Box::new(move |inhibited| {
             if let Some(component) = weak.upgrade() {
                 component.global::<ui::WaylandCompositor>().set_idle_inhibited(inhibited);
+            }
+        })));
+
+        let weak = component.as_weak();
+        model.input_method_connected.replace(Some(Box::new(move |connected| {
+            if let Some(component) = weak.upgrade() {
+                component.global::<ui::WaylandCompositor>().set_input_method_connected(connected);
             }
         })));
 
