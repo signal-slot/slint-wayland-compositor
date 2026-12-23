@@ -1,4 +1,4 @@
-import { ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
+import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
 export { WaylandCompositor }
 
 // A window: the toplevel of a client, with a title bar unless the client draws its own.
@@ -247,5 +247,10 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Above the task bar and fullscreen windows.
+    DragIcon {
+        z: 3000000;
     }
 }

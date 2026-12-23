@@ -63,7 +63,8 @@ system on Slint's linuxkms backend, see its README.
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
-- Clipboard, primary selection and drag and drop between clients.
+- Clipboard, primary selection and drag and drop between clients. What is dragged follows the
+  pointer: put a `DragIcon` on top of everything in the window.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and on the GPU without a copy: linux-dmabuf, and with the
@@ -84,10 +85,10 @@ Tested with Slint 1.19 on a desktop, and without a windowing system on:
   borrowed textures for not premultiplied. Skia is fine.
 - Touch arrives as a pointer: Slint has no multi touch events, so there is no `wl_touch`.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
-- No icon follows the pointer while something is dragged. Where windows overlap, what is dragged
-  goes to the one the UI says is on top: the `stacking` property of `ShellSurfaceItem`,
-  `Compositor::set_item_stacking()` or `Compositor::set_stacking_order()`. A UI that says nothing
-  leaves it to a guess: the window that was activated last.
+- Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
+  property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
+  `Compositor::set_stacking_order()`. A UI that says nothing leaves it to a guess: the window that
+  was activated last.
 - No layer-shell, no XWayland, one output.
 - Client buffers go through the GPU. Showing them on hardware planes needs support in Slint's
   linuxkms backend that does not exist yet.

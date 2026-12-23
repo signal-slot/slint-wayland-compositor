@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use client::{Client, PointerEvent};
 use slint_wayland_compositor::{
-    BufferRefusal, Compositor, Cursor, Event, RefusalReason, TextCursor, TextInput, TextInputHints, TextInputPurpose,
-    Toplevel,
+    BufferRefusal, Compositor, Cursor, DragIcon, Event, RefusalReason, TextCursor, TextInput, TextInputHints,
+    TextInputPurpose, Toplevel,
 };
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
@@ -23,9 +23,18 @@ struct Fixture {
     toplevels: Rc<RefCell<Vec<Toplevel>>>,
     cursor: Rc<RefCell<Option<Cursor>>>,
     text_input: Rc<RefCell<TextInput>>,
+    drag: Rc<RefCell<Drag>>,
     refusals: Rc<RefCell<Vec<BufferRefusal>>>,
     /// Every change of whether idling is inhibited.
     idle: Rc<RefCell<Vec<bool>>>,
+}
+
+/// What a UI knows about a drag.
+#[derive(Clone, Default)]
+struct Drag {
+    active: bool,
+    icon: Option<DragIcon>,
+    position: Option<(f32, f32)>,
 }
 
 impl Fixture {
@@ -37,6 +46,8 @@ impl Fixture {
         let shown = cursor.clone();
         let text_input = Rc::new(RefCell::new(TextInput::default()));
         let field = text_input.clone();
+        let drag = Rc::new(RefCell::new(Drag::default()));
+        let dragged = drag.clone();
         let refusals = Rc::new(RefCell::new(Vec::new()));
         let refused = refusals.clone();
         let idle = Rc::new(RefCell::new(Vec::new()));
@@ -50,6 +61,11 @@ impl Fixture {
                 },
                 Event::ToplevelRemoved(id) => toplevels.retain(|t| t.id != id),
                 Event::CursorChanged(cursor) => *shown.borrow_mut() = Some(cursor),
+                Event::DragChanged { active, icon } => {
+                    let mut drag = dragged.borrow_mut();
+                    (drag.active, drag.icon) = (active, icon);
+                }
+                Event::DragMoved { x, y } => dragged.borrow_mut().position = Some((x, y)),
                 Event::IdleInhibitedChanged(idle) => inhibited.borrow_mut().push(idle),
                 Event::TextInputChanged(changed) => {
                     assert_ne!(*field.borrow(), changed, "told without a change");
@@ -58,7 +74,7 @@ impl Fixture {
                 Event::BufferRefused(refusal) => refused.borrow_mut().push(refusal),
             }
         });
-        Self { compositor, toplevels, cursor, text_input, refusals, idle }
+        Self { compositor, toplevels, cursor, text_input, drag, refusals, idle }
     }
 
     fn client(&self) -> Client {
@@ -1117,6 +1133,156 @@ fn stacking_of_unknown_toplevels_does_no_harm() {
     targets.expect_drag_over("two");
 }
 
+/// Has a client drag something with an icon of 40x20, from 10 10 in its window. Returns when
+/// the UI knows the icon.
+fn drag_with_icon(fixture: &Fixture, client: &Client, toplevel: &Toplevel) {
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
+    fixture.compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the button", || client.log(|log| log.pointer.last() == Some(&PointerEvent::Button(BTN_LEFT, true))));
+    client.run(|state, qh| state.start_drag_with_icon(qh, "dragged", 40, 20, BLUE));
+    fixture.wait("the icon", || fixture.drag.borrow().icon.is_some());
+}
+
+/// Offset and size of the icon that is shown.
+fn drag_icon_geometry(fixture: &Fixture) -> Option<(f32, f32, f32, f32)> {
+    fixture.drag.borrow().icon.as_ref().map(|icon| (icon.offset_x, icon.offset_y, icon.width, icon.height))
+}
+
+fn drag_icon_is_shown() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    fixture.compositor.set_item_position(toplevel.id, 100.0, 50.0);
+    assert!(!fixture.drag.borrow().active);
+    // The callback of the window itself is not the one of the icon.
+    fixture.wait("the frame callback of the window", || client.log(|log| log.frames >= 1));
+    fixture.settle();
+    let frames = client.log(|log| log.frames);
+    drag_with_icon(&fixture, &client, &toplevel);
+
+    // At the pointer, which has not moved since the drag began.
+    let drag = fixture.drag.borrow().clone();
+    assert!(drag.active);
+    assert_eq!(drag.position, Some((110.0, 60.0)));
+    assert_eq!(drag_icon_geometry(&fixture), Some((0.0, 0.0, 40.0, 20.0)));
+    let pixel = drag.icon.unwrap().image.to_rgba8_premultiplied().unwrap().as_slice()[0];
+    assert_eq!((pixel.r, pixel.g, pixel.b, pixel.a), (0, 0, 255, 255));
+    // An icon can be animated like anything else.
+    fixture.wait("a frame callback for the icon", || client.log(|log| log.frames > frames));
+
+    // Without content there is nothing to show, but the drag goes on.
+    client.run(|state, _| state.remove_drag_icon(false));
+    fixture.wait("the icon to go", || fixture.drag.borrow().icon.is_none());
+    assert!(fixture.drag.borrow().active);
+    client.run(|state, qh| state.paint_drag_icon(qh, (0, 0), 30, 30, RED));
+    fixture.wait("the icon to come back", || drag_icon_geometry(&fixture) == Some((0.0, 0.0, 30.0, 30.0)));
+    client.run(|state, _| state.remove_drag_icon(true));
+    fixture.wait("the icon to go", || fixture.drag.borrow().icon.is_none());
+    assert!(fixture.drag.borrow().active);
+}
+
+fn drag_icon_is_moved_by_its_client() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    drag_with_icon(&fixture, &client, &toplevel);
+
+    // Every commit moves it from where it was.
+    client.run(|state, qh| state.paint_drag_icon(qh, (-5, -7), 40, 20, BLUE));
+    fixture.wait("the offset", || drag_icon_geometry(&fixture) == Some((-5.0, -7.0, 40.0, 20.0)));
+    client.run(|state, qh| state.paint_drag_icon(qh, (2, -3), 50, 25, BLUE));
+    fixture.wait("the next offset", || drag_icon_geometry(&fixture) == Some((-3.0, -10.0, 50.0, 25.0)));
+    client.run(|state, qh| state.paint_drag_icon(qh, (0, 0), 60, 30, BLUE));
+    fixture.wait("the same offset", || drag_icon_geometry(&fixture) == Some((-3.0, -10.0, 60.0, 30.0)));
+
+    // There is no way to get it beyond what a number holds.
+    for size in [10, 11] {
+        client.run(move |state, qh| state.paint_drag_icon(qh, (i32::MAX, i32::MIN), size, size, BLUE));
+        fixture.wait("the icon", || drag_icon_geometry(&fixture).is_some_and(|(.., height)| height == size as f32));
+    }
+    let limits = (i32::MAX as f32, i32::MIN as f32, 11.0, 11.0);
+    assert_eq!(drag_icon_geometry(&fixture), Some(limits));
+
+    // The next drag starts at the pointer again.
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    drag_with_icon(&fixture, &client, &toplevel);
+    assert_eq!(drag_icon_geometry(&fixture), Some((0.0, 0.0, 40.0, 20.0)));
+}
+
+fn drag_icon_follows_the_pointer_across_windows() {
+    let fixture = Fixture::new();
+    let (source, one) = fixture.client_with_window("one", 200, 100, RED);
+    let (target, two) = fixture.client_with_window("two", 200, 100, BLUE);
+    let compositor = &fixture.compositor;
+    compositor.set_item_position(one.id, 20.0, 30.0);
+    compositor.set_item_position(two.id, 300.0, 40.0);
+
+    // Nobody needs to know where the pointer is without a drag.
+    compositor.pointer_motion(one.id, 5.0, 5.0);
+    assert_eq!(fixture.drag.borrow().position, None);
+    drag_with_icon(&fixture, &source, &one);
+    let position = || fixture.drag.borrow().position;
+    assert_eq!(position(), Some((30.0, 40.0)));
+
+    // All reported to the window the button went down in: over that window, over nothing,
+    // over the other window.
+    compositor.pointer_motion(one.id, 50.0, 60.0);
+    assert_eq!(position(), Some((70.0, 90.0)));
+    compositor.pointer_motion(one.id, 230.0, 60.0);
+    assert_eq!(position(), Some((250.0, 90.0)));
+    compositor.pointer_motion(one.id, 350.0, 60.0);
+    assert_eq!(position(), Some((370.0, 90.0)));
+    fixture.wait("the drag over the target", || target.log(|log| !log.drag.is_empty()));
+    assert_eq!(target.log(|log| log.drag.clone()), ["enter 70 50"]);
+    // The icon stays what it is through all of that.
+    assert_eq!(drag_icon_geometry(&fixture), Some((0.0, 0.0, 40.0, 20.0)));
+    fixture.settle();
+
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait("the drop", || target.log(|log| !log.dropped.is_empty()));
+    let drag = fixture.drag.borrow().clone();
+    assert!(!drag.active && drag.icon.is_none());
+    compositor.pointer_motion(one.id, 10.0, 10.0);
+    assert_eq!(position(), Some((370.0, 90.0)));
+}
+
+fn drag_icon_goes_when_the_drag_is_over() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    fixture.compositor.set_item_position(toplevel.id, 0.0, 0.0);
+
+    // Dropped where nobody takes it.
+    drag_with_icon(&fixture, &client, &toplevel);
+    fixture.compositor.pointer_motion(toplevel.id, 500.0, 500.0);
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    let drag = fixture.drag.borrow().clone();
+    assert!(!drag.active && drag.icon.is_none());
+    // What the client still draws into the icon does not bring it back.
+    client.run(|state, qh| state.paint_drag_icon(qh, (0, 0), 30, 30, RED));
+    fixture.settle();
+    assert!(fixture.drag.borrow().icon.is_none());
+
+    // The client disappears in the middle of a drag.
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
+    drag_with_icon(&fixture, &client, &toplevel);
+    drop(client);
+    fixture.wait("the icon to go", || fixture.drag.borrow().icon.is_none());
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    assert!(!fixture.drag.borrow().active);
+}
+
+fn drag_icon_counts_towards_the_limit_of_shared_memory() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 20, 20, RED);
+    drag_with_icon(&fixture, &client, &toplevel);
+
+    // The icon is the larger one of the two, there is room for the window only.
+    fixture.compositor.set_shm_memory_limit(2000);
+    assert!(fixture.drag.borrow().icon.is_none());
+    assert_eq!(fixture.refusals.borrow().last().map(|r| r.reason), Some(RefusalReason::MemoryLimit));
+    assert!(fixture.toplevel("one").is_some());
+    fixture.compositor.set_shm_memory_limit(1 << 20);
+    assert_eq!(drag_icon_geometry(&fixture), Some((0.0, 0.0, 40.0, 20.0)));
+}
+
 fn keys_are_released_when_the_keyboard_goes_elsewhere() {
     let fixture = Fixture::new();
     let (first, one) = fixture.client_with_window("one", 100, 100, RED);
@@ -1431,6 +1597,11 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
     ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),
     ("stacking_of_unknown_toplevels_does_no_harm", stacking_of_unknown_toplevels_does_no_harm),
+    ("drag_icon_is_shown", drag_icon_is_shown),
+    ("drag_icon_is_moved_by_its_client", drag_icon_is_moved_by_its_client),
+    ("drag_icon_follows_the_pointer_across_windows", drag_icon_follows_the_pointer_across_windows),
+    ("drag_icon_goes_when_the_drag_is_over", drag_icon_goes_when_the_drag_is_over),
+    ("drag_icon_counts_towards_the_limit_of_shared_memory", drag_icon_counts_towards_the_limit_of_shared_memory),
     ("keys_are_released_when_the_keyboard_goes_elsewhere", keys_are_released_when_the_keyboard_goes_elsewhere),
     ("activating_a_window_that_is_gone_changes_nothing", activating_a_window_that_is_gone_changes_nothing),
     ("last_window_takes_the_keyboard_with_it", last_window_takes_the_keyboard_with_it),

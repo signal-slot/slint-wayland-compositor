@@ -6,7 +6,7 @@
 // are Wayland clients whose windows show up in the window of the launcher.
 
 import { Palette } from "std-widgets.slint";
-import { ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
+import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
 import "assets/Inter-VariableFont.ttf";
 
 export { WaylandCompositor }
@@ -559,4 +559,7 @@ export component LauncherWindow inherits Window {
             }
         }
     }
+
+    // Above the windows, which have their z among themselves.
+    DragIcon { }
 }

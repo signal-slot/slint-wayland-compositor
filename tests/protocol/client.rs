@@ -85,6 +85,8 @@ pub struct State {
     in_flight: Vec<OwnedFd>,
     /// Serial of the last button press, which is what a drag has to refer to.
     button_serial: u32,
+    /// What follows the pointer while this client drags something.
+    drag_icon: Option<wl_surface::WlSurface>,
     /// What is being dragged over this client.
     drag_offer: Option<wl_data_offer::WlDataOffer>,
     primary_manager: Option<primary_manager::ZwpPrimarySelectionDeviceManagerV1>,
@@ -182,11 +184,43 @@ impl State {
 
     /// Starts to drag text from the window, with the button that is down.
     pub fn start_drag(&mut self, qh: &QueueHandle<Self>, text: &str) {
+        self.start_drag_with(qh, text, None);
+    }
+
+    /// The same with an icon of one color, that is drawn once the drag has started.
+    pub fn start_drag_with_icon(&mut self, qh: &QueueHandle<Self>, text: &str, width: i32, height: i32, color: u32) {
+        let icon = self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ());
+        self.start_drag_with(qh, text, Some(&icon));
+        self.drag_icon = Some(icon);
+        self.paint_drag_icon(qh, (0, 0), width, height, color);
+    }
+
+    /// Draws the icon again, with its top left corner moved by an offset.
+    pub fn paint_drag_icon(&mut self, qh: &QueueHandle<Self>, offset: (i32, i32), width: i32, height: i32, color: u32) {
+        let buffer = self.buffer(qh, width, height, color);
+        let icon = self.drag_icon.as_ref().expect("an icon");
+        icon.frame(qh, ());
+        icon.attach(Some(&buffer), offset.0, offset.1);
+        icon.commit();
+    }
+
+    /// Takes the content of the icon away, or the icon itself.
+    pub fn remove_drag_icon(&mut self, destroy: bool) {
+        if destroy {
+            self.drag_icon.take().expect("an icon").destroy();
+        } else {
+            let icon = self.drag_icon.as_ref().expect("an icon");
+            icon.attach(None, 0, 0);
+            icon.commit();
+        }
+    }
+
+    fn start_drag_with(&mut self, qh: &QueueHandle<Self>, text: &str, icon: Option<&wl_surface::WlSurface>) {
         let source = self.data_device_manager.as_ref().expect("wl_data_device_manager").create_data_source(qh, ());
         source.offer(TEXT.into());
         source.set_actions(wl_data_device_manager::DndAction::Copy);
         let surface = self.surface.as_ref().expect("a window");
-        self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), surface, None, self.button_serial);
+        self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), surface, icon, self.button_serial);
         self.selection = Some(text.into());
     }
 
@@ -382,6 +416,7 @@ impl Client {
             selection: None,
             in_flight: Vec::new(),
             button_serial: 0,
+            drag_icon: None,
             drag_offer: None,
             primary_manager: None,
             primary_device: None,
