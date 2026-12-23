@@ -1239,6 +1239,72 @@ fn subsurface_is_a_view_of_its_window() {
     assert_eq!((toplevel.width, toplevel.height), (200.0, 100.0));
 }
 
+fn single_pixel_window_has_the_size_of_its_viewport() {
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    client.run(|state, qh| {
+        state.single_pixel = true;
+        // Channels that differ, to notice if they get mixed up.
+        state.show(qh, "one", 200, 100, 0xff336699);
+    });
+    let toplevel = fixture.wait_for_toplevel("one", |t| !t.views.is_empty());
+    assert_eq!((toplevel.width, toplevel.height), (200.0, 100.0));
+    let view = &toplevel.views[0];
+    assert_eq!((view.x, view.y, view.width, view.height), (0.0, 0.0, 200.0, 100.0));
+    assert_eq!((view.image.size().width, view.image.size().height), (1, 1));
+    assert_eq!(color_of(&toplevel), 0xff336699);
+
+    // A commit without a new buffer keeps the image.
+    client.run(|state, _| state.set_title("renamed"));
+    let renamed = fixture.wait_for_toplevel("renamed", |_| true);
+    assert!(renamed.views[0].image == toplevel.views[0].image);
+
+    // Another buffer replaces it, and the compositor gives the old one back.
+    client.run(|state, qh| state.paint(qh, 120, 80, BLUE));
+    let toplevel = fixture.wait_for_toplevel("renamed", |t| t.width == 120.0);
+    assert_eq!(toplevel.height, 80.0);
+    assert_eq!(color_of(&toplevel), BLUE);
+    fixture.wait("the buffer to be released", || client.log(|log| log.single_pixel_releases >= 1));
+}
+
+fn single_pixel_subsurface_stays_premultiplied() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+
+    // Red at half opacity.
+    client.run(|state, qh| state.add_single_pixel_subsurface(qh, 30, 40, 50, 20, 0x80800000));
+    let toplevel = fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    let view = &toplevel.views[1];
+    assert_eq!((view.x, view.y, view.width, view.height), (30.0, 40.0, 50.0, 20.0));
+    let pixel = view.image.to_rgba8_premultiplied().unwrap().as_slice()[0];
+    assert_eq!((pixel.r, pixel.g, pixel.b, pixel.a), (0x80, 0, 0, 0x80));
+}
+
+fn single_pixel_buffer_frees_shared_memory() {
+    let fixture = Fixture::new();
+    // Room for one window of 100x100 with 4 bytes per pixel, and a bit.
+    fixture.compositor.set_shm_memory_limit(50_000);
+    let (first, _) = fixture.client_with_window("one", 100, 100, RED);
+    let second = fixture.client();
+    second.run(|state, qh| state.show(qh, "two", 100, 100, BLUE));
+    fixture.wait("the refusal", || !fixture.refusals.borrow().is_empty());
+    assert!(fixture.toplevel("two").is_none());
+
+    // The first window stays as large as it was, without its copy: the second shows up.
+    first.run(|state, qh| {
+        state.single_pixel = true;
+        state.paint(qh, 100, 100, BLUE);
+    });
+    fixture.wait_for_toplevel("two", |t| !t.views.is_empty());
+    let one = fixture.wait_for_toplevel("one", |t| !t.views.is_empty() && color_of(t) == BLUE);
+    assert_eq!((one.width, one.height), (100.0, 100.0));
+
+    // A single pixel needs no room, even if there is none.
+    fixture.compositor.set_shm_memory_limit(0);
+    fixture.wait("the second window to go", || fixture.toplevel("two").is_none());
+    assert!(fixture.toplevel("one").is_some());
+}
+
 fn popup_is_a_view_that_takes_the_pointer() {
     let fixture = Fixture::new();
     let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
@@ -1437,6 +1503,9 @@ const TESTS: &[(&str, fn())] = &[
     ("button_reported_twice_is_down_once", button_reported_twice_is_down_once),
     ("client_with_an_impossible_buffer_is_disconnected", client_with_an_impossible_buffer_is_disconnected),
     ("subsurface_is_a_view_of_its_window", subsurface_is_a_view_of_its_window),
+    ("single_pixel_window_has_the_size_of_its_viewport", single_pixel_window_has_the_size_of_its_viewport),
+    ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),
+    ("single_pixel_buffer_frees_shared_memory", single_pixel_buffer_frees_shared_memory),
     ("popup_is_a_view_that_takes_the_pointer", popup_is_a_view_that_takes_the_pointer),
     ("decoration_follows_what_was_agreed", decoration_follows_what_was_agreed),
     ("buffer_that_is_too_large_is_not_shown", buffer_that_is_too_large_is_not_shown),

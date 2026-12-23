@@ -68,6 +68,7 @@ system on Slint's linuxkms backend, see its README.
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and on the GPU without a copy: linux-dmabuf, and with the
   `bind-wayland-display` feature the protocol of drivers that have their own (Vivante).
+- single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window.
 
 Tested with Slint 1.19 on a desktop, and without a windowing system on:
