@@ -1,0 +1,598 @@
+//! The text fields of clients, as text-input-v3 describes them.
+//!
+//! [`TextInputs`] knows which text field is typed into and what the client says about it, and
+//! sends it text with [`TextInputs::edit`]. It does not care where the text comes from.
+//!
+//! smithay has this protocol too, but only as a companion of its input-method-v2: it ignores
+//! what clients say while no input method client runs, while here it is the UI that types.
+
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::{
+    zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+    zwp_text_input_v3::{self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3},
+};
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+};
+use smithay::utils::{Logical, Point};
+
+use crate::state::State;
+
+/// The text field of a client that is typed into, see [`Event::TextInputChanged`].
+///
+/// [`Event::TextInputChanged`]: crate::Event::TextInputChanged
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextInput {
+    /// The client with the keyboard focus has a text field that takes text. Without one,
+    /// everything else here is what it is by default.
+    pub enabled: bool,
+    /// The toplevel the text field is in.
+    pub toplevel: Option<u32>,
+    /// Where the text cursor is, if the client tells.
+    pub cursor: Option<TextCursor>,
+    /// What the text field is for.
+    pub purpose: TextInputPurpose,
+    /// What else the client says about the text.
+    pub hints: TextInputHints,
+}
+
+/// Where the text cursor is, in logical pixels relative to the top left corner of the
+/// toplevel. It can be outside of the toplevel, when the text field is in a popup.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextCursor {
+    /// Left edge of the area around the cursor.
+    pub x: f32,
+    /// Top edge of that area.
+    pub y: f32,
+    /// Width of that area, which can be zero.
+    pub width: f32,
+    /// Height of that area.
+    pub height: f32,
+}
+
+/// What a text field is for, which decides about the keys that are of use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextInputPurpose {
+    /// Any text.
+    #[default]
+    Normal,
+    /// Letters only.
+    Alpha,
+    /// Digits only.
+    Digits,
+    /// A number, with sign and decimal separator.
+    Number,
+    /// A phone number.
+    Phone,
+    /// A URL.
+    Url,
+    /// An email address.
+    Email,
+    /// The name of a person.
+    Name,
+    /// A password.
+    Password,
+    /// A password made of digits.
+    Pin,
+    /// A date.
+    Date,
+    /// A time.
+    Time,
+    /// A date and a time.
+    DateTime,
+    /// What is typed into a terminal.
+    Terminal,
+}
+
+impl TextInputPurpose {
+    /// The name `WaylandCompositor.text-input-purpose` has for it, like `email`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Alpha => "alpha",
+            Self::Digits => "digits",
+            Self::Number => "number",
+            Self::Phone => "phone",
+            Self::Url => "url",
+            Self::Email => "email",
+            Self::Name => "name",
+            Self::Password => "password",
+            Self::Pin => "pin",
+            Self::Date => "date",
+            Self::Time => "time",
+            Self::DateTime => "datetime",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
+impl From<ContentPurpose> for TextInputPurpose {
+    fn from(purpose: ContentPurpose) -> Self {
+        match purpose {
+            ContentPurpose::Alpha => Self::Alpha,
+            ContentPurpose::Digits => Self::Digits,
+            ContentPurpose::Number => Self::Number,
+            ContentPurpose::Phone => Self::Phone,
+            ContentPurpose::Url => Self::Url,
+            ContentPurpose::Email => Self::Email,
+            ContentPurpose::Name => Self::Name,
+            ContentPurpose::Password => Self::Password,
+            ContentPurpose::Pin => Self::Pin,
+            ContentPurpose::Date => Self::Date,
+            ContentPurpose::Time => Self::Time,
+            ContentPurpose::Datetime => Self::DateTime,
+            ContentPurpose::Terminal => Self::Terminal,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// What a client says about the text in a text field, any combination of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextInputHints {
+    /// Completing words is of use.
+    pub completion: bool,
+    /// Correcting words is of use.
+    pub spellcheck: bool,
+    /// Sentences start with an upper case letter.
+    pub auto_capitalization: bool,
+    /// Lower case letters are preferred.
+    pub lowercase: bool,
+    /// Upper case letters are preferred.
+    pub uppercase: bool,
+    /// The case of titles is preferred.
+    pub titlecase: bool,
+    /// The characters are not to be shown.
+    pub hidden_text: bool,
+    /// The text is not to be stored.
+    pub sensitive_data: bool,
+    /// Latin characters only.
+    pub latin: bool,
+    /// The text can have several lines.
+    pub multiline: bool,
+}
+
+impl From<ContentHint> for TextInputHints {
+    fn from(hint: ContentHint) -> Self {
+        Self {
+            completion: hint.contains(ContentHint::Completion),
+            spellcheck: hint.contains(ContentHint::Spellcheck),
+            auto_capitalization: hint.contains(ContentHint::AutoCapitalization),
+            lowercase: hint.contains(ContentHint::Lowercase),
+            uppercase: hint.contains(ContentHint::Uppercase),
+            titlecase: hint.contains(ContentHint::Titlecase),
+            hidden_text: hint.contains(ContentHint::HiddenText),
+            sensitive_data: hint.contains(ContentHint::SensitiveData),
+            latin: hint.contains(ContentHint::Latin),
+            multiline: hint.contains(ContentHint::Multiline),
+        }
+    }
+}
+
+impl TextInput {
+    /// The text is not for everybody to see or not to be stored. A client that asks for a
+    /// password does not always say so with a hint as well.
+    pub fn is_sensitive(&self) -> bool {
+        self.hints.hidden_text
+            || self.hints.sensitive_data
+            || matches!(self.purpose, TextInputPurpose::Password | TextInputPurpose::Pin)
+    }
+}
+
+/// The protocol limits strings to this many bytes, as messages have a maximum length.
+const MAX_TEXT: usize = 4000;
+/// How many text inputs of a client are served. Toolkits have one per seat or window; those
+/// beyond never get the focus.
+const MAX_TEXT_INPUTS: usize = 64;
+
+/// The largest index up to `index` that does not cut a character in two.
+fn char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Cuts a text into pieces that fit into a message.
+fn pieces(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let (piece, rest) = text.split_at(char_boundary(text, MAX_TEXT));
+        text = rest;
+        (!piece.is_empty()).then_some(piece)
+    })
+}
+
+/// The text around the cursor, without preedit text. Positions are in bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurroundingText {
+    text: String,
+    cursor: usize,
+    /// The other end of the selection, the same as the cursor if nothing is selected.
+    anchor: usize,
+}
+
+impl SurroundingText {
+    /// What a client sent, unless it makes no sense.
+    fn new(text: String, cursor: i32, anchor: i32) -> Option<Self> {
+        let position = |index: i32| usize::try_from(index).ok().filter(|index| text.is_char_boundary(*index));
+        let (cursor, anchor) = (position(cursor)?, position(anchor)?);
+        (text.len() <= MAX_TEXT).then_some(Self { text, cursor, anchor })
+    }
+
+    fn selection(&self) -> (usize, usize) {
+        (self.cursor.min(self.anchor), self.cursor.max(self.anchor))
+    }
+
+    /// How many bytes that many characters before and after the cursor or selection take.
+    fn bytes_around(&self, before: u32, after: u32) -> (usize, usize) {
+        let (start, end) = self.selection();
+        (
+            self.text[..start].chars().rev().take(before as usize).map(char::len_utf8).sum(),
+            self.text[end..].chars().take(after as usize).map(char::len_utf8).sum(),
+        )
+    }
+
+    /// Does what the client is about to do with `delete_surrounding_text`.
+    fn delete(&mut self, before: usize, after: usize) {
+        let (start, end) = self.selection();
+        let from = char_boundary(&self.text, start.saturating_sub(before));
+        let to = char_boundary(&self.text, end.saturating_add(after));
+        self.text.replace_range(end..to, "");
+        self.text.replace_range(from..start, "");
+        self.cursor -= start - from;
+        self.anchor -= start - from;
+    }
+
+    /// Does what the client is about to do with `commit_string`. What is too far from the
+    /// cursor to matter is dropped, so that this does not grow with a client that never
+    /// sends the text itself.
+    fn insert(&mut self, text: &str) {
+        let (start, end) = self.selection();
+        self.text.replace_range(start..end, text);
+        let cursor = start + text.len();
+        self.text.truncate(char_boundary(&self.text, cursor.saturating_add(MAX_TEXT)));
+        let from = char_boundary(&self.text, cursor.saturating_sub(MAX_TEXT));
+        self.text.replace_range(..from, "");
+        self.cursor = cursor - from;
+        self.anchor = self.cursor;
+    }
+}
+
+/// What a client has requested and not committed yet.
+#[derive(Default)]
+struct Pending {
+    enable: Option<bool>,
+    /// Text that makes no sense is no text, which replaces what was known.
+    surrounding: Option<Option<SurroundingText>>,
+    cause: Option<ChangeCause>,
+    content_type: Option<(ContentHint, ContentPurpose)>,
+    rectangle: Option<(Point<i32, Logical>, i32, i32)>,
+}
+
+/// A `zwp_text_input_v3` of a client.
+struct Instance {
+    object: ZwpTextInputV3,
+    /// The number of commits, which is the serial of `done`.
+    commits: u32,
+    pending: Pending,
+}
+
+/// The text input that is enabled and what its client has committed.
+pub struct ActiveTextInput {
+    object: ZwpTextInputV3,
+    /// `None` if the client does not tell.
+    pub surrounding: Option<SurroundingText>,
+    /// Who changed the surrounding text, as of the last commit.
+    #[allow(dead_code)] // of interest to input methods with a state of their own
+    pub cause: ChangeCause,
+    pub hint: ContentHint,
+    pub purpose: ContentPurpose,
+    /// Position relative to the surface, width and height.
+    rectangle: Option<(Point<i32, Logical>, i32, i32)>,
+}
+
+/// Preedit text: what is being composed and shown at the cursor, but not part of the text yet.
+pub struct Preedit<'a> {
+    pub text: &'a str,
+    /// Begin and end of the cursor in bytes, or none to show.
+    pub cursor: Option<(usize, usize)>,
+}
+
+/// A change to a text field, which the client applies as a whole: it drops the preedit text it
+/// shows, deletes, inserts, and then shows the new preedit text. Lengths are in bytes.
+#[derive(Default)]
+pub struct Edit<'a> {
+    pub delete_before: usize,
+    pub delete_after: usize,
+    pub commit: &'a str,
+    pub preedit: Option<Preedit<'a>>,
+}
+
+/// The text inputs of all clients, of which at most one is active.
+pub struct TextInputs {
+    /// The surface with the keyboard focus.
+    focus: Option<WlSurface>,
+    instances: Vec<Instance>,
+    active: Option<ActiveTextInput>,
+    /// What the UI knows.
+    told: TextInput,
+}
+
+impl TextInputs {
+    pub fn new(display: &DisplayHandle) -> Self {
+        // Version 2 has requests for the input panel and actions nobody here would act on.
+        display.create_global::<State, ZwpTextInputManagerV3, _>(1, ());
+        Self { focus: None, instances: Vec::new(), active: None, told: TextInput::default() }
+    }
+
+    /// Follows the keyboard focus. The active text input is not active anymore after that.
+    pub fn set_focus(&mut self, focus: Option<&WlSurface>) {
+        if self.focus.as_ref() == focus {
+            return;
+        }
+        self.active = None;
+        // A surface that is gone cannot be named in an event.
+        if let Some(old) = self.focus.take().filter(|surface| surface.is_alive()) {
+            for instance in self.instances.iter().filter(|i| i.object.id().same_client_as(&old.id())) {
+                instance.object.leave(&old);
+            }
+        }
+        let Some(new) = focus.filter(|surface| surface.is_alive()) else { return };
+        for instance in self.instances.iter_mut().filter(|i| i.object.id().same_client_as(&new.id())) {
+            instance.pending = Pending::default();
+            instance.object.enter(new);
+        }
+        self.focus = Some(new.clone());
+    }
+
+    pub fn surface_destroyed(&mut self, surface: &WlSurface) {
+        if self.focus.as_ref() == Some(surface) {
+            self.focus = None;
+            self.active = None;
+        }
+    }
+
+    /// The text input that takes text, and the surface it is on.
+    pub fn active(&self) -> Option<(&WlSurface, &ActiveTextInput)> {
+        Some((self.focus.as_ref()?, self.active.as_ref()?))
+    }
+
+    /// What the UI has to be told, if that changed since the last call. `place` is the
+    /// toplevel the active text input is in and the position of its surface relative to it.
+    pub fn changes(&mut self, place: Option<(u32, Point<i32, Logical>)>) -> Option<TextInput> {
+        let now = match (&self.active, place) {
+            (Some(active), Some((toplevel, origin))) => TextInput {
+                enabled: true,
+                toplevel: Some(toplevel),
+                cursor: active.rectangle.map(|(position, width, height)| TextCursor {
+                    x: position.x.saturating_add(origin.x) as f32,
+                    y: position.y.saturating_add(origin.y) as f32,
+                    width: width as f32,
+                    height: height as f32,
+                }),
+                purpose: active.purpose.into(),
+                hints: active.hint.into(),
+            },
+            _ => TextInput::default(),
+        };
+        if now == self.told {
+            return None;
+        }
+        self.told = now;
+        Some(now)
+    }
+
+    /// Changes the text of the active text input. Without one, this does nothing.
+    pub fn edit(&mut self, edit: Edit) {
+        let Some(active) = &mut self.active else { return };
+        let Some(instance) = self.instances.iter().find(|i| i.object == active.object) else { return };
+        let object = &active.object;
+        let done = || object.done(instance.commits);
+
+        if (edit.delete_before, edit.delete_after) != (0, 0) {
+            let length = |bytes: usize| u32::try_from(bytes).unwrap_or(u32::MAX);
+            object.delete_surrounding_text(length(edit.delete_before), length(edit.delete_after));
+        }
+        // A string replaces the one before it until the client is told to apply it.
+        let mut pieces = pieces(edit.commit).peekable();
+        while let Some(piece) = pieces.next() {
+            object.commit_string(Some(piece.into()));
+            if pieces.peek().is_some() {
+                done();
+            }
+        }
+        if let Some(Preedit { text, cursor }) = &edit.preedit {
+            let text = &text[..char_boundary(text, MAX_TEXT)];
+            let (begin, end) = match cursor {
+                Some((begin, end)) => (char_boundary(text, *begin) as i32, char_boundary(text, *end) as i32),
+                None => (-1, -1),
+            };
+            object.preedit_string(Some(text.into()), begin, end);
+        }
+        done();
+
+        // The client is going to tell how the text looks now. Until it does, this is what
+        // the next change refers to: a key can be faster than the client.
+        if let Some(surrounding) = &mut active.surrounding {
+            surrounding.delete(edit.delete_before, edit.delete_after);
+            // Preedit text takes the place of the selection as well.
+            if !edit.commit.is_empty() || edit.preedit.is_some_and(|preedit| !preedit.text.is_empty()) {
+                surrounding.insert(edit.commit);
+            }
+        }
+    }
+
+    /// Inserts text at the cursor.
+    pub fn commit_text(&mut self, text: &str) {
+        let text = without_nul(text);
+        if !text.is_empty() {
+            self.edit(Edit { commit: &text, ..Edit::default() });
+        }
+    }
+
+    /// Shows text at the cursor that is not final. The cursor in it is counted in characters.
+    pub fn set_preedit_text(&mut self, text: &str, cursor: Option<usize>) {
+        let cursor = cursor.map(|cursor| {
+            let bytes = text.chars().take(cursor).filter(|c| *c != '\0').map(char::len_utf8).sum();
+            (bytes, bytes)
+        });
+        self.edit(Edit { preedit: Some(Preedit { text: &without_nul(text), cursor }), ..Edit::default() });
+    }
+
+    /// Deletes characters around the cursor, which takes a client that tells what is there.
+    pub fn delete_surrounding_text(&mut self, before: u32, after: u32) {
+        let Some(surrounding) = self.active.as_ref().and_then(|active| active.surrounding.as_ref()) else { return };
+        let (delete_before, delete_after) = surrounding.bytes_around(before, after);
+        if (delete_before, delete_after) != (0, 0) {
+            self.edit(Edit { delete_before, delete_after, ..Edit::default() });
+        }
+    }
+
+    fn create(&mut self, object: ZwpTextInputV3) {
+        let of_client = self.instances.iter().filter(|i| i.object.id().same_client_as(&object.id())).count();
+        if of_client >= MAX_TEXT_INPUTS {
+            return;
+        }
+        if let Some(focus) = self.focus.as_ref().filter(|focus| focus.id().same_client_as(&object.id())) {
+            object.enter(focus);
+        }
+        self.instances.push(Instance { object, commits: 0, pending: Pending::default() });
+    }
+
+    fn destroyed(&mut self, object: &ZwpTextInputV3) {
+        self.instances.retain(|instance| instance.object != *object);
+        if self.active.as_ref().is_some_and(|active| active.object == *object) {
+            self.active = None;
+        }
+    }
+
+    fn request(&mut self, object: &ZwpTextInputV3, request: zwp_text_input_v3::Request) {
+        use zwp_text_input_v3::Request;
+        let Some(instance) = self.instances.iter_mut().find(|instance| instance.object == *object) else { return };
+        // Commits count no matter what comes of them.
+        if matches!(request, Request::Commit) {
+            instance.commits = instance.commits.wrapping_add(1);
+        }
+        // Without the focus there is nothing to be said.
+        if !self.focus.as_ref().is_some_and(|focus| focus.id().same_client_as(&object.id())) {
+            return;
+        }
+        let pending = &mut instance.pending;
+        match request {
+            // Both drop what was said about the text field before.
+            Request::Enable => *pending = Pending { enable: Some(true), ..Pending::default() },
+            Request::Disable => *pending = Pending { enable: Some(false), ..Pending::default() },
+            Request::SetSurroundingText { text, cursor, anchor } => {
+                pending.surrounding = Some(SurroundingText::new(text, cursor, anchor));
+            }
+            Request::SetTextChangeCause { cause } => {
+                pending.cause = Some(cause.into_result().unwrap_or(ChangeCause::InputMethod));
+            }
+            Request::SetContentType { hint, purpose } => {
+                // Clients are free to send any number. Of the hints, those that are known count.
+                let hint = match hint {
+                    WEnum::Value(hint) => hint,
+                    WEnum::Unknown(bits) => ContentHint::from_bits_truncate(bits),
+                };
+                pending.content_type = Some((hint, purpose.into_result().unwrap_or(ContentPurpose::Normal)));
+            }
+            Request::SetCursorRectangle { x, y, width, height } => {
+                pending.rectangle = Some(((x, y).into(), width.max(0), height.max(0)));
+            }
+            Request::Commit => {
+                let pending = std::mem::take(pending);
+                self.apply(object, pending);
+            }
+            _ => {}
+        }
+    }
+
+    fn apply(&mut self, object: &ZwpTextInputV3, pending: Pending) {
+        // As long as one text input is active, others are none of anybody's business.
+        if self.active.as_ref().is_some_and(|active| active.object != *object) {
+            return;
+        }
+        match pending.enable {
+            Some(true) => {
+                self.active = Some(ActiveTextInput {
+                    object: object.clone(),
+                    surrounding: None,
+                    cause: ChangeCause::InputMethod,
+                    hint: ContentHint::empty(),
+                    purpose: ContentPurpose::Normal,
+                    rectangle: None,
+                });
+            }
+            Some(false) => self.active = None,
+            None => {}
+        }
+        let Some(active) = &mut self.active else { return };
+        active.cause = pending.cause.unwrap_or(ChangeCause::InputMethod);
+        if let Some(surrounding) = pending.surrounding {
+            active.surrounding = surrounding;
+        }
+        if let Some((hint, purpose)) = pending.content_type {
+            (active.hint, active.purpose) = (hint, purpose);
+        }
+        if let Some(rectangle) = pending.rectangle {
+            // An empty area is what the protocol has for a client that does not know.
+            active.rectangle = Some(rectangle).filter(|(_, width, height)| (*width, *height) != (0, 0));
+        }
+    }
+}
+
+/// Strings end at the first NUL byte in Wayland, and creating a message with one panics.
+fn without_nul(text: &str) -> String {
+    text.replace('\0', "")
+}
+
+impl GlobalDispatch<ZwpTextInputManagerV3, ()> for State {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        manager: New<ZwpTextInputManagerV3>,
+        _: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(manager, ());
+    }
+}
+
+impl Dispatch<ZwpTextInputManagerV3, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ZwpTextInputManagerV3,
+        request: zwp_text_input_manager_v3::Request,
+        _: &(),
+        _: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        // There is one seat.
+        if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = request {
+            let object = data_init.init(id, ());
+            state.text_inputs.create(object);
+        }
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for State {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        object: &ZwpTextInputV3,
+        request: zwp_text_input_v3::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        state.text_inputs.request(object, request);
+    }
+
+    fn destroyed(state: &mut Self, _: ClientId, object: &ZwpTextInputV3, _: &()) {
+        state.text_inputs.destroyed(object);
+    }
+}

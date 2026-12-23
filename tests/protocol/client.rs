@@ -12,11 +12,14 @@ use wayland_client::protocol::{
     wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
     wl_surface,
 };
-use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1 as primary_manager, zwp_primary_selection_device_v1 as primary_device,
     zwp_primary_selection_offer_v1 as primary_offer, zwp_primary_selection_source_v1 as primary_source,
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3 as text_input_manager, zwp_text_input_v3 as text_input,
 };
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -41,6 +44,8 @@ pub struct Log {
     /// Key code and whether it was pressed.
     pub keys: Vec<(u32, bool)>,
     pub keyboard_focus: bool,
+    /// What the text inputs were told, in words, and which of them it was.
+    pub text_input: Vec<(usize, String)>,
     pub frames: u32,
     /// The scale the output was last said to have.
     pub output_scale: i32,
@@ -84,6 +89,8 @@ pub struct State {
     drag_offer: Option<wl_data_offer::WlDataOffer>,
     primary_manager: Option<primary_manager::ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<primary_device::ZwpPrimarySelectionDeviceV1>,
+    text_input_manager: Option<text_input_manager::ZwpTextInputManagerV3>,
+    pub text_inputs: Vec<text_input::ZwpTextInputV3>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
@@ -94,6 +101,8 @@ pub struct State {
     popup: Option<(wl_surface::WlSurface, i32, i32, u32)>,
     idle_manager: Option<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>,
     inhibitors: Vec<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
+    /// Popups take the keyboard, like menus do.
+    pub grab_popups: bool,
 }
 
 /// Marks the xdg_surface of a popup.
@@ -181,6 +190,32 @@ impl State {
         self.selection = Some(text.into());
     }
 
+    /// Creates another text input, which is what a text field is typed into with.
+    pub fn add_text_input(&mut self, qh: &QueueHandle<Self>) {
+        let manager = self.text_input_manager.as_ref().expect("zwp_text_input_manager_v3");
+        let index = self.text_inputs.len();
+        self.text_inputs.push(manager.get_text_input(self.seat.as_ref().expect("wl_seat"), qh, index));
+    }
+
+    /// Sends a content type and a change cause with any numbers, like no proper client does.
+    pub fn send_raw_text_input_enums(&mut self, connection: &Connection, hint: u32, purpose: u32, cause: u32) {
+        use wayland_client::backend::protocol::{Argument, Message};
+        let id = self.text_inputs[0].id();
+        for (opcode, values) in [
+            (text_input::REQ_SET_CONTENT_TYPE_OPCODE, vec![hint, purpose]),
+            (text_input::REQ_SET_TEXT_CHANGE_CAUSE_OPCODE, vec![cause]),
+        ] {
+            let args = values.into_iter().map(Argument::Uint).collect();
+            connection.backend().send_request(Message { sender_id: id.clone(), opcode, args }, None, None).unwrap();
+        }
+    }
+
+    /// Says which part of the window is not shadow.
+    pub fn set_window_geometry(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.xdg_surface.as_ref().expect("a window").set_window_geometry(x, y, width, height);
+        self.surface.as_ref().expect("a window").commit();
+    }
+
     /// Says who is to decorate the window: the client, the compositor, or whoever the
     /// compositor prefers.
     pub fn set_decoration(&mut self, qh: &QueueHandle<Self>, client_side: Option<bool>) {
@@ -240,7 +275,10 @@ impl State {
         positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
         let surface = self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, Popup);
-        xdg_surface.get_popup(self.xdg_surface.as_ref(), &positioner, qh, ());
+        let popup = xdg_surface.get_popup(self.xdg_surface.as_ref(), &positioner, qh, ());
+        if self.grab_popups {
+            popup.grab(self.seat.as_ref().expect("wl_seat"), self.button_serial);
+        }
         positioner.destroy();
         surface.commit();
         self.popup = Some((surface, width, height, color));
@@ -312,6 +350,7 @@ type Command = Box<dyn FnOnce(&mut State, &QueueHandle<State>) + Send>;
 /// The handle a test has on a client.
 pub struct Client {
     commands: Sender<Command>,
+    pub connection: Connection,
     pub log: Arc<Mutex<Log>>,
 }
 
@@ -323,6 +362,7 @@ impl Client {
         let log = Arc::new(Mutex::new(Log::default()));
         let (commands, receiver) = channel::<Command>();
 
+        let handle = connection.clone();
         let mut state = State {
             log: log.clone(),
             compositor: None,
@@ -345,6 +385,8 @@ impl Client {
             drag_offer: None,
             primary_manager: None,
             primary_device: None,
+            text_input_manager: None,
+            text_inputs: Vec::new(),
             subcompositor: None,
             decoration_manager: None,
             decoration: None,
@@ -352,6 +394,7 @@ impl Client {
             popup: None,
             idle_manager: None,
             inhibitors: Vec::new(),
+            grab_popups: false,
         };
         std::thread::spawn(move || {
             let mut queue = connection.new_event_queue::<State>();
@@ -382,7 +425,7 @@ impl Client {
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
-        Self { commands, log }
+        Self { commands, connection: handle, log }
     }
 
     /// Runs something on the thread of the client.
@@ -413,6 +456,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "zwp_primary_selection_device_manager_v1" => state.primary_manager = Some(registry.bind(name, 1, qh, ())),
             "zxdg_decoration_manager_v1" => state.decoration_manager = Some(registry.bind(name, 1, qh, ())),
             "zwp_idle_inhibit_manager_v1" => state.idle_manager = Some(registry.bind(name, 1, qh, ())),
+            "zwp_text_input_manager_v3" => state.text_input_manager = Some(registry.bind(name, 1, qh, ())),
             "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
             "wl_output" => {
                 registry.bind::<wl_output::WlOutput, _, _>(name, version.min(2), qh, ());
@@ -549,6 +593,35 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         }
     }
 }
+
+impl Dispatch<text_input::ZwpTextInputV3, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &text_input::ZwpTextInputV3,
+        event: text_input::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            text_input::Event::Enter { surface } if Some(&surface) == state.surface.as_ref() => "enter".into(),
+            text_input::Event::Enter { .. } => "enter another surface".into(),
+            text_input::Event::Leave { .. } => "leave".into(),
+            text_input::Event::PreeditString { text, cursor_begin, cursor_end } => {
+                format!("preedit {:?} {cursor_begin} {cursor_end}", text.unwrap_or_default())
+            }
+            text_input::Event::CommitString { text } => format!("commit {}", text.unwrap_or_default()),
+            text_input::Event::DeleteSurroundingText { before_length, after_length } => {
+                format!("delete {before_length} {after_length}")
+            }
+            text_input::Event::Done { serial } => format!("done {serial}"),
+            other => format!("{other:?}"),
+        };
+        state.log.lock().unwrap().text_input.push((*index, event));
+    }
+}
+
+delegate_noop!(State: ignore text_input_manager::ZwpTextInputManagerV3);
 
 impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(

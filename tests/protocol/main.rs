@@ -10,7 +10,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use client::{Client, PointerEvent};
-use slint_wayland_compositor::{BufferRefusal, Compositor, Cursor, Event, RefusalReason, Toplevel};
+use slint_wayland_compositor::{
+    BufferRefusal, Compositor, Cursor, Event, RefusalReason, TextCursor, TextInput, TextInputHints, TextInputPurpose,
+    Toplevel,
+};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 /// A compositor without UI, and what it would have told one.
@@ -18,6 +22,7 @@ struct Fixture {
     compositor: Compositor,
     toplevels: Rc<RefCell<Vec<Toplevel>>>,
     cursor: Rc<RefCell<Option<Cursor>>>,
+    text_input: Rc<RefCell<TextInput>>,
     refusals: Rc<RefCell<Vec<BufferRefusal>>>,
     /// Every change of whether idling is inhibited.
     idle: Rc<RefCell<Vec<bool>>>,
@@ -30,6 +35,8 @@ impl Fixture {
         let model = toplevels.clone();
         let cursor = Rc::new(RefCell::new(None));
         let shown = cursor.clone();
+        let text_input = Rc::new(RefCell::new(TextInput::default()));
+        let field = text_input.clone();
         let refusals = Rc::new(RefCell::new(Vec::new()));
         let refused = refusals.clone();
         let idle = Rc::new(RefCell::new(Vec::new()));
@@ -44,10 +51,14 @@ impl Fixture {
                 Event::ToplevelRemoved(id) => toplevels.retain(|t| t.id != id),
                 Event::CursorChanged(cursor) => *shown.borrow_mut() = Some(cursor),
                 Event::IdleInhibitedChanged(idle) => inhibited.borrow_mut().push(idle),
+                Event::TextInputChanged(changed) => {
+                    assert_ne!(*field.borrow(), changed, "told without a change");
+                    *field.borrow_mut() = changed;
+                }
                 Event::BufferRefused(refusal) => refused.borrow_mut().push(refusal),
             }
         });
-        Self { compositor, toplevels, cursor, refusals, idle }
+        Self { compositor, toplevels, cursor, text_input, refusals, idle }
     }
 
     fn client(&self) -> Client {
@@ -345,6 +356,363 @@ fn shift_is_added_for_text_that_needs_it() {
         client.log(|log| log.keys.clone()),
         [(KEY_LEFTSHIFT, true), (KEY_A, true), (KEY_A, false), (KEY_LEFTSHIFT, false)]
     );
+}
+
+/// A client with an active window and a text input that is enabled, and what follows the
+/// `enter` in its log.
+fn client_with_text_field(fixture: &Fixture) -> (Client, Toplevel) {
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    client.run(|state, qh| state.add_text_input(qh));
+    fixture.compositor.activate(toplevel.id);
+    wait_for_text_input(fixture, &client, &["enter"]);
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    client.log.lock().unwrap().text_input.clear();
+    (client, toplevel)
+}
+
+/// Waits until this is all the text inputs of a client were told.
+fn wait_for_text_input(fixture: &Fixture, client: &Client, expected: &[&str]) {
+    let told = || client.log(|log| log.text_input.iter().map(|(_, event)| event.clone()).collect::<Vec<_>>());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while told().len() < expected.len() && Instant::now() < deadline {
+        run_event_loop_for(Duration::from_millis(5));
+    }
+    fixture.settle();
+    assert_eq!(told(), expected);
+}
+
+fn text_input_follows_the_keyboard_focus() {
+    let fixture = Fixture::new();
+    let (first, one) = fixture.client_with_window("one", 200, 100, RED);
+    let (second, two) = fixture.client_with_window("two", 200, 100, BLUE);
+    first.run(|state, qh| state.add_text_input(qh));
+    fixture.settle();
+    assert_eq!(first.log(|log| log.text_input.clone()), []);
+
+    fixture.compositor.activate(one.id);
+    wait_for_text_input(&fixture, &first, &["enter"]);
+    // Whoever comes later is told as well.
+    first.run(|state, qh| state.add_text_input(qh));
+    fixture.wait("the second text input", || first.log(|log| log.text_input.contains(&(1, "enter".into()))));
+    second.run(|state, qh| state.add_text_input(qh));
+    fixture.settle();
+    assert_eq!(second.log(|log| log.text_input.clone()), []);
+
+    // The focus takes the text field with it, which the UI is told.
+    first.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    assert_eq!(fixture.text_input.borrow().toplevel, Some(one.id));
+    fixture.compositor.activate(two.id);
+    wait_for_text_input(&fixture, &second, &["enter"]);
+    assert_eq!(*fixture.text_input.borrow(), TextInput::default());
+    assert_eq!(first.log(|log| log.text_input.iter().filter(|(_, event)| event == "leave").count()), 2);
+
+    // Nobody without the focus gets to enable one.
+    first.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.settle();
+    assert!(!fixture.text_input.borrow().enabled);
+
+    // Nobody has the focus after the last window was put aside.
+    second.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    first.run(|state, _| state.close());
+    fixture.wait("the toplevel to be removed", || fixture.toplevel("one").is_none());
+    fixture.compositor.set_minimized(two.id, true);
+    fixture.wait("the text field to go", || !fixture.text_input.borrow().enabled);
+    wait_for_text_input(&fixture, &second, &["enter", "leave"]);
+}
+
+fn text_input_tells_about_the_text_field() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = client_with_text_field(&fixture);
+    let told = || *fixture.text_input.borrow();
+    assert_eq!(told(), TextInput { enabled: true, toplevel: Some(toplevel.id), ..TextInput::default() });
+
+    // Nothing counts before it is committed.
+    client.run(|state, _| {
+        state.text_inputs[0].set_content_type(ContentHint::HiddenText | ContentHint::Latin, ContentPurpose::Email);
+        state.text_inputs[0].set_cursor_rectangle(50, 40, 2, 16);
+    });
+    fixture.settle();
+    assert_eq!((told().purpose, told().cursor), (TextInputPurpose::Normal, None));
+    client.run(|state, _| state.text_inputs[0].commit());
+    fixture.wait("the purpose", || told().purpose == TextInputPurpose::Email);
+    assert_eq!(told().hints, TextInputHints { hidden_text: true, latin: true, ..TextInputHints::default() });
+    assert!(told().is_sensitive());
+    assert_eq!(told().cursor, Some(TextCursor { x: 50.0, y: 40.0, width: 2.0, height: 16.0 }));
+
+    // The client draws a shadow around its window: positions are relative to the window
+    // without it. The client does not have to say anything about the text field for that.
+    client.run(|state, _| state.set_window_geometry(10, 20, 150, 70));
+    fixture.wait("the position in the window", || told().cursor.is_some_and(|cursor| cursor.x == 40.0));
+    assert_eq!(told().cursor, Some(TextCursor { x: 40.0, y: 20.0, width: 2.0, height: 16.0 }));
+
+    // Enabling again is another text field, of which nothing is known.
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("another text field", || told().cursor.is_none());
+    assert_eq!(told(), TextInput { enabled: true, toplevel: Some(toplevel.id), ..TextInput::default() });
+
+    client.run(|state, _| {
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field to go", || !told().enabled);
+    assert_eq!(told(), TextInput::default());
+}
+
+fn text_input_in_a_popup_is_placed_in_its_window() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    client.run(|state, qh| {
+        state.set_window_geometry(10, 20, 150, 70);
+        state.add_text_input(qh);
+    });
+    fixture.wait_for_toplevel("one", |t| t.width == 150.0);
+    fixture.compositor.activate(toplevel.id);
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
+    fixture.compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the button", || client.log(|log| log.pointer.len() == 2));
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+
+    client.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 30, 40, 100, 60, BLUE);
+    });
+    let view = fixture.wait_for_toplevel("one", |t| t.views.len() == 2).views[1].clone();
+    wait_for_text_input(&fixture, &client, &["enter", "leave", "enter another surface"]);
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].set_cursor_rectangle(5, 6, 1, 10);
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    let told = *fixture.text_input.borrow();
+    assert_eq!(told.toplevel, Some(toplevel.id));
+    assert_eq!(told.cursor, Some(TextCursor { x: view.x + 5.0, y: view.y + 6.0, width: 1.0, height: 10.0 }));
+}
+
+fn text_input_takes_text() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let compositor = &fixture.compositor;
+
+    compositor.commit_text("hé");
+    // The serial is the number of commits.
+    wait_for_text_input(&fixture, &client, &["commit hé", "done 1"]);
+    client.run(|state, _| {
+        state.text_inputs[0].commit();
+        state.text_inputs[0].commit();
+    });
+    fixture.settle();
+
+    // The cursor is counted in characters here and in bytes there.
+    client.log.lock().unwrap().text_input.clear();
+    compositor.set_preedit_text("日本語", Some(2));
+    compositor.set_preedit_text("日本語", None);
+    compositor.set_preedit_text("日本語", Some(100));
+    compositor.set_preedit_text("", Some(0));
+    wait_for_text_input(
+        &fixture,
+        &client,
+        &[
+            "preedit \"日本語\" 6 6",
+            "done 3",
+            "preedit \"日本語\" -1 -1",
+            "done 3",
+            "preedit \"日本語\" 9 9",
+            "done 3",
+            "preedit \"\" 0 0",
+            "done 3",
+        ],
+    );
+
+    // What cannot be sent is left out.
+    client.log.lock().unwrap().text_input.clear();
+    compositor.commit_text("");
+    compositor.commit_text("\0");
+    compositor.commit_text("a\0b");
+    compositor.set_preedit_text("é\0é", Some(2));
+    wait_for_text_input(&fixture, &client, &["commit ab", "done 3", "preedit \"éé\" 2 2", "done 3"]);
+}
+
+fn text_input_deletes_characters() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let compositor = &fixture.compositor;
+    let surround = |text: &'static str, cursor: i32, anchor: i32| {
+        client.log.lock().unwrap().text_input.clear();
+        client.run(move |state, _| {
+            state.text_inputs[0].set_surrounding_text(text.into(), cursor, anchor);
+            state.text_inputs[0].commit();
+        });
+        fixture.settle();
+    };
+
+    // Nobody knows how many bytes that would be.
+    compositor.delete_surrounding_text(1, 1);
+    wait_for_text_input(&fixture, &client, &[]);
+
+    // "aé日|ñb": the client may well be asked again before it has told how the text looks
+    // after the first time. At the ends of the text, there is less to delete than asked for.
+    surround("aé日ñb", 6, 6);
+    compositor.delete_surrounding_text(1, 1);
+    compositor.delete_surrounding_text(1, 0);
+    compositor.commit_text("ü");
+    compositor.delete_surrounding_text(1, 0);
+    compositor.delete_surrounding_text(10, u32::MAX);
+    compositor.delete_surrounding_text(1, 1);
+    wait_for_text_input(
+        &fixture,
+        &client,
+        &[
+            "delete 3 2",
+            "done 2",
+            "delete 2 0",
+            "done 2",
+            "commit ü",
+            "done 2",
+            "delete 2 0",
+            "done 2",
+            "delete 1 1",
+            "done 2",
+        ],
+    );
+
+    // What is selected ("日", from either end) is not what is around it.
+    for (cursor, anchor) in [(3, 6), (6, 3)] {
+        surround("aé日ñb", cursor, anchor);
+        let done = if cursor == 3 { "done 3" } else { "done 4" };
+        compositor.delete_surrounding_text(1, 1);
+        wait_for_text_input(&fixture, &client, &["delete 2 2", done]);
+    }
+
+    // Positions that are none leave nothing to count with.
+    for (cursor, anchor) in [(2, 2), (3, 5), (-1, 0), (0, -1), (100, 0), (i32::MAX, i32::MIN)] {
+        surround("aé日ñb", cursor, anchor);
+        compositor.delete_surrounding_text(1, 1);
+        fixture.settle();
+        assert_eq!(client.log(|log| log.text_input.clone()), []);
+    }
+}
+
+fn text_input_that_is_disabled_gets_nothing() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let type_something = || {
+        fixture.compositor.commit_text("a");
+        fixture.compositor.set_preedit_text("b", Some(1));
+        fixture.compositor.delete_surrounding_text(1, 1);
+    };
+
+    // One at a time: a second one is ignored, and cannot disable the first.
+    client.run(|state, qh| {
+        state.add_text_input(qh);
+        let second = &state.text_inputs[1];
+        second.enable();
+        second.set_cursor_rectangle(1, 2, 3, 4);
+        second.commit();
+        second.disable();
+        second.commit();
+    });
+    fixture.settle();
+    assert!(fixture.text_input.borrow().enabled && fixture.text_input.borrow().cursor.is_none());
+    client.log.lock().unwrap().text_input.clear();
+    fixture.compositor.commit_text("a");
+    fixture.settle();
+    assert_eq!(client.log(|log| log.text_input.clone()), [(0, "commit a".to_string()), (0, "done 1".to_string())]);
+
+    client.run(|state, _| {
+        state.text_inputs[0].set_surrounding_text("text".into(), 2, 2);
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field to go", || !fixture.text_input.borrow().enabled);
+    client.log.lock().unwrap().text_input.clear();
+    type_something();
+    fixture.settle();
+    assert_eq!(client.log(|log| log.text_input.clone()), []);
+
+    // A text input that is destroyed is disabled.
+    client.run(|state, _| {
+        state.text_inputs[1].enable();
+        state.text_inputs[1].commit();
+    });
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    client.run(|state, _| state.text_inputs[1].destroy());
+    fixture.wait("the text field to go", || !fixture.text_input.borrow().enabled);
+    type_something();
+}
+
+fn text_input_takes_no_harm_from_odd_values() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = client_with_text_field(&fixture);
+    let told = || *fixture.text_input.borrow();
+
+    // Numbers no enum has. Of the hints, those that exist count.
+    let connection = client.connection.clone();
+    client.run(move |state, _| {
+        state.send_raw_text_input_enums(&connection, 0x8000_0080, 1234, 99);
+        state.text_inputs[0].set_cursor_rectangle(i32::MAX, i32::MIN, -5, i32::MAX);
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the hint", || told().hints.sensitive_data);
+    assert_eq!(told().hints, TextInputHints { sensitive_data: true, ..TextInputHints::default() });
+    assert_eq!(told().purpose, TextInputPurpose::Normal);
+    assert_eq!(told().cursor.map(|cursor| cursor.width), Some(0.0));
+    client.run(|state, _| state.set_window_geometry(10, 20, 150, 70));
+    fixture.wait("the geometry", || told().cursor.is_some_and(|cursor| cursor.y == i32::MIN as f32));
+
+    // More than a message holds arrives in pieces that are characters, each applied before
+    // the next one replaces it.
+    let long = "a日".repeat(3000);
+    fixture.compositor.commit_text(&long);
+    fixture.wait("the text", || client.log(|log| log.text_input.len() == 6));
+    let pieces: Vec<String> = client.log(|log| {
+        assert!(log.text_input.iter().skip(1).step_by(2).all(|(_, event)| event == "done 2"));
+        log.text_input.iter().step_by(2).map(|(_, event)| event.strip_prefix("commit ").unwrap().into()).collect()
+    });
+    assert!(pieces.iter().all(|piece| piece.len() <= 4000));
+    assert_eq!(pieces.concat(), long);
+
+    // Preedit text is cut, and the cursor with it.
+    client.log.lock().unwrap().text_input.clear();
+    fixture.compositor.set_preedit_text(&"日".repeat(3000), Some(2999));
+    wait_for_text_input(&fixture, &client, &[&format!("preedit {:?} 3999 3999", "日".repeat(1333)), "done 2"]);
+
+    // More text around the cursor than allowed is as good as none.
+    client.log.lock().unwrap().text_input.clear();
+    client.run(|state, _| {
+        state.text_inputs[0].set_surrounding_text("a".repeat(4050), 10, 10);
+        state.text_inputs[0].commit();
+    });
+    fixture.settle();
+    fixture.compositor.delete_surrounding_text(1, 0);
+    wait_for_text_input(&fixture, &client, &[]);
+
+    // More text inputs than anybody needs are not served, and everything works as before.
+    client.run(|state, qh| (0..100).for_each(|_| state.add_text_input(qh)));
+    fixture.settle();
+    assert_eq!(client.log(|log| log.text_input.iter().filter(|(_, event)| event == "enter").count()), 63);
+    client.log.lock().unwrap().text_input.clear();
+    fixture.compositor.commit_text("ok");
+    wait_for_text_input(&fixture, &client, &["commit ok", "done 3"]);
+    assert_eq!(told().toplevel, Some(toplevel.id));
 }
 
 fn only_one_window_is_active() {
@@ -1043,6 +1411,13 @@ const TESTS: &[(&str, fn())] = &[
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
     ("shift_is_added_for_text_that_needs_it", shift_is_added_for_text_that_needs_it),
+    ("text_input_follows_the_keyboard_focus", text_input_follows_the_keyboard_focus),
+    ("text_input_tells_about_the_text_field", text_input_tells_about_the_text_field),
+    ("text_input_in_a_popup_is_placed_in_its_window", text_input_in_a_popup_is_placed_in_its_window),
+    ("text_input_takes_text", text_input_takes_text),
+    ("text_input_deletes_characters", text_input_deletes_characters),
+    ("text_input_that_is_disabled_gets_nothing", text_input_that_is_disabled_gets_nothing),
+    ("text_input_takes_no_harm_from_odd_values", text_input_takes_no_harm_from_odd_values),
     ("only_one_window_is_active", only_one_window_is_active),
     ("compositor_sizes_and_closes_windows", compositor_sizes_and_closes_windows),
     ("client_asks_to_be_moved", client_asks_to_be_moved),

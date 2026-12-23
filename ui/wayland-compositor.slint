@@ -70,6 +70,22 @@ export global WaylandCompositor {
     // A visible client wants the screen to stay on. The compositor does nothing about
     // idling itself: whatever blanks the screen is to hold off while this is true.
     in property <bool> idle-inhibited;
+    // The client with the keyboard focus has a text field that takes text: the moment to
+    // show an on-screen keyboard. The rest is about that text field.
+    in property <bool> text-input-active;
+    // The id of the toplevel it is in.
+    in property <int> text-input-toplevel;
+    // The area around the text cursor, relative to the top left corner of the toplevel. Width
+    // and height are zero if the client does not tell.
+    in property <length> text-input-x;
+    in property <length> text-input-y;
+    in property <length> text-input-width;
+    in property <length> text-input-height;
+    // What it is for: normal, alpha, digits, number, phone, url, email, name, password, pin,
+    // date, time, datetime or terminal.
+    in property <string> text-input-purpose: "normal";
+    // The text is a secret: do not show or remember what is typed.
+    in property <bool> text-input-sensitive;
 
     // Makes a toplevel the active one, which is where key events go.
     callback activate(id: int);
@@ -98,6 +114,20 @@ export global WaylandCompositor {
     callback pointer-button(button: int, pressed: bool);
     callback pointer-scrolled(delta-x: length, delta-y: length);
     callback key(text: string, pressed: bool);
+
+    // Typing into the text field while text-input-active, without which these do nothing.
+    // Characters are Unicode code points here, while the character-count of a string counts
+    // what looks like one character, which can be several of them.
+
+    // Inserts text at the cursor, in place of the selection and the preedit text.
+    callback commit-text(text: string);
+    // Shows text at the cursor that is still being composed, in place of the last one. An
+    // empty text ends that. The cursor in it is counted in characters, negative for none.
+    callback set-preedit-text(text: string, cursor: int);
+    // Deletes characters before and after the cursor, if the client tells what is there. Not
+    // all do: for a Backspace key, use key(Key.Backspace, true) and key(Key.Backspace, false).
+    callback delete-surrounding-text(before: int, after: int);
+
     // The item that shows a toplevel is at this position in the window. This is what lets
     // something that is dragged out of one toplevel arrive in another.
     callback item-moved(id: int, x: length, y: length);
