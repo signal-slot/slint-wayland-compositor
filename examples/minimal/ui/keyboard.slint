@@ -1,0 +1,116 @@
+import { WaylandCompositor } from "@wayland_compositor";
+
+// Takes no focus when it is pressed: that stays with the window that is typed into.
+component KeyCap inherits Rectangle {
+    in property <string> text;
+    in property <bool> highlighted;
+    callback clicked <=> touch.clicked;
+
+    border-radius: 4px;
+    background: touch.pressed ? #98c1d9 : root.highlighted ? #3d5a80 : #ffffff30;
+
+    Text {
+        text: root.text;
+        color: white;
+        font-size: 18px;
+    }
+
+    touch := TouchArea { }
+}
+
+// Types into the text field of a client. To be shown while WaylandCompositor.text-input-active.
+export component Keyboard inherits Rectangle {
+    property <string> purpose: WaylandCompositor.text-input-purpose;
+    property <bool> numeric: root.purpose == "digits" || root.purpose == "number" || root.purpose == "phone" || root.purpose == "pin" || root.purpose == "date" || root.purpose == "time" || root.purpose == "datetime";
+    property <[[string]]> letters: [
+        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+        ["z", "x", "c", "v", "b", "n", "m"],
+    ];
+    property <[[string]]> digits: [
+        ["1", "2", "3", "-"],
+        ["4", "5", "6", "/"],
+        ["7", "8", "9", ":"],
+        ["+", "0", "."],
+    ];
+    // For the next letter only.
+    property <bool> shift;
+
+    // Not every client deletes when it is told to with delete-surrounding-text(), but all of
+    // them know these keys.
+    function press(key: string) {
+        WaylandCompositor.key(key, true);
+        WaylandCompositor.key(key, false);
+    }
+
+    width: 560px;
+    height: layout.preferred-height;
+    border-radius: 8px;
+    background: #293241f0;
+
+    // What is between the keys is not for the window below.
+    TouchArea { }
+
+    layout := VerticalLayout {
+        padding: 6px;
+        spacing: 6px;
+
+        for row in root.numeric ? root.digits : root.letters: HorizontalLayout {
+            spacing: 6px;
+
+            for key in row: KeyCap {
+                property <string> character: root.shift && !root.numeric ? key.to-uppercase() : key;
+
+                height: 40px;
+                // As wide as its neighbours, whatever the letter.
+                min-width: 0px;
+                preferred-width: 0px;
+                horizontal-stretch: 1;
+                text: self.character;
+                clicked => {
+                    WaylandCompositor.commit-text(self.character);
+                    root.shift = false;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+
+            if !root.numeric: KeyCap {
+                width: 90px;
+                height: 40px;
+                text: "Shift";
+                highlighted: root.shift;
+                clicked => {
+                    root.shift = !root.shift;
+                }
+            }
+
+            KeyCap {
+                height: 40px;
+                horizontal-stretch: 1;
+                text: "Space";
+                clicked => {
+                    WaylandCompositor.commit-text(" ");
+                }
+            }
+
+            KeyCap {
+                width: 120px;
+                text: "Backspace";
+                clicked => {
+                    root.press(Key.Backspace);
+                }
+            }
+
+            KeyCap {
+                width: 90px;
+                text: "Return";
+                clicked => {
+                    root.press(Key.Return);
+                }
+            }
+        }
+    }
+}

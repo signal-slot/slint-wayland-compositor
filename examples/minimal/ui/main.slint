@@ -1,4 +1,5 @@
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
+import { Keyboard } from "keyboard.slint";
 export { WaylandCompositor }
 
 // A window: the toplevel of a client, with a title bar unless the client draws its own.
@@ -247,6 +248,13 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    // Above fullscreen windows as well.
+    if WaylandCompositor.text-input-active: Keyboard {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - 44px - self.height;
+        z: 2500000;
     }
 
     // Above the task bar and fullscreen windows.
