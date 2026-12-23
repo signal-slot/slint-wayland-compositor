@@ -18,9 +18,11 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1 as primary_manager, zwp_primary_selection_device_v1 as primary_device,
     zwp_primary_selection_offer_v1 as primary_offer, zwp_primary_selection_source_v1 as primary_source,
 };
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1;
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3 as text_input_manager, zwp_text_input_v3 as text_input,
 };
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -40,6 +42,8 @@ pub struct Log {
     /// Size and states of every configure of the toplevel.
     pub configures: Vec<(i32, i32, Vec<u32>)>,
     pub close_requested: bool,
+    /// How many single pixel buffers the compositor gave back.
+    pub single_pixel_releases: u32,
     pub pointer: Vec<PointerEvent>,
     /// Key code and whether it was pressed.
     pub keys: Vec<(u32, bool)>,
@@ -71,6 +75,12 @@ pub struct State {
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     /// Size and color to draw when the compositor has configured the toplevel.
     content: Option<(i32, i32, u32)>,
+    /// Draw the window as a single pixel buffer that a viewport scales to its size.
+    pub single_pixel: bool,
+    single_pixel_manager: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+    /// The viewport of the window.
+    viewport: Option<wp_viewport::WpViewport>,
     /// Pixels of the buffer per logical pixel.
     pub buffer_scale: i32,
     pointer: Option<wl_pointer::WlPointer>,
@@ -107,6 +117,9 @@ pub struct State {
 
 /// Marks the xdg_surface of a popup.
 pub struct Popup;
+
+/// Marks a single pixel buffer.
+pub struct SinglePixel;
 
 const TEXT: &str = "text/plain;charset=utf-8";
 
@@ -315,8 +328,54 @@ impl State {
         }
     }
 
+    /// A buffer of one pixel of one color (0xAARRGGBB, premultiplied).
+    fn single_pixel_buffer(&self, qh: &QueueHandle<Self>, color: u32) -> wl_buffer::WlBuffer {
+        let manager = self.single_pixel_manager.as_ref().expect("wp_single_pixel_buffer_manager_v1");
+        // Every byte repeated over the 32 bits of a channel.
+        let [a, r, g, b] = color.to_be_bytes().map(|channel| u32::from(channel) * 0x0101_0101);
+        manager.create_u32_rgba_buffer(r, g, b, a, qh, SinglePixel)
+    }
+
+    fn viewport(&self, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface) -> wp_viewport::WpViewport {
+        self.viewporter.as_ref().expect("wp_viewporter").get_viewport(surface, qh, ())
+    }
+
+    /// Like [`State::add_subsurface`], with a single pixel buffer scaled to the size.
+    pub fn add_single_pixel_subsurface(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        color: u32,
+    ) {
+        let parent = self.surface.as_ref().expect("a window");
+        let surface = self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ());
+        let subsurface =
+            self.subcompositor.as_ref().expect("wl_subcompositor").get_subsurface(&surface, parent, qh, ());
+        subsurface.set_position(x, y);
+        self.viewport(qh, &surface).set_destination(width, height);
+        surface.attach(Some(&self.single_pixel_buffer(qh, color)), 0, 0);
+        surface.damage_buffer(0, 0, 1, 1);
+        surface.commit();
+        parent.commit();
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         let (Some(surface), Some((width, height, color))) = (&self.surface, self.content) else { return };
+        if self.single_pixel {
+            if self.viewport.is_none() {
+                self.viewport = Some(self.viewport(qh, surface));
+            }
+            self.viewport.as_ref().unwrap().set_destination(width, height);
+            surface.set_buffer_scale(1);
+            surface.frame(qh, ());
+            surface.attach(Some(&self.single_pixel_buffer(qh, color)), 0, 0);
+            surface.damage_buffer(0, 0, 1, 1);
+            surface.commit();
+            return;
+        }
         let scale = self.buffer_scale;
         let buffer = self.buffer(qh, width * scale, height * scale, color);
         surface.set_buffer_scale(scale);
@@ -373,6 +432,10 @@ impl Client {
             xdg_surface: None,
             toplevel: None,
             content: None,
+            single_pixel: false,
+            single_pixel_manager: None,
+            viewporter: None,
+            viewport: None,
             buffer_scale: 1,
             pointer: None,
             pointer_serial: 0,
@@ -451,6 +514,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         match interface.as_str() {
             "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(4), qh, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+            "wp_single_pixel_buffer_manager_v1" => state.single_pixel_manager = Some(registry.bind(name, 1, qh, ())),
+            "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
             "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(3), qh, ())),
             "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
             "zwp_primary_selection_device_manager_v1" => state.primary_manager = Some(registry.bind(name, 1, qh, ())),
@@ -653,6 +718,25 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     }
 }
 
+impl Dispatch<wl_buffer::WlBuffer, SinglePixel> for State {
+    fn event(
+        state: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &SinglePixel,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            state.log.lock().unwrap().single_pixel_releases += 1;
+            buffer.destroy();
+        }
+    }
+}
+
+delegate_noop!(State: ignore wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
+delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+delegate_noop!(State: ignore wp_viewport::WpViewport);
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);

@@ -45,10 +45,11 @@ use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
+use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
-use crate::buffer::{image_from_buffer, shm_bytes, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS};
+use crate::buffer::{image_from_buffer, image_from_single_pixel, shm_bytes, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
@@ -124,6 +125,8 @@ pub struct State {
     fractional_scale_state: FractionalScaleManagerState,
     #[allow(dead_code)] // keeps the global alive
     viewporter_state: ViewporterState,
+    #[allow(dead_code)] // keeps the global alive
+    single_pixel_buffer_state: SinglePixelBufferState,
     /// Inhibitors of idling, see `crate::idle`.
     pub idle: IdleInhibit,
     primary_selection_state: PrimarySelectionState,
@@ -224,6 +227,7 @@ impl State {
             cursor_shape_state: CursorShapeManagerState::new::<State>(dh),
             fractional_scale_state: FractionalScaleManagerState::new::<State>(dh),
             viewporter_state: ViewporterState::new::<State>(dh),
+            single_pixel_buffer_state: SinglePixelBufferState::new::<State>(dh),
             idle: IdleInhibit::new(dh),
             primary_selection_state: PrimarySelectionState::new::<State>(dh),
             shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
@@ -623,7 +627,20 @@ impl State {
                     return;
                 };
 
-                if !matches!(buffer_type(buffer), Some(BufferType::Shm)) {
+                let kind = buffer_type(buffer);
+                if matches!(kind, Some(BufferType::SinglePixel)) {
+                    // One pixel that says it all: nothing to import, and too small to
+                    // count towards what the copies of shm buffers take.
+                    let was_shm = shm_memory.remove(&id).is_some();
+                    *shm_freed |= was_shm;
+                    if was_shm || !images.get(&id).is_some_and(|(seen, _)| *seen == commit) {
+                        match image_from_single_pixel(buffer) {
+                            Some(image) => images.insert(id, (commit, image)),
+                            None => images.remove(&id),
+                        };
+                    }
+                    refusals.push((surface.clone(), None));
+                } else if !matches!(kind, Some(BufferType::Shm)) {
                     // A buffer on the GPU. Its texture shows what the client draws without
                     // further ado. A buffer that comes back is the same image to Slint
                     // though, so it has to be told.
@@ -1537,3 +1554,4 @@ smithay::delegate_primary_selection!(State);
 smithay::delegate_cursor_shape!(State);
 smithay::delegate_fractional_scale!(State);
 smithay::delegate_viewporter!(State);
+smithay::delegate_single_pixel_buffer!(State);

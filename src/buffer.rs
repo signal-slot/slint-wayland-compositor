@@ -3,6 +3,7 @@
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
+use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
 /// The shm formats that [`image_from_buffer`] understands.
 pub const SHM_FORMATS: [wl_shm::Format; 2] = [wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888];
@@ -24,6 +25,14 @@ pub fn shm_bytes(buffer: &WlBuffer) -> Option<usize> {
     })
     .ok()
     .flatten()
+}
+
+/// The image of a `wp_single_pixel_buffer`, which is one pixel of one color. Returns `None`
+/// for anything else.
+pub fn image_from_single_pixel(buffer: &WlBuffer) -> Option<Image> {
+    // Red, green, blue, alpha, the color premultiplied with the alpha.
+    let rgba = get_single_pixel_buffer(buffer).ok()?.rgba8888();
+    Some(Image::from_rgba8_premultiplied(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 1, 1)))
 }
 
 /// Copies a wl_shm buffer into an image. Returns `None` for anything else, and for buffers

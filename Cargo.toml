@@ -40,7 +40,7 @@ libc = "0.2"
 [dev-dependencies]
 i-slint-backend-testing = "1.19"
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
 # One process can set up the Slint testing backend only once, and everything has to happen on
 # the thread of the event loop, so the tests bring their own runner.
