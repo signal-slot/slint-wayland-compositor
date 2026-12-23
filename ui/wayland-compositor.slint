@@ -78,6 +78,9 @@ export global WaylandCompositor {
     // A visible client wants the screen to stay on. The compositor does nothing about
     // idling itself: whatever blanks the screen is to hold off while this is true.
     in property <bool> idle-inhibited;
+    // A client is the input method, like an on-screen keyboard that is a program of its own:
+    // a UI with a keyboard of its own is to leave it away while this is true.
+    in property <bool> input-method-connected;
     // The client with the keyboard focus has a text field that takes text: the moment to
     // show an on-screen keyboard. The rest is about that text field.
     in property <bool> text-input-active;

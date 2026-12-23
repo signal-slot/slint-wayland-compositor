@@ -69,7 +69,8 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 ```
 
 [`examples/minimal`](examples/minimal) shows a small on-screen keyboard while a text field of a client
-has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all there is to it.
+has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all there is to it. It stays
+away while an input method client is connected, which brings a keyboard of its own.
 
 [`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
 the demos it starts are Wayland clients that show up inside it. It also runs without a windowing
@@ -88,6 +89,8 @@ system on Slint's linuxkms backend, see its README.
   `Compositor::add_input_method()`. The first of them to ask is the input method. Its windows are
   shown and clicked like others. They never take the keyboard focus from the text field, and a
   click on them does not close the popup it may be in.
+  `WaylandCompositor.input-method-connected` says whether there is one, so that the user interface
+  can leave its own keyboard away.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
 - xdg-activation: the client that has the keyboard can hand the focus to another window, such as
   the first one of a program it starts. Others cannot take it.

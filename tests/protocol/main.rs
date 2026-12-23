@@ -27,6 +27,8 @@ struct Fixture {
     text_input: Rc<RefCell<TextInput>>,
     drag: Rc<RefCell<Drag>>,
     refusals: Rc<RefCell<Vec<BufferRefusal>>>,
+    /// Every change of whether an input method is connected.
+    input_method: Rc<RefCell<Vec<bool>>>,
     /// Every change of whether idling is inhibited.
     idle: Rc<RefCell<Vec<bool>>>,
 }
@@ -52,6 +54,8 @@ impl Fixture {
         let dragged = drag.clone();
         let refusals = Rc::new(RefCell::new(Vec::new()));
         let refused = refusals.clone();
+        let input_method = Rc::new(RefCell::new(Vec::new()));
+        let connected = input_method.clone();
         let idle = Rc::new(RefCell::new(Vec::new()));
         let inhibited = idle.clone();
         compositor.set_event_handler(move |event| {
@@ -69,6 +73,7 @@ impl Fixture {
                 }
                 Event::DragMoved { x, y } => dragged.borrow_mut().position = Some((x, y)),
                 Event::IdleInhibitedChanged(idle) => inhibited.borrow_mut().push(idle),
+                Event::InputMethodConnectedChanged(changed) => connected.borrow_mut().push(changed),
                 Event::TextInputChanged(changed) => {
                     assert_ne!(*field.borrow(), changed, "told without a change");
                     *field.borrow_mut() = changed;
@@ -76,7 +81,7 @@ impl Fixture {
                 Event::BufferRefused(refusal) => refused.borrow_mut().push(refusal),
             }
         });
-        Self { compositor, toplevels, cursor, text_input, drag, refusals, idle }
+        Self { compositor, toplevels, cursor, text_input, drag, refusals, input_method, idle }
     }
 
     fn client(&self) -> Client {
@@ -1067,6 +1072,45 @@ fn input_method_that_disconnects_leaves_typing_to_the_ui() {
 
     let next = input_method_client(&fixture);
     wait_for_input_method(&fixture, &next, &["activate", "type 0 Normal", "done"]);
+}
+
+fn input_method_that_is_connected_is_told() {
+    let fixture = Fixture::new();
+    fixture.settle();
+    assert!(!fixture.compositor.input_method_connected());
+    assert!(fixture.input_method.borrow().is_empty());
+
+    // Being allowed to be one is not being one.
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    fixture.compositor.add_input_method(ours).unwrap();
+    let typist = Client::from_stream(theirs);
+    fixture.settle();
+    assert!(!fixture.compositor.input_method_connected());
+
+    typist.run(|state, qh| state.add_input_method(qh));
+    fixture.wait("the input method", || fixture.compositor.input_method_connected());
+    assert_eq!(*fixture.input_method.borrow(), [true]);
+
+    // One that is turned away changes nothing, also when it goes.
+    let second = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &second, &["unavailable"]);
+    drop(second);
+    fixture.settle();
+    assert!(fixture.compositor.input_method_connected());
+    assert_eq!(*fixture.input_method.borrow(), [true]);
+
+    typist.run(|state, _| state.input_methods[0].destroy());
+    fixture.wait("the input method to be gone", || !fixture.compositor.input_method_connected());
+    assert_eq!(*fixture.input_method.borrow(), [true, false]);
+}
+
+fn input_method_that_disconnects_is_not_connected_anymore() {
+    let fixture = Fixture::new();
+    let typist = input_method_client(&fixture);
+    fixture.wait("the input method", || fixture.compositor.input_method_connected());
+    drop(typist);
+    fixture.wait("the input method to be gone", || !fixture.compositor.input_method_connected());
+    assert_eq!(*fixture.input_method.borrow(), [true, false]);
 }
 
 fn input_method_window_leaves_the_focus_to_the_text_field() {
@@ -2543,6 +2587,8 @@ const TESTS: &[(&str, fn())] = &[
     ("input_method_is_told_about_the_text_field", input_method_is_told_about_the_text_field),
     ("input_method_commit_with_another_serial_is_dropped", input_method_commit_with_another_serial_is_dropped),
     ("second_input_method_is_unavailable", second_input_method_is_unavailable),
+    ("input_method_that_is_connected_is_told", input_method_that_is_connected_is_told),
+    ("input_method_that_disconnects_is_not_connected_anymore", input_method_that_disconnects_is_not_connected_anymore),
     ("input_method_is_only_who_was_chosen", input_method_is_only_who_was_chosen),
     ("input_method_that_disconnects_leaves_typing_to_the_ui", input_method_that_disconnects_leaves_typing_to_the_ui),
     ("input_method_window_leaves_the_focus_to_the_text_field", input_method_window_leaves_the_focus_to_the_text_field),

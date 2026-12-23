@@ -65,9 +65,22 @@ struct Instance {
 #[derive(Default)]
 pub struct InputMethod {
     instance: Option<Instance>,
+    /// What the UI was told last about whether there is one.
+    told_connected: bool,
 }
 
 impl InputMethod {
+    /// Whether there is one that is in use.
+    pub fn connected(&self) -> bool {
+        self.instance.is_some()
+    }
+
+    /// Returns whether there is one, if that is not what it was at the last call.
+    pub fn connection_change(&mut self) -> Option<bool> {
+        let connected = self.connected();
+        (std::mem::replace(&mut self.told_connected, connected) != connected).then_some(connected)
+    }
+
     /// Takes an input method, unless there is one already. The other one goes on as before,
     /// and this one never gets to do anything.
     pub fn add(&mut self, object: ZwpInputMethodV2, active: Option<&ActiveTextInput>) {

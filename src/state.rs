@@ -509,6 +509,8 @@ impl State {
         // What a text field is relative to changes without its client saying a word about it.
         let place = self.text_inputs.active().and_then(|(surface, _)| self.position_in_toplevel(surface));
         self.events.extend(self.text_inputs.changes(place).map(Event::TextInputChanged));
+        let input_method = self.text_inputs.input_method.connection_change();
+        self.events.extend(input_method.map(Event::InputMethodConnectedChanged));
     }
 
     /// Whether a surface is on display: it has content, as has every surface it is a part
