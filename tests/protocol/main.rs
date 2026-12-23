@@ -11,11 +11,12 @@ use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use client::{Client, PointerEvent};
+use client::{Client, Damage, PointerEvent};
 use slint_wayland_compositor::{
     BufferRefusal, Compositor, Cursor, DragIcon, Event, RefusalReason, TextCursor, TextInput, TextInputHints,
     TextInputPurpose, Toplevel,
 };
+use wayland_client::protocol::{wl_output::Transform, wl_shm::Format};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
@@ -2447,6 +2448,231 @@ fn limit_of_shared_memory_can_be_changed() {
     assert_eq!((color_of(&large), color_of(&small)), (BLUE, RED));
 }
 
+/// A color for every pixel of a buffer, another one for each number of a drawing. The first
+/// byte is the alpha.
+fn drawing(number: u32) -> impl Fn(i32, i32) -> u32 + Copy + Send + 'static {
+    move |x, y| 0x80000000 | (number * 50) << 16 | (x as u32 % 251) << 8 | (y as u32 % 251)
+}
+
+/// Checks every pixel of the image a window shows.
+#[track_caller]
+fn assert_shows(toplevel: &Toplevel, (width, height): (i32, i32), expected: impl Fn(i32, i32) -> u32) {
+    let pixels = toplevel.views[0].image.to_rgba8_premultiplied().expect("an image with pixels");
+    assert_eq!((pixels.width(), pixels.height()), (width as u32, height as u32));
+    for (index, pixel) in pixels.as_slice().iter().enumerate() {
+        let (x, y) = (index as i32 % width, index as i32 / width);
+        let shown = u32::from_be_bytes([pixel.a, pixel.r, pixel.g, pixel.b]);
+        assert_eq!(shown, expected(x, y), "{shown:#x} instead of {:#x} at {x}, {y}", expected(x, y));
+    }
+}
+
+/// Whether a pixel is in one of some rectangles of a buffer.
+fn within(rects: &[(i32, i32, i32, i32)], x: i32, y: i32) -> bool {
+    rects
+        .iter()
+        .any(|(left, top, width, height)| (*left..left + width).contains(&x) && (*top..top + height).contains(&y))
+}
+
+/// A window that has shown a drawing, and draws others with damage that is not true, to see
+/// what the compositor reads from the buffer.
+struct DamagedWindow {
+    fixture: Fixture,
+    client: Client,
+}
+
+impl DamagedWindow {
+    const SIZE: (i32, i32) = (100, 60);
+
+    /// Shows the first drawing.
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let (client, _) = fixture.client_with_window("one", 100, 60, RED);
+        let window = Self { fixture, client };
+        let toplevel = window.paint(1, vec![Damage::Buffer(0, 0, 100, 60)]);
+        assert_shows(&toplevel, Self::SIZE, drawing(1));
+        window
+    }
+
+    /// Commits a drawing and returns the window once it shows a new image.
+    fn paint(&self, number: u32, damage: Vec<Damage>) -> Toplevel {
+        self.paint_as(Self::SIZE, Format::Argb8888, number, damage)
+    }
+
+    fn paint_as(&self, size: (i32, i32), format: Format, number: u32, damage: Vec<Damage>) -> Toplevel {
+        let before = self.fixture.toplevel("one").expect("the window").views[0].image.clone();
+        self.client.run(move |state, qh| state.paint_pixels(qh, size, format, drawing(number), &damage));
+        // Slint draws an image again only if it is not equal to the one before.
+        self.fixture.wait_for_toplevel("one", |t| t.views[0].image != before)
+    }
+}
+
+fn buffer_damage_is_all_that_is_converted() {
+    let window = DamagedWindow::new();
+    // In the middle, a single pixel in a corner, and one that overlaps the first.
+    let rects = [(10, 20, 30, 10), (99, 59, 1, 1), (35, 25, 10, 10)];
+    let damage = rects.map(|(x, y, width, height)| Damage::Buffer(x, y, width, height));
+    let toplevel = window.paint(2, damage.to_vec());
+    let after = move |x, y| if within(&rects, x, y) { drawing(2)(x, y) } else { drawing(1)(x, y) };
+    assert_shows(&toplevel, DamagedWindow::SIZE, after);
+
+    // The next one goes on from there.
+    let toplevel = window.paint(3, vec![Damage::Buffer(0, 0, 20, 60)]);
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| if x < 20 { drawing(3)(x, y) } else { after(x, y) });
+}
+
+fn surface_damage_is_scaled_with_the_buffer() {
+    let window = DamagedWindow::new();
+    // Both in one commit: pixels of the buffer, and two of them for each of the surface.
+    window.client.run(|state, _| state.surface().set_buffer_scale(2));
+    let toplevel = window.paint(2, vec![Damage::Surface(5, 10, 15, 5), Damage::Buffer(90, 2, 3, 3)]);
+    assert_eq!((toplevel.width, toplevel.height), (50.0, 30.0));
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| {
+        let changed = within(&[(10, 20, 30, 10), (90, 2, 3, 3)], x, y);
+        drawing(if changed { 2 } else { 1 })(x, y)
+    });
+}
+
+fn surface_damage_goes_through_the_viewport() {
+    let window = DamagedWindow::new();
+    // A part of the buffer, shown twice as large.
+    window.client.run(|state, qh| {
+        let viewport = state.window_viewport(qh);
+        viewport.set_source(10.0, 20.0, 40.0, 30.0);
+        viewport.set_destination(80, 60);
+    });
+    let toplevel = window.paint(2, vec![Damage::Surface(8, 4, 20, 10)]);
+    assert_eq!((toplevel.width, toplevel.height), (80.0, 60.0));
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| {
+        drawing(if within(&[(14, 22, 10, 5)], x, y) { 2 } else { 1 })(x, y)
+    });
+}
+
+fn buffer_of_another_size_with_little_damage_is_shown_whole() {
+    let window = DamagedWindow::new();
+    // As many pixels as before, in another shape, then more of them.
+    for (number, size) in [(2, (60, 100)), (3, (120, 100))] {
+        let toplevel = window.paint_as(size, Format::Argb8888, number, vec![Damage::Buffer(0, 0, 2, 2)]);
+        assert_shows(&toplevel, size, drawing(number));
+    }
+}
+
+fn buffer_of_another_size_without_damage_is_shown() {
+    let window = DamagedWindow::new();
+    let toplevel = window.paint_as((60, 100), Format::Argb8888, 2, vec![]);
+    assert_eq!((toplevel.width, toplevel.height), (60.0, 100.0));
+    assert_shows(&toplevel, (60, 100), drawing(2));
+    // Damage of the next one is relative to it.
+    let toplevel = window.paint_as((60, 100), Format::Argb8888, 3, vec![Damage::Buffer(0, 0, 10, 10)]);
+    assert_shows(&toplevel, (60, 100), |x, y| drawing(if x < 10 && y < 10 { 3 } else { 2 })(x, y));
+}
+
+fn buffer_of_another_format_is_shown_whole_whatever_its_damage() {
+    let window = DamagedWindow::new();
+    let opaque = |number| move |x, y| drawing(number)(x, y) | 0xff000000;
+    let little = || vec![Damage::Buffer(0, 0, 10, 10)];
+    let toplevel = window.paint_as(DamagedWindow::SIZE, Format::Xrgb8888, 2, little());
+    assert_shows(&toplevel, DamagedWindow::SIZE, opaque(2));
+    // Within the format, the damage counts again.
+    let toplevel = window.paint_as(DamagedWindow::SIZE, Format::Xrgb8888, 3, little());
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| opaque(if x < 10 && y < 10 { 3 } else { 2 })(x, y));
+    let toplevel = window.paint_as(DamagedWindow::SIZE, Format::Argb8888, 4, little());
+    assert_shows(&toplevel, DamagedWindow::SIZE, drawing(4));
+    // Also without any damage.
+    let toplevel = window.paint_as(DamagedWindow::SIZE, Format::Xrgb8888, 1, vec![]);
+    assert_shows(&toplevel, DamagedWindow::SIZE, opaque(1));
+}
+
+fn buffer_with_a_transform_is_shown_whole_whatever_its_damage() {
+    let window = DamagedWindow::new();
+    for (number, transform) in [(2, Transform::_90), (3, Transform::_180), (4, Transform::Flipped)] {
+        window.client.run(move |state, _| state.surface().set_buffer_transform(transform));
+        let toplevel = window.paint(number, vec![Damage::Surface(0, 0, 10, 10)]);
+        assert_shows(&toplevel, DamagedWindow::SIZE, drawing(number));
+    }
+    window.client.run(|state, _| state.surface().set_buffer_transform(Transform::Normal));
+    let toplevel = window.paint(1, vec![Damage::Surface(0, 0, 10, 10)]);
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| drawing(if x < 10 && y < 10 { 1 } else { 4 })(x, y));
+}
+
+fn damage_outside_of_the_buffer_does_no_harm() {
+    let window = DamagedWindow::new();
+    let toplevel = window.paint(
+        2,
+        vec![
+            Damage::Buffer(95, 55, i32::MAX, i32::MAX),
+            Damage::Buffer(-10, -10, 15, 15),
+            Damage::Buffer(100, 0, 10, 60),
+            Damage::Buffer(i32::MAX, i32::MAX, i32::MAX, i32::MAX),
+            Damage::Buffer(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            Damage::Buffer(20, 20, -5, -5),
+            Damage::Surface(50, -1000, 3, 1002),
+        ],
+    );
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| {
+        drawing(if within(&[(95, 55, 5, 5), (0, 0, 5, 5), (50, 0, 3, 2)], x, y) { 2 } else { 1 })(x, y)
+    });
+    // What clients send that do not know better.
+    for (number, damage) in
+        [(3, Damage::Buffer(0, 0, i32::MAX, i32::MAX)), (4, Damage::Surface(0, 0, i32::MAX, i32::MAX))]
+    {
+        assert_shows(&window.paint(number, vec![damage]), DamagedWindow::SIZE, drawing(number));
+    }
+}
+
+fn flood_of_damage_costs_no_more_than_the_whole_buffer() {
+    let window = DamagedWindow::new();
+    // Nothing, very often, does not count.
+    let mut damage = vec![Damage::Buffer(5, 5, 0, 0); 5000];
+    damage.push(Damage::Buffer(0, 0, 10, 10));
+    let toplevel = window.paint(2, damage);
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| drawing(if x < 10 && y < 10 { 2 } else { 1 })(x, y));
+
+    // The same areas again and again add up, and so do single pixels: all is converted once,
+    // which shows where there was no damage.
+    let areas = (0..200).map(|i| Damage::Buffer(i % 2, 0, 10, 10)).collect();
+    assert_shows(&window.paint(3, areas), DamagedWindow::SIZE, drawing(3));
+    let pixels = (0..5000).map(|i| Damage::Buffer(i % 50, 0, 1, 1)).collect();
+    assert_shows(&window.paint(4, pixels), DamagedWindow::SIZE, drawing(4));
+}
+
+fn first_buffer_after_a_refusal_is_shown_whole_whatever_its_damage() {
+    let window = DamagedWindow::new();
+    let fixture = &window.fixture;
+    let paint = |size, number| {
+        window.client.run(move |state, qh| {
+            state.paint_pixels(qh, size, Format::Argb8888, drawing(number), &[Damage::Buffer(0, 0, 2, 2)]);
+        });
+    };
+    let gone = || fixture.wait("the window to go", || fixture.toplevel("one").is_none());
+
+    // One that is too large in between.
+    paint((20000, 1), 2);
+    gone();
+    paint(DamagedWindow::SIZE, 3);
+    let toplevel = fixture.wait_for_toplevel("one", |t| !t.views.is_empty());
+    assert_shows(&toplevel, DamagedWindow::SIZE, drawing(3));
+
+    // One that there was no room for, and that is shown once there is.
+    fixture.compositor.set_shm_memory_limit(0);
+    gone();
+    paint(DamagedWindow::SIZE, 4);
+    fixture.settle();
+    fixture.compositor.set_shm_memory_limit(1 << 20);
+    let toplevel = fixture.wait_for_toplevel("one", |t| !t.views.is_empty());
+    assert_shows(&toplevel, DamagedWindow::SIZE, drawing(4));
+}
+
+fn shared_memory_after_a_single_pixel_is_shown_whole_whatever_its_damage() {
+    let window = DamagedWindow::new();
+    window.client.run(|state, qh| {
+        state.single_pixel = true;
+        state.paint(qh, 100, 60, BLUE);
+    });
+    window.fixture.wait_for_toplevel("one", |t| t.views[0].image.size().width == 1);
+    let toplevel = window.paint(2, vec![Damage::Buffer(0, 0, 2, 2)]);
+    assert_shows(&toplevel, DamagedWindow::SIZE, drawing(2));
+}
+
 fn sizes_that_are_no_sizes_do_no_harm() {
     let fixture = Fixture::new();
     let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
@@ -2599,6 +2825,32 @@ const TESTS: &[(&str, fn())] = &[
     ("buffer_that_is_too_large_is_not_shown", buffer_that_is_too_large_is_not_shown),
     ("shared_memory_of_all_clients_is_limited", shared_memory_of_all_clients_is_limited),
     ("limit_of_shared_memory_can_be_changed", limit_of_shared_memory_can_be_changed),
+    ("buffer_damage_is_all_that_is_converted", buffer_damage_is_all_that_is_converted),
+    ("surface_damage_is_scaled_with_the_buffer", surface_damage_is_scaled_with_the_buffer),
+    ("surface_damage_goes_through_the_viewport", surface_damage_goes_through_the_viewport),
+    (
+        "buffer_of_another_size_with_little_damage_is_shown_whole",
+        buffer_of_another_size_with_little_damage_is_shown_whole,
+    ),
+    ("buffer_of_another_size_without_damage_is_shown", buffer_of_another_size_without_damage_is_shown),
+    (
+        "buffer_of_another_format_is_shown_whole_whatever_its_damage",
+        buffer_of_another_format_is_shown_whole_whatever_its_damage,
+    ),
+    (
+        "buffer_with_a_transform_is_shown_whole_whatever_its_damage",
+        buffer_with_a_transform_is_shown_whole_whatever_its_damage,
+    ),
+    ("damage_outside_of_the_buffer_does_no_harm", damage_outside_of_the_buffer_does_no_harm),
+    ("flood_of_damage_costs_no_more_than_the_whole_buffer", flood_of_damage_costs_no_more_than_the_whole_buffer),
+    (
+        "first_buffer_after_a_refusal_is_shown_whole_whatever_its_damage",
+        first_buffer_after_a_refusal_is_shown_whole_whatever_its_damage,
+    ),
+    (
+        "shared_memory_after_a_single_pixel_is_shown_whole_whatever_its_damage",
+        shared_memory_after_a_single_pixel_is_shown_whole_whatever_its_damage,
+    ),
     ("sizes_that_are_no_sizes_do_no_harm", sizes_that_are_no_sizes_do_no_harm),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),
     ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),

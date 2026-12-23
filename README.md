@@ -116,6 +116,8 @@ windowing system on:
 
 - Translucent parts of buffers on the GPU come out too dark with the FemtoVG renderer, which takes
   borrowed textures for not premultiplied. Skia is fine.
+- Buffer transforms are not applied: what a client draws rotated or flipped, and says so with
+  `wl_surface.set_buffer_transform`, is shown the way it is in the buffer.
 - Touch arrives as a pointer: Slint has no multi touch events, so there is no `wl_touch`.
 - Popups of input methods (`zwp_input_popup_surface_v2`), like lists of candidates, are not shown,
   and an input method that grabs the keyboard gets no keys: they go on to the focused client. So

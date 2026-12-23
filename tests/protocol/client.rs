@@ -139,6 +139,15 @@ pub struct State {
     pub grab_popups: bool,
 }
 
+/// Where a client says that its window has changed: x, y, width and height.
+#[derive(Clone, Copy, Debug)]
+pub enum Damage {
+    /// In pixels of the buffer.
+    Buffer(i32, i32, i32, i32),
+    /// In coordinates of the surface.
+    Surface(i32, i32, i32, i32),
+}
+
 /// Marks the xdg_surface of a popup.
 pub struct Popup;
 
@@ -499,20 +508,67 @@ impl State {
         surface.commit();
     }
 
+    /// The surface of the window, for state that the next commit takes along.
+    pub fn surface(&self) -> &wl_surface::WlSurface {
+        self.surface.as_ref().expect("a window")
+    }
+
+    /// The viewport of the window, likewise.
+    pub fn window_viewport(&mut self, qh: &QueueHandle<Self>) -> &wp_viewport::WpViewport {
+        if self.viewport.is_none() {
+            self.viewport = Some(self.viewport(qh, self.surface()));
+        }
+        self.viewport.as_ref().unwrap()
+    }
+
+    /// Shows a new buffer in the window, with a color (0xAARRGGBB) for every pixel of it, and
+    /// says that only the damage has changed, whether that is true or not.
+    pub fn paint_pixels(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        (width, height): (i32, i32),
+        format: wl_shm::Format,
+        color: impl Fn(i32, i32) -> u32,
+        damage: &[Damage],
+    ) {
+        let pixels = (0..width * height).flat_map(|i| color(i % width, i / width).to_le_bytes()).collect();
+        let buffer = self.buffer_of(qh, width, height, format, pixels);
+        let surface = self.surface();
+        surface.attach(Some(&buffer), 0, 0);
+        for damage in damage {
+            match *damage {
+                Damage::Buffer(x, y, width, height) => surface.damage_buffer(x, y, width, height),
+                Damage::Surface(x, y, width, height) => surface.damage(x, y, width, height),
+            }
+        }
+        surface.commit();
+    }
+
     fn buffer(&self, qh: &QueueHandle<Self>, width: i32, height: i32, color: u32) -> wl_buffer::WlBuffer {
-        let size = (width * height * 4) as usize;
+        let pixels = color.to_le_bytes().repeat((width * height) as usize);
+        self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels)
+    }
+
+    fn buffer_of(
+        &self,
+        qh: &QueueHandle<Self>,
+        width: i32,
+        height: i32,
+        format: wl_shm::Format,
+        pixels: Vec<u8>,
+    ) -> wl_buffer::WlBuffer {
+        let size = pixels.len();
         // SAFETY: plain libc calls on a file descriptor that is owned right away.
         let fd = unsafe {
             let fd = libc::memfd_create(c"test-buffer".as_ptr(), libc::MFD_CLOEXEC);
             assert!(fd >= 0, "memfd_create failed");
             OwnedFd::from_raw_fd(fd)
         };
-        let pixels: Vec<u8> = color.to_le_bytes().repeat((width * height) as usize);
         let written = unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&fd), pixels.as_ptr().cast(), size) };
         assert_eq!(written, size as isize, "writing the buffer failed");
 
         let pool = self.shm.as_ref().expect("wl_shm").create_pool(fd.as_fd(), size as i32, qh, ());
-        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, qh, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, format, qh, ());
         pool.destroy();
         buffer
     }
