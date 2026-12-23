@@ -25,6 +25,10 @@ use wayland_protocols::wp::text_input::zv3::client::{
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_keyboard_grab_v2 as input_method_grab, zwp_input_method_manager_v2 as input_method_manager,
+    zwp_input_method_v2 as input_method, zwp_input_popup_surface_v2 as input_popup,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PointerEvent {
@@ -39,6 +43,8 @@ pub enum PointerEvent {
 /// What the compositor told the client.
 #[derive(Default, Debug)]
 pub struct Log {
+    /// The interfaces of the globals the client was offered.
+    pub globals: Vec<String>,
     /// Size and states of every configure of the toplevel.
     pub configures: Vec<(i32, i32, Vec<u32>)>,
     pub close_requested: bool,
@@ -50,7 +56,11 @@ pub struct Log {
     pub keyboard_focus: bool,
     /// What the text inputs were told, in words, and which of them it was.
     pub text_input: Vec<(usize, String)>,
+    /// The same for the input methods, and "repeat rate delay" from a keyboard grab.
+    pub input_method: Vec<(usize, String)>,
     pub frames: u32,
+    /// How many popups were closed by the compositor.
+    pub popups_done: u32,
     /// The scale the output was last said to have.
     pub output_scale: i32,
     /// Every selection another client offered and that was read.
@@ -103,6 +113,8 @@ pub struct State {
     primary_device: Option<primary_device::ZwpPrimarySelectionDeviceV1>,
     text_input_manager: Option<text_input_manager::ZwpTextInputManagerV3>,
     pub text_inputs: Vec<text_input::ZwpTextInputV3>,
+    input_method_manager: Option<input_method_manager::ZwpInputMethodManagerV2>,
+    pub input_methods: Vec<input_method::ZwpInputMethodV2>,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
@@ -242,6 +254,31 @@ impl State {
         let manager = self.text_input_manager.as_ref().expect("zwp_text_input_manager_v3");
         let index = self.text_inputs.len();
         self.text_inputs.push(manager.get_text_input(self.seat.as_ref().expect("wl_seat"), qh, index));
+    }
+
+    /// Offers to be the input method, which takes a client that is allowed to.
+    pub fn add_input_method(&mut self, qh: &QueueHandle<Self>) {
+        let manager = self.input_method_manager.as_ref().expect("zwp_input_method_manager_v2");
+        let index = self.input_methods.len();
+        self.input_methods.push(manager.get_input_method(self.seat.as_ref().expect("wl_seat"), qh, index));
+    }
+
+    /// Makes a popup of the first input method, of a new surface or of that of the window.
+    pub fn add_input_popup(&mut self, qh: &QueueHandle<Self>, of_window: bool) {
+        let surface = match &self.surface {
+            Some(surface) if of_window => surface.clone(),
+            _ => self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ()),
+        };
+        self.input_methods[0].get_input_popup_surface(&surface, qh, ());
+        if !of_window {
+            surface.attach(Some(&self.buffer(qh, 30, 30, 0xff00ff00)), 0, 0);
+            surface.commit();
+        }
+    }
+
+    /// Asks for the keys to go to the first input method.
+    pub fn grab_keyboard(&mut self, qh: &QueueHandle<Self>) {
+        self.input_methods[0].grab_keyboard(qh, ());
     }
 
     /// Sends a content type and a change cause with any numbers, like no proper client does.
@@ -450,7 +487,11 @@ pub struct Client {
 impl Client {
     pub fn connect(socket_name: &str) -> Self {
         let path = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap()).join(socket_name);
-        let stream = UnixStream::connect(path).expect("connecting to the compositor");
+        Self::from_stream(UnixStream::connect(path).expect("connecting to the compositor"))
+    }
+
+    /// Runs on a connection that exists already.
+    pub fn from_stream(stream: UnixStream) -> Self {
         let connection = Connection::from_socket(stream).expect("a Wayland connection");
         let log = Arc::new(Mutex::new(Log::default()));
         let (commands, receiver) = channel::<Command>();
@@ -485,6 +526,8 @@ impl Client {
             primary_device: None,
             text_input_manager: None,
             text_inputs: Vec::new(),
+            input_method_manager: None,
+            input_methods: Vec::new(),
             subcompositor: None,
             decoration_manager: None,
             decoration: None,
@@ -531,6 +574,11 @@ impl Client {
         self.commands.send(Box::new(command)).expect("the client is running");
     }
 
+    /// Whether the compositor and the connection to it are still there.
+    pub fn is_connected(&self) -> bool {
+        self.commands.send(Box::new(|_, _| {})).is_ok()
+    }
+
     pub fn log<R>(&self, read: impl FnOnce(&Log) -> R) -> R {
         read(&self.log.lock().unwrap())
     }
@@ -546,6 +594,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         qh: &QueueHandle<Self>,
     ) {
         let wl_registry::Event::Global { name, interface, version } = event else { return };
+        state.log.lock().unwrap().globals.push(interface.clone());
         match interface.as_str() {
             "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(4), qh, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
@@ -557,6 +606,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "zxdg_decoration_manager_v1" => state.decoration_manager = Some(registry.bind(name, 1, qh, ())),
             "zwp_idle_inhibit_manager_v1" => state.idle_manager = Some(registry.bind(name, 1, qh, ())),
             "zwp_text_input_manager_v3" => state.text_input_manager = Some(registry.bind(name, 1, qh, ())),
+            "zwp_input_method_manager_v2" => state.input_method_manager = Some(registry.bind(name, 1, qh, ())),
             "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
             "wl_output" => {
                 registry.bind::<wl_output::WlOutput, _, _>(name, version.min(2), qh, ());
@@ -723,6 +773,53 @@ impl Dispatch<text_input::ZwpTextInputV3, usize> for State {
 
 delegate_noop!(State: ignore text_input_manager::ZwpTextInputManagerV3);
 
+impl Dispatch<input_method::ZwpInputMethodV2, usize> for State {
+    fn event(
+        state: &mut Self,
+        _: &input_method::ZwpInputMethodV2,
+        event: input_method::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            input_method::Event::Activate => "activate".into(),
+            input_method::Event::Deactivate => "deactivate".into(),
+            input_method::Event::SurroundingText { text, cursor, anchor } => {
+                format!("surrounding {text:?} {cursor} {anchor}")
+            }
+            input_method::Event::TextChangeCause { cause: WEnum::Value(cause) } => format!("cause {cause:?}"),
+            input_method::Event::ContentType { hint: WEnum::Value(hint), purpose: WEnum::Value(purpose) } => {
+                format!("type {} {purpose:?}", hint.bits())
+            }
+            input_method::Event::Done => "done".into(),
+            input_method::Event::Unavailable => "unavailable".into(),
+            other => format!("{other:?}"),
+        };
+        state.log.lock().unwrap().input_method.push((*index, event));
+    }
+}
+
+impl Dispatch<input_method_grab::ZwpInputMethodKeyboardGrabV2, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &input_method_grab::ZwpInputMethodKeyboardGrabV2,
+        event: input_method_grab::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            input_method_grab::Event::RepeatInfo { rate, delay } => format!("repeat {rate} {delay}"),
+            other => format!("{other:?}"),
+        };
+        state.log.lock().unwrap().input_method.push((0, event));
+    }
+}
+
+delegate_noop!(State: ignore input_method_manager::ZwpInputMethodManagerV2);
+delegate_noop!(State: ignore input_popup::ZwpInputPopupSurfaceV2);
+
 impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(
         state: &mut Self,
@@ -879,12 +976,26 @@ impl Dispatch<xdg_surface::XdgSurface, Popup> for State {
     }
 }
 
+impl Dispatch<xdg_popup::XdgPopup, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_popup::Event::PopupDone = event {
+            state.log.lock().unwrap().popups_done += 1;
+        }
+    }
+}
+
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State: ignore zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
 delegate_noop!(State: ignore zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
-delegate_noop!(State: ignore xdg_popup::XdgPopup);
 delegate_noop!(State: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(State: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 

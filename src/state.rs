@@ -9,11 +9,12 @@ use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, CommitCounter, RendererSurfaceStateUserData};
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
-    find_popup_root_surface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
-    WindowSurfaceType,
+    find_popup_root_surface, PopupKeyboardGrab, PopupKind, PopupManager, PopupUngrabStrategy, Window, WindowSurfaceType,
 };
 use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
-use smithay::input::pointer::{AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerGrab,
+};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
@@ -53,6 +54,7 @@ use crate::buffer::{image_from_buffer, image_from_single_pixel, shm_bytes, DEFAU
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
+use crate::popup_grab::PointerGrabOfPopup;
 use crate::text_input::TextInputs;
 use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, View};
 
@@ -60,6 +62,21 @@ use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, Vie
 #[derive(Default)]
 pub struct ClientState {
     compositor_state: CompositorClientState,
+    /// The application lets this client be an input method, see `crate::input_method`.
+    input_method: bool,
+    /// The process, where asking the connection for it would not tell.
+    pid: Option<u32>,
+}
+
+impl ClientState {
+    /// For a client that may be an input method, and its process if that is known.
+    pub fn for_input_method(pid: Option<u32>) -> Self {
+        Self { input_method: true, pid, ..Self::default() }
+    }
+
+    pub fn is_input_method(client: &Client) -> bool {
+        client.get_data::<Self>().is_some_and(|data| data.input_method)
+    }
 }
 
 impl ClientData for ClientState {
@@ -72,6 +89,9 @@ struct ToplevelEntry {
     /// The process on the other end of the connection the toplevel came through.
     pid: u32,
     window: Window,
+    /// The client may be an input method. Its toplevels are used while typing into others,
+    /// so they never get the keyboard focus and never are the active one.
+    input_method: bool,
     /// The UI has been told about this toplevel, which happens once it has content.
     announced: bool,
     /// The client asked for an interactive move that lasts until the button is released.
@@ -548,6 +568,7 @@ impl State {
             width: geometry.size.w as f32,
             height: geometry.size.h as f32,
             activated: current.states.contains(xdg_toplevel::State::Activated),
+            input_method: entry.input_method,
             server_decorated: current.decoration_mode == Some(DecorationMode::ServerSide),
             moving: entry.moving,
             maximized: entry.maximized,
@@ -951,6 +972,25 @@ impl State {
         pointer.frame(self);
     }
 
+    /// Whether a popup has a grab that is not of the client of this surface.
+    fn popup_of_another_client_grabs(&self, surface: &WlSurface) -> bool {
+        let is_of_another = |_, grab: &dyn PointerGrab<State>| {
+            grab.downcast_ref::<PointerGrabOfPopup>().is_some_and(|grab| grab.is_of_another_client(surface))
+        };
+        self.seat.get_pointer().and_then(|pointer| pointer.with_grab(is_of_another)).unwrap_or(false)
+    }
+
+    /// Keeps the pointer from the clients while the UI moves or resizes the window of this surface.
+    fn take_pointer_from(&mut self, surface: &WlSurface) {
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        // The popup with the text field stays when it is the on-screen keyboard that is moved.
+        if !self.popup_of_another_client_grabs(surface) {
+            let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
+            pointer.unset_grab(self, serial, time);
+        }
+        self.pointer_leave();
+    }
+
     pub fn pointer_button(&mut self, button: u32, pressed: bool) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         // Clients are only told about changes.
@@ -1117,14 +1157,21 @@ impl State {
         keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| FilterResult::Forward);
     }
 
-    /// Gives a toplevel the keyboard focus and makes it the one that looks active.
+    /// Gives a toplevel the keyboard focus and makes it the one that looks active. One of an
+    /// input method only comes back from being minimized: the focus stays in the text field
+    /// it types into.
     pub fn activate(&mut self, id: u32) {
         // An id of a toplevel that is gone must not take the focus from the one that has it.
-        if self.entry(id).is_none() {
-            return;
+        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
+        let for_typing = entry.input_method;
+        if for_typing && std::mem::take(&mut entry.minimized) {
+            self.dirty.insert(id);
         }
         self.activation_order.retain(|other| *other != id);
         self.activation_order.push(id);
+        if for_typing {
+            return;
+        }
         let mut focus = None;
         for entry in &mut self.toplevels {
             let active = entry.id == id;
@@ -1204,10 +1251,15 @@ impl State {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
-        let next = self.toplevels.iter().rev().find(|t| t.id != id && t.announced && !t.minimized).map(|t| t.id);
-        match (next, self.seat.get_keyboard()) {
-            (Some(next), _) => self.activate(next),
-            (None, _) => self.clear_keyboard_focus(),
+        self.activate_next(id);
+    }
+
+    /// Activates the toplevel that was used before the one with this id, if there is one.
+    fn activate_next(&mut self, id: u32) {
+        let can_be_active = |t: &&ToplevelEntry| t.id != id && t.announced && !t.minimized && !t.input_method;
+        match self.toplevels.iter().rev().find(can_be_active).map(|t| t.id) {
+            Some(next) => self.activate(next),
+            None => self.clear_keyboard_focus(),
         }
     }
 
@@ -1360,15 +1412,19 @@ impl XdgShellHandler for State {
         self.output.enter(surface.wl_surface());
         let id = self.next_id;
         self.next_id += 1;
-        let pid = self
-            .display_handle
-            .get_client(surface.wl_surface().id())
-            .and_then(|client| client.get_credentials(&self.display_handle))
-            .map_or(0, |credentials| credentials.pid.max(0) as u32);
+        let client = self.display_handle.get_client(surface.wl_surface().id()).ok();
+        let input_method = client.as_ref().is_some_and(ClientState::is_input_method);
+        let told_pid = client.as_ref().and_then(|client| client.get_data::<ClientState>()?.pid);
+        let pid = told_pid.unwrap_or_else(|| {
+            client
+                .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                .map_or(0, |credentials| credentials.pid.max(0) as u32)
+        });
         self.toplevels.push(ToplevelEntry {
             id,
             pid,
             window: Window::new_wayland_window(surface),
+            input_method,
             announced: false,
             moving: false,
             maximized: false,
@@ -1396,10 +1452,7 @@ impl XdgShellHandler for State {
         if !was_active {
             return;
         }
-        match self.toplevels.iter().rev().find(|t| t.announced && !t.minimized).map(|t| t.id) {
-            Some(next) => self.activate(next),
-            None => self.clear_keyboard_focus(),
-        }
+        self.activate_next(entry.id);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1421,12 +1474,20 @@ impl XdgShellHandler for State {
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
+        let for_typing = surface.wl_surface().client().is_some_and(|client| ClientState::is_input_method(&client));
+        // Both can be in use at once when one of them types into the other. There is one grab, and
+        // smithay takes a second one for an error of the client, which would disconnect it.
+        if self.popup_of_another_client_grabs(surface.wl_surface()) {
+            return surface.send_popup_done();
+        }
         let popup = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&popup) else { return };
         let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else { return };
 
         let previous = grab.previous_serial().unwrap_or(serial);
-        if let Some(keyboard) = seat.get_keyboard() {
+        // A menu of an on-screen keyboard is closed by a click elsewhere like any other, but
+        // must not take the keyboard from the text field.
+        if let Some(keyboard) = seat.get_keyboard().filter(|_| !for_typing) {
             if keyboard.is_grabbed() && !(keyboard.has_grab(serial) || keyboard.has_grab(previous)) {
                 grab.ungrab(PopupUngrabStrategy::All);
                 return;
@@ -1439,7 +1500,7 @@ impl XdgShellHandler for State {
                 grab.ungrab(PopupUngrabStrategy::All);
                 return;
             }
-            pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
+            pointer.set_grab(self, PointerGrabOfPopup::new(grab), serial, Focus::Keep);
         }
     }
 
@@ -1453,12 +1514,7 @@ impl XdgShellHandler for State {
 
         // The UI drags the toplevel around from here on. Like in any other compositor,
         // the client does not see the pointer until that is over.
-        if let Some(pointer) = self.seat.get_pointer() {
-            let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
-            pointer.unset_grab(self, serial, time);
-            let location = pointer.current_location();
-            self.move_pointer(None, location);
-        }
+        self.take_pointer_from(surface.wl_surface());
     }
 
     fn resize_request(
@@ -1480,12 +1536,7 @@ impl XdgShellHandler for State {
         self.dirty.insert(id);
 
         // As with a move, the pointer is none of the client's business meanwhile.
-        if let Some(pointer) = self.seat.get_pointer() {
-            let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
-            pointer.unset_grab(self, serial, time);
-            let location = pointer.current_location();
-            self.move_pointer(None, location);
-        }
+        self.take_pointer_from(surface.wl_surface());
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {

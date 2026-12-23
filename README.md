@@ -62,6 +62,12 @@ system on Slint's linuxkms backend, see its README.
 - Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
+- The same from an on-screen keyboard that is a client (input-method-v2). As an input method learns
+  what is typed and can type anything, only clients the application chose may be one: a program
+  started with `Compositor::spawn_input_method()`, or a connection handed to
+  `Compositor::add_input_method()`. The first of them to ask is the input method. Its windows are
+  shown and clicked like others. They never take the keyboard focus from the text field, and a
+  click on them does not close the popup it may be in.
 - Maximized, fullscreen and minimized, as state the user interface reacts to.
 - Clipboard, primary selection and drag and drop between clients. What is dragged follows the
   pointer: put a `DragIcon` on top of everything in the window.
@@ -85,6 +91,11 @@ Tested with Slint 1.19 on a desktop, and without a windowing system on:
 - Translucent parts of buffers on the GPU come out too dark with the FemtoVG renderer, which takes
   borrowed textures for not premultiplied. Skia is fine.
 - Touch arrives as a pointer: Slint has no multi touch events, so there is no `wl_touch`.
+- Popups of input methods (`zwp_input_popup_surface_v2`), like lists of candidates, are not shown,
+  and an input method that grabs the keyboard gets no keys: they go on to the focused client. So
+  input methods that compose text from the keys of a keyboard do not work, on-screen keyboards do.
+- While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
+  is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
   property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
