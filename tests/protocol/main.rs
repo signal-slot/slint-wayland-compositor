@@ -519,6 +519,128 @@ fn text_is_dragged_from_window_to_window() {
     assert_eq!(target.log(|log| log.drag.clone()), ["enter 50 60", "drop", "leave"]);
 }
 
+/// A window that drags text, and two that lie on top of each other where it is dragged to.
+struct OverlappingTargets {
+    fixture: Fixture,
+    source: Client,
+    one: Toplevel,
+    first: Client,
+    two: Toplevel,
+    second: Client,
+    three: Toplevel,
+    /// Where the pointer was moved to last, in the window of the first one.
+    x: std::cell::Cell<f32>,
+}
+
+impl OverlappingTargets {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let (source, one) = fixture.client_with_window("one", 200, 100, RED);
+        let (first, two) = fixture.client_with_window("two", 200, 100, BLUE);
+        let (second, three) = fixture.client_with_window("three", 200, 100, BLUE);
+        let x = std::cell::Cell::new(350.0);
+        Self { fixture, source, one, first, two, second, three, x }
+    }
+
+    /// Starts to drag from the first window, with the other two at the same place.
+    fn start_drag(&self) {
+        let compositor = &self.fixture.compositor;
+        compositor.set_item_position(self.one.id, 0.0, 0.0);
+        compositor.set_item_position(self.two.id, 300.0, 0.0);
+        compositor.set_item_position(self.three.id, 300.0, 0.0);
+        compositor.pointer_motion(self.one.id, 10.0, 10.0);
+        compositor.pointer_button(BTN_LEFT, true);
+        self.fixture.wait("the button", || self.source.log(|log| log.pointer.len() == 2));
+        self.source.run(|state, qh| state.start_drag(qh, "dragged"));
+        self.fixture
+            .wait("the drag to begin", || self.source.log(|log| log.pointer.last() == Some(&PointerEvent::Leave)));
+    }
+
+    /// Moves what is dragged over the two, and expects it to be over one of them.
+    fn expect_drag_over(&self, title: &str) {
+        let (over, other) = match title {
+            "two" => (&self.first, &self.second),
+            _ => (&self.second, &self.first),
+        };
+        let is_over = |client: &Client| client.log(|log| log.drag.last().is_some_and(|d| d != "leave"));
+        let heard = over.log(|log| log.drag.len());
+        self.x.set(self.x.get() + 1.0);
+        self.fixture.compositor.pointer_motion(self.one.id, self.x.get(), 60.0);
+        self.fixture.wait(&format!("the drag over {title:?}"), || {
+            over.log(|log| log.drag.len() > heard) && is_over(over) && !is_over(other)
+        });
+    }
+}
+
+fn drag_goes_by_the_stacking_of_items() {
+    let targets = OverlappingTargets::new();
+    let (compositor, two, three) = (&targets.fixture.compositor, targets.two.id, targets.three.id);
+    compositor.activate(two);
+    compositor.activate(three);
+    targets.start_drag();
+
+    // Nothing is told: the one that was activated last.
+    targets.expect_drag_over("three");
+    // One that is told about is above one that is not, however low it is.
+    compositor.set_item_stacking(two, i32::MIN);
+    targets.expect_drag_over("two");
+    compositor.set_item_stacking(three, 1);
+    targets.expect_drag_over("three");
+    compositor.set_item_stacking(two, 2);
+    targets.expect_drag_over("two");
+    // Of two that are equally high, the one that was activated last again.
+    compositor.set_item_stacking(three, 2);
+    targets.expect_drag_over("three");
+    compositor.set_item_stacking(two, 3);
+    targets.expect_drag_over("two");
+
+    // The drop goes where the drag is.
+    targets.fixture.settle();
+    compositor.pointer_button(BTN_LEFT, false);
+    targets.fixture.wait("the drop", || targets.first.log(|log| !log.dropped.is_empty()));
+    assert!(targets.second.log(|log| log.dropped.is_empty()));
+}
+
+fn stacking_order_replaces_what_was_told() {
+    let targets = OverlappingTargets::new();
+    let (compositor, two, three) = (&targets.fixture.compositor, targets.two.id, targets.three.id);
+    compositor.activate(three);
+    compositor.activate(two);
+    targets.start_drag();
+
+    compositor.set_stacking_order(&[two, three]);
+    targets.expect_drag_over("three");
+    compositor.set_stacking_order(&[three, two]);
+    targets.expect_drag_over("two");
+    // What was told about a window that is left out is forgotten.
+    compositor.set_item_stacking(two, 100);
+    compositor.set_stacking_order(&[three]);
+    targets.expect_drag_over("three");
+    compositor.set_stacking_order(&[]);
+    targets.expect_drag_over("two");
+}
+
+fn stacking_of_unknown_toplevels_does_no_harm() {
+    let targets = OverlappingTargets::new();
+    let (compositor, two, three) = (&targets.fixture.compositor, targets.two.id, targets.three.id);
+    compositor.set_stacking_order(&[1000, three, u32::MAX, two]);
+    compositor.set_item_stacking(1000, 5);
+    compositor.activate(three);
+    targets.start_drag();
+    targets.expect_drag_over("two");
+
+    // Nothing is kept for an id that is not a toplevel yet: the window that gets it later
+    // is one nothing was told about.
+    compositor.set_stacking_order(&[]);
+    let next = three + 1;
+    compositor.set_item_stacking(next, 10);
+    let (_late, four) = targets.fixture.client_with_window("four", 200, 100, RED);
+    assert_eq!(four.id, next);
+    compositor.set_item_position(four.id, 300.0, 0.0);
+    compositor.set_item_stacking(two, 0);
+    targets.expect_drag_over("two");
+}
+
 fn keys_are_released_when_the_keyboard_goes_elsewhere() {
     let fixture = Fixture::new();
     let (first, one) = fixture.client_with_window("one", 100, 100, RED);
@@ -813,6 +935,9 @@ const TESTS: &[(&str, fn())] = &[
     ("clipboard_goes_from_client_to_client", clipboard_goes_from_client_to_client),
     ("primary_selection_goes_from_client_to_client", primary_selection_goes_from_client_to_client),
     ("text_is_dragged_from_window_to_window", text_is_dragged_from_window_to_window),
+    ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
+    ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),
+    ("stacking_of_unknown_toplevels_does_no_harm", stacking_of_unknown_toplevels_does_no_harm),
     ("keys_are_released_when_the_keyboard_goes_elsewhere", keys_are_released_when_the_keyboard_goes_elsewhere),
     ("activating_a_window_that_is_gone_changes_nothing", activating_a_window_that_is_gone_changes_nothing),
     ("last_window_takes_the_keyboard_with_it", last_window_takes_the_keyboard_with_it),
@@ -832,8 +957,6 @@ fn main() {
     // Sockets of the tests do not belong next to those of a session.
     let runtime_dir = std::env::temp_dir().join(format!("slint-wayland-compositor-test-{}", std::process::id()));
     std::fs::create_dir_all(&runtime_dir).unwrap();
-    // SAFETY: nothing else runs yet.
-    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
     i_slint_backend_testing::init_integration_test_with_system_time();
 
     let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
@@ -844,6 +967,13 @@ fn main() {
             continue;
         }
         count += 1;
+        // A directory for each test: a compositor that was dropped keeps its socket until
+        // something wakes the tasks that own it, and there are only 33 socket names.
+        let test_dir = runtime_dir.join(count.to_string());
+        std::fs::create_dir_all(&test_dir).unwrap();
+        // SAFETY: the only other threads are clients of earlier tests, which read the
+        // environment when they connect and never again.
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &test_dir) };
         match std::panic::catch_unwind(test) {
             Ok(()) => println!("test {name} ... ok"),
             Err(_) => {

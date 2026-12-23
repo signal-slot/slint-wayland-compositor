@@ -8,6 +8,8 @@ component Frame inherits Rectangle {
     in property <length> desk-width;
     in property <length> desk-height;
     in property <length> screen-height;
+    // The z of this window, for the compositor to know which one is on top.
+    in property <int> stacking;
     callback raise();
 
     property <length> bar-height: toplevel.server-decorated && !toplevel.fullscreen ? 28px : 0px;
@@ -155,6 +157,7 @@ component Frame inherits Rectangle {
         x: 0;
         y: root.bar-height;
         toplevel: root.toplevel;
+        stacking: root.stacking;
         // Move the frame instead of the item within the frame.
         move-enabled: false;
         dragged(delta-x, delta-y) => {
@@ -181,7 +184,8 @@ export component MainWindow inherits Window {
 
         x: 48px + Math.mod(index, 8) * 36px;
         y: 48px + Math.mod(index, 8) * 36px;
-        z: toplevel.fullscreen ? 2000000 : self.order;
+        stacking: toplevel.fullscreen ? 2000000 : self.order;
+        z: self.stacking;
         toplevel: toplevel;
         desk-width: root.width;
         desk-height: root.height - 44px;

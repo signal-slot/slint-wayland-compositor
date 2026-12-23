@@ -512,12 +512,36 @@ impl Compositor {
     ///
     /// While a button is down, a UI keeps reporting the pointer to the toplevel the button
     /// went down in. With the positions of the items, something a client drags reaches the
-    /// toplevel the pointer is over. Where toplevels overlap, that is taken to be the one
-    /// that was activated last. `ShellSurfaceItem` tells its position by itself.
+    /// toplevel the pointer is over. Where toplevels overlap, that is the one on top as
+    /// told with [`Compositor::set_item_stacking`] or [`Compositor::set_stacking_order`],
+    /// and without that the one that was activated last. `ShellSurfaceItem` tells its
+    /// position by itself.
     pub fn set_item_position(&self, id: u32, x: f32, y: f32) {
         if x.is_finite() && y.is_finite() {
             self.inner.with(|_, state| state.set_item_position(id, x, y));
         }
+    }
+
+    /// Tells how near to the user the item that shows a toplevel is: of two that overlap,
+    /// the one with the higher `z` is on top. This decides which of them something a client
+    /// drags arrives in.
+    ///
+    /// A toplevel whose `z` was told is above one whose `z` was not. Among equal ones and
+    /// among those nothing was told about, the one activated last is taken to be on top.
+    /// An id that is not that of a toplevel is ignored. `ShellSurfaceItem` tells its
+    /// `stacking` property by itself, if that is not negative.
+    pub fn set_item_stacking(&self, id: u32, z: i32) {
+        self.inner.with(|_, state| state.set_item_stacking(id, z));
+    }
+
+    /// Tells how the toplevels are stacked all at once, bottom most first.
+    ///
+    /// This replaces everything that was told before, here or with
+    /// [`Compositor::set_item_stacking`]: a toplevel that is not in `ids` is one nothing was
+    /// told about. The `z` of each is its place in `ids`, starting at zero. Ids that are not
+    /// those of toplevels are ignored.
+    pub fn set_stacking_order(&self, ids: &[u32]) {
+        self.inner.with(|_, state| state.set_stacking_order(ids));
     }
 
     /// Moves the pointer to a position relative to the top left corner of a toplevel.
@@ -779,6 +803,8 @@ impl Compositor {
         global.on_keys_released(move || c.release_keys());
         let c = self.clone();
         global.on_item_moved(move |id, x, y| c.set_item_position(id as u32, x, y));
+        let c = self.clone();
+        global.on_item_stacked(move |id, z| c.set_item_stacking(id as u32, z));
         let c = self.clone();
         global.on_resize(move |id, width, height| c.resize(id as u32, width, height));
         let c = self.clone();
