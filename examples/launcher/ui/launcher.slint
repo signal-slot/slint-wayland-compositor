@@ -124,6 +124,8 @@ component ClientWindow inherits Rectangle {
     // Where the window floats.
     in-out property <length> float-x;
     in-out property <length> float-y;
+    // The z of this window, for the compositor to know which one is on top.
+    in property <int> stacking;
     callback raise();
 
     // This one fills the area, be it because of the mode or because its client asked.
@@ -260,6 +262,7 @@ component ClientWindow inherits Rectangle {
         x: 0;
         y: root.bar-height;
         toplevel: root.toplevel;
+        stacking: root.stacking;
         // Move the whole window instead of the item within it.
         move-enabled: false;
         dragged(delta-x, delta-y) => {
@@ -537,6 +540,7 @@ export component LauncherWindow inherits Window {
             float-x: root.list-width + 64px + Math.mod(index, 6) * 40px;
             float-y: 40px + Math.mod(index, 6) * 40px;
             z: self.order;
+            stacking: self.order;
             toplevel: toplevel;
             fill-mode: root.fill-mode;
             // A window that is maximized on its own leaves the list alone as well. The tabs

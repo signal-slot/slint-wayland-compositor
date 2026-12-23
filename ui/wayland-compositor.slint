@@ -101,6 +101,9 @@ export global WaylandCompositor {
     // The item that shows a toplevel is at this position in the window. This is what lets
     // something that is dragged out of one toplevel arrive in another.
     callback item-moved(id: int, x: length, y: length);
+    // The item that shows a toplevel is this near to the user: of two that overlap, the
+    // one with the higher z is on top, which is where something that is dragged arrives.
+    callback item-stacked(id: int, z: int);
     // The keyboard is busy elsewhere from now on: no key is down anymore.
     callback keys-released();
     // The pointer moved while the toplevel is resizing. The distance is how far the
@@ -121,6 +124,12 @@ export component ShellSurfaceItem {
     // Follow the pointer when the client asks for the window to be moved, which is what
     // dragging a title bar drawn by the client does.
     in property <bool> move-enabled: true;
+    // The z of the item, or of what it is part of, among the toplevels of the UI: higher is
+    // nearer to the user. Something a client drags over toplevels that overlap arrives in the
+    // highest one. A negative value, the default, tells nothing: the toplevel is then below
+    // those that told, and among such ones the one activated last is taken to be on top.
+    // Going back to a negative value does not take back what was told before.
+    in property <int> stacking: -1;
     out property <bool> has-focus: scope.has-focus;
 
     // The user pressed a button on the toplevel, which is a good moment to raise it.
@@ -151,6 +160,15 @@ export component ShellSurfaceItem {
     }
     changed window-y => {
         WaylandCompositor.item-moved(root.toplevel.id, root.window-x, root.window-y);
+    }
+
+    function tell-stacking() {
+        if root.stacking >= 0 {
+            WaylandCompositor.item-stacked(root.toplevel.id, root.stacking);
+        }
+    }
+    changed stacking => {
+        root.tell-stacking();
     }
 
     function shift(delta-x: length, delta-y: length) {
@@ -283,6 +301,7 @@ export component ShellSurfaceItem {
         root.last-width = root.width;
         root.last-height = root.height;
         WaylandCompositor.item-moved(root.toplevel.id, root.window-x, root.window-y);
+        root.tell-stacking();
         if root.focus-on-create {
             root.activate();
         }

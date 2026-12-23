@@ -158,8 +158,10 @@ pub struct State {
     pressed_keys: HashMap<String, Keycode>,
     /// Where the item of each toplevel is in the window of the UI, if the UI told.
     item_positions: HashMap<u32, (f32, f32)>,
+    /// How near to the user each toplevel is, if the UI told. Only of toplevels that exist.
+    item_stacking: HashMap<u32, i32>,
     /// The toplevels in the order they were activated in, the latest last: the best guess
-    /// at how they are stacked that there is.
+    /// at how those are stacked that the UI says nothing about.
     activation_order: Vec<u32>,
     /// A client drags something around.
     dragging: bool,
@@ -242,6 +244,7 @@ impl State {
             keymap,
             pressed_keys: HashMap::new(),
             item_positions: HashMap::new(),
+            item_stacking: HashMap::new(),
             activation_order: Vec::new(),
             dragging: false,
             buttons_down: HashSet::new(),
@@ -762,8 +765,25 @@ impl State {
         self.item_positions.insert(id, (x, y));
     }
 
+    /// Tells how near to the user a toplevel is. Higher is nearer.
+    pub fn set_item_stacking(&mut self, id: u32, z: i32) {
+        // Nothing is kept for an id that is not a toplevel, as nothing would forget it.
+        if self.entry(id).is_some() {
+            self.item_stacking.insert(id, z);
+        }
+    }
+
+    /// Tells how all toplevels are stacked, bottom most first.
+    pub fn set_stacking_order(&mut self, ids: &[u32]) {
+        self.item_stacking.clear();
+        for (z, &id) in (0..=i32::MAX).zip(ids) {
+            self.set_item_stacking(id, z);
+        }
+    }
+
     /// The toplevel at a position in the window of the UI, and the position relative to
-    /// it. Of toplevels that overlap, it is the one that was activated last.
+    /// it. Of toplevels that overlap, it is the one the UI told to be on top; one it told
+    /// about is above one it did not. Otherwise it is the one that was activated last.
     fn toplevel_at(&self, x: f32, y: f32) -> Option<(u32, f32, f32)> {
         let recency = |id: u32| self.activation_order.iter().rposition(|other| *other == id);
         self.toplevels
@@ -775,7 +795,8 @@ impl State {
                 let inside = x >= left && y >= top && x < left + size.w as f32 && y < top + size.h as f32;
                 inside.then_some((entry.id, x - left, y - top))
             })
-            .max_by_key(|(id, ..)| recency(*id))
+            // `None`, which is what was not told, orders below every `Some`.
+            .max_by_key(|(id, ..)| (self.item_stacking.get(id).copied(), recency(*id)))
     }
 
     pub fn pointer_motion(&mut self, mut id: u32, mut x: f32, mut y: f32) {
@@ -1240,6 +1261,7 @@ impl XdgShellHandler for State {
         let Some(index) = self.toplevels.iter().position(|t| *t.toplevel() == surface) else { return };
         let entry = self.toplevels.remove(index);
         self.item_positions.remove(&entry.id);
+        self.item_stacking.remove(&entry.id);
         self.activation_order.retain(|other| *other != entry.id);
         if self.resize.as_ref().is_some_and(|grab| grab.id == entry.id) {
             self.resize = None;
