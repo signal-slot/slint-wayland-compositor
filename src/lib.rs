@@ -242,6 +242,9 @@ struct Inner {
     /// Makes the window the compositor is bound to render again.
     redraw: RefCell<Option<Box<dyn Fn()>>>,
     socket_name: String,
+    /// Not owned by the task that waits for it: Slint drops an aborted task only when
+    /// something wakes it up, and the socket would be there until then.
+    socket: ListeningSocket,
     frame_timer: slint::Timer,
     /// Keeps the output in sync with the window the compositor is bound to.
     window_timer: slint::Timer,
@@ -336,6 +339,7 @@ impl Compositor {
             delivered: std::cell::Cell::new(false),
             redraw: RefCell::new(None),
             socket_name,
+            socket,
             frame_timer: slint::Timer::default(),
             window_timer: slint::Timer::default(),
             tasks: RefCell::new(Vec::new()),
@@ -358,7 +362,7 @@ impl Compositor {
             while socket_ready.readable().await.is_ok() {
                 let Some(inner) = weak.upgrade() else { break };
                 inner.with(|display, _| {
-                    while let Ok(Some(stream)) = socket.accept() {
+                    while let Ok(Some(stream)) = inner.socket.accept() {
                         let _ = display.handle().insert_client(stream, Arc::new(ClientState::default()));
                     }
                 });
