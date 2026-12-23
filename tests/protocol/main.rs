@@ -19,6 +19,8 @@ struct Fixture {
     toplevels: Rc<RefCell<Vec<Toplevel>>>,
     cursor: Rc<RefCell<Option<Cursor>>>,
     refusals: Rc<RefCell<Vec<BufferRefusal>>>,
+    /// Every change of whether idling is inhibited.
+    idle: Rc<RefCell<Vec<bool>>>,
 }
 
 impl Fixture {
@@ -30,6 +32,8 @@ impl Fixture {
         let shown = cursor.clone();
         let refusals = Rc::new(RefCell::new(Vec::new()));
         let refused = refusals.clone();
+        let idle = Rc::new(RefCell::new(Vec::new()));
+        let inhibited = idle.clone();
         compositor.set_event_handler(move |event| {
             let mut toplevels = model.borrow_mut();
             match event {
@@ -39,10 +43,11 @@ impl Fixture {
                 },
                 Event::ToplevelRemoved(id) => toplevels.retain(|t| t.id != id),
                 Event::CursorChanged(cursor) => *shown.borrow_mut() = Some(cursor),
+                Event::IdleInhibitedChanged(idle) => inhibited.borrow_mut().push(idle),
                 Event::BufferRefused(refusal) => refused.borrow_mut().push(refusal),
             }
         });
-        Self { compositor, toplevels, cursor, refusals }
+        Self { compositor, toplevels, cursor, refusals, idle }
     }
 
     fn client(&self) -> Client {
@@ -94,6 +99,17 @@ fn color_of(toplevel: &Toplevel) -> u32 {
     u32::from_be_bytes([pixel.a, pixel.r, pixel.g, pixel.b])
 }
 
+/// A dropped compositor keeps its socket until the task that waits for clients on it is
+/// woken, and there are only so many socket names. A connection to each of them wakes the
+/// tasks, which then end. Only to be called while there is no compositor.
+fn free_sockets(runtime_dir: &std::path::Path) {
+    for entry in std::fs::read_dir(runtime_dir).unwrap().flatten() {
+        // Fails for the lock files next to the sockets.
+        let _ = std::os::unix::net::UnixStream::connect(entry.path());
+    }
+    run_event_loop_for(Duration::from_millis(10));
+}
+
 const RED: u32 = 0xffff0000;
 const BLUE: u32 = 0xff0000ff;
 /// Linux input event codes.
@@ -141,6 +157,92 @@ fn client_gets_frame_callbacks() {
     let fixture = Fixture::new();
     let (client, _) = fixture.client_with_window("one", 50, 50, RED);
     fixture.wait("a frame callback", || client.log(|log| log.frames >= 1));
+}
+
+fn idle_inhibitor_of_a_visible_toplevel_is_told() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    assert!(!fixture.compositor.idle_inhibited());
+
+    client.run(|state, qh| state.inhibit_idle(qh));
+    fixture.wait("idling to be inhibited", || fixture.compositor.idle_inhibited());
+    // Only changes are told, not every frame.
+    client.run(|state, qh| state.paint(qh, 60, 60, BLUE));
+    fixture.wait_for_toplevel("one", |t| t.width == 60.0);
+    assert_eq!(*fixture.idle.borrow(), [true]);
+
+    client.run(|state, _| state.destroy_idle_inhibitor());
+    fixture.wait("idling to be allowed", || !fixture.compositor.idle_inhibited());
+    assert_eq!(*fixture.idle.borrow(), [true, false]);
+}
+
+fn idle_inhibitor_counts_once_its_window_shows() {
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    // The inhibitor is there before the window has content.
+    client.run(|state, qh| {
+        state.show(qh, "one", 50, 50, RED);
+        state.inhibit_idle(qh);
+    });
+    fixture.wait("idling to be inhibited", || fixture.compositor.idle_inhibited());
+    assert!(fixture.toplevel("one").is_some());
+
+    client.run(|state, _| state.close());
+    fixture.wait("idling to be allowed", || !fixture.compositor.idle_inhibited());
+}
+
+fn idle_is_not_inhibited_by_a_minimized_toplevel() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| state.inhibit_idle(qh));
+    fixture.wait("idling to be inhibited", || fixture.compositor.idle_inhibited());
+
+    fixture.compositor.set_minimized(toplevel.id, true);
+    assert!(!fixture.compositor.idle_inhibited());
+    fixture.compositor.activate(toplevel.id);
+    assert!(fixture.compositor.idle_inhibited());
+    assert_eq!(*fixture.idle.borrow(), [true, false, true]);
+}
+
+fn idle_inhibitors_end_with_their_client() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| state.inhibit_idle(qh));
+    fixture.wait("idling to be inhibited", || fixture.compositor.idle_inhibited());
+
+    drop(client);
+    fixture.wait("idling to be allowed", || !fixture.compositor.idle_inhibited());
+    assert_eq!(*fixture.idle.borrow(), [true, false]);
+}
+
+fn idle_stays_inhibited_while_one_of_two_inhibitors_is_left() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 50, 50, RED);
+    client.run(|state, qh| {
+        state.inhibit_idle(qh);
+        state.inhibit_idle(qh);
+    });
+    fixture.wait("idling to be inhibited", || fixture.compositor.idle_inhibited());
+
+    client.run(|state, _| state.destroy_idle_inhibitor());
+    fixture.settle();
+    assert_eq!(*fixture.idle.borrow(), [true]);
+
+    client.run(|state, _| state.destroy_idle_inhibitor());
+    fixture.wait("idling to be allowed", || !fixture.compositor.idle_inhibited());
+}
+
+fn idle_is_inhibited_by_a_popup() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    client.run(|state, qh| {
+        state.open_popup(qh, 20, 30, 40, 20, BLUE);
+        state.inhibit_idle_from_popup(qh);
+    });
+    fixture.wait("idling to be inhibited", || fixture.compositor.idle_inhibited());
+
+    fixture.compositor.set_minimized(toplevel.id, true);
+    assert!(!fixture.compositor.idle_inhibited());
 }
 
 fn window_goes_away() {
@@ -799,6 +901,15 @@ const TESTS: &[(&str, fn())] = &[
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
     ("window_goes_away", window_goes_away),
+    ("idle_inhibitor_of_a_visible_toplevel_is_told", idle_inhibitor_of_a_visible_toplevel_is_told),
+    ("idle_inhibitor_counts_once_its_window_shows", idle_inhibitor_counts_once_its_window_shows),
+    ("idle_is_not_inhibited_by_a_minimized_toplevel", idle_is_not_inhibited_by_a_minimized_toplevel),
+    ("idle_inhibitors_end_with_their_client", idle_inhibitors_end_with_their_client),
+    (
+        "idle_stays_inhibited_while_one_of_two_inhibitors_is_left",
+        idle_stays_inhibited_while_one_of_two_inhibitors_is_left,
+    ),
+    ("idle_is_inhibited_by_a_popup", idle_is_inhibited_by_a_popup),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
@@ -851,6 +962,7 @@ fn main() {
                 failed.push(*name);
             }
         }
+        free_sockets(&runtime_dir);
     }
     let _ = std::fs::remove_dir_all(&runtime_dir);
 

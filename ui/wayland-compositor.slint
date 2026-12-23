@@ -67,6 +67,9 @@ export global WaylandCompositor {
     in property <length> cursor-hotspot-y;
     in property <length> cursor-width;
     in property <length> cursor-height;
+    // A visible client wants the screen to stay on. The compositor does nothing about
+    // idling itself: whatever blanks the screen is to hold off while this is true.
+    in property <bool> idle-inhibited;
 
     // Makes a toplevel the active one, which is where key events go.
     callback activate(id: int);

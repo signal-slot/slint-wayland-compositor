@@ -50,6 +50,7 @@ use smithay::wayland::viewporter::ViewporterState;
 
 use crate::buffer::{image_from_buffer, shm_bytes, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS};
 use crate::gpu::GpuImporter;
+use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
 use crate::{BufferRefusal, Cursor, Event, RefusalReason, Toplevel, View};
 
@@ -122,6 +123,8 @@ pub struct State {
     fractional_scale_state: FractionalScaleManagerState,
     #[allow(dead_code)] // keeps the global alive
     viewporter_state: ViewporterState,
+    /// Inhibitors of idling, see `crate::idle`.
+    pub idle: IdleInhibit,
     primary_selection_state: PrimarySelectionState,
     shm_state: ShmState,
     seat_state: SeatState<State>,
@@ -216,6 +219,7 @@ impl State {
             cursor_shape_state: CursorShapeManagerState::new::<State>(dh),
             fractional_scale_state: FractionalScaleManagerState::new::<State>(dh),
             viewporter_state: ViewporterState::new::<State>(dh),
+            idle: IdleInhibit::new(dh),
             primary_selection_state: PrimarySelectionState::new::<State>(dh),
             shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
             data_device_state: DataDeviceState::new::<State>(dh),
@@ -401,6 +405,24 @@ impl State {
                 self.events.push(Event::ToplevelRemoved(id));
             }
         }
+        let inhibited = self.idle.surfaces().any(|surface| self.is_visible(surface));
+        if let Some(inhibited) = self.idle.update(inhibited) {
+            self.events.push(Event::IdleInhibitedChanged(inhibited));
+        }
+    }
+
+    /// Whether a surface is on display: it has content, as has every surface it is a part
+    /// of, and it belongs to a toplevel that is announced and not put aside.
+    fn is_visible(&self, surface: &WlSurface) -> bool {
+        let mut current = Some(surface.clone());
+        while let Some(part) = current {
+            if !self.images.contains_key(&part.id()) {
+                return false;
+            }
+            current = get_parent(&part);
+        }
+        let entry = self.toplevel_of(surface).and_then(|id| self.entry(id));
+        entry.is_some_and(|entry| entry.announced && !entry.minimized)
     }
 
     fn describe(&self, entry: &ToplevelEntry) -> Toplevel {
@@ -1136,6 +1158,7 @@ impl CompositorHandler for State {
         self.images.remove(&surface.id());
         self.shm_freed |= self.shm_memory.remove(&surface.id()).is_some();
         self.refused.remove(&surface.id());
+        self.idle.forget(surface);
         self.pending_imports.retain(|pending| pending != surface);
         if self.is_cursor(surface) {
             self.cursor = CursorImageStatus::default_named();

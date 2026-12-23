@@ -13,6 +13,7 @@ use wayland_client::protocol::{
     wl_surface,
 };
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1 as primary_manager, zwp_primary_selection_device_v1 as primary_device,
     zwp_primary_selection_offer_v1 as primary_offer, zwp_primary_selection_source_v1 as primary_source,
@@ -91,6 +92,8 @@ pub struct State {
     pub follow_size: bool,
     /// A popup and the size and color it draws once it is configured.
     popup: Option<(wl_surface::WlSurface, i32, i32, u32)>,
+    idle_manager: Option<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1>,
+    inhibitors: Vec<zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1>,
 }
 
 /// Marks the xdg_surface of a popup.
@@ -243,6 +246,25 @@ impl State {
         self.popup = Some((surface, width, height, color));
     }
 
+    /// Puts one more idle inhibitor on the surface of the window.
+    pub fn inhibit_idle(&mut self, qh: &QueueHandle<Self>) {
+        let surface = self.surface.as_ref().expect("a window");
+        let manager = self.idle_manager.as_ref().expect("zwp_idle_inhibit_manager_v1");
+        self.inhibitors.push(manager.create_inhibitor(surface, qh, ()));
+    }
+
+    /// The same for the surface of the popup.
+    pub fn inhibit_idle_from_popup(&mut self, qh: &QueueHandle<Self>) {
+        let (surface, ..) = self.popup.as_ref().expect("a popup");
+        let manager = self.idle_manager.as_ref().expect("zwp_idle_inhibit_manager_v1");
+        self.inhibitors.push(manager.create_inhibitor(surface, qh, ()));
+    }
+
+    /// Destroys the idle inhibitor made last.
+    pub fn destroy_idle_inhibitor(&mut self) {
+        self.inhibitors.pop().expect("an idle inhibitor").destroy();
+    }
+
     pub fn close(&mut self) {
         if let Some(toplevel) = self.toplevel.take() {
             toplevel.destroy();
@@ -328,6 +350,8 @@ impl Client {
             decoration: None,
             follow_size: true,
             popup: None,
+            idle_manager: None,
+            inhibitors: Vec::new(),
         };
         std::thread::spawn(move || {
             let mut queue = connection.new_event_queue::<State>();
@@ -388,6 +412,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
             "zwp_primary_selection_device_manager_v1" => state.primary_manager = Some(registry.bind(name, 1, qh, ())),
             "zxdg_decoration_manager_v1" => state.decoration_manager = Some(registry.bind(name, 1, qh, ())),
+            "zwp_idle_inhibit_manager_v1" => state.idle_manager = Some(registry.bind(name, 1, qh, ())),
             "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
             "wl_output" => {
                 registry.bind::<wl_output::WlOutput, _, _>(name, version.min(2), qh, ());
@@ -664,6 +689,8 @@ impl Dispatch<xdg_surface::XdgSurface, Popup> for State {
 
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(State: ignore zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
+delegate_noop!(State: ignore zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(State: ignore xdg_popup::XdgPopup);
 delegate_noop!(State: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
