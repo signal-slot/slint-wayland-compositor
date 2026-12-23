@@ -257,6 +257,12 @@ fn window_goes_away() {
     fixture.wait("the toplevel of the gone client to be removed", || fixture.toplevel("two").is_none());
 }
 
+fn socket_goes_away_with_the_compositor() {
+    let name = Fixture::new().compositor.socket_name().to_string();
+    // It is free for the next one.
+    assert_eq!(Fixture::new().compositor.socket_name(), name);
+}
+
 fn pointer_reaches_the_client() {
     let fixture = Fixture::new();
     let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
@@ -1032,6 +1038,7 @@ const TESTS: &[(&str, fn())] = &[
         idle_stays_inhibited_while_one_of_two_inhibitors_is_left,
     ),
     ("idle_is_inhibited_by_a_popup", idle_is_inhibited_by_a_popup),
+    ("socket_goes_away_with_the_compositor", socket_goes_away_with_the_compositor),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
