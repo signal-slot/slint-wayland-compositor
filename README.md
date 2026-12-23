@@ -42,6 +42,23 @@ The crate and the build script of its user need the `experimental-module-builds`
 `slint-build`, which is what makes `@wayland_compositor` importable. It is experimental in Slint,
 and so is this crate.
 
+## Slint versions
+
+The crate works with Slint 1.19. The workspace build (the library and the examples, which import
+`@wayland_compositor`) and the protocol tests pass with Slint 1.19.0 and with 1.19.1, the newest
+release as of 2026-12-23. 1.18 and older do not satisfy the requirement.
+
+The requirement in `Cargo.toml` is `"1.19"`, which also lets cargo pick 1.20 and any later 1.x
+release. Those are not tested before they are published, and `experimental-module-builds`, which
+makes `@wayland_compositor` importable, is experimental: **it may break with any Slint minor
+release**. If it does, stay on the last version that worked: keep your `Cargo.lock`, or require
+that version exactly in your own `Cargo.toml` (`slint = "=1.19.1"` and `slint-build = "=1.19.1"`).
+
+A [weekly job](.github/workflows/slint-latest.yml) builds the workspace and runs the protocol tests
+with the newest published Slint to notice such a break. It runs
+[`scripts/test-latest-slint.sh`](scripts/test-latest-slint.sh), which you can run yourself; it
+leaves `Cargo.lock` as it was.
+
 ## Try it
 
 ```sh
@@ -86,7 +103,8 @@ system on Slint's linuxkms backend, see its README.
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
 
-Tested with Slint 1.19 on a desktop, and without a windowing system on:
+Tested with Slint 1.19 (see [Slint versions](#slint-versions)) on a desktop, and without a
+windowing system on:
 
 | Board | GPU | Result |
 |---|---|---|
