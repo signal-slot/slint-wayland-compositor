@@ -51,6 +51,9 @@ scripts/slint-demos.sh                      # fetches Slint and builds its demos
 PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 ```
 
+[`examples/minimal`](examples/minimal) shows a small on-screen keyboard while a text field of a client
+has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all there is to it.
+
 [`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
 the demos it starts are Wayland clients that show up inside it. It also runs without a windowing
 system on Slint's linuxkms backend, see its README.

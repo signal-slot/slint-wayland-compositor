@@ -55,6 +55,11 @@ Where to show the example depends on where the session runs:
   - `Xvfb :97 -screen 0 1280x800x24` with `DISPLAY=:97` and `WAYLAND_DISPLAY` unset. Input can be driven with `xdotool`, the screen recorded with `ffmpeg -f x11grab`. Slint renders through GLX there, so clients fall back to shared memory: this does not exercise the GPU buffer path.
   - Do not start a second compositor (`kwin_wayland --virtual`, a nested Weston) on that machine either. What needs a real GPU, like buffers on the GPU and clients that draw with wgpu, is verified on a board.
 
+The on-screen keyboard of `examples/minimal` (`ui/keyboard.slint`) was verified under Xvfb with `xdotool` and two throwaway clients that are not in the repository:
+
+- A Slint 1.19 application with a `LineEdit`, started with `SLINT_BACKEND=winit-software` (shared memory) and `WAYLAND_DEBUG=1`, which shows `zwp_text_input_v3.enable()` and the `commit_string` events. The keyboard appears when the line edit is clicked, types into it, and goes away when `weston-terminal`, which has no text input, gets the focus. Clicking a `Button` in the same client is not enough: it leaves the focus with the line edit.
+- A raw Wayland client made of `tests/protocol/client.rs` for a field with the purpose `number`, as winit cannot ask for that: the keyboard shows digits, above a fullscreen window.
+
 `pkill -f <pattern>` in a command line that itself contains the pattern kills the shell running it. Use `pkill -x`.
 
 ## Architecture
