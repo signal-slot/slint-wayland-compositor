@@ -51,7 +51,10 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
-use crate::buffer::{image_from_buffer, image_from_single_pixel, shm_bytes, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS};
+use crate::buffer::{
+    image_from_buffer, image_from_single_pixel, shm_bytes, shm_layout, Previous, ShmLayout, DEFAULT_SHM_MEMORY_LIMIT,
+    SHM_FORMATS,
+};
 use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
@@ -84,6 +87,15 @@ impl ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+/// What the image of a surface was made of.
+#[derive(Clone, Copy, PartialEq)]
+struct Source {
+    commit: CommitCounter,
+    /// If that was a wl_shm buffer, and nothing else was committed since: the next image can
+    /// then be made of this one and the damage.
+    shm: Option<ShmLayout>,
 }
 
 struct ToplevelEntry {
@@ -215,7 +227,7 @@ pub struct State {
     toplevels: Vec<ToplevelEntry>,
     next_id: u32,
     /// Contents of every surface that has a buffer.
-    images: HashMap<ObjectId, (CommitCounter, Image)>,
+    images: HashMap<ObjectId, (Source, Image)>,
     /// The memory the copy of the shm buffer of each surface takes.
     shm_memory: HashMap<ObjectId, (usize, WlSurface)>,
     /// How much all of them together may take.
@@ -708,7 +720,6 @@ impl State {
                 let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
                 let data = data.lock().unwrap();
                 let id = surface.id();
-                let commit = data.current_commit();
                 let Some(buffer) = data.buffer() else {
                     images.remove(&id);
                     *shm_freed |= shm_memory.remove(&id).is_some();
@@ -716,15 +727,18 @@ impl State {
                     return;
                 };
 
+                // The counter alone does not tell: smithay does not advance it for a buffer
+                // that comes without damage, also if that is of another size or format.
+                let source = Source { commit: data.current_commit(), shm: shm_layout(buffer) };
                 let kind = buffer_type(buffer);
                 if matches!(kind, Some(BufferType::SinglePixel)) {
                     // One pixel that says it all: nothing to import, and too small to
                     // count towards what the copies of shm buffers take.
                     let was_shm = shm_memory.remove(&id).is_some();
                     *shm_freed |= was_shm;
-                    if was_shm || !images.get(&id).is_some_and(|(seen, _)| *seen == commit) {
+                    if was_shm || !images.get(&id).is_some_and(|(seen, _)| *seen == source) {
                         match image_from_single_pixel(buffer) {
-                            Some(image) => images.insert(id, (commit, image)),
+                            Some(image) => images.insert(id, (source, image)),
                             None => images.remove(&id),
                         };
                     }
@@ -747,6 +761,10 @@ impl State {
                                 if !pending_imports.contains(surface) {
                                     pending_imports.push(surface.clone());
                                 }
+                                // Damage of a later shm buffer is relative to this one.
+                                if let Some((seen, _)) = images.get_mut(&id) {
+                                    seen.shm = None;
+                                }
                                 return;
                             }
                             image
@@ -756,10 +774,10 @@ impl State {
                     *shm_freed |= shm_memory.remove(&id).is_some();
                     refusals.push((surface.clone(), None));
                     match image {
-                        Some(image) => images.insert(id, (commit, image)),
+                        Some(image) => images.insert(id, (source, image)),
                         None => images.remove(&id),
                     };
-                } else if !images.get(&id).is_some_and(|(seen, _)| *seen == commit) {
+                } else if !images.get(&id).is_some_and(|(seen, _)| *seen == source) {
                     // Every surface of every client counts towards what the copies may
                     // take in total. A buffer that does not fit anymore is not shown.
                     let others: usize =
@@ -767,11 +785,21 @@ impl State {
                     let before = shm_memory.get(&id).map_or(0, |(size, _)| *size);
                     let size = shm_bytes(buffer);
                     let fits = size.is_some_and(|size| others.saturating_add(size) <= *shm_memory_limit);
-                    match size.filter(|_| fits).and_then(|size| Some((size, image_from_buffer(buffer)?))) {
+                    // Damage says what differs from a previous image of the same layout. With
+                    // a transform it is not used: smithay 0.7.0 gets damage in surface
+                    // coordinates wrong for some of them.
+                    let previous = images
+                        .get(&id)
+                        .filter(|(seen, _)| seen.shm == source.shm && data.buffer_transform() == Transform::Normal);
+                    let damage = previous.map(|(seen, _)| data.damage_since(Some(seen.commit)));
+                    let previous =
+                        previous.zip(damage.as_deref()).map(|((_, image), damage)| Previous { image, damage });
+                    let image = if fits { image_from_buffer(buffer, previous) } else { None };
+                    match size.zip(image) {
                         Some((size, image)) => {
                             *shm_freed |= size < before;
                             shm_memory.insert(id.clone(), (size, surface.clone()));
-                            images.insert(id, (commit, image));
+                            images.insert(id, (source, image));
                             refusals.push((surface.clone(), None));
                         }
                         None => {

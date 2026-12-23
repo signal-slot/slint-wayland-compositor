@@ -2,6 +2,7 @@
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
+use smithay::utils::{Buffer as BufferCoord, Rectangle};
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
@@ -17,6 +18,31 @@ pub const MAX_SHM_PIXELS: usize = 8192 * 8192;
 /// `Compositor::set_shm_memory_limit()` says otherwise. One buffer can be within its own
 /// limit, many of them on many surfaces still add up.
 pub const DEFAULT_SHM_MEMORY_LIMIT: usize = 1 << 30;
+
+/// What has to stay the same for the image of one wl_shm buffer to be the base of the next.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ShmLayout {
+    width: i32,
+    height: i32,
+    format: wl_shm::Format,
+}
+
+/// The layout of a wl_shm buffer, or `None` if it is not one.
+pub fn shm_layout(buffer: &WlBuffer) -> Option<ShmLayout> {
+    with_buffer_contents(buffer, |_, _, data: BufferData| ShmLayout {
+        width: data.width,
+        height: data.height,
+        format: data.format,
+    })
+    .ok()
+}
+
+/// What an image is made from, apart from the buffer: the image the surface showed before,
+/// made of a buffer of the same [`ShmLayout`], and where the new buffer differs from it.
+pub struct Previous<'a> {
+    pub image: &'a Image,
+    pub damage: &'a [Rectangle<i32, BufferCoord>],
+}
 
 /// The memory a copy of a wl_shm buffer takes, or `None` if it is not one.
 pub fn shm_bytes(buffer: &WlBuffer) -> Option<usize> {
@@ -37,7 +63,11 @@ pub fn image_from_single_pixel(buffer: &WlBuffer) -> Option<Image> {
 
 /// Copies a wl_shm buffer into an image. Returns `None` for anything else, and for buffers
 /// that are larger than [`MAX_DIMENSION`] or [`MAX_SHM_PIXELS`].
-pub fn image_from_buffer(buffer: &WlBuffer) -> Option<Image> {
+///
+/// With a previous image, only the damage is read from the buffer and everything else is what
+/// that image shows. The result is a new image in any case: Slint compares images by the
+/// pointer to their pixels, so it would not notice one that was changed in place.
+pub fn image_from_buffer(buffer: &WlBuffer, previous: Option<Previous>) -> Option<Image> {
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
         let (width, height) = (usize::try_from(data.width).ok()?, usize::try_from(data.height).ok()?);
         let (offset, stride) = (usize::try_from(data.offset).ok()?, usize::try_from(data.stride).ok()?);
@@ -62,17 +92,72 @@ pub fn image_from_buffer(buffer: &WlBuffer) -> Option<Image> {
         // range was checked against `len` above.
         let src = unsafe { std::slice::from_raw_parts(ptr, len) };
 
-        let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32);
-        for (index, out) in pixels.make_mut_slice().chunks_exact_mut(width).enumerate() {
-            let line = &src[offset + index * stride..][..row];
-            // Both formats are little endian 32 bit words, so B, G, R, A in memory.
-            // Wayland colors are premultiplied, like the image created below.
-            for (dst, bgra) in out.iter_mut().zip(line.as_chunks::<4>().0) {
-                *dst = Rgba8Pixel { r: bgra[2], g: bgra[1], b: bgra[0], a: if opaque { 255 } else { bgra[3] } };
+        let base = previous.and_then(|previous| {
+            let areas = damaged_areas(previous.damage, width, height)?;
+            let pixels = previous.image.to_rgba8_premultiplied()?;
+            ((pixels.width() as usize, pixels.height() as usize) == (width, height)).then_some((pixels, areas))
+        });
+        let (mut pixels, areas) = match base {
+            // Copying the bytes is several times faster than what `make_mut_slice()` does
+            // with pixels that are shared, which is to clone them one by one.
+            Some((before, areas)) => {
+                (SharedPixelBuffer::clone_from_slice(before.as_bytes(), width as u32, height as u32), areas)
+            }
+            None => (
+                SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32),
+                vec![Area { left: 0, top: 0, right: width, bottom: height }],
+            ),
+        };
+        let out = pixels.make_mut_slice();
+        for Area { left, top, right, bottom } in areas {
+            for y in top..bottom {
+                let line = &src[offset + y * stride..][..row][left * 4..right * 4];
+                // Both formats are little endian 32 bit words, so B, G, R, A in memory.
+                // Wayland colors are premultiplied, like the image created below.
+                for (dst, bgra) in out[y * width..][left..right].iter_mut().zip(line.as_chunks::<4>().0) {
+                    *dst = Rgba8Pixel { r: bgra[2], g: bgra[1], b: bgra[0], a: if opaque { 255 } else { bgra[3] } };
+                }
             }
         }
         Some(Image::from_rgba8_premultiplied(pixels))
     })
     .ok()
     .flatten()
+}
+
+/// A part of a buffer that is not empty and within it.
+struct Area {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+/// What a row of a damaged area costs on top of its pixels, counted in pixels.
+const ROW_COST: usize = 8;
+
+/// The parts of a buffer that damage covers, or `None` if converting them one by one is no
+/// less work than converting the whole buffer. Clients can send any number of rectangles,
+/// small ones and the same ones again: this bounds what a commit costs.
+fn damaged_areas(damage: &[Rectangle<i32, BufferCoord>], width: usize, height: usize) -> Option<Vec<Area>> {
+    let whole = width.checked_mul(height)?;
+    let clip = |start: i32, length: i32, end: usize| {
+        let within = |position: i32| usize::try_from(position).unwrap_or(0).min(end);
+        (within(start), within(start.saturating_add(length)))
+    };
+    let mut areas = Vec::new();
+    let mut cost = 0usize;
+    for rect in damage {
+        let (left, right) = clip(rect.loc.x, rect.size.w, width);
+        let (top, bottom) = clip(rect.loc.y, rect.size.h, height);
+        if left >= right || top >= bottom {
+            continue;
+        }
+        cost = cost.saturating_add((right - left).saturating_add(ROW_COST).saturating_mul(bottom - top));
+        if cost >= whole {
+            return None;
+        }
+        areas.push(Area { left, top, right, bottom });
+    }
+    Some(areas)
 }
