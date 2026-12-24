@@ -214,8 +214,9 @@ pub struct State {
     item_positions: HashMap<u32, (f32, f32)>,
     /// How near to the user each toplevel is, if the UI told. Only of toplevels that exist.
     item_stacking: HashMap<u32, i32>,
-    /// The toplevels in the order they were activated in, the latest last: the best guess
-    /// at how those are stacked that the UI says nothing about.
+    /// The toplevels in the order they were activated in, the latest last: who is next when
+    /// the active one is put aside, and the best guess at how those are stacked that the UI
+    /// says nothing about.
     activation_order: Vec<u32>,
     /// A client drags something around.
     dragging: bool,
@@ -1493,7 +1494,10 @@ impl State {
     /// Activates the toplevel that was used before the one with this id, if there is one.
     fn activate_next(&mut self, id: u32) {
         let can_be_active = |t: &&ToplevelEntry| t.id != id && t.announced && !t.minimized && !t.input_method;
-        match self.toplevels.iter().rev().find(can_be_active).map(|t| t.id) {
+        // `None`, one that was never activated, orders below every `Some`, and of those the
+        // newest is taken.
+        let last_used = |t: &&ToplevelEntry| self.activation_order.iter().position(|other| *other == t.id);
+        match self.toplevels.iter().filter(can_be_active).max_by_key(last_used).map(|t| t.id) {
             Some(next) => self.activate(next),
             None => self.clear_keyboard_focus(),
         }

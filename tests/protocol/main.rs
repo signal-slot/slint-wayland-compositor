@@ -4,6 +4,7 @@
 //! only those whose name contains the argument.
 
 mod accept;
+mod activation_order;
 mod client;
 mod hostile_moves;
 mod hostile_popups;
@@ -3342,6 +3343,9 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_icon_counts_towards_the_limit_of_shared_memory", drag_icon_counts_towards_the_limit_of_shared_memory),
     ("keys_are_released_when_the_keyboard_goes_elsewhere", keys_are_released_when_the_keyboard_goes_elsewhere),
     ("activating_a_window_that_is_gone_changes_nothing", activating_a_window_that_is_gone_changes_nothing),
+    ("activation_order_decides_who_follows_a_minimized_window", activation_order::follows_a_minimized_window),
+    ("activation_order_decides_who_follows_a_closed_window", activation_order::follows_a_closed_window),
+    ("activation_order_ends_with_windows_never_activated", activation_order::ends_with_windows_never_activated),
     ("activation_token_hands_over_the_focus", activation_token_hands_over_the_focus),
     ("activation_token_brings_back_a_minimized_toplevel", activation_token_brings_back_a_minimized_toplevel),
     ("activation_token_needs_the_focus", activation_token_needs_the_focus),
