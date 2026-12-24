@@ -221,7 +221,9 @@ pub struct State {
     rendering: bool,
     /// Surfaces showing a buffer on the GPU that has no texture yet.
     pending_imports: Vec<WlSurface>,
-    /// Destroyed buffers whose textures are to be deleted.
+    /// The buffer on the GPU that each surface shows, or will once it has a texture.
+    gpu_buffers: HashMap<ObjectId, ObjectId>,
+    /// Destroyed buffers whose textures are to be deleted when no surface shows them anymore.
     dead_buffers: Vec<ObjectId>,
     /// Something changed that Slint does not see as a change of an image.
     pub needs_redraw: bool,
@@ -351,6 +353,7 @@ impl State {
             gpu_unavailable: Some("Slint has not started to render".into()),
             rendering: false,
             pending_imports: Vec::new(),
+            gpu_buffers: HashMap::new(),
             dead_buffers: Vec::new(),
             needs_redraw: false,
             keymap,
@@ -971,6 +974,8 @@ impl State {
             importer,
             rendering,
             pending_imports,
+            gpu_buffers,
+            dead_buffers,
             needs_redraw,
             shm_memory,
             shm_memory_limit,
@@ -981,6 +986,9 @@ impl State {
         let shown = with_states(surface, |states| {
             let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
             let id = surface.id();
+            // Set again below if that is what the surface shows. If it is not, and the client
+            // has destroyed the buffer, only a frame can free what is kept for it.
+            *needs_redraw |= gpu_buffers.remove(&id).is_some() && !dead_buffers.is_empty();
             let Some(buffer) = data.buffer() else {
                 images.remove(&id);
                 *shm_freed |= shm_memory.remove(surface);
@@ -1006,10 +1014,17 @@ impl State {
                 // further ado. A buffer that comes back is the same image to Slint
                 // though, so it has to be told.
                 let image = match importer {
-                    Some(importer) if *rendering => importer.import(buffer),
+                    Some(importer) if *rendering => {
+                        let image = importer.import(buffer);
+                        if image.is_some() {
+                            gpu_buffers.insert(id.clone(), buffer.id());
+                        }
+                        image
+                    }
                     Some(importer) => {
                         *needs_redraw = true;
                         let image = importer.image(&buffer.id());
+                        gpu_buffers.insert(id.clone(), buffer.id());
                         if image.is_none() {
                             // Textures can only be created while Slint renders. Until
                             // then the surface keeps showing what it showed. It is the
@@ -1109,15 +1124,13 @@ impl State {
 
     /// Does what had to wait for the OpenGL context of Slint to be current.
     pub fn before_rendering(&mut self) {
-        // What clients have drawn just now belongs into the frame, and finds out about the
-        // textures of buffers that are gone already before these are deleted.
+        // What clients have drawn just now belongs into the frame, and decides which textures
+        // of buffers that are gone are still needed.
         self.convert_committed();
         // Including those the clients destroyed just now, which make room for new ones.
         self.note_gone_driver_buffers();
         let Some(importer) = &mut self.importer else { return };
-        for buffer in self.dead_buffers.drain(..) {
-            importer.forget(&buffer);
-        }
+        importer.forget_unshown(&mut self.dead_buffers, &self.gpu_buffers);
         self.rendering = true;
         for surface in std::mem::take(&mut self.pending_imports) {
             if surface.is_alive() {
@@ -1154,6 +1167,7 @@ impl State {
             self.gpu_unavailable = Some("Slint has stopped to render".into());
         }
         self.pending_imports.clear();
+        self.gpu_buffers.clear();
         self.dead_buffers.clear();
     }
 
@@ -1845,6 +1859,7 @@ impl CompositorHandler for State {
     fn destroyed(&mut self, surface: &WlSurface) {
         self.output.leave(surface);
         self.images.remove(&surface.id());
+        self.needs_redraw |= self.gpu_buffers.remove(&surface.id()).is_some() && !self.dead_buffers.is_empty();
         self.committed.1.remove(&surface.id());
         self.shm_freed |= self.shm_memory.remove(surface);
         self.refused.remove(&surface.id());
