@@ -1,7 +1,7 @@
 //! A Wayland client for the tests. It lives on a thread of its own, does what the test
 //! tells it to and writes down what the compositor tells it.
 
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -86,6 +86,8 @@ pub struct Log {
     /// What happened to this client as the target of a drag: "enter x y", "motion x y",
     /// "leave" and "drop".
     pub drag: Vec<String>,
+    /// How often this client was asked for what it offers.
+    pub asked: usize,
     /// What was dropped on this client.
     pub dropped: Vec<String>,
 }
@@ -134,6 +136,11 @@ pub struct State {
     drag_icon: Option<wl_surface::WlSurface>,
     /// What is being dragged over this client.
     drag_offer: Option<wl_data_offer::WlDataOffer>,
+    /// The clipboard and the primary selection, of whichever client.
+    offer: Option<wl_data_offer::WlDataOffer>,
+    primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
+    /// How often to ask for what is dropped, before the usual once.
+    pub requests_on_drop: usize,
     primary_manager: Option<primary_manager::ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<primary_device::ZwpPrimarySelectionDeviceV1>,
     text_input_manager: Option<text_input_manager::ZwpTextInputManagerV3>,
@@ -295,6 +302,34 @@ impl State {
                 assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+    }
+
+    /// Asks for the clipboard that many times, without wanting an answer.
+    pub fn ask_for_clipboard(&self, times: usize) {
+        let offer = self.offer.as_ref().expect("a clipboard");
+        ask_often(offer, times, |fd| offer.receive(TEXT.into(), fd));
+    }
+
+    /// The same for the primary selection.
+    pub fn ask_for_primary(&self, times: usize) {
+        let offer = self.primary_offer.as_ref().expect("a primary selection");
+        ask_often(offer, times, |fd| offer.receive(TEXT.into(), fd));
+    }
+
+    /// The same for what is dragged over this client.
+    pub fn ask_for_drag(&self, times: usize) {
+        let offer = self.drag_offer.as_ref().expect("a drag");
+        ask_often(offer, times, |fd| offer.receive(TEXT.into(), fd));
+    }
+
+    /// Reads the clipboard once as each of these types.
+    pub fn paste_as(&mut self, types: Vec<String>) {
+        let offer = self.offer.as_ref().expect("a clipboard");
+        for mime_type in types {
+            let write = read_into(self.log.clone(), |log, text| log.clipboard.push(text));
+            offer.receive(mime_type, write.as_fd());
+            self.in_flight.push(write);
         }
     }
 
@@ -882,6 +917,9 @@ impl Client {
             button_serial: 0,
             drag_icon: None,
             drag_offer: None,
+            offer: None,
+            primary_offer: None,
+            requests_on_drop: 0,
             primary_manager: None,
             primary_device: None,
             text_input_manager: None,
@@ -1351,6 +1389,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                 let write = read_into(state.log.clone(), |log, text| log.clipboard.push(text));
                 offer.receive(TEXT.into(), write.as_fd());
                 state.in_flight.push(write);
+                state.offer = Some(offer);
             }
             wl_data_device::Event::Enter { serial, x, y, id: Some(offer), .. } => {
                 offer.accept(serial, Some(TEXT.into()));
@@ -1368,6 +1407,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
             wl_data_device::Event::Drop => {
                 state.log.lock().unwrap().drag.push("drop".into());
                 if let Some(offer) = state.drag_offer.take() {
+                    ask_often(&offer, state.requests_on_drop, |fd| offer.receive(TEXT.into(), fd));
                     let write = read_into(state.log.clone(), |log, text| log.dropped.push(text));
                     offer.receive(TEXT.into(), write.as_fd());
                     offer.finish();
@@ -1393,6 +1433,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_data_source::Event::Send { fd, .. } = event {
+            state.log.lock().unwrap().asked += 1;
             let text = state.selection.clone().unwrap_or_default();
             let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), text.as_bytes());
         }
@@ -1460,6 +1501,19 @@ delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
 delegate_noop!(State: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 delegate_noop!(State: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 
+/// Has the source of an offer asked for its data many times, with nobody to read it.
+fn ask_often(offer: &impl Proxy, times: usize, receive: impl Fn(BorrowedFd)) {
+    let connection = Connection::from_backend(offer.backend().upgrade().expect("a connection"));
+    let nowhere = std::fs::File::options().write(true).open("/dev/null").unwrap();
+    for asked in 1..=times {
+        receive(nowhere.as_fd());
+        // Neither the connection nor the system takes all of the file descriptors at once.
+        if asked % 100 == 0 {
+            connection.roundtrip().expect("the compositor to read the requests");
+        }
+    }
+}
+
 /// A pipe whose content ends up in the log once the other side has written it. Returns
 /// the end to write to, which has to live until the compositor got it.
 fn read_into(log: Arc<Mutex<Log>>, store: impl FnOnce(&mut Log, String) + Send + 'static) -> OwnedFd {
@@ -1490,6 +1544,7 @@ impl Dispatch<primary_device::ZwpPrimarySelectionDeviceV1, ()> for State {
             let write = read_into(state.log.clone(), |log, text| log.primary.push(text));
             offer.receive(TEXT.into(), write.as_fd());
             state.in_flight.push(write);
+            state.primary_offer = Some(offer);
         }
     }
 
@@ -1508,6 +1563,7 @@ impl Dispatch<primary_source::ZwpPrimarySelectionSourceV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let primary_source::Event::Send { fd, .. } = event {
+            state.log.lock().unwrap().asked += 1;
             let text = state.selection.clone().unwrap_or_default();
             let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), text.as_bytes());
         }

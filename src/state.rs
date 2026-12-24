@@ -39,15 +39,15 @@ use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandle
 use smithay::wayland::fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
-    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, DnDGrab, ServerDndGrabHandler,
 };
 use smithay::wayland::selection::primary_selection::{
     set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
 };
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    PopupSurface, PositionerState, ShellClient, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
@@ -74,6 +74,8 @@ use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, Vie
 #[derive(Default)]
 pub struct ClientState {
     compositor_state: CompositorClientState,
+    /// What it was asked for and may not have read yet, see `crate::receive`.
+    pub unread: Mutex<crate::receive::Unread>,
     /// The application lets this client be an input method, see `crate::input_method`.
     input_method: bool,
     /// The process, where asking the connection for it would not tell.
@@ -232,6 +234,8 @@ pub struct State {
     activation_order: Vec<u32>,
     /// A client drags something around.
     dragging: bool,
+    /// Whom the selections and what is dragged come from, see `crate::receive`.
+    offers: crate::receive::Offers,
     /// The surface that follows the pointer meanwhile, and where its top left corner is
     /// relative to the pointer.
     drag_icon: Option<(WlSurface, Point<i32, Logical>)>,
@@ -349,6 +353,7 @@ impl State {
             item_stacking: HashMap::new(),
             activation_order: Vec::new(),
             dragging: false,
+            offers: Default::default(),
             drag_icon: None,
             drag_icon_frame: FrameWait::default(),
             presentation: Presentation::new(dh),
@@ -1246,8 +1251,13 @@ impl State {
         self.pointer_taken_from = None;
         let Some(pointer) = self.seat.get_pointer() else { return };
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
+        let surface = focus.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(self, focus, &event);
         pointer.frame(self);
+        // Not `dragging`, which goes by the last drag that ended or began.
+        if pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<Self>>().is_some()) == Some(true) {
+            self.offers.drag_moved(&self.display_handle.backend_handle(), surface.as_ref());
+        }
     }
 
     /// The surface of the toplevel that was activated last, if it still is the active one.
@@ -1778,11 +1788,18 @@ impl XdgShellHandler for State {
         &mut self.xdg_shell_state
     }
 
+    fn client_pong(&mut self, client: ShellClient) {
+        crate::receive::answered(&self.display_handle.backend_handle(), &client);
+    }
+
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         self.output.enter(surface.wl_surface());
         let id = self.next_id;
         self.next_id += 1;
         let client = self.display_handle.get_client(surface.wl_surface().id()).ok();
+        if let Some(client) = &client {
+            crate::receive::note_shell(client, surface.client());
+        }
         let input_method = client.as_ref().is_some_and(ClientState::is_input_method);
         let told_pid = client.as_ref().and_then(|client| client.get_data::<ClientState>()?.pid);
         let pid = told_pid.unwrap_or_else(|| {
@@ -2014,7 +2031,8 @@ impl SeatHandler for State {
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
         self.activation.set_focused_client(client.as_ref().map(|client| client.id()));
         set_data_device_focus(&self.display_handle, seat, client.clone());
-        set_primary_focus(&self.display_handle, seat, client);
+        set_primary_focus(&self.display_handle, seat, client.clone());
+        self.offers.focus_changed(&self.display_handle.backend_handle(), client.as_ref());
         self.text_inputs.set_focus(focused);
     }
 
@@ -2047,6 +2065,11 @@ impl PrimarySelectionHandler for State {
 
 impl SelectionHandler for State {
     type SelectionUserData = ();
+
+    /// Called for the client that has the keyboard only.
+    fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.offers.selection_changed(target, source.is_some());
+    }
 }
 
 impl DataDeviceHandler for State {
@@ -2056,7 +2079,7 @@ impl DataDeviceHandler for State {
 }
 
 impl ClientDndGrabHandler for State {
-    fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
+    fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
         self.dragging = true;
         // The icon starts at the pointer, whatever was committed to the surface before.
         self.drag_icon = icon.clone().map(|icon| (icon, Point::default()));
@@ -2064,6 +2087,7 @@ impl ClientDndGrabHandler for State {
             self.send_scale(icon);
         }
         self.drag_changed = true;
+        self.offers.drag_started(source.and_then(|source| source.client()));
         // The pointer may not move for a while.
         self.tell_drag_position();
     }

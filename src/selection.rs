@@ -31,13 +31,13 @@ use smithay::wayland::selection::primary_selection::{
 use crate::state::State;
 
 /// How many MIME types a source can offer. Office programs offer some dozens.
-const MAX_TYPES: usize = 256;
+pub const MAX_TYPES: usize = 256;
 
 /// How many bytes the events that tell another client about the types of a source can take
 /// together. The types of office programs take a few KiB. A connection holds about 200 KiB
 /// for a client that is not reading (`net.core.wmem_default`), and a change of the focus
 /// sends the types of two sources, clipboard and primary selection.
-const MAX_BYTES: usize = 16 * 1024;
+pub const MAX_BYTES: usize = 16 * 1024;
 
 /// What a source has offered so far.
 #[derive(Default)]

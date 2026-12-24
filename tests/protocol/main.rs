@@ -10,6 +10,7 @@ mod hostile_limits;
 mod hostile_moves;
 mod hostile_objects;
 mod hostile_popups;
+mod hostile_receive;
 mod hostile_requests;
 mod hostile_selection;
 mod input_region;
@@ -3517,6 +3518,12 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_limits_pools_beyond_the_limit", hostile_limits::pools_beyond_the_limit),
     ("hostile_limits_pools_within_the_limit", hostile_limits::pools_within_the_limit),
     ("hostile_limits_pools_with_many_buffers", hostile_limits::pools_with_many_buffers),
+    ("hostile_receive_of_the_clipboard", hostile_receive::clipboard),
+    ("hostile_receive_of_the_primary_selection", hostile_receive::primary_selection),
+    ("hostile_receive_of_a_drag", hostile_receive::drag_before_the_drop),
+    ("hostile_receive_of_a_drop", hostile_receive::drop_of_a_drag),
+    ("hostile_receive_every_type_of_a_busy_client", hostile_receive::every_type_of_a_busy_client),
+    ("hostile_receive_again_and_again", hostile_receive::again_and_again),
     ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),
 ];
 
