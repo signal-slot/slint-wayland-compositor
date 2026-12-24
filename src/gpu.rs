@@ -71,6 +71,11 @@ impl GpuImporter {
     pub unsafe fn new(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> Result<Self, String> {
         use egl_ffi::egl;
 
+        // smithay panics when it cannot load the library.
+        if libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY).is_null() {
+            return Err("libEGL.so.1 cannot be loaded".into());
+        }
+
         egl_ffi::make_sure_egl_is_loaded().map_err(|e| e.to_string())?;
         let display = egl::GetCurrentDisplay();
         let context = egl::GetCurrentContext();
