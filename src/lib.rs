@@ -102,9 +102,11 @@ pub struct View {
     pub x: f32,
     /// Vertical position relative to the top left corner of the toplevel, in logical pixels.
     pub y: f32,
-    /// Width in logical pixels, which the image is shown at.
+    /// Width in logical pixels, which the image is shown at. Not always a whole number: a
+    /// buffer the client drew for a fractional scale is shown pixel by pixel.
     pub width: f32,
-    /// Height in logical pixels, which the image is shown at.
+    /// Height in logical pixels, which the image is shown at. Like the width, not always a
+    /// whole number.
     pub height: f32,
     /// What the client drew, usually larger than the logical size when the output is scaled.
     pub image: slint::Image,
@@ -236,6 +238,9 @@ pub enum Event {
 pub struct BufferRefusal {
     /// The toplevel the buffer belongs to, if it belongs to one. A dmabuf is refused when
     /// it is created, which is before it is used for anything, so there is none then.
+    ///
+    /// The toplevel may be one that was never announced with [`Event::ToplevelChanged`],
+    /// for example because the first buffer of its window is the one that is refused.
     pub toplevel: Option<u32>,
     /// Why the buffer is not shown.
     pub reason: RefusalReason,
@@ -528,6 +533,11 @@ async fn pause_accepting(weak: &Weak<Inner>) {
 ///
 /// Shutting down disconnects the clients. No event tells about the toplevels that go with the
 /// compositor: an application that shows them without `bind()` removes them itself.
+///
+/// A compositor that is dropped while a client with a `wl_data_device`, which toolkits make
+/// for the clipboard and drag and drop, is connected leaves its seat in memory, through a
+/// reference cycle in smithay 0.7.0. This matters only to an application that creates and
+/// drops compositors again and again.
 ///
 /// Methods that take the id of a toplevel do nothing if there is no toplevel with that id,
 /// for example because it was closed meanwhile.
@@ -967,13 +977,17 @@ impl Compositor {
     ///
     /// Clients then usually drop their decoration. What to fill is up to the UI, which asks
     /// for the size with [`Compositor::resize`].
+    ///
+    /// What a client asks for itself shows in [`Toplevel::fullscreen`] and needs no call of
+    /// this in return: [`Compositor::resize`] answers it.
     pub fn set_fullscreen(&self, id: u32, fullscreen: bool) {
         self.inner.with(|_, state| state.set_fullscreen(id, fullscreen));
     }
 
     /// Asks the client to give a toplevel this size, in logical pixels. If the width or the
     /// height is not above zero, or is not a finite number, the size is left to the client,
-    /// both of it. Sizes are clamped to [`MAX_SIZE`].
+    /// both of it. Both are rounded to whole pixels first, so what rounds to zero counts as
+    /// zero. Sizes are clamped to [`MAX_SIZE`].
     pub fn resize(&self, id: u32, width: f32, height: f32) {
         self.inner.with(|_, state| state.resize(id, pixels(width), pixels(height)));
     }
@@ -1257,6 +1271,10 @@ impl Compositor {
     /// This can be called again, for the same component or for another one, which then shows
     /// all toplevels there are. The component bound before shows none from then on, and the
     /// other properties of its global stay what they were.
+    ///
+    /// When the window of the component bound before goes away after that, clients may get no
+    /// buffers on the GPU anymore and have to use shared memory: its end can take with it
+    /// what was set up for the new window. (This is from reading the code, not tried.)
     ///
     /// The callbacks hold a [`Compositor`], so the compositor lives as long as the component,
     /// and as long as those that were bound before.

@@ -43,6 +43,11 @@ The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible
 was added to Q2, Q9, Q11 and Q12, were found later, at commit `6cbb55c`. Each says whether it has
 to be decided before 0.1.0.
 
+[Q20](#q20-a-toplevel-whose-buffer-is-refused) and
+[Q21](#q21-the-area-menus-have-to-stay-in) were added at commit `e584b58`, from reading the sources.
+Of them, what `toplevels` and `ToplevelRemoved` mean for a refused window (Q20) is to be decided
+before 0.1.0.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal needs more than about 8 changed lines there, and most need none.
@@ -73,7 +78,7 @@ What Q1 to Q15 cost, each tried alone:
 | `Toplevel::views` | keep |
 | `Event` | Q1 |
 | `Event::ToplevelChanged` | keep |
-| `Event::ToplevelRemoved` | Q3 |
+| `Event::ToplevelRemoved` | Q3, Q20 |
 | `Event::CursorChanged`, `IdleInhibitedChanged`, `TextInputChanged` | keep |
 | `Event::InputMethodConnectedChanged` (added since `e5a787f`) | keep |
 | `Event::DragChanged` with `active`, `icon` | Q1 (fields of a variant) |
@@ -115,7 +120,7 @@ What Q1 to Q15 cost, each tried alone:
 | `set_output_size()` | Q10 |
 | `set_output_scale()` | keep |
 | `set_shm_memory_limit()`, `set_gpu_memory_limit()` | keep; getters can be added |
-| `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13 |
+| `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13; `activate()` of a refused toplevel: Q20 |
 | `resize_drag()` | Q3, Q7 |
 | `set_item_position()` | Q3, Q7, Q13 |
 | `set_item_stacking()` | Q3, Q7, Q9 |
@@ -684,11 +689,57 @@ take the pointer away too.
 
 **Breaks.** Nothing in `examples/` or the tests.
 
+### Q20: a toplevel whose buffer is refused
+
+**Problem.** Such a toplevel is alive, but the UI is told that it is gone.
+
+- `activate()` with its id gives it the keyboard, although the UI has no item for it: what is typed
+  goes into a window that cannot be seen. It takes the focus from whichever window had it.
+  `State::activate()` does not look at whether a toplevel is refused; only choosing the next one by
+  itself does.
+- No state says that it is refused. With `bind()`, `ToplevelRemoved` takes it out of
+  `WaylandCompositor.toplevels` and `BufferRefused` goes to standard error. The UI therefore cannot
+  offer to close it, or to un-maximize it, which can be what makes it fit again. (An application
+  with a handler of its own gets the id with `BufferRefused`, and `close()`, `set_maximized()` and
+  `resize()` work with it.)
+- When it comes back, it is new to the UI: it is at the end of the model, its item is a new one, so
+  the position the UI had for it is lost, and `focus-on-create` gives it the keyboard.
+
+**Proposal.** Keep the toplevel in the model while its buffer is refused, with no views, the size
+last told, and `refused: bool` in `Toplevel` and `WaylandToplevel`. The item then lives on, with its
+position, and nothing takes the focus when the window is back. `activate()` should leave a refused
+toplevel without the keyboard, which needs no change of the API.
+
+**Before 0.1.0?** Keeping it in the model, yes: it changes what `ToplevelRemoved` and `toplevels`
+promise. The field breaks nothing in `.slint` later, and in Rust neither once Q1 is done. The fix
+of `activate()` can come at any time.
+
+**Breaks.** Nothing in `examples/` would fail to compile. Their frames would stay, with nothing in
+them, until they show something for `refused`. Not tried.
+
+### Q21: the area menus have to stay in
+
+**Problem.** A UI cannot say which part of the window menus and other popups of clients have to stay
+in, for example the part above a task bar, or beside a panel. The compositor places a popup where
+its client asks. A change that keeps popups within the output has been prepared, but the output is
+the whole window of the UI, so a menu can still open over or under what the UI draws there.
+
+**Proposal.** `pub fn set_popup_area(&self, x: f32, y: f32, width: f32, height: f32)`, relative to
+the window of the UI, or four `length` properties of `WaylandCompositor` that the UI sets, unlike
+the others there. Without it, the whole output, as with that change. As the compositor has to know
+where the items are to apply it, it works where `set_item_position()` is told, which
+`ShellSurfaceItem` does by itself.
+
+**Before 0.1.0?** No: a method or a property of the global can be added at any time.
+
+**Breaks.** Nothing in `examples/` or the tests. `examples/minimal` could leave out its task bar.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
   connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
-  `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2).
+  `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2),
+  the area for popups (Q21).
 - A component for the client's cursor, if a UI has to put it in to change anything (Q18).
 - Another constructor with options: the name of the socket, the keyboard layout.
 - `.slint`: fields of the structs, properties and callbacks of the global, return values.
