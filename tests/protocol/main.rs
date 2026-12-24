@@ -46,6 +46,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 mod frame_callbacks;
 mod gaps_text;
 mod hostile_xdg;
+mod popup_edges;
 mod program_start;
 mod rebind;
 mod shell_answers;
@@ -3584,6 +3585,18 @@ const TESTS: &[(&str, fn())] = &[
     ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),
     ("single_pixel_buffer_frees_shared_memory", single_pixel_buffer_frees_shared_memory),
     ("popup_is_a_view_that_takes_the_pointer", popup_is_a_view_that_takes_the_pointer),
+    ("popup_edges_flips", popup_edges::flips),
+    ("popup_edges_slides", popup_edges::slides),
+    ("popup_edges_is_resized", popup_edges::is_resized),
+    ("popup_edges_stays_where_there_is_room", popup_edges::stays_where_there_is_room),
+    ("popup_edges_stays_when_nothing_is_allowed", popup_edges::stays_when_nothing_is_allowed),
+    ("popup_edges_stays_without_a_told_position", popup_edges::stays_without_a_told_position),
+    ("popup_edges_nested_goes_by_its_parent", popup_edges::nested_goes_by_its_parent),
+    ("popup_edges_repositioned_is_adjusted", popup_edges::repositioned_is_adjusted),
+    ("popup_edges_is_shown_where_it_was_told_to_be", popup_edges::is_shown_where_it_was_told_to_be),
+    ("popup_edges_extreme_values_do_no_harm", popup_edges::extreme_values_do_no_harm),
+    ("popup_edges_in_a_popup_without_a_parent_does_no_harm", popup_edges::in_a_popup_without_a_parent_does_no_harm),
+    ("popup_edges_far_from_the_output_goes_only_so_far", popup_edges::far_from_the_output_goes_only_so_far),
     ("hostile_popup_does_not_get_the_keys", hostile_popups::does_not_get_the_keys),
     ("hostile_popup_checks_leave_menus_alone", hostile_popups::checks_leave_menus_alone),
     (
