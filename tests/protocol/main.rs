@@ -6,6 +6,7 @@
 mod accept;
 mod activated_state;
 mod activation_order;
+mod border_subsurfaces;
 mod bound_ui;
 mod brackets;
 mod client;
@@ -3406,6 +3407,13 @@ const TESTS: &[(&str, fn())] = &[
         gaps_windows::a_cursor_that_was_refused_shows_when_a_window_makes_room,
     ),
     ("gaps_windows_pools_of_released_buffers_do_not_count", gaps_windows::pools_of_released_buffers_do_not_count),
+    ("border_subsurfaces_without_a_region", border_subsurfaces::without_a_region),
+    ("border_subsurfaces_with_a_region", border_subsurfaces::with_a_region),
+    ("border_subsurfaces_with_an_empty_region", border_subsurfaces::with_an_empty_region),
+    ("border_subsurfaces_far_away", border_subsurfaces::far_away),
+    ("border_subsurfaces_nested", border_subsurfaces::nested),
+    ("border_subsurfaces_moved_and_removed", border_subsurfaces::moved_and_removed),
+    ("border_subsurfaces_press_resizes_the_window", border_subsurfaces::press_resizes_the_window),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("input_region_lets_a_window_be_resized_in_its_shadow", input_region::resize_in_the_shadow),
