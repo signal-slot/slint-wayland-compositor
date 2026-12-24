@@ -265,6 +265,18 @@ component ClientWindow inherits Rectangle {
         }
     }
 
+    // The size of the window of the launcher. When it shrinks, floating windows move in, so
+    // that enough of them stays to drag them by. Not by the area: that also ends at the
+    // on-screen keyboard, which is not to move windows for good.
+    in property <length> screen-width;
+    in property <length> screen-height;
+    changed screen-width => {
+        root.float-x = min(root.float-x, max(0px, root.screen-width - 120px));
+    }
+    changed screen-height => {
+        root.float-y = min(root.float-y, max(0px, root.screen-height - 48px));
+    }
+
     // Switching between floating and filling moves the frame of the window from where it was
     // to where it goes, while the client draws in its new size. The content is shown as it
     // is, clipped to the frame: scaled, it would jump whenever the client delivers the new
@@ -292,7 +304,7 @@ component ClientWindow inherits Rectangle {
 
     // Long enough for the client to have drawn in the new size, and for the size it ends
     // up with to have been animated to.
-    Timer {
+    settle := Timer {
         interval: 700ms;
         running: root.settling;
         triggered => {
@@ -335,6 +347,10 @@ component ClientWindow inherits Rectangle {
         if root.fill {
             root.apply-mode();
         }
+        // The window stays where it appears. That may depend on its place in the model, which
+        // changes when an earlier window goes: assigning ends such a binding.
+        root.float-x = root.float-x;
+        root.float-y = root.float-y;
     }
     // Clients drop their decoration for the mode, and get it back when it ends.
     changed fill-mode => {
@@ -342,11 +358,14 @@ component ClientWindow inherits Rectangle {
     }
     changed fill => {
         root.settled-fill = root.fill;
-        root.settling = true;
-        if root.fill {
+        // Right after the last switch the client may not have drawn in the size it was asked
+        // for, so what it shows is not the size to go back to.
+        if root.fill && !root.settling {
             root.float-width = toplevel.width;
             root.float-height = toplevel.height;
         }
+        root.settling = true;
+        settle.restart();
         root.apply-mode();
     }
     changed bar-height => {
@@ -897,6 +916,8 @@ export component LauncherWindow inherits Window {
             area-width: root.width - self.area-x;
             area-height: root.area-bottom - self.area-y;
             typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
+            screen-width: root.width;
+            screen-height: root.height;
             raise => {
                 root.top += 1;
                 self.order = root.top;
