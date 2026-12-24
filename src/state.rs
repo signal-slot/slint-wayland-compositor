@@ -2118,6 +2118,8 @@ impl State {
     /// another key. Something that types always goes up for the release of a character, as the
     /// client would repeat a key that is left down without end. If it is the wrong one of two
     /// keys, the other follows with the next release.
+    ///
+    /// NumLock does the same to the keys of a keypad. No modifier held here tells about that.
     fn released_keys(&self, keymap: &Keymap, text: &str) -> Vec<String> {
         let name = text.to_lowercase();
         if self.pressed_keys.contains_key(&name) {
@@ -2130,15 +2132,20 @@ impl State {
                 return vec![name.clone()];
             }
         }
-        // Keys pressed with the Shift and AltGr of now would have been released with their name.
+        // Keys pressed with the Shift and AltGr of now would have been released with their name,
+        // unless they are of a keypad and NumLock changed.
         let held = self.held_levels(keymap);
         let renamed: Vec<&String> =
             self.pressed_keys.keys().filter(|name| self.pressed_with.get(*name) != Some(&held)).collect();
         if let Some(name) = renamed.iter().find(|name| on_same_keypad_key(name, text)) {
             return vec![name.to_string()];
         }
+        // The other name of a keypad key after NumLock changed, which may be any key that is down.
+        // It can also be that of another key, like End: if that is down, it was taken above, and
+        // its release then finds the keypad key here.
+        let keypad = self.pressed_keys.keys().find(|name| on_same_keypad_key(name, text));
         if !is_character(text) {
-            return Vec::new();
+            return keypad.into_iter().cloned().collect();
         }
         // The text is what the key types on a layout of the host that differs from the keymap of
         // the clients. Which key that is cannot be told. Space can be renamed, too: some layouts
@@ -2148,8 +2155,9 @@ impl State {
         if !typed.is_empty() {
             return typed;
         }
-        // Not every backend tells about AltGr.
-        self.pressed_keys.keys().filter(types).cloned().collect()
+        // Not every backend tells about AltGr. So what was released can be a key that types as well
+        // as one of a keypad, and neither may stay down: both go up.
+        keypad.into_iter().chain(self.pressed_keys.keys().filter(types)).cloned().collect()
     }
 
     pub fn key(&mut self, text: &str, pressed: bool) {

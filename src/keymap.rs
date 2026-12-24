@@ -153,7 +153,7 @@ pub fn is_character(text: &str) -> bool {
 }
 
 /// Whether these are the texts of one key of a keypad, whose digits and arrows change places when
-/// Shift goes down or up.
+/// NumLock is switched or Shift goes down or up.
 pub fn on_same_keypad_key(text: &str, other: &str) -> bool {
     const KEYS: [(&str, &str); 11] = [
         ("0", "\u{F727}"),
