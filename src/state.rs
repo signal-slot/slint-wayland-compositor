@@ -303,6 +303,14 @@ pub struct State {
 impl State {
     pub fn new(display_handle: DisplayHandle) -> Self {
         let dh = &display_handle;
+        // Clients are told the globals in the order they are created in, and some toolkits set
+        // up a seat as soon as they are told about it, with what they know by then. So what
+        // hands out an object per seat comes before the seat: EFL 1.27 makes a data device
+        // only if it knows the manager already, and has no clipboard and no drag and drop
+        // otherwise. GTK and Qt cope with either order.
+        let data_device_state = DataDeviceState::new::<State>(dh);
+        let primary_selection_state = PrimarySelectionState::new::<State>(dh);
+        let text_inputs = TextInputs::new(dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(dh, "seat0");
         // Without a usable xkb installation there is still a pointer. Without the directory
@@ -349,9 +357,9 @@ impl State {
             viewporter_state: ViewporterState::new::<State>(dh),
             single_pixel_buffer_state: SinglePixelBufferState::new::<State>(dh),
             idle: IdleInhibit::new(dh),
-            primary_selection_state: PrimarySelectionState::new::<State>(dh),
+            primary_selection_state,
             shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
-            data_device_state: DataDeviceState::new::<State>(dh),
+            data_device_state,
             selection_sources: Default::default(),
             gone_devices: Default::default(),
             seat_state,
@@ -378,7 +386,7 @@ impl State {
             keymap,
             pressed_keys: HashMap::new(),
             pressed_with: HashMap::new(),
-            text_inputs: TextInputs::new(dh),
+            text_inputs,
             item_positions: HashMap::new(),
             item_stacking: HashMap::new(),
             activation_order: Vec::new(),
