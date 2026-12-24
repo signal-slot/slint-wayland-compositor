@@ -37,6 +37,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+mod frame_callbacks;
 mod hostile_xdg;
 mod rebind;
 
@@ -3238,6 +3239,9 @@ const TESTS: &[(&str, fn())] = &[
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
+    ("frame_callbacks_go_with_a_surface", frame_callbacks::go_with_a_surface),
+    ("frame_callbacks_go_with_a_synchronized_subsurface", frame_callbacks::go_with_a_synchronized_subsurface),
+    ("frame_callbacks_go_with_a_client", frame_callbacks::go_with_a_client),
     ("configure_nobody_answered_is_sent_without_a_frame", configure_nobody_answered_is_sent_without_a_frame),
     ("presentation_clock_is_told", presentation_clock_is_told),
     ("presentation_of_a_replaced_commit_is_discarded", presentation_of_a_replaced_commit_is_discarded),

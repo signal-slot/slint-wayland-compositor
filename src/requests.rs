@@ -6,6 +6,12 @@
 //! hand below: what is wrong with a request is dealt with, and everything else is forwarded. The
 //! rest of the file is what `delegate_compositor!` and `delegate_shm!` stand for, without these
 //! interfaces.
+//!
+//! smithay also leaves the frame callbacks of a surface that is destroyed in the client's table of
+//! objects, where they stay for as long as the client does. They are destroyed with the surface
+//! here.
+
+use std::sync::Mutex;
 
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::{
@@ -22,7 +28,9 @@ use smithay::reexports::wayland_server::protocol::{
 use smithay::reexports::wayland_server::{
     delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
 };
-use smithay::wayland::compositor::{CompositorState, RegionUserData, SubsurfaceUserData, SurfaceUserData};
+use smithay::wayland::compositor::{
+    with_states, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData,
+};
 use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
 use crate::limits::{self, end_client, identify, ShmPools};
@@ -54,6 +62,41 @@ fn clip(x: &mut i32, y: &mut i32, width: &mut i32, height: &mut i32) -> bool {
     *width > 0 && *height > 0
 }
 
+/// The frame callbacks a surface was asked for, also those of commits that wait for the parent,
+/// which smithay does not show. Answered ones stay in here until the list is full.
+/// `crate::limits` bounds how many are not answered.
+#[derive(Default)]
+struct Callbacks(Mutex<Vec<WlCallback>>);
+
+/// Notes the frame callback that was just added to a surface.
+fn note_callback(surface: &WlSurface) {
+    with_states(surface, |states| {
+        let added = states.cached_state.get::<SurfaceAttributes>().pending().frame_callbacks.last().cloned();
+        states.data_map.insert_if_missing_threadsafe(Callbacks::default);
+        let mut callbacks = states.data_map.get::<Callbacks>().unwrap().0.lock().unwrap();
+        // Only when the list is full, and with room for as many again afterwards, so that a
+        // callback costs the same however many there are.
+        if callbacks.len() == callbacks.capacity() {
+            callbacks.retain(Resource::is_alive);
+            let len = callbacks.len();
+            callbacks.reserve(len + 1);
+        }
+        callbacks.extend(added);
+    });
+}
+
+/// Destroys the frame callbacks of a surface that nobody is going to answer anymore.
+fn destroy_callbacks(surface: &WlSurface) {
+    let Some(handle) = surface.handle().upgrade() else { return };
+    let callbacks = with_states(surface, |states| {
+        states.data_map.get::<Callbacks>().map(|callbacks| std::mem::take(&mut *callbacks.0.lock().unwrap()))
+    });
+    for callback in callbacks.into_iter().flatten().filter(Resource::is_alive) {
+        // Fails only if the client is gone, and the callback with it.
+        let _ = handle.destroy_object::<State>(&callback.id());
+    }
+}
+
 impl Dispatch<WlSurface, SurfaceUserData> for State {
     fn request(
         state: &mut Self,
@@ -79,6 +122,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
         <CompositorState as Dispatch<_, _, Self>>::request(state, client, surface, request, data, display, data_init);
         // Not before, as smithay is what initializes the callback.
         if is_callback {
+            note_callback(surface);
             if let Err(message) = limits::count_callback(surface) {
                 end_client(display, surface, message);
             }
@@ -87,6 +131,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
 
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
         objects::forget(surface, client.clone());
+        destroy_callbacks(surface);
         <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, surface, data);
     }
 }
