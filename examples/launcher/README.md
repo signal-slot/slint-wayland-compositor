@@ -47,7 +47,9 @@ the board, and start the launcher there with `SLINT_BACKEND=linuxkms-skia-opengl
 
 `deploy/reterminal/` has what makes a reTerminal (Raspberry Pi CM4) boot into the launcher: a
 systemd unit that runs it on `tty1` with the panel rotated to landscape (on the panel even with
-a monitor on HDMI), and a udev rule that rotates the touches to match. The binaries go to
+a monitor on HDMI), and a udev rule that rotates the touches to match. The unit sets
+`SLINT_SCALE_FACTOR=1.5` and `--fill`, so that controls are large enough for a finger on the
+5 inch panel and windows take the size that is left beside the list. The binaries go to
 `/opt/slint-demo`.
 
 ## Assets

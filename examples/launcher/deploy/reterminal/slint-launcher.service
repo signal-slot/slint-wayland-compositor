@@ -16,7 +16,11 @@ Environment=SLINT_BACKEND=linuxkms-skia-opengl
 Environment=SLINT_KMS_ROTATION=90
 # With a monitor on HDMI, Slint takes that output and the panel stays without the launcher.
 Environment=SLINT_DRM_OUTPUT=DSI-1
-ExecStart=/opt/slint-demo/launcher
+# There is only a finger to use it with, and the panel has 5 inches: this makes a control of
+# 48px 6.2 mm high instead of 4.2 mm. At 1.25, windows begin between two pixels and are blurred.
+Environment=SLINT_SCALE_FACTOR=1.5
+# What is left beside the list is narrower than most windows: --fill gives them the size of it.
+ExecStart=/opt/slint-demo/launcher --fill
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
