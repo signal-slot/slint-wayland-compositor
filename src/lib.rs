@@ -778,6 +778,9 @@ impl Compositor {
     ///
     /// `None` means that they can, which requires [`Compositor::bind`] and Slint to render
     /// with OpenGL ES on EGL. Slint starts to render when the window is shown.
+    ///
+    /// With a renderer that never calls the rendering notifier (Slint's software renderer,
+    /// Skia drawing in software), the reason stays what it was before the first frame.
     pub fn gpu_buffers_unavailable_reason(&self) -> Option<String> {
         self.inner.core.borrow().state.gpu_unavailable.clone()
     }
@@ -1160,7 +1163,11 @@ impl Compositor {
     ///   GPU get shown without copying them and how clients are paced by the frames of
     ///   Slint. Do not set one, before or after: depending on the renderer, the later one
     ///   replaces the earlier or is not installed, and `bind()` ignores the error Slint has
-    ///   for a second one.
+    ///   for a second one. With a renderer that never calls it (Slint's software renderer,
+    ///   Skia drawing in software), `bind()` prints nothing about it: clients use shared
+    ///   memory, a timer of about 60 Hz gives them their frame callbacks (minimized
+    ///   toplevels get them more rarely), and none of their commits is said to have been
+    ///   shown.
     /// - The callbacks of the `WaylandCompositor` global and its properties: handlers set on
     ///   it by the application are replaced.
     /// - The size and scale of the output, which follow the window.
@@ -1206,6 +1213,7 @@ impl Compositor {
 
         let weak = Rc::downgrade(&self.inner);
         // Fails with renderers that have no notifier, with which there are no dmabufs then.
+        // Skia's software surface takes it and never calls it, which comes to the same.
         let _ = component.window().set_rendering_notifier(move |rendering, api| {
             let Some(inner) = weak.upgrade() else { return };
             match rendering {
