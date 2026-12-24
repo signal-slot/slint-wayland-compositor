@@ -7,6 +7,7 @@
 
 import { Palette } from "std-widgets.slint";
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
+import { Keyboard } from "keyboard.slint";
 import "assets/Inter-VariableFont.ttf";
 
 export { WaylandCompositor }
@@ -132,6 +133,8 @@ component ClientWindow inherits Rectangle {
     // Where the window floats.
     in-out property <length> float-x;
     in-out property <length> float-y;
+    // The on-screen keyboard is there and types into this window.
+    in property <bool> typed-into;
     // The z of this window, for the compositor to know which one is on top.
     in property <int> stacking;
     callback raise();
@@ -164,6 +167,47 @@ component ClientWindow inherits Rectangle {
     property <length> float-width: 800px;
     property <length> float-height: 480px;
 
+    // How far a floating window is moved up for its text cursor to be above the keyboard, which
+    // begins where the area ends.
+    property <length> lift;
+    property <bool> liftable: root.typed-into && !root.fill;
+    property <length> cursor-x: WaylandCompositor.text-input-x;
+    property <length> cursor-y: WaylandCompositor.text-input-y;
+    property <length> cursor-height: WaylandCompositor.text-input-height;
+
+    // Moves the window no more than it takes, so that it stays where it is while the user goes
+    // from one text field to the next.
+    function reveal-cursor() {
+        if !root.liftable {
+            root.lift = 0;
+        } else if WaylandCompositor.text-input-toplevel == toplevel.id && root.cursor-height > 0 {
+            // What a client says about a place outside of its window and popups is not followed.
+            reveal(root.float-y + root.bar-height + clamp(root.cursor-y, toplevel.input-y, toplevel.input-y + toplevel.input-height), root.float-y + root.bar-height + clamp(root.cursor-y + root.cursor-height, toplevel.input-y, toplevel.input-y + toplevel.input-height));
+        }
+    }
+    function reveal(top: length, bottom: length) {
+        root.lift = max(0px, min(max(root.lift, bottom + 20px - root.area-y - root.area-height), top - 12px));
+    }
+    changed liftable => {
+        root.reveal-cursor();
+    }
+    // Typing brings back a text field that was dragged below the keyboard.
+    changed cursor-x => {
+        root.reveal-cursor();
+    }
+    changed cursor-y => {
+        root.reveal-cursor();
+    }
+    changed cursor-height => {
+        root.reveal-cursor();
+    }
+    // Where the user drags the window is where it stays, also when the keyboard goes.
+    function drag(delta-x: length, delta-y: length) {
+        root.float-x += delta-x;
+        root.float-y += delta-y - root.lift;
+        root.lift = 0;
+    }
+
     function apply-mode() {
         if root.fill {
             WaylandCompositor.resize(toplevel.id, root.area-width, root.area-height);
@@ -189,7 +233,7 @@ component ClientWindow inherits Rectangle {
     // they move together. A window that fills the area is cut to it: one that does not take
     // the size it is asked for must not cover the list.
     x: root.fill ? root.area-x : root.float-x;
-    y: root.fill ? root.area-y : root.float-y;
+    y: root.fill ? root.area-y : root.float-y - root.lift;
     width: root.fill ? root.area-width : root.transitioning ? root.float-width : surface.width;
     height: root.fill ? root.area-height
         : root.transitioning ? root.float-height + self.bar-height : surface.height + self.bar-height;
@@ -245,6 +289,8 @@ component ClientWindow inherits Rectangle {
     changed area-height => {
         if root.fill {
             root.apply-mode();
+        } else {
+            root.reveal-cursor();
         }
     }
 
@@ -256,8 +302,7 @@ component ClientWindow inherits Rectangle {
 
         TouchArea {
             moved => {
-                root.float-x += self.mouse-x - self.pressed-x;
-                root.float-y += self.mouse-y - self.pressed-y;
+                root.drag(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
             }
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
@@ -297,8 +342,7 @@ component ClientWindow inherits Rectangle {
         move-enabled: false;
         dragged(delta-x, delta-y) => {
             if !root.fill {
-                root.float-x += delta-x;
-                root.float-y += delta-y;
+                root.drag(delta-x, delta-y);
             }
         }
         pressed => {
@@ -447,6 +491,8 @@ export component LauncherWindow inherits Window {
     in-out property <bool> fill-mode;
     property <length> area-x: root.list-width + 48px;
     property <length> tab-height: 44px;
+    // Where the windows end: above the keyboard while there is one.
+    property <length> area-bottom: keyboard.shown ? keyboard.y : root.height;
     // The windows take the whole space next to the list.
     property <bool> windows-fill: root.fill-mode && WaylandCompositor.toplevels.length > 0;
 
@@ -613,7 +659,9 @@ export component LauncherWindow inherits Window {
     // What the windows fill in full screen mode, with a tab for each of them on top.
     if root.windows-fill: Rectangle {
         x: root.area-x;
+        y: 0;
         width: root.width - self.x;
+        height: root.area-bottom;
         background: black;
 
         HorizontalLayout {
@@ -652,7 +700,8 @@ export component LauncherWindow inherits Window {
             area-x: root.area-x;
             area-y: root.fill-mode ? root.tab-height : 0;
             area-width: root.width - self.area-x;
-            area-height: root.height - self.area-y;
+            area-height: root.area-bottom - self.area-y;
+            typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
             raise => {
                 root.top += 1;
                 self.order = root.top;
@@ -667,6 +716,13 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // Above the windows, which have their z among themselves.
+    // For devices with only a touch screen. Beside the list, which stays in reach.
+    keyboard := Keyboard {
+        x: root.width - self.width;
+        y: root.height - self.height;
+        width: max(560px, root.width - root.area-x);
+    }
+
+    // Above the keyboard and the windows, which have their z among themselves.
     DragIcon { }
 }

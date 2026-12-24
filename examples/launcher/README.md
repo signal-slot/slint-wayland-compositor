@@ -21,6 +21,10 @@ Arguments name demos to start right away, `--fill` starts in full screen mode:
 cargo run --release -p launcher -- --fill printerdemo
 ```
 
+An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has a text field
+that takes text, for devices with only a touch screen. Windows make room for it, and it stays
+away while an input method client is connected.
+
 ## On a board, without a windowing system
 
 ```sh
