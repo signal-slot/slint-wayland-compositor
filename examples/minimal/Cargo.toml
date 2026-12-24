@@ -25,3 +25,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 [[test]]
 name = "shell_surface_item"
 harness = false
+
+[[test]]
+name = "client_cursor"
+harness = false
