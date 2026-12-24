@@ -136,3 +136,105 @@ impl XdgActivationHandler for State {
 }
 
 smithay::delegate_xdg_activation!(State);
+
+/// Tokens and requests that are too old. The protocol tests cannot make any old without waiting.
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use smithay::reexports::wayland_server::Display;
+    use smithay::wayland::shell::xdg::XdgShellHandler as _;
+    use wayland_client::globals::{registry_queue_init, GlobalListContents};
+    use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
+    use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    use super::*;
+    use crate::state::ClientState;
+
+    fn made(ago: Duration) -> XdgActivationTokenData {
+        let timestamp = Instant::now().checked_sub(ago).expect("a machine that is up for that long");
+        XdgActivationTokenData { timestamp, ..Default::default() }
+    }
+
+    /// A second more than allowed, and one that leaves time for the test.
+    const OLD: Duration = Duration::from_secs(11);
+    const YOUNG: Duration = Duration::from_secs(8);
+
+    #[test]
+    fn tokens_and_requests_are_forgotten_after_their_lifetime() {
+        let display = Display::<State>::new().unwrap();
+        let mut activation = State::new(display.handle()).activation;
+        let old = activation.tokens.create_external_token(made(OLD)).0.clone();
+        let young = activation.tokens.create_external_token(made(YOUNG)).0.clone();
+        for (age, kept) in [(OLD, None), (YOUNG, Some(1))] {
+            activation.requested = Some((1, made(age).timestamp));
+            activation.forget_expired();
+            assert_eq!(activation.requested(), kept);
+        }
+        assert!(activation.tokens.data_for_token(&old).is_none());
+        assert!(activation.tokens.data_for_token(&young).is_some());
+    }
+
+    /// The client of the test below, which has nothing to do with what it is told.
+    struct Window;
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Window {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    delegate_noop!(Window: ignore wl_compositor::WlCompositor);
+    delegate_noop!(Window: ignore wl_surface::WlSurface);
+    delegate_noop!(Window: ignore xdg_wm_base::XdgWmBase);
+    delegate_noop!(Window: ignore xdg_surface::XdgSurface);
+    delegate_noop!(Window: ignore xdg_toplevel::XdgToplevel);
+
+    /// Makes a toplevel, and returns the connection, which has to stay open.
+    fn open_window(stream: UnixStream) -> Connection {
+        let connection = Connection::from_socket(stream).unwrap();
+        let (globals, mut queue) = registry_queue_init::<Window>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+        let shell: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ()).unwrap();
+        let surface = compositor.create_surface(&qh, ());
+        shell.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
+        queue.roundtrip(&mut Window).unwrap();
+        connection
+    }
+
+    /// The token itself is too old when it is used, which `forget_expired()` may not have seen:
+    /// nothing calls it while a compositor has nothing to do.
+    #[test]
+    fn a_token_that_is_too_old_activates_nothing() {
+        let mut display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+
+        let client = std::thread::spawn(move || open_window(theirs));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "the client has no window");
+            display.dispatch_clients(&mut state).unwrap();
+            display.flush_clients().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _connection = client.join().unwrap();
+        let surface = state.xdg_shell_state().toplevel_surfaces()[0].wl_surface().clone();
+
+        for (age, expected) in [(OLD, None), (YOUNG, state.toplevel_of(&surface))] {
+            state.request_activation(XdgActivationToken::from(String::new()), made(age), surface.clone());
+            assert_eq!(state.activation.requested(), expected);
+        }
+        assert!(state.activation.requested().is_some());
+    }
+}

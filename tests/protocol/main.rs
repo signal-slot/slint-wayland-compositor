@@ -54,6 +54,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 mod frame_callbacks;
 mod gaps;
 mod gaps_text;
+mod gaps_windows;
 mod globals_order;
 mod hostile_xdg;
 mod hover_menu;
@@ -3349,6 +3350,44 @@ const TESTS: &[(&str, fn())] = &[
     ("accept_pauses_while_descriptors_are_out", accept::accept_pauses_while_descriptors_are_out),
     ("accept_paused_compositor_goes_away_at_once", accept::accept_paused_compositor_goes_away_at_once),
     ("accept_output_is_left_when_a_toplevel_goes_away", accept::output_is_left_when_a_toplevel_goes_away),
+    ("gaps_windows_a_menu_with_a_grab_passes_scrolling_on", gaps_windows::a_menu_with_a_grab_passes_scrolling_on),
+    ("gaps_windows_the_wheel_is_told_in_notches", gaps_windows::the_wheel_is_told_in_notches),
+    (
+        "gaps_windows_a_window_without_content_is_not_activated_next",
+        gaps_windows::a_window_without_content_is_not_activated_next,
+    ),
+    (
+        "gaps_windows_a_window_activated_again_is_next_by_its_last_activation",
+        gaps_windows::a_window_activated_again_is_next_by_its_last_activation,
+    ),
+    (
+        "gaps_windows_a_submenu_of_a_menu_that_kept_the_keyboard_gets_its_grab",
+        gaps_windows::a_submenu_of_a_menu_that_kept_the_keyboard_gets_its_grab,
+    ),
+    (
+        "gaps_windows_a_press_on_nothing_after_a_move_counts_for_no_window",
+        gaps_windows::a_press_on_nothing_after_a_move_counts_for_no_window,
+    ),
+    (
+        "gaps_windows_a_position_told_for_no_window_is_not_kept_for_a_later_one",
+        gaps_windows::a_position_told_for_no_window_is_not_kept_for_a_later_one,
+    ),
+    ("gaps_windows_a_resize_ends_with_its_window", gaps_windows::a_resize_ends_with_its_window),
+    ("gaps_windows_a_buffer_that_is_too_high_is_not_taken", gaps_windows::a_buffer_that_is_too_high_is_not_taken),
+    ("gaps_windows_a_buffer_of_too_many_pixels_is_not_taken", gaps_windows::a_buffer_of_too_many_pixels_is_not_taken),
+    (
+        "gaps_windows_the_memory_of_a_destroyed_surface_is_free_again",
+        gaps_windows::the_memory_of_a_destroyed_surface_is_free_again,
+    ),
+    (
+        "gaps_windows_a_destroyed_cursor_surface_leaves_the_default_cursor",
+        gaps_windows::a_destroyed_cursor_surface_leaves_the_default_cursor,
+    ),
+    (
+        "gaps_windows_a_cursor_that_was_refused_shows_when_a_window_makes_room",
+        gaps_windows::a_cursor_that_was_refused_shows_when_a_window_makes_room,
+    ),
+    ("gaps_windows_pools_of_released_buffers_do_not_count", gaps_windows::pools_of_released_buffers_do_not_count),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("input_region_lets_a_window_be_resized_in_its_shadow", input_region::resize_in_the_shadow),
