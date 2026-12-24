@@ -420,13 +420,35 @@ impl State {
     }
 
     fn start_drag_with(&mut self, qh: &QueueHandle<Self>, text: &str, icon: Option<&wl_surface::WlSurface>) {
+        let surface = self.surface.clone().expect("a window");
+        self.start_drag_from(qh, text, &surface, icon, self.button_serial);
+    }
+
+    /// The same from any surface and with any serial.
+    pub fn start_drag_from(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        text: &str,
+        origin: &wl_surface::WlSurface,
+        icon: Option<&wl_surface::WlSurface>,
+        serial: u32,
+    ) {
         let source = self.data_device_manager.as_ref().expect("wl_data_device_manager").create_data_source(qh, ());
         source.offer(TEXT.into());
         self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         source.set_actions(wl_data_device_manager::DndAction::Copy);
-        let surface = self.surface.as_ref().expect("a window");
-        self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), surface, icon, self.button_serial);
+        self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), origin, icon, serial);
         self.selection = Some(text.into());
+    }
+
+    /// The surface of the popup opened last.
+    pub fn popup_surface(&self) -> &wl_surface::WlSurface {
+        &self.popup.as_ref().expect("a popup").0
+    }
+
+    /// The surface of the subsurface made last.
+    pub fn subsurface(&self) -> &wl_surface::WlSurface {
+        self.subsurface.as_ref().expect("a subsurface")
     }
 
     /// Creates another text input, which is what a text field is typed into with.

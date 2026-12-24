@@ -1,0 +1,187 @@
+//! Drags that a client has no business starting, and those the checks must leave alone.
+
+use std::cell::RefCell;
+use std::sync::mpsc::channel;
+
+use slint_wayland_compositor::Toplevel;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::QueueHandle;
+
+use crate::client::{Client, PointerEvent, State};
+use crate::{drag_icon_geometry, Fixture, BLUE, BTN_LEFT, RED};
+
+/// Presses the button at a position of a window, and returns the serial its client got.
+fn press_at(fixture: &Fixture, client: &Client, toplevel: &Toplevel, x: f32, y: f32) -> u32 {
+    let events = client.log(|log| log.pointer.len());
+    fixture.compositor.pointer_motion(toplevel.id, x, y);
+    fixture.compositor.pointer_button(BTN_LEFT, true);
+    let pressed = PointerEvent::Button(BTN_LEFT, true);
+    fixture.wait("the button", || client.log(|log| log.pointer[events..].contains(&pressed)));
+    ask(fixture, client, |state, _| state.button_serial())
+}
+
+/// Has a client do something and waits for what comes out of it.
+fn ask<T: Send + 'static>(
+    fixture: &Fixture,
+    client: &Client,
+    command: impl FnOnce(&mut State, &QueueHandle<State>) -> T + Send + 'static,
+) -> T {
+    let (send, answer) = channel();
+    client.run(move |state, qh| send.send(command(state, qh)).unwrap());
+    let result = RefCell::new(None);
+    fixture.wait("the client", || {
+        *result.borrow_mut() = answer.try_recv().ok();
+        result.borrow().is_some()
+    });
+    result.into_inner().unwrap()
+}
+
+/// Releases the button and waits for the drag to end.
+fn drop_it(fixture: &Fixture) {
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait("the drag to end", || !fixture.drag.borrow().active);
+}
+
+/// Has a client ask for a drag from its window with this serial. Returns the surface that was to
+/// be the icon.
+fn ask_for_drag(fixture: &Fixture, client: &Client, serial: u32) -> WlSurface {
+    ask(fixture, client, move |state, qh| {
+        let (window, icon) = (state.surface().clone(), state.compositor().create_surface(qh, ()));
+        state.start_drag_from(qh, "ignored", &window, Some(&icon), serial);
+        icon
+    })
+}
+
+/// A drag that is ignored leaves the surface of its icon without a role, so that it can be given
+/// another one. For a surface that is an icon, this is a protocol error.
+fn expect_no_role(fixture: &Fixture, client: &Client, icon: WlSurface) {
+    client.run(move |state, qh| state.make_subsurface(qh, &icon, state.surface()));
+    fixture.settle();
+    assert!(client.is_connected());
+}
+
+pub fn with_the_press_of_another_client() {
+    let fixture = Fixture::new();
+    let (victim, one) = fixture.client_with_window("one", 200, 100, RED);
+    let (hostile, two) = fixture.client_with_window("two", 200, 100, BLUE);
+
+    let serial = press_at(&fixture, &victim, &one, 10.0, 10.0);
+    let icon = ask_for_drag(&fixture, &hostile, serial);
+    fixture.settle();
+    assert!(!fixture.drag.borrow().active);
+    expect_no_role(&fixture, &hostile, icon);
+    // The pointer is still with the client that got the press.
+    assert_ne!(victim.log(|log| log.pointer.last().cloned()), Some(PointerEvent::Leave));
+
+    // And it is the one that can use it.
+    victim.run(|state, qh| state.start_drag(qh, "dragged"));
+    fixture.wait("the drag", || fixture.drag.borrow().active);
+    drop_it(&fixture);
+
+    // With a press of its own, the other one can drag as well.
+    press_at(&fixture, &hostile, &two, 10.0, 10.0);
+    hostile.run(|state, qh| state.start_drag(qh, "dragged"));
+    fixture.wait("the drag", || fixture.drag.borrow().active);
+    drop_it(&fixture);
+}
+
+pub fn during_the_drag_of_another_client() {
+    let fixture = Fixture::new();
+    let (victim, one) = fixture.client_with_window("one", 200, 100, RED);
+    let (hostile, _) = fixture.client_with_window("two", 200, 100, BLUE);
+
+    let serial = press_at(&fixture, &victim, &one, 10.0, 10.0);
+    victim.run(|state, qh| state.start_drag_with_icon(qh, "dragged", 40, 20, BLUE));
+    fixture.wait("the icon", || fixture.drag.borrow().icon.is_some());
+    let icon = ask_for_drag(&fixture, &hostile, serial);
+    expect_drag_to_go_on(&fixture, &victim, &one);
+    expect_no_role(&fixture, &hostile, icon);
+}
+
+/// Expects the drag with an icon of 40x20 to be the one that is going on, until it is dropped in
+/// the window of its own client.
+fn expect_drag_to_go_on(fixture: &Fixture, client: &Client, toplevel: &Toplevel) {
+    fixture.settle();
+    assert!(fixture.drag.borrow().active);
+    assert_eq!(drag_icon_geometry(fixture), Some((0.0, 0.0, 40.0, 20.0)));
+    fixture.compositor.pointer_motion(toplevel.id, 50.0, 60.0);
+    fixture.wait("the drag over the window", || client.log(|log| !log.drag.is_empty()));
+    // The client accepts what is dragged, and the compositor has to know before the drop.
+    fixture.settle();
+    drop_it(fixture);
+    fixture.wait("the drop", || client.log(|log| !log.dropped.is_empty()));
+    assert!(fixture.drag.borrow().icon.is_none());
+    assert_eq!(client.log(|log| log.drag.clone()), ["enter 50 60", "drop", "leave"]);
+    assert!(client.is_connected());
+}
+
+pub fn twice_with_one_press() {
+    let fixture = Fixture::new();
+    let (client, one) = fixture.client_with_window("one", 200, 100, RED);
+
+    let serial = press_at(&fixture, &client, &one, 10.0, 10.0);
+    client.run(|state, qh| state.start_drag_with_icon(qh, "dragged", 40, 20, BLUE));
+    fixture.wait("the icon", || fixture.drag.borrow().icon.is_some());
+    let icon = ask_for_drag(&fixture, &client, serial);
+    expect_drag_to_go_on(&fixture, &client, &one);
+    expect_no_role(&fixture, &client, icon);
+
+    // The next press is good for another drag.
+    press_at(&fixture, &client, &one, 10.0, 10.0);
+    client.run(|state, qh| state.start_drag(qh, "dragged"));
+    fixture.wait("the next drag", || fixture.drag.borrow().active);
+    drop_it(&fixture);
+}
+
+pub fn checks_let_subsurfaces_and_popups_drag() {
+    let fixture = Fixture::new();
+    let (client, one) = fixture.client_with_window("one", 200, 100, RED);
+
+    client.run(|state, qh| state.add_subsurface(qh, 0, 0, 200, 20, BLUE));
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    let serial = press_at(&fixture, &client, &one, 10.0, 10.0);
+    client.run(move |state, qh| {
+        let origin = state.subsurface().clone();
+        state.start_drag_from(qh, "dragged", &origin, None, serial);
+    });
+    fixture.wait("the drag from the subsurface", || fixture.drag.borrow().active);
+    drop_it(&fixture);
+
+    client.run(|state, qh| state.open_popup(qh, 20, 30, 40, 20, BLUE));
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 3);
+    let serial = press_at(&fixture, &client, &one, 30.0, 40.0);
+    client.run(move |state, qh| {
+        let origin = state.popup_surface().clone();
+        state.start_drag_from(qh, "dragged", &origin, None, serial);
+    });
+    fixture.wait("the drag from the popup", || fixture.drag.borrow().active);
+    drop_it(&fixture);
+
+    // The popup may have closed by the time the client asks.
+    let serial = press_at(&fixture, &client, &one, 30.0, 40.0);
+    client.run(move |state, qh| {
+        state.close_popup();
+        let origin = state.surface().clone();
+        state.start_drag_from(qh, "dragged", &origin, None, serial);
+    });
+    fixture.wait("the drag from the closed popup", || fixture.drag.borrow().active);
+    drop_it(&fixture);
+}
+
+pub fn checks_let_the_pointer_leave_first() {
+    let fixture = Fixture::new();
+    let (client, one) = fixture.client_with_window("one", 200, 100, RED);
+    let (_other, two) = fixture.client_with_window("two", 200, 100, BLUE);
+    let compositor = &fixture.compositor;
+    compositor.set_item_position(one.id, 0.0, 0.0);
+    compositor.set_item_position(two.id, 300.0, 0.0);
+
+    press_at(&fixture, &client, &one, 10.0, 10.0);
+    // Over the other window, which the UI reports to the one with the press.
+    compositor.pointer_motion(one.id, 350.0, 50.0);
+    compositor.pointer_leave();
+    fixture.settle();
+    client.run(|state, qh| state.start_drag(qh, "dragged"));
+    fixture.wait("the drag", || fixture.drag.borrow().active);
+    drop_it(&fixture);
+}

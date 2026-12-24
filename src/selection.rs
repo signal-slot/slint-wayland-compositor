@@ -11,6 +11,9 @@
 //! its destruction. Nearly all clients just disconnect. The devices that are gone are therefore
 //! noted here, and smithay is told with the request the client did not send.
 //!
+//! A drag is only started for the client that got the press which is going on, and only one at a
+//! time. smithay goes by the serial of the press alone.
+//!
 //! That is all this module adds to `delegate_data_device!` and `delegate_primary_selection!`,
 //! which it takes the place of.
 
@@ -238,6 +241,13 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
         display: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        if let wl_data_device::Request::StartDrag { origin, .. } = &request {
+            // Ignored like smithay ignores a drag with the wrong serial: the icon gets no role, and
+            // the source is told nothing.
+            if !state.can_start_drag(origin) {
+                return;
+            }
+        }
         <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, device, request, data, display, data_init);
     }
 
