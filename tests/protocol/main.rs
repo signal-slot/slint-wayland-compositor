@@ -51,6 +51,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+mod event_handler;
 mod frame_callbacks;
 mod gaps;
 mod gaps_text;
@@ -3273,6 +3274,7 @@ const TESTS: &[(&str, fn())] = &[
         late_handler::gets_each_refusal_once_and_not_without_end,
     ),
     ("late_handler_a_handler_gets_every_change_it_causes", late_handler::a_handler_gets_every_change_it_causes),
+    ("event_handler_replaced_while_it_runs_gets_no_more", event_handler::replaced_while_it_runs_gets_no_more),
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
