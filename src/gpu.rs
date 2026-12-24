@@ -229,7 +229,6 @@ impl GpuImporter {
             // These buffers show up when they are committed, so this is where they count.
             let (width, height) = (contents.size.w.max(0) as usize, contents.size.h.max(0) as usize);
             self.admit(width, height).ok()?;
-            self.pixels.insert(id.clone(), width * height);
             let (texture, image) = self.texture(
                 contents.image(0)?,
                 contents.size.w,
@@ -237,6 +236,9 @@ impl GpuImporter {
                 contents.y_inverted,
                 contents.format == Format::RGB,
             )?;
+            // Only now that nothing can fail anymore: `knows()` does not see a buffer without
+            // a texture, so nothing would ever take it out of the count again.
+            self.pixels.insert(id.clone(), width * height);
             self.textures.insert(id, Texture { id: texture, image: image.clone(), _contents: Some(contents) });
             Some(image)
         }
