@@ -130,6 +130,9 @@ export global WaylandCompositor {
 
     // Makes a toplevel the active one, which is where key events go, and ends its being
     // minimized. For that of an input method it only does the latter.
+    // Activating closes an open menu (a popup with a grab), unless it is a menu of the
+    // toplevel that is activated. Menus of input methods are left open, and activating the
+    // toplevel of an input method closes none.
     callback activate(id: int);
     // Asks the client to close a toplevel.
     callback close(id: int);
@@ -143,6 +146,9 @@ export global WaylandCompositor {
     // The same for a toplevel that is maximized, which keeps its decoration.
     callback set-maximized(id: int, maximized: bool);
     // Sets what WaylandToplevel.minimized says. Activating the toplevel clears it.
+    // Minimizing a toplevel closes its open menu, and minimizing the active one also closes
+    // a menu of any other toplevel than the one activated in its place. Menus of input
+    // methods are left open.
     callback set-minimized(id: int, minimized: bool);
     // Starts a program as a client of the compositor. The arguments reach the program as
     // they are.
