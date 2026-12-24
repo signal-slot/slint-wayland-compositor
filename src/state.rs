@@ -134,6 +134,9 @@ struct ToplevelEntry {
     maximized: bool,
     fullscreen: bool,
     minimized: bool,
+    /// The size to ask the client for is one [`ToplevelEntry::keep_filled`] put there, not one
+    /// of the UI.
+    filled_in: bool,
     /// The edges (values of `xdg_toplevel.resize_edge`) that follow the pointer, and after
     /// that until the client has caught up with the last size it was asked for.
     resize_edges: u32,
@@ -163,6 +166,28 @@ const MAX_KEPT_REFUSALS: usize = 64;
 impl ToplevelEntry {
     fn toplevel(&self) -> &ToplevelSurface {
         self.window.toplevel().expect("only xdg toplevels are tracked")
+    }
+
+    /// xdg_shell wants clients to take the size they get with the maximized and fullscreen
+    /// states, and some abort on zero. While there is no size of the UI to go with them, the
+    /// client is asked to stay as large as it is, or to be as large as the output if it has no
+    /// size yet. When it leaves the states, that size is taken back.
+    fn keep_filled(&mut self, output_size: (i32, i32)) {
+        let current = self.window.geometry().size;
+        let fallback = if current.w > 0 && current.h > 0 { current } else { output_size.into() };
+        let mut filled_in = self.filled_in;
+        self.toplevel().with_pending_state(|state| {
+            let fills = state.states.contains(xdg_toplevel::State::Maximized)
+                || state.states.contains(xdg_toplevel::State::Fullscreen);
+            if fills && state.size.is_none() {
+                state.size = Some(fallback);
+                filled_in = true;
+            } else if !fills && filled_in {
+                state.size = None;
+                filled_in = false;
+            }
+        });
+        self.filled_in = filled_in;
     }
 
     fn surface(&self) -> &WlSurface {
@@ -1667,7 +1692,9 @@ impl State {
     pub fn resize_drag(&mut self, id: u32, dx: i32, dy: i32) {
         let Some(grab) = self.resize.as_ref().filter(|grab| grab.id == id) else { return };
         let (edges, initial) = (grab.edges, grab.initial_size);
-        let Some(entry) = self.toplevels.iter().find(|t| t.id == id) else { return };
+        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
+        // From here on the size is the user's.
+        entry.filled_in = false;
 
         let mut size = initial;
         if edges & EDGE_LEFT != 0 {
@@ -1931,12 +1958,17 @@ impl State {
         }
     }
 
-    /// Asks for a size, or leaves the size to the client if there is none to ask for.
+    /// Asks for a size, or leaves the size to the client if there is none to ask for. A
+    /// toplevel that is maximized or fullscreen gets one all the same, see
+    /// [`ToplevelEntry::keep_filled`].
     pub fn resize(&mut self, id: u32, width: i32, height: i32) {
-        let Some(entry) = self.entry(id) else { return };
-        let toplevel = entry.toplevel();
+        let output_size = self.output_size;
+        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         let size = (width > 0 && height > 0).then(|| (width, height).into());
-        toplevel.with_pending_state(|state| state.size = size);
+        entry.toplevel().with_pending_state(|state| state.size = size);
+        entry.filled_in = false;
+        entry.keep_filled(output_size);
+        let toplevel = entry.toplevel();
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
@@ -2035,15 +2067,19 @@ impl State {
     /// could go out with, it is sent here: the client asked for what is the case already, or it
     /// asked for a change (`waiting`) and the UI takes that back.
     fn set_toplevel_state(&mut self, id: u32, which: xdg_toplevel::State, on: bool, send: bool) {
+        let output_size = self.output_size;
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         match which {
             xdg_toplevel::State::Fullscreen => entry.fullscreen = on,
             xdg_toplevel::State::Maximized => entry.maximized = on,
             _ => {}
         }
+        let waiting = entry.toplevel().has_pending_changes();
+        entry
+            .toplevel()
+            .with_pending_state(|state| if on { state.states.set(which) } else { state.states.unset(which) });
+        entry.keep_filled(output_size);
         let toplevel = entry.toplevel();
-        let waiting = toplevel.has_pending_changes();
-        toplevel.with_pending_state(|state| if on { state.states.set(which) } else { state.states.unset(which) });
         let due = if toplevel.has_pending_changes() { send } else { waiting || !send };
         if due && toplevel.is_initial_configure_sent() {
             toplevel.send_configure();
@@ -2235,6 +2271,7 @@ impl XdgShellHandler for State {
             maximized: false,
             fullscreen: false,
             minimized: false,
+            filled_in: false,
             resize_edges: 0,
             resize_settling: None,
             frame: FrameWait::default(),

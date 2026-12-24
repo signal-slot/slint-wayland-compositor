@@ -10,6 +10,7 @@ mod brackets;
 mod client;
 mod cursor_scale;
 mod dropping;
+mod fill_size;
 mod hostile_configures;
 mod hostile_devices;
 mod hostile_limits;
@@ -3441,6 +3442,18 @@ const TESTS: &[(&str, fn())] = &[
     ("shell_empty_anchor_rectangle_is_allowed", shell_answers::empty_anchor_rectangle_is_allowed),
     ("shell_negative_anchor_rectangle_is_an_error", shell_answers::negative_anchor_rectangle_is_an_error),
     ("client_sets_the_cursor", client_sets_the_cursor),
+    ("fill_states_of_the_ui_come_with_the_current_size", fill_size::states_of_the_ui_come_with_the_current_size),
+    (
+        "fill_states_of_the_client_come_with_the_current_size",
+        fill_size::states_of_the_client_come_with_the_current_size,
+    ),
+    ("fill_size_stays_while_one_state_is_left", fill_size::size_stays_while_one_state_is_left),
+    (
+        "fill_states_before_the_first_size_come_with_that_of_the_output",
+        fill_size::states_before_the_first_size_come_with_that_of_the_output,
+    ),
+    ("fill_size_of_the_ui_wins", fill_size::size_of_the_ui_wins),
+    ("fill_no_size_of_the_ui_is_not_zero", fill_size::no_size_of_the_ui_is_not_zero),
     ("clients_draw_for_the_scale_of_the_output", clients_draw_for_the_scale_of_the_output),
     ("scale_rounded_buffer_is_shown_one_to_one", scale::rounded_buffer_is_shown_one_to_one),
     ("scale_leaves_other_buffers_at_their_logical_size", scale::other_buffers_keep_their_logical_size),

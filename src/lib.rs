@@ -1017,6 +1017,10 @@ impl Compositor {
     /// height is not above zero, or is not a finite number, the size is left to the client,
     /// both of it. Both are rounded to whole pixels first, so what rounds to zero counts as
     /// zero. Sizes are clamped to [`MAX_SIZE`].
+    ///
+    /// While the toplevel is maximized or fullscreen, no size of zero is sent, as some clients
+    /// abort on it. Without a size the client is asked to keep the one it has, or to be as large
+    /// as the output if it has none yet, and that is taken back when both states end.
     pub fn resize(&self, id: u32, width: f32, height: f32) {
         self.inner.with(|_, state| state.resize(id, pixels(width), pixels(height)));
     }
