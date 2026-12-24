@@ -222,6 +222,10 @@ display then.
   input methods that compose text from the keys of a keyboard do not work, on-screen keyboards do.
 - While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
+- A menu of a client stays open when the user interface is clicked outside of the windows of
+  clients, like on an empty desktop.
+- A menu that is open keeps the keyboard when the application activates another window without a
+  click on it, or minimizes the only window: what is typed goes to the menu until it closes.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
   property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
@@ -240,14 +244,23 @@ display then.
 ```sh
 cargo test --test protocol
 cargo test --lib
+scripts/check-package.sh
+scripts/smoke-test.sh
 ```
 
 The first runs the compositor against a real Wayland client, without a screen, GPU or Wayland
 session, the second the unit tests of the library.
+[`scripts/check-package.sh`](scripts/check-package.sh) packages the library and builds and starts a
+crate outside of the workspace that uses it, and
+[`scripts/smoke-test.sh`](scripts/smoke-test.sh) checks that `examples/minimal` shows the window of
+a client. Both use an Xvfb of their own; each names what it needs at its top.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Slint itself has [its own licenses](https://slint.dev/pricing).
+MIT, see [LICENSE](LICENSE). Slint is not under this license: you choose between GPL-3.0-only,
+[Slint's royalty-free license](https://github.com/slint-ui/slint/blob/v1.19.0/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md),
+which requires attribution and does not permit use in embedded systems, and a
+[commercial license](https://slint.dev/pricing).
 
 `examples/launcher` is derived from `demos/launcher` of Slint (MIT) and contains the Inter font
 (OFL-1.1) and two background images that are brand material of Slint (CC-BY-ND-4.0, unmodified);
