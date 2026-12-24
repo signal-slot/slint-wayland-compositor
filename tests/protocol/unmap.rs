@@ -192,6 +192,28 @@ pub fn starts_the_window_over() {
     });
 }
 
+/// The first content is the answer to the size asked for, as with a new window, and not a size the
+/// client chose after it had answered that one before it was hidden.
+pub fn forgets_that_a_size_was_answered() {
+    let two = Two::new();
+    let compositor = &two.fixture.compositor;
+    compositor.resize(two.two.id, 300.0, 150.0);
+    two.fixture.wait_for_toplevel("two", |t| t.width == 300.0);
+    two.fixture.settle();
+    two.hide_second();
+
+    let configures = two.second.log(|log| log.configures.len());
+    two.second.run(|state, _| state.commit());
+    two.fixture.wait("the configure", || two.second.log(|log| log.configures.len()) > configures);
+    compositor.resize(two.two.id, 300.0, 150.0);
+    two.fixture.settle();
+    two.second.run(|state, qh| state.paint(qh, 200, 100, BLUE));
+    two.fixture.wait_for_toplevel("two", |t| t.width == 200.0);
+    compositor.activate(two.two.id);
+    two.fixture.settle();
+    assert_eq!(two.second.log(|log| log.configures.last().cloned()), Some((300, 150, vec![STATE_ACTIVATED])));
+}
+
 pub fn takes_the_pointer() {
     let two = Two::new();
     press_on(&two.fixture, &two.second, &two.two);
