@@ -21,6 +21,8 @@ use wayland_client::protocol::{wl_output::Transform, wl_shm::Format};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+mod hostile_xdg;
+
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
     compositor: Compositor,
@@ -3214,6 +3216,16 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("sizes_that_are_no_sizes_do_no_harm", sizes_that_are_no_sizes_do_no_harm),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),
+    ("hostile_xdg_window_geometry_without_a_size", hostile_xdg::window_geometry_without_a_size),
+    ("hostile_xdg_window_geometry_of_extreme_size", hostile_xdg::window_geometry_of_extreme_size),
+    ("hostile_xdg_negative_minimum_and_maximum_size", hostile_xdg::negative_minimum_and_maximum_size),
+    ("hostile_xdg_checks_leave_sizes_of_zero_alone", hostile_xdg::checks_leave_sizes_of_zero_alone),
+    ("hostile_xdg_positioner_with_forbidden_sizes", hostile_xdg::positioner_with_forbidden_sizes),
+    ("hostile_xdg_positioner_with_extreme_values", hostile_xdg::positioner_with_extreme_values),
+    (
+        "hostile_xdg_extreme_positioner_places_the_popup_at_the_limit",
+        hostile_xdg::extreme_positioner_places_the_popup_at_the_limit,
+    ),
     ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),
 ];
 

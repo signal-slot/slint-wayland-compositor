@@ -44,6 +44,9 @@
 //! }
 //! ```
 
+// Stands in for `delegate_xdg_shell!` of smithay.
+mod xdg_requests;
+
 mod activation;
 mod buffer;
 mod frames;
