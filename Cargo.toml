@@ -34,8 +34,9 @@ targets = ["x86_64-unknown-linux-gnu"]
 
 [features]
 ## Show the GPU buffers of clients whose driver hands them over with a protocol of its own
-## (`EGL_WL_bind_wayland_display`), like the drivers of Vivante GPUs do. This links to the
-## system's libwayland-server, which is what such a driver talks to.
+## (`EGL_WL_bind_wayland_display`), like the drivers of Vivante GPUs do. This uses the
+## system's libwayland-server, which is what such a driver talks to. It is loaded when the
+## program runs and not linked, as Slint's winit backend turns that on for all of its users.
 bind-wayland-display = ["smithay/use_system_lib"]
 
 [dependencies]

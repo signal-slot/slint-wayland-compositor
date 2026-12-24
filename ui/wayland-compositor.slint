@@ -240,6 +240,9 @@ export component ShellSurfaceItem {
     callback pressed();
     // The item is to be moved by this much: the client wants the window to be moved with
     // the pointer, or its top left corner moves as the window is resized.
+    // A move a client asks for is passed on whatever the state of the window, also when it is
+    // maximized or fullscreen: look at toplevel.maximized and toplevel.fullscreen, and set
+    // move-enabled to false for the item to stay where it is then.
     callback dragged(delta-x: length, delta-y: length);
 
     // The toplevel got activated by something else than this item, which then takes the
