@@ -1,0 +1,240 @@
+//! Keys while Shift, AltGr or Caps Lock change what they type. Slint names a key by what it types
+//! at that moment, so the texts here are those a backend of Slint sends.
+//!
+//! What a client makes of the keys is worked out the way clients do it, with the keymap.
+
+use smithay::input::keyboard::{xkb, Keycode};
+
+use super::{Client, Fixture, RED};
+
+const SHIFT: &str = "\u{10}";
+const CONTROL: &str = "\u{11}";
+const ALT_GR: &str = "\u{13}";
+const CAPS_LOCK: &str = "\u{14}";
+const END: &str = "\u{F72B}";
+const LEFT: &str = "\u{F702}";
+
+// Codes of `linux/input-event-codes.h`.
+const KEY_8: u32 = 9;
+const KEY_W: u32 = 17;
+const KEY_A: u32 = 30;
+const KEY_LEFTSHIFT: u32 = 42;
+
+struct Typist {
+    fixture: Fixture,
+    client: Client,
+    layout: &'static str,
+}
+
+/// What a client makes of its keys.
+#[derive(Default)]
+struct Typed {
+    text: String,
+    /// The keys that typed something or were pressed with Control: whether Control and Shift
+    /// were down, and the keysym.
+    shortcuts: Vec<(bool, bool, u32)>,
+    /// The keys that are still down in the end.
+    down: Vec<u32>,
+}
+
+impl Typist {
+    /// An empty layout is the default, a US one.
+    fn new(layout: &'static str) -> Self {
+        let before = std::env::var_os("XKB_DEFAULT_LAYOUT");
+        // As xkbcommon takes an empty variable for a layout without a name, there is none then.
+        if !layout.is_empty() {
+            std::env::set_var("XKB_DEFAULT_LAYOUT", layout);
+        }
+        // The keymap is made in here.
+        let fixture = Fixture::new();
+        match before {
+            Some(before) => std::env::set_var("XKB_DEFAULT_LAYOUT", before),
+            None => std::env::remove_var("XKB_DEFAULT_LAYOUT"),
+        }
+        let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+        fixture.compositor.activate(toplevel.id);
+        fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
+        Self { fixture, client, layout }
+    }
+
+    /// Passes on keys of the UI, each with whether it goes down.
+    fn keys(&self, keys: &[(&str, bool)]) {
+        for (text, pressed) in keys {
+            self.fixture.compositor.key(text, *pressed);
+        }
+        self.fixture.settle();
+    }
+
+    fn log(&self) -> Vec<(u32, bool)> {
+        self.client.log(|log| log.keys.clone())
+    }
+
+    fn typed(&self) -> Typed {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(&context, "", "", self.layout, "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .expect("the keymap compiles");
+        let mut state = xkb::State::new(&keymap);
+        let mut typed = Typed::default();
+        for (key, pressed) in self.log() {
+            let keycode = Keycode::new(key + 8);
+            if pressed {
+                assert!(!typed.down.contains(&key), "{key} goes down twice");
+                typed.down.push(key);
+                let is_active = |name| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
+                let (control, shift) = (is_active(xkb::MOD_NAME_CTRL), is_active(xkb::MOD_NAME_SHIFT));
+                let text = state.key_get_utf8(keycode);
+                if control && !text.is_empty() {
+                    typed.shortcuts.push((control, shift, state.key_get_one_sym(keycode).raw()));
+                } else {
+                    typed.text += &text;
+                }
+            } else {
+                assert!(typed.down.contains(&key), "{key} goes up without being down");
+                typed.down.retain(|down| *down != key);
+            }
+            state.update_key(keycode, if pressed { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up });
+        }
+        typed
+    }
+}
+
+/// Types on a new compositor, and checks the text and that every key is up in the end.
+fn check(layout: &'static str, keys: &[(&str, bool)], text: &str) {
+    let typist = Typist::new(layout);
+    typist.keys(keys);
+    let typed = typist.typed();
+    assert_eq!(typed.text, text, "{keys:?}");
+    assert_eq!(typed.down, [], "keys that stay down after {keys:?}");
+}
+
+/// The modifier goes up before the key, or down after it. The texts of each key are those of US,
+/// German and French keyboards.
+pub fn no_key_stays_down_when_shift_or_alt_gr_changes() {
+    let keys = [
+        (SHIFT, ",", "<"),
+        (SHIFT, "a", "A"),
+        (SHIFT, "7", "/"),
+        (SHIFT, "&", "1"),
+        (ALT_GR, "q", "@"),
+        (ALT_GR, "à", "@"),
+    ];
+    for (modifier, plain, other) in keys {
+        check("", &[(modifier, true), (other, true), (modifier, false), (plain, false)], other);
+        // The clients' keymap has no à, so nothing is typed. The release must do no harm.
+        let text = if plain == "à" { "" } else { plain };
+        check("", &[(plain, true), (modifier, true), (other, false), (modifier, false)], text);
+    }
+}
+
+/// A key that is held from before Shift, as in games, is none a release with another name can
+/// be about once Shift is up again. And Shift alone lets go of nothing.
+pub fn only_the_renamed_key_goes_up() {
+    let typist = Typist::new("");
+    // Shift+8 of a German keyboard. The clients have the parenthesis on 9.
+    typist.keys(&[("w", true), (SHIFT, true), ("(", true), (SHIFT, false), ("8", false)]);
+    assert_eq!(typist.typed().down, [KEY_W]);
+    typist.keys(&[(SHIFT, true)]);
+    assert_eq!(typist.typed().down, [KEY_W, KEY_LEFTSHIFT]);
+    typist.keys(&[("W", false), (SHIFT, false)]);
+    assert_eq!(typist.typed().down, []);
+}
+
+/// With 8 and 9 of a German keyboard down, the release of 8 has the name of what the clients have
+/// on 9.
+pub fn two_keys_that_are_renamed_both_go_up() {
+    check("", &[("8", true), ("9", true), (SHIFT, true), ("(", false), (")", false), (SHIFT, false)], "89");
+    // The other way round it is clear which one is meant.
+    let typist = Typist::new("");
+    typist.keys(&[("8", true), ("9", true), (SHIFT, true), (")", false)]);
+    assert!(!typist.typed().down.contains(&KEY_8));
+    typist.keys(&[("(", false), (SHIFT, false)]);
+    assert_eq!(typist.typed().down, []);
+}
+
+/// With Num Lock, Shift makes an arrow of a digit.
+pub fn keypad_keys_go_up_when_shift_changes() {
+    check("", &[("1", true), (SHIFT, true), (END, false), (SHIFT, false)], "1");
+    check("", &[(SHIFT, true), (LEFT, true), (SHIFT, false), ("4", false)], "");
+}
+
+/// Some layouts have a no-break space on Shift or AltGr.
+pub fn space_goes_up_when_it_is_renamed() {
+    check("", &[(" ", true), (SHIFT, true), ("\u{a0}", false), (SHIFT, false)], " ");
+}
+
+/// The linuxkms backend of Slint tells about Caps Lock, so the clients have it on as well.
+pub fn caps_lock_and_shift_give_a_small_letter() {
+    let caps = [(CAPS_LOCK, true), (CAPS_LOCK, false)];
+    let keys = [("A", true), ("A", false), (SHIFT, true), ("a", true), ("a", false), ("!", true), ("!", false)];
+    check("", &[&caps[..], &keys, &[(SHIFT, false), ("1", true), ("1", false)]].concat(), "Aa!1");
+    // A letter that does not fit to what is held.
+    check(
+        "",
+        &[&caps[..], &[("a", true), ("a", false), (SHIFT, true), ("A", true), ("A", false), (SHIFT, false)]].concat(),
+        "aA",
+    );
+    // The winit backend does not tell, but names the letter by it.
+    check("", &[(SHIFT, true), ("a", true), ("a", false), ("B", true), ("B", false), (SHIFT, false)], "aB");
+}
+
+/// Nothing is pressed or released around letters that fit to the Shift that is held.
+pub fn letters_arrive_as_they_are_without_caps_lock() {
+    let typist = Typist::new("");
+    typist.keys(&[("a", true), ("a", false), (SHIFT, true), ("A", true), (SHIFT, false), ("a", false)]);
+    let expected =
+        [(KEY_A, true), (KEY_A, false), (KEY_LEFTSHIFT, true), (KEY_A, true), (KEY_LEFTSHIFT, false), (KEY_A, false)];
+    assert_eq!(typist.log(), expected);
+}
+
+pub fn shortcuts_keep_the_shift_that_is_held() {
+    // With Caps Lock, the host makes a capital of the letter without Shift and a small one of it
+    // with Shift.
+    for (caps_lock, letter) in [(false, "A"), (false, "a"), (true, "A"), (true, "a")] {
+        for shift in [false, true] {
+            let typist = Typist::new("");
+            if caps_lock {
+                typist.keys(&[(CAPS_LOCK, true), (CAPS_LOCK, false)]);
+            }
+            typist.keys(&[(CONTROL, true)]);
+            if shift {
+                typist.keys(&[(SHIFT, true)]);
+            }
+            typist.keys(&[(letter, true), (letter, false)]);
+            let expected = if shift != caps_lock { xkb::keysyms::KEY_A } else { xkb::keysyms::KEY_a };
+            let case = (caps_lock, letter, shift);
+            assert_eq!(typist.typed().shortcuts, [(true, shift, expected)], "{case:?}");
+        }
+    }
+}
+
+/// The clients have a German keymap here.
+pub fn alt_gr_of_another_keymap() {
+    // From a US keyboard: without AltGr, and with Shift.
+    check("de", &[("[", true), ("[", false), (SHIFT, true), ("@", true), ("@", false), (SHIFT, false)], "[@");
+    check("de", &[(SHIFT, true), ("{", true), (SHIFT, false), ("[", false)], "{");
+    // From a German one, with AltGr going up first.
+    check("de", &[(ALT_GR, true), ("@", true), (ALT_GR, false), ("q", false), ("q", true), ("q", false)], "@q");
+    // From one that has the letter on AltGr.
+    check("de", &[(ALT_GR, true), ("ö", true), ("ö", false), (ALT_GR, false)], "ö");
+    check(
+        "de",
+        &[(CAPS_LOCK, true), (CAPS_LOCK, false), (SHIFT, true), ("ö", true), ("ö", false), (SHIFT, false)],
+        "ö",
+    );
+}
+
+pub fn repeated_presses_and_released_keys() {
+    // A press that is repeated is the same press.
+    check("", &[("a", true), ("a", true), ("a", false)], "a");
+    let typist = Typist::new("");
+    typist.keys(&[(SHIFT, true), ("<", true), ("a", true)]);
+    typist.fixture.compositor.release_keys();
+    typist.fixture.settle();
+    assert_eq!(typist.typed().down, []);
+    // The user still holds them: their releases are of nothing that is down.
+    let before = typist.log().len();
+    typist.keys(&[(SHIFT, false), (",", false), ("a", false)]);
+    assert_eq!(typist.log().len(), before);
+    typist.keys(&[(",", true), (",", false)]);
+    assert_eq!(typist.typed().down, []);
+}
