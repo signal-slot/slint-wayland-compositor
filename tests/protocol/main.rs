@@ -3449,7 +3449,21 @@ fn main() {
         return run_as_input_method();
     }
     // Sockets of the tests do not belong next to those of a session.
-    let runtime_dir = std::env::temp_dir().join(format!("slint-wayland-compositor-test-{}", std::process::id()));
+    // The name is short, as the path of a socket in it is limited.
+    let runtime_dir = std::env::temp_dir().join(format!("swc-{}", std::process::id()));
+    // What a `sockaddr_un` holds, without the NUL at the end.
+    const MAX_SOCKET_PATH: usize = 107;
+    // The longest name the compositor may give its socket.
+    let socket = runtime_dir.join("wayland-32");
+    let length = socket.as_os_str().len();
+    if length > MAX_SOCKET_PATH {
+        eprintln!(
+            "The path of a socket of the tests would be {length} bytes long, the limit is {MAX_SOCKET_PATH}: {}\n\
+             Set TMPDIR to a shorter directory.",
+            socket.display()
+        );
+        std::process::exit(1);
+    }
     std::fs::create_dir_all(&runtime_dir).unwrap();
     // SAFETY: no other thread is running yet.
     unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
