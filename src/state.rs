@@ -12,8 +12,8 @@ use smithay::backend::renderer::utils::{
 };
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
-    find_popup_root_surface, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupUngrabStrategy, Window,
-    WindowSurfaceType,
+    find_popup_root_surface, get_popup_toplevel_coords, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager,
+    PopupUngrabStrategy, Window, WindowSurfaceType,
 };
 use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
@@ -426,6 +426,27 @@ impl State {
             root = find_popup_root_surface(&popup).ok()?;
         }
         self.toplevels.iter().find(|t| *t.surface() == root).map(|t| t.id)
+    }
+
+    /// Where a popup is to be, relative to the window geometry of its parent. If the UI told where
+    /// the toplevel is, the popup is kept within the output in the ways its client allows.
+    fn place_popup(&self, surface: &PopupSurface, positioner: PositionerState) -> Rectangle<i32, Logical> {
+        let popup = PopupKind::Xdg(surface.clone());
+        // This has to come first: get_popup_toplevel_coords() panics where this is an error, which
+        // is when a popup further up has no parent.
+        let root = find_popup_root_surface(&popup).ok();
+        let toplevel = root.and_then(|root| self.toplevels.iter().find(|t| *t.surface() == root));
+        let Some(&(x, y)) = toplevel.and_then(|toplevel| self.item_positions.get(&toplevel.id)) else {
+            return positioner.get_geometry();
+        };
+        // The item is where the window geometry is. The limit is for the sums here and in smithay:
+        // a popup that is moved back to the output can get as far from its parent as that is from
+        // the output. With parents that are moved in turn, this could double with every level.
+        let parent = get_popup_toplevel_coords(&popup);
+        let limit = f64::from(crate::MAX_SIZE);
+        let from_parent = |item: f32, parent: i32| -(f64::from(item) + f64::from(parent)).round().clamp(-limit, limit);
+        let origin = Point::from((from_parent(x, parent.x) as i32, from_parent(y, parent.y) as i32));
+        positioner.get_unconstrained_geometry(Rectangle::new(origin, self.output_size.into()))
     }
 
     pub fn mark_all_dirty(&mut self) {
@@ -2049,7 +2070,8 @@ impl XdgShellHandler for State {
         if !crate::popups::check_new(&self.display_handle, &surface, self.xdg_shell_state.popup_surfaces()) {
             return;
         }
-        surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
+        let geometry = self.place_popup(&surface, positioner);
+        surface.with_pending_state(|state| state.geometry = geometry);
         // Popups that are gone must not get this one as a child, if their surface is used again.
         self.popups.cleanup();
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
@@ -2061,8 +2083,9 @@ impl XdgShellHandler for State {
     }
 
     fn reposition_request(&mut self, surface: PopupSurface, positioner: PositionerState, token: u32) {
+        let geometry = self.place_popup(&surface, positioner);
         surface.with_pending_state(|state| {
-            state.geometry = positioner.get_geometry();
+            state.geometry = geometry;
             state.positioner = positioner;
         });
         surface.send_repositioned(token);

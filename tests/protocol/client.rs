@@ -70,6 +70,8 @@ pub struct Log {
     pub frames: u32,
     /// How many popups were closed by the compositor.
     pub popups_done: u32,
+    /// Every place a popup was told to have in its parent: x, y, width and height.
+    pub popup_places: Vec<(i32, i32, i32, i32)>,
     /// The clock presentation feedback refers to.
     pub presentation_clock: Option<u32>,
     /// What became of the commits feedback was asked for: their labels, and whether they
@@ -599,6 +601,17 @@ impl State {
         let popup = xdg_surface.get_popup(parent.or(self.xdg_surface.as_ref()), &positioner, qh, ());
         positioner.destroy();
         popup
+    }
+
+    /// The same where a positioner says.
+    pub fn make_popup_at(
+        &self,
+        qh: &QueueHandle<Self>,
+        xdg_surface: &xdg_surface::XdgSurface,
+        parent: Option<&xdg_surface::XdgSurface>,
+        positioner: &xdg_positioner::XdgPositioner,
+    ) -> xdg_popup::XdgPopup {
+        xdg_surface.get_popup(parent.or(self.xdg_surface.as_ref()), positioner, qh, ())
     }
 
     /// Asks for the keyboard and the pointer for a popup, with the serial of the last press.
@@ -1515,8 +1528,11 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_popup::Event::PopupDone = event {
-            state.log.lock().unwrap().popups_done += 1;
+        let mut log = state.log.lock().unwrap();
+        match event {
+            xdg_popup::Event::Configure { x, y, width, height } => log.popup_places.push((x, y, width, height)),
+            xdg_popup::Event::PopupDone => log.popups_done += 1,
+            _ => {}
         }
     }
 }
