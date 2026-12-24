@@ -73,6 +73,8 @@ pub struct Log {
     pub presentation: Vec<(u32, bool)>,
     /// The scale the output was last said to have.
     pub output_scale: i32,
+    /// How often a surface was told that it entered an output (`true`) or left it.
+    pub output_presence: Vec<bool>,
     /// Every selection another client offered and that was read.
     pub clipboard: Vec<String>,
     /// The same for the primary selection.
@@ -549,6 +551,12 @@ impl State {
     /// Destroys the idle inhibitor made last.
     pub fn destroy_idle_inhibitor(&mut self) {
         self.inhibitors.pop().expect("an idle inhibitor").destroy();
+    }
+
+    /// Destroys the toplevel and keeps its surface.
+    pub fn destroy_toplevel_role(&mut self) {
+        self.toplevel.take().expect("a window").destroy();
+        self.xdg_surface.take().expect("a window").destroy();
     }
 
     pub fn close(&mut self) {
@@ -1150,7 +1158,23 @@ delegate_noop!(State: ignore wp_viewport::WpViewport);
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
-delegate_noop!(State: ignore wl_surface::WlSurface);
+
+impl Dispatch<wl_surface::WlSurface, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_surface::Event::Enter { .. } => state.log.lock().unwrap().output_presence.push(true),
+            wl_surface::Event::Leave { .. } => state.log.lock().unwrap().output_presence.push(false),
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(

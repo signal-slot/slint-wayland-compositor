@@ -1031,7 +1031,10 @@ impl State {
 
     /// Tells where the item that shows a toplevel is in the window of the UI.
     pub fn set_item_position(&mut self, id: u32, x: f32, y: f32) {
-        self.item_positions.insert(id, (x, y));
+        // Nothing is kept for an id that is not a toplevel, as nothing would forget it.
+        if self.entry(id).is_some() {
+            self.item_positions.insert(id, (x, y));
+        }
     }
 
     /// Tells how near to the user a toplevel is. Higher is nearer.
@@ -1632,6 +1635,8 @@ impl XdgShellHandler for State {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let Some(index) = self.toplevels.iter().position(|t| *t.toplevel() == surface) else { return };
         let entry = self.toplevels.remove(index);
+        // Or the output would remember the surface until it changes.
+        self.output.leave(surface.wl_surface());
         self.item_positions.remove(&entry.id);
         self.item_stacking.remove(&entry.id);
         self.activation_order.retain(|other| *other != entry.id);
