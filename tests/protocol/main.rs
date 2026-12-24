@@ -13,6 +13,7 @@ mod hostile_popups;
 mod hostile_requests;
 mod hostile_selection;
 mod menu_focus;
+mod refusals;
 mod scale;
 
 use std::cell::RefCell;
@@ -3438,6 +3439,29 @@ const TESTS: &[(&str, fn())] = &[
     ("buffer_that_is_too_large_is_not_shown", buffer_that_is_too_large_is_not_shown),
     ("shared_memory_of_all_clients_is_limited", shared_memory_of_all_clients_is_limited),
     ("limit_of_shared_memory_can_be_changed", limit_of_shared_memory_can_be_changed),
+    ("refused_lowering_the_limit_shows_what_fits_then", refusals::lowering_the_limit_shows_what_fits_then),
+    (
+        "refused_a_buffer_that_is_too_large_is_said_to_be_so_without_room_too",
+        refusals::a_buffer_that_is_too_large_is_said_to_be_so_without_room_too,
+    ),
+    (
+        "refused_a_buffer_that_cannot_be_read_is_not_said_to_lack_room",
+        refusals::a_buffer_that_cannot_be_read_is_not_said_to_lack_room,
+    ),
+    (
+        "refused_the_focus_moves_on_from_a_window_that_is_refused",
+        refusals::the_focus_moves_on_from_a_window_that_is_refused,
+    ),
+    (
+        "refused_the_focus_does_not_move_to_what_is_refused_or_types",
+        refusals::the_focus_does_not_move_to_what_is_refused_or_types,
+    ),
+    ("refused_a_cursor_that_is_refused_leaves_a_pointer", refusals::a_cursor_that_is_refused_leaves_a_pointer),
+    ("refused_a_menu_that_is_refused_is_closed", refusals::a_menu_that_is_refused_is_closed),
+    (
+        "refused_the_menu_of_a_window_that_is_refused_is_closed",
+        refusals::the_menu_of_a_window_that_is_refused_is_closed,
+    ),
     ("buffer_damage_is_all_that_is_converted", buffer_damage_is_all_that_is_converted),
     ("surface_damage_is_scaled_with_the_buffer", surface_damage_is_scaled_with_the_buffer),
     ("surface_damage_goes_through_the_viewport", surface_damage_goes_through_the_viewport),

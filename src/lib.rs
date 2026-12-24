@@ -182,7 +182,8 @@ pub enum Event {
     ToplevelChanged(Toplevel),
     /// A toplevel with this id is gone: it was closed, or it has nothing to show anymore,
     /// because the client took its content away or its buffer is refused. In the latter
-    /// cases it can appear again, with the same id.
+    /// cases it can appear again, with the same id. One whose buffer is refused is not the
+    /// active one anymore: the one used before it is, if there is one.
     ToplevelRemoved(u32),
     /// The pointer is to look different while it is over a toplevel.
     CursorChanged(Cursor),
@@ -216,9 +217,13 @@ pub enum Event {
     /// through. This is for the log of whoever wonders where a window went.
     ///
     /// For a surface this is told once, and again when the reason changes or after the
-    /// surface showed a buffer in between. Buffers on the GPU that are refused when they
+    /// surface showed a buffer, or was left without one, in between. Buffers on the GPU that are refused when they
     /// are created are told every time. Buffers of a driver's own protocol (the
     /// `bind-wayland-display` feature) that do not fit are not told at all.
+    ///
+    /// A menu (a popup with a grab) is closed if it, or what it is a menu of, is not shown,
+    /// so that it does not keep the keyboard. A cursor that is not shown leaves the default
+    /// pointer in its place.
     BufferRefused(BufferRefusal),
 }
 
@@ -810,7 +815,11 @@ impl Compositor {
     ///
     /// A buffer that does not fit is not shown, which [`Event::BufferRefused`] tells, and
     /// is shown when there is room for it. With a limit below what is in use, the largest
-    /// buffers stop being shown until the rest fits.
+    /// buffers stop being shown until the rest fits. Which of several that wait comes back
+    /// first is not defined. The pictures of cursors and drag icons are such buffers as well.
+    ///
+    /// A window that comes back is new to the UI: a `ShellSurfaceItem` for it takes the
+    /// keyboard unless its `focus-on-create` is false.
     pub fn set_shm_memory_limit(&self, bytes: usize) {
         self.inner.with(|_, state| state.set_shm_memory_limit(bytes));
     }

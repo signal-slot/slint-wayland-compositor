@@ -107,6 +107,58 @@ pub fn image_from_single_pixel(buffer: &WlBuffer) -> Option<Image> {
     Some(Image::from_rgba8_premultiplied(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, 1, 1)))
 }
 
+/// Where the pixels of a wl_shm buffer are in its pool.
+struct Extent {
+    width: usize,
+    height: usize,
+    offset: usize,
+    stride: usize,
+    /// The bytes of a row that are pixels.
+    row: usize,
+    /// The end of the last row.
+    end: usize,
+    opaque: bool,
+}
+
+/// What [`image_from_buffer`] reads of a buffer in a pool of `len` bytes, or `None` if it does not
+/// show such a buffer.
+fn extent(len: usize, data: &BufferData) -> Option<Extent> {
+    let (width, height) = (usize::try_from(data.width).ok()?, usize::try_from(data.height).ok()?);
+    let (offset, stride) = (usize::try_from(data.offset).ok()?, usize::try_from(data.stride).ok()?);
+    let opaque = match data.format {
+        wl_shm::Format::Argb8888 => false,
+        wl_shm::Format::Xrgb8888 => true,
+        _ => return None,
+    };
+    // Sizes come from the client: none of this may overflow, also where usize is 32 bit.
+    let row = width.checked_mul(4)?;
+    if width == 0 || height == 0 || stride < row {
+        return None;
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION || width.checked_mul(height)? > MAX_SHM_PIXELS {
+        return None;
+    }
+    let end = stride.checked_mul(height - 1)?.checked_add(row)?.checked_add(offset)?;
+    (end <= len).then_some(Extent { width, height, offset, stride, row, end, opaque })
+}
+
+/// Whether a wl_shm buffer would be shown if there was room for its copy: it is not too large,
+/// and it can be read.
+///
+/// Only the last byte is read, which is missing if any is, as a pool can only be too short at
+/// its end. smithay ends the client then, as it does when it finds out while converting.
+pub fn is_showable(buffer: &WlBuffer) -> bool {
+    with_buffer_contents(buffer, |ptr, len, data: BufferData| {
+        let Some(extent) = extent(len, &data) else { return false };
+        // SAFETY: smithay keeps the pool mapped for the duration of the callback and `end`,
+        // which is not zero, was checked against `len`. The client can change the byte at any
+        // time, so it is read as volatile and not looked at.
+        unsafe { ptr.add(extent.end - 1).read_volatile() };
+        true
+    })
+    .unwrap_or(false)
+}
+
 /// Copies a wl_shm buffer into an image. Returns `None` for anything else, and for buffers
 /// that are larger than [`MAX_DIMENSION`] or [`MAX_SHM_PIXELS`].
 ///
@@ -115,27 +167,9 @@ pub fn image_from_single_pixel(buffer: &WlBuffer) -> Option<Image> {
 /// pointer to their pixels, so it would not notice one that was changed in place.
 pub fn image_from_buffer(buffer: &WlBuffer, previous: Option<Previous>) -> Option<Image> {
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
-        let (width, height) = (usize::try_from(data.width).ok()?, usize::try_from(data.height).ok()?);
-        let (offset, stride) = (usize::try_from(data.offset).ok()?, usize::try_from(data.stride).ok()?);
-        let opaque = match data.format {
-            wl_shm::Format::Argb8888 => false,
-            wl_shm::Format::Xrgb8888 => true,
-            _ => return None,
-        };
-        // Sizes come from the client: none of this may overflow, also where usize is 32 bit.
-        let row = width.checked_mul(4)?;
-        if width == 0 || height == 0 || stride < row {
-            return None;
-        }
-        if width > MAX_DIMENSION || height > MAX_DIMENSION || width.checked_mul(height)? > MAX_SHM_PIXELS {
-            return None;
-        }
-        let end = stride.checked_mul(height - 1)?.checked_add(row)?.checked_add(offset)?;
-        if end > len {
-            return None;
-        }
+        let Extent { width, height, offset, stride, row, opaque, .. } = extent(len, &data)?;
         // SAFETY: smithay keeps the pool mapped for the duration of the callback and the
-        // range was checked against `len` above.
+        // range was checked against `len` by `extent()`.
         let src = unsafe { std::slice::from_raw_parts(ptr, len) };
 
         let base = previous.and_then(|previous| {
