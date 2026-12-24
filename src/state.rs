@@ -1008,12 +1008,13 @@ impl State {
         // client side shadows end up outside of the item showing the toplevel.
         let mut views = Vec::new();
         self.collect_views(surface, Point::default() - geometry.loc, false, &mut |_, view| views.push(view));
-        // Where the item takes the pointer: one rectangle around the window geometry, the popups
-        // and what the input region of the main surface adds, within the surface. Clients that
-        // decorate themselves, like those of GTK, have the edges to resize the window by in the
-        // shadow outside of the geometry. What is subtracted from the region is not looked at,
-        // and neither are gaps: where the client takes no input within the rectangle, a press
-        // still goes to this toplevel and not to a window behind it.
+        // Where the item takes the pointer: one rectangle around the window geometry, the popups,
+        // the subsurfaces and what the input region of the main surface adds, within the surface.
+        // Clients that decorate themselves have the edges to resize the window by outside of the
+        // geometry: in the shadow, like those of GTK, or in subsurfaces around the window, like
+        // foot. What is subtracted from a region is not looked at, and neither are gaps: where
+        // the client takes no input within the rectangle, a press still goes to this toplevel
+        // and not to a window behind it.
         let mut input = Rectangle::from_size(geometry.size);
         with_states(surface, |states| {
             let renderer = states.data_map.get::<RendererSurfaceStateUserData>();
@@ -1030,6 +1031,7 @@ impl State {
                 }
             }
         });
+        add_subsurface_input(surface, Point::default() - geometry.loc, &mut input);
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
             let mut popup_geometry = popup.geometry();
             if popup_geometry.size.w <= 0 || popup_geometry.size.h <= 0 {
@@ -2437,6 +2439,63 @@ impl State {
     fn id_of(&self, toplevel: &ToplevelSurface) -> Option<u32> {
         self.toplevels.iter().find(|t| t.toplevel() == toplevel).map(|t| t.id)
     }
+}
+
+/// Makes the area in which a toplevel takes the pointer large enough for its subsurfaces: what
+/// each takes input in, which is all of it without an input region and nothing with an empty one.
+/// `origin` is where the main surface is in the area's coordinates.
+///
+/// Positions and rectangles are whatever clients like. The sums of smithay's points saturate,
+/// and nothing gets beyond [`crate::MAX_SIZE`] in either direction. The tree and each region are
+/// limited by `crate::limits`, so the worst is some four million rectangles for one toplevel: a
+/// thousand subsurfaces that are not within the area, with a full region each. That took 10 ms
+/// in a release build in a virtual machine.
+fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input: &mut Rectangle<i32, Logical>) {
+    let view_of = |states: &SurfaceData| {
+        states.data_map.get::<RendererSurfaceStateUserData>().and_then(|data| data.lock().unwrap().view())
+    };
+    let limit = |x: i32| x.clamp(-crate::MAX_SIZE, crate::MAX_SIZE);
+    with_surface_tree_upward(
+        surface,
+        origin,
+        |_, states, location| match view_of(states) {
+            Some(view) => TraversalAction::DoChildren(*location + view.offset),
+            None => TraversalAction::SkipChildren,
+        },
+        |child, states, location| {
+            // The main surface is done by the caller, which keeps to the window without a region.
+            if child == surface {
+                return;
+            }
+            let Some(view) = view_of(states) else { return };
+            let location = *location + view.offset;
+            // The part of a rectangle of the surface that is within the limits, if it is any.
+            let placed = |area: Rectangle<i32, Logical>| {
+                let start = location + area.loc;
+                let end = start + Point::from((area.size.w, area.size.h));
+                let start = Point::<i32, Logical>::from((limit(start.x), limit(start.y)));
+                let size = Size::from((limit(end.x) - start.x, limit(end.y) - start.y));
+                Some(Rectangle::new(start, size)).filter(|area| !area.is_empty())
+            };
+            let bounds = Rectangle::from_size(view.dst);
+            // Nothing in a surface that is within the area makes that larger, so that the
+            // rectangles of those inside of the window, like videos, are not looked at.
+            let Some(whole) = placed(bounds).filter(|whole| !input.contains_rect(*whole)) else { return };
+            match &states.cached_state.get::<SurfaceAttributes>().current().input_region {
+                None => *input = input.merge(whole),
+                Some(region) => {
+                    for (kind, area) in &region.rects {
+                        if matches!(kind, RectangleKind::Add) {
+                            if let Some(area) = area.intersection(bounds).and_then(placed) {
+                                *input = input.merge(area);
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        |_, _, _| true,
+    );
 }
 
 fn root_surface(surface: &WlSurface) -> WlSurface {

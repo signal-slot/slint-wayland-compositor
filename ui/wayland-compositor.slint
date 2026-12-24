@@ -60,9 +60,10 @@ export struct WaylandToplevel {
     // stays set after resizing ended until the client has caught up with the last size.
     resize-edges: int,
     // The area in which pointer events are of interest: one rectangle around the window, its
-    // popups and, if the client set an input region, what that takes in of the surface outside
-    // of the window, like the edges to resize it by in a shadow. ShellSurfaceItem takes the
-    // pointer in all of it, also where the client does not, so a window behind does not get it.
+    // popups, what its subsurfaces take input in and, if the client set an input region, what
+    // that takes in of the surface outside of the window. Clients that decorate themselves have
+    // the edges to resize the window by there. ShellSurfaceItem takes the pointer in all of it,
+    // also where the client does not, so a window behind does not get it.
     input-x: length,
     input-y: length,
     input-width: length,
