@@ -74,6 +74,10 @@ The on-screen keyboard of `examples/minimal` (`ui/keyboard.slint`) was verified 
 
 `pkill -f <pattern>` in a command line that itself contains the pattern kills the shell running it. Use `pkill -x`.
 
+`SLINT_DESTROY_WINDOW_ON_HIDE=1` makes Slint's winit backend destroy a window that is hidden, as it always does on Wayland.
+
+Stopping `scripts/smoke-test.sh` with `SIGTERM` while it builds leaves `cargo` running.
+
 ## Architecture
 
 ### How the `.slint` side reaches users
