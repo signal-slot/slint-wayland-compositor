@@ -181,7 +181,7 @@ pub fn checks_leave_menus_of_input_methods_alone() {
     assert_eq!(typist.log(|log| log.keys.clone()), []);
 }
 
-/// The tap closes the menu of another window, which smithay gives the keyboard back to.
+/// The tap closes the menu of another window, which smithay would give the keyboard back to.
 pub fn checks_leave_menus_after_a_tap_alone() {
     let fixture = Fixture::new();
     let (first, one) = fixture.client_with_window("one", 50, 50, RED);

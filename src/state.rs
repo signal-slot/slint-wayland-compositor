@@ -10,7 +10,8 @@ use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, CommitCounter, RendererSurfaceStateUserData};
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
-    find_popup_root_surface, PopupKeyboardGrab, PopupKind, PopupManager, PopupUngrabStrategy, Window, WindowSurfaceType,
+    find_popup_root_surface, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupUngrabStrategy, Window,
+    WindowSurfaceType,
 };
 use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
@@ -527,6 +528,7 @@ impl State {
     /// Turns everything that changed since the last call into events for the UI.
     pub fn refresh(&mut self) {
         self.popups.cleanup();
+        self.end_grab_without_popup();
         // First of all, as the rest goes by what has an image.
         self.convert_committed();
         self.follow_activation();
@@ -1175,14 +1177,49 @@ impl State {
         pointer.frame(self);
     }
 
+    /// The surface of the toplevel that was activated last, if it still is the active one.
+    fn active_surface(&self) -> Option<&WlSurface> {
+        let is_active = |entry: &&ToplevelEntry| {
+            entry.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated))
+        };
+        self.toplevels.iter().find(is_active).map(ToplevelEntry::surface)
+    }
+
     /// Whether the active toplevel is of the client of this surface. The keyboard can be
-    /// elsewhere: activate() leaves it to a menu that is open, and when the press that follows
-    /// closes the menu, smithay gives it back to the window of the menu.
+    /// elsewhere: activate() leaves it to a menu that is open, until that is closed.
     fn has_active_toplevel(&self, surface: &WlSurface) -> bool {
-        self.toplevels.iter().any(|entry| {
-            entry.surface().id().same_client_as(&surface.id())
-                && entry.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated))
-        })
+        self.active_surface().is_some_and(|active| active.id().same_client_as(&surface.id()))
+    }
+
+    /// Ends the keyboard's part of the grab of a popup, and gives the keyboard to the active
+    /// toplevel, which need not be that of the popup. Does nothing if there is no such part, or
+    /// if it is that of another popup by now.
+    ///
+    /// Called by the grab of the pointer, which must not be asked for anything here.
+    pub fn end_keyboard_grab(&mut self, popup: &PopupGrab<State>) {
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        // The same as smithay looks at.
+        if !keyboard.has_grab(popup.serial()) && !popup.previous_serial().is_some_and(|it| keyboard.has_grab(it)) {
+            return;
+        }
+        keyboard.unset_grab(self);
+        let Some(active) = self.active_surface().cloned() else { return self.clear_keyboard_focus() };
+        if popup.keyboard_grab_start_data().focus.as_ref() != Some(&active) {
+            // Keys that are down belong to the window they were pressed in, menus included.
+            self.release_keys();
+        }
+        keyboard.set_focus(self, Some(active), SERIAL_COUNTER.next_serial());
+    }
+
+    /// Ends the keyboard's part of the grab of popups that are gone. Smithay would notice with
+    /// the next key only, which it would still send to the toplevel the popups belonged to.
+    fn end_grab_without_popup(&mut self) {
+        let ended = self.seat.get_pointer().and_then(|pointer| {
+            pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>()?.without_popup()).flatten()
+        });
+        if let Some(popup) = ended {
+            self.end_keyboard_grab(&popup);
+        }
     }
 
     /// Whether a popup has a grab that is not of the client of this surface.
@@ -1415,6 +1452,7 @@ impl State {
             }
         }
         if let (Some(keyboard), Some(focus)) = (self.seat.get_keyboard(), focus) {
+            // While a menu is open the keyboard stays there, end_keyboard_grab() makes up for it.
             if !keyboard.is_grabbed() && keyboard.current_focus().as_ref() != Some(&focus) {
                 // Keys that are down belong to the window they were pressed in.
                 self.release_keys();
@@ -1430,16 +1468,9 @@ impl State {
         let Some(id) = self.activation.requested() else { return };
         let has_content = self.entry(id).is_some_and(|entry| self.images.contains_key(&entry.surface().id()));
         let busy = self.dragging || self.resize.is_some() || self.toplevels.iter().any(|entry| entry.moving);
-        if !has_content || busy {
+        let menu_is_open = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.is_grabbed());
+        if !has_content || busy || menu_is_open {
             return;
-        }
-        if let Some(keyboard) = self.seat.get_keyboard().filter(|keyboard| keyboard.is_grabbed()) {
-            if self.toplevels.iter().any(|t| PopupManager::popups_for_surface(t.surface()).next().is_some()) {
-                return;
-            }
-            // The popup is gone, which smithay notices with the next input only. Until then
-            // activate() would leave the keyboard where it is.
-            keyboard.unset_grab(self);
         }
         self.activation.done();
         self.activate(id);
@@ -1510,7 +1541,8 @@ impl State {
         }
     }
 
-    /// Nobody gets keys anymore, and none is down.
+    /// Nobody gets keys anymore, and none is down. A menu that is open keeps the keyboard until
+    /// it is closed, see end_keyboard_grab().
     fn clear_keyboard_focus(&mut self) {
         self.release_keys();
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -1766,19 +1798,24 @@ impl XdgShellHandler for State {
         let previous = grab.previous_serial().unwrap_or(serial);
         // A menu of an on-screen keyboard is closed by a click elsewhere like any other, but
         // must not take the keyboard from the text field.
-        if let Some(keyboard) = seat.get_keyboard().filter(|_| !for_typing) {
-            if keyboard.is_grabbed() && !(keyboard.has_grab(serial) || keyboard.has_grab(previous)) {
-                grab.ungrab(PopupUngrabStrategy::All);
-                return;
-            }
+        let keyboard = seat.get_keyboard().filter(|_| !for_typing);
+        let pointer = seat.get_pointer();
+        let keyboard_is_taken = keyboard.as_ref().is_some_and(|keyboard| {
+            keyboard.is_grabbed() && !(keyboard.has_grab(serial) || keyboard.has_grab(previous))
+        });
+        let pointer_is_taken = pointer
+            .as_ref()
+            .is_some_and(|pointer| pointer.is_grabbed() && !(pointer.has_grab(serial) || pointer.has_grab(previous)));
+        // Both or none: the grab of the keyboard ends with that of the pointer.
+        if keyboard_is_taken || pointer_is_taken {
+            grab.ungrab(PopupUngrabStrategy::All);
+            return;
+        }
+        if let Some(keyboard) = keyboard {
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
-        if let Some(pointer) = seat.get_pointer() {
-            if pointer.is_grabbed() && !(pointer.has_grab(serial) || pointer.has_grab(previous)) {
-                grab.ungrab(PopupUngrabStrategy::All);
-                return;
-            }
+        if let Some(pointer) = pointer {
             pointer.set_grab(self, PointerGrabOfPopup::new(grab), serial, Focus::Keep);
         }
     }
