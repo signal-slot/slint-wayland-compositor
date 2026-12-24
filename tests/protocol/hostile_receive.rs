@@ -197,3 +197,36 @@ pub fn again_and_again() {
     }
     assert!(second.log(|log| log.clipboard.iter().all(|text| text == "x")));
 }
+
+/// Few requests are too much for a connection as well if each of them names a long type.
+pub fn long_type() {
+    let fixture = Fixture::new();
+    let (first, second, _, two) = two_clients(&fixture);
+    // A message can have 4096 bytes.
+    let long = "x".repeat(4000);
+    let offered = long.clone();
+    first.run(move |state, qh| {
+        state.more_types = vec![offered];
+        state.copy(qh, "x");
+    });
+    finish(&fixture, &first);
+    fixture.compositor.activate(two);
+    fixture.wait("the text", || second.log(|log| log.clipboard.len() == 1));
+    fixture.settle();
+
+    let asked = first.log(|log| log.asked);
+    let busy = keep_busy(&fixture, &first);
+    // More than a connection holds, which is about 200 KiB, and fewer than `MAX_REQUESTS`.
+    for _ in 0..12 {
+        let types = vec![long.clone(); 20];
+        second.run(move |state, _| state.paste_as(types));
+        finish(&fixture, &second);
+    }
+    drop(busy);
+    // All that were not refused take 16 KiB together.
+    fixture.wait("the requests", || first.log(|log| log.asked >= asked + 4) || !first.is_connected());
+    assert!(first.is_connected(), "the client that was busy is disconnected");
+    fixture.settle();
+    assert_eq!(first.log(|log| log.asked) - asked, 4);
+    assert!(second.is_connected());
+}

@@ -42,6 +42,9 @@ fn wait_for_file(path: &Path) {
 /// What the process does that `run_starter()` starts.
 pub fn starter(case: &str) {
     i_slint_backend_testing::init_integration_test_with_system_time();
+    if case == super::accept::OUT_FROM_THE_START {
+        return super::accept::run_out_from_the_start();
+    }
     let compositor = Compositor::new().expect("a compositor");
     let file = marker(case);
     let name = file.to_str().unwrap();
@@ -95,4 +98,12 @@ pub fn shell_command_is_not_read_as_options() {
     let command = format!("-no-such-command 2>/dev/null; : > '{}'", file.display());
     fixture.compositor.spawn_shell_command(&command).unwrap();
     wait_for_file(&file);
+}
+
+/// The process of a program that has ended is there until somebody asks how it ended.
+pub fn ended_program_leaves_no_zombie() {
+    let fixture = Fixture::new();
+    let pid = fixture.compositor.spawn_program("true", [""; 0]).unwrap();
+    let process = PathBuf::from(format!("/proc/{pid}"));
+    fixture.wait("the process to be gone", || !process.exists());
 }
