@@ -34,3 +34,7 @@ i-slint-core = { version = "1.19", default-features = false }
 [[test]]
 name = "windows"
 harness = false
+
+[[test]]
+name = "keyboard"
+harness = false
