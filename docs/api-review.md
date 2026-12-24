@@ -39,6 +39,10 @@ Most important first. The numbers lead to the details below.
 The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible answer to each.
 [Q16](#q16-closing-a-menu-from-outside-of-the-toplevels) is an addition that can also come later.
 
+[Q17](#q17-the-size-from-before-maximizing) to [Q19](#q19-whether-there-is-a-keyboard), and what
+was added to Q2, Q9, Q11 and Q12, were found later, at commit `6cbb55c`. Each says whether it has
+to be decided before 0.1.0.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal needs more than about 8 changed lines there, and most need none.
@@ -62,7 +66,8 @@ What Q1 to Q15 cost, each tried alone:
 | `Toplevel::id` | Q3 |
 | `Toplevel::pid` | Q12 |
 | `Toplevel::title`, `app_id`, `width`, `height` | keep |
-| `Toplevel::activated`, `input_method`, `server_decorated`, `moving`, `maximized`, `fullscreen`, `minimized`, `resizing` | keep |
+| `Toplevel::activated`, `input_method`, `server_decorated`, `moving`, `minimized`, `resizing` | keep |
+| `Toplevel::maximized`, `fullscreen` | Q17 |
 | `Toplevel::resize_edges` | Q6 |
 | `Toplevel::input_x`, `input_y`, `input_width`, `input_height` | keep |
 | `Toplevel::views` | keep |
@@ -98,7 +103,7 @@ What Q1 to Q15 cost, each tried alone:
 
 | Method | Verdict |
 |---|---|
-| `new()` | keep; options can come as another constructor |
+| `new()` | keep; options can come as another constructor. Without a keyboard: Q19 |
 | `socket_name()` | keep |
 | `bind()` | Q2 |
 | `set_event_handler()` | Q2 |
@@ -142,7 +147,8 @@ What Q1 to Q15 cost, each tried alone:
 | `WaylandToplevel.id` | keep as `int`, see Q3 |
 | `WaylandToplevel.pid` | keep |
 | `WaylandToplevel.title`, `app-id`, `width`, `height` | keep |
-| `WaylandToplevel.activated`, `input-method`, `server-decorated`, `moving`, `maximized`, `fullscreen`, `minimized`, `resizing` | keep |
+| `WaylandToplevel.activated`, `input-method`, `server-decorated`, `moving`, `minimized`, `resizing` | keep |
+| `WaylandToplevel.maximized`, `fullscreen` | Q17 |
 | `WaylandToplevel.resize-edges` | Q6 |
 | `WaylandToplevel.input-x`, `input-y`, `input-width`, `input-height` | keep |
 | `WaylandToplevel.views` | keep |
@@ -153,7 +159,7 @@ What Q1 to Q15 cost, each tried alone:
 |---|---|
 | `socket-name`, `toplevels`, `idle-inhibited` | keep |
 | `input-method-connected` (added since `e5a787f`) | keep |
-| `cursor-name`, `cursor-image`, `cursor-hotspot-x`, `cursor-hotspot-y`, `cursor-width`, `cursor-height` | keep |
+| `cursor-name`, `cursor-image`, `cursor-hotspot-x`, `cursor-hotspot-y`, `cursor-width`, `cursor-height` | keep; who draws the image: Q18 |
 | `text-input-active`, `text-input-toplevel`, `text-input-x`, `text-input-y`, `text-input-width`, `text-input-height`, `text-input-sensitive` | keep |
 | `text-input-purpose` | Q15 |
 | `drag-active`, `drag-icon`, `drag-icon-width`, `drag-icon-height`, `drag-icon-offset-x`, `drag-icon-offset-y`, `drag-x`, `drag-y` | keep |
@@ -175,7 +181,7 @@ Keep `in`; the comment in the file already says that applications only read them
 
 | Item | Verdict |
 |---|---|
-| `ShellSurfaceItem` | keep |
+| `ShellSurfaceItem` | Q18 |
 | `ShellSurfaceItem.toplevel`, `move-enabled`, `has-focus` | keep |
 | `ShellSurfaceItem.focus-on-create` | keep; note that by default every new window takes the focus, while xdg-activation makes other windows earn it with a token |
 | `ShellSurfaceItem.stacking` | Q9 |
@@ -194,7 +200,7 @@ Keep `in`; the comment in the file already says that applications only read them
 | A private property of `ShellSurfaceItem` | no, users may use the same name (tried) | no |
 | An argument added to a callback users handle, like `dragged` | no, handlers may take fewer (tried) | no Rust side |
 | An argument added to a callback users call | **yes** (tried) | **yes** |
-| A return value added to a callback users call | no (tried as a statement, as the last expression and behind an alias) | only if they set a handler, which `bind()` replaces |
+| A return value added to a callback users call | no (tried as a statement, as the last expression and behind an alias) | only if they set a handler: `bind()` replaces one set before it, one set after it has to return the value (Q2) |
 | A component exported after `DragIcon` | no | **yes**, `ui::DragIcon` goes away, see Q5 (tried) |
 | A field or variant added to a Rust type | no Rust side | **yes** without `#[non_exhaustive]` |
 | A return value added to a Rust method | no Rust side | **yes** for closures that end in the call (tried) |
@@ -269,7 +275,31 @@ called once (tried). `Err` reports the damage and does not prevent it. A notifie
 Taking the notifier is acceptable: Slint has only one, and buffers on the GPU need it. A way to
 pass it on to the application can be added without breaking. So can `toplevels() -> Vec<Toplevel>`.
 
-**Breaks.**
+**Failed launches.** What `launch-program` and `launch-shell-command` cannot start is printed to
+standard error too (`src/lib.rs:1324` and `1331`, lines of `6cbb55c`). The UI learns nothing, and
+the handler sketched above would not either, as this is no `Event`. Today an application can set its
+own handler for either callback after `bind()`, which replaces that of the crate, and call
+`spawn_program()` itself; or it uses a callback of its own (read, not tried with a replaced
+handler). Proposal: `Event::LaunchFailed { program: String, error: String }`, for the handler that
+is told next to the UI. A missing command in a shell command line is no such failure: `sh` starts
+and complains itself. For telling `.slint` code, see Q12.
+
+**If a handler can be set next to `bind()`** (lines of `6cbb55c`):
+- Its events must not be delivered during `BeforeRendering`, as they are now for any handler
+  (`src/lib.rs:1168`). With FemtoVG, a handler set after `bind()` that hides the window then makes
+  Slint panic (run). Today only an application that has given up the updates of the UI gets there.
+- `AlreadyBound` would rule out most of what goes wrong with a second `bind()`: the old component
+  keeps windows that are never updated, and the new one misses those of quiet clients (run).
+  Binding to another component after the first one is gone should stay allowed, and still needs
+  what exists to be repeated.
+- There is no `unbind()` and no shutdown: a bound compositor ends only when its component is hidden
+  and dropped, as the callbacks hold a `Compositor`. Either method can be added later.
+
+**Before 0.1.0?** The `Result` of `bind()`, yes. Telling an application about refused buffers and
+failed launches, no: it can come later as a new method that takes a handler next to that of
+`bind()`, and `LaunchFailed` as a new variant if Q1 is done.
+
+**Breaks** (`LaunchFailed` breaks nothing in `examples/`).
 - `examples/minimal/src/main.rs:11` and `examples/launcher/src/main.rs:139` need a `?`. Without it
   they still compile, with a warning that CI turns into an error. The examples in `README.md` and at
   `src/lib.rs:40` need it too.
@@ -441,6 +471,19 @@ which would no longer be true.
 **Breaks.** Nothing in `examples/`: their values are never negative. Tests: 1674, 1676, 1678, 1681,
 1683, 1705, 1716, 1725 and 1729.
 
+**The name suggests raising.** `stacking` only tells the compositor where something that is dragged
+arrives. It raises nothing: the UI has to give the item, or what it is part of, a `z` and tell the
+same number, as `examples/minimal/ui/main.slint` does with `z: self.stacking` (line 200 of
+`6cbb55c`). The documentation of the property says so since. The item cannot do it for a UI that
+wraps it in a frame, where the `z` belongs on the frame. Proposal: keep the behaviour, and either
+keep the name or rename the property and its callback to say that they report, for example
+`drop-order` and `item-drop-order`. A default `z` on the item from `stacking` is not proposed: it
+would change what is drawn above what in a UI that sets only `stacking`.
+
+**Before 0.1.0?** The rename, yes: it breaks `examples/minimal/ui/main.slint:170` and
+`examples/launcher/ui/launcher.slint:338`, and every UI like them. Keeping the name needs
+no change.
+
 ### Q10: `MAX_SIZE` and `set_output_size()`
 
 **Problem.** Three types for a length: `resize()` takes `f32`, `set_output_size()` takes `u32`, and
@@ -465,6 +508,14 @@ implemented for `EventLoop`, though there is a source.
 later. `source()` can be added at any time.
 
 **Breaks.** Nothing in `examples/` or the tests, which only pass errors on.
+
+**Two cases.** The split that is most likely wanted is of `Socket`: the runtime directory is unset
+or unusable, or all names are taken. `EventLoop` cannot carry why a backend failed: the crate only
+gets `slint::EventLoopError`, which does not say. Creating the window before the compositor gets the
+reason from Slint, which is worth a sentence of documentation and no change of the type.
+
+**Before 0.1.0?** Only `#[non_exhaustive]`. With it, variants can be added later; code that matches
+`Socket` for a case that moves to a new variant still compiles, and no longer sees that case.
 
 ### Q12: starting programs
 
@@ -492,6 +543,16 @@ Only `pid` is breaking. The rest can come later.
 
 **Breaks.** `pid`: nothing in `examples/`, which read the `int` of `.slint`. Tests: 149 and 1304. The
 return value breaks no `.slint` code (tried).
+
+It does break a Rust handler that an application sets for `launch-program` after `bind()`, the way
+to learn of failed launches today (Q2): it has to return the value then. `examples/` set none.
+
+**Errors do not name the program.** The `spawn_*` methods return `std::io::Error` as the standard
+library makes it, "No such file or directory" for a missing program. The caller knows what it asked
+for, so keeping that is proposed. A type of the crate's own would break every signature.
+
+**Before 0.1.0?** `pid`, yes. A type of its own for the errors, yes, if wanted. The return value of
+`launch-program`, only to spare the handlers described above; `.slint` code is not broken later.
 
 ### Q13: ids of toplevels that are gone
 
@@ -568,11 +629,67 @@ on-screen keyboard must not close the popup with the text field. An invisible ar
 (the launcher compiles unchanged, tried). It does not belong on `ShellSurfaceItem`, where an
 addition can break users.
 
+### Q17: the size from before maximizing
+
+**Problem.** When `maximized` or `fullscreen` ends, the UI has to ask for the size the window had
+before, so it has to remember it: a client that is left to choose may well keep the large one. A UI
+written from the documentation alone asked for 0x0, and its terminal stayed at the maximized size
+(run). Both examples keep the size themselves (`floating-width`, `float-width`).
+
+**Should the crate do it?** It can: it sees the size before the UI answers, also when the client
+asks by itself. Where the window was stays the UI's business either way, as the crate places
+nothing.
+
+**Proposal.** As it is for 0.1.0, which the documentation now says. If wanted later, add something
+next to what there is, for example `restore-width` and `restore-height` in `WaylandToplevel`. Do not
+change what `resize()` with 0x0 means: it leaves the size to the client, and a UI may ask for just
+that.
+
+**Before 0.1.0?** No. Fields of the `.slint` struct, a method and a callback of the global break
+nothing later, and fields of `Toplevel` neither once Q1 is done.
+
+**Breaks.** Nothing in `examples/`. They could drop the lines that remember the size, about four
+in `examples/minimal/ui/main.slint`.
+
+### Q18: the client's cursor picture is part of the item
+
+**Problem.** While `cursor-name` is empty, `ShellSurfaceItem` draws the client's picture as a child
+of its own. Whatever is above the item covers the pointer: another window, a task bar, an on-screen
+keyboard. A parent with `clip: true` cuts it off. A UI cannot draw it instead: the global does not
+say where the pointer is, and the item draws it anyway. This is read from the `.slint` file, not
+looked at on screen; the component's comment says the first part.
+
+**Proposal.** A component of its own, `ClientCursor`, that a UI puts on top like `DragIcon`. While
+there is one, the items leave the drawing to it; they tell it where the pointer is through a global
+that is not exported, like `HeldPress`. Without one, everything stays as it is. It has to be
+exported before `DragIcon`, or `ui::DragIcon` goes away (Q5). Not tried.
+
+**Before 0.1.0?** No, as sketched: a new component that a UI opts into breaks nothing. It does if
+the items stop drawing the picture without it, or if the choice is a new property of
+`ShellSurfaceItem`.
+
+**Breaks.** Nothing in `examples/`. To gain from it, each would add the component next to its
+`DragIcon`, with a `z` above everything.
+
+### Q19: whether there is a keyboard
+
+**Problem.** Where xkbcommon finds no keyboard layout, `new()` succeeds and clients get a pointer
+and no keyboard (run with an empty XKB directory). The application cannot ask: `key()` just does
+nothing.
+
+**Proposal.** `pub fn has_keyboard(&self) -> bool`. Making this an error of `new()` instead would
+take the pointer away too.
+
+**Before 0.1.0?** No: a method can be added at any time.
+
+**Breaks.** Nothing in `examples/` or the tests.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
   connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
-  `dismiss_popups()` (Q16).
+  `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2).
+- A component for the client's cursor, if a UI has to put it in to change anything (Q18).
 - Another constructor with options: the name of the socket, the keyboard layout.
 - `.slint`: fields of the structs, properties and callbacks of the global, return values.
 - Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
@@ -621,5 +738,8 @@ the same `match` in the tests), and `set_item_stacking()` with `None` at run tim
 
 At `a3c5167`, compiled again: what Q1, Q3, Q8, Q10 and the enum of Q15 break. Run against a real
 client there: the calls of Q16 that do and do not close a menu.
+
+Of what was added at `6cbb55c`, what is marked "run" was run by other checks of the crate, at
+commits `31e13dd` to `fc4b244`, and not repeated. The rest of it is read from the sources.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
