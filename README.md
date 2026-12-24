@@ -6,6 +6,16 @@ A Wayland server lives in the Slint event loop and hands the windows of its clie
 interface as a model. `.slint` code shows them with `ShellSurfaceItem`, wherever and however it
 likes: floating with a title bar, filling the screen, on a tab.
 
+```toml
+# Cargo.toml
+[dependencies]
+slint = "1.19"
+slint-wayland-compositor = "0.1"
+
+[build-dependencies]
+slint-build = { version = "1.19", features = ["experimental-module-builds"] }
+```
+
 ```slint
 import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
 export { WaylandCompositor }
@@ -41,6 +51,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 The crate and the build script of its user need the `experimental-module-builds` feature of
 `slint-build`, which is what makes `@wayland_compositor` importable. It is experimental in Slint,
 and so is this crate.
+
+With Slint 1.19 a `.slint` file can have only one `import` statement from `@wayland_compositor`: two
+in the same file fail to build, with the errors E0124 and E0062 in the generated code. Several files
+can have one each.
 
 ### Project layouts
 
