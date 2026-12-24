@@ -426,7 +426,8 @@ async fn readable(weak: &Weak<Inner>, source: fn(&Inner) -> &Async<std::os::fd::
 /// as long as the component.
 ///
 /// Methods that take the id of a toplevel do nothing if there is no toplevel with that id,
-/// for example because it was closed meanwhile.
+/// for example because it was closed meanwhile. [`Compositor::set_item_position`] is the
+/// exception: it keeps the position all the same.
 #[derive(Clone)]
 pub struct Compositor {
     inner: Rc<Inner>,
@@ -564,7 +565,9 @@ impl Compositor {
     /// included, and can type anything. Clients therefore cannot be one just by asking: the
     /// protocol is offered only on the connection the program gets here (in `WAYLAND_SOCKET`)
     /// and to clients added with [`Compositor::add_input_method`]. Further connections it
-    /// opens by itself, and the programs it starts, are clients like any other.
+    /// opens by itself are clients like any other. The programs it starts before it connects
+    /// inherit the connection, which is how a wrapper script can start the input method.
+    /// libwayland keeps it to the program once it has connected.
     ///
     /// One input method is in use at a time, the first one that asks for it. Others are told
     /// that they are unavailable. [`Compositor::commit_text`] and its neighbours work with
@@ -630,7 +633,10 @@ impl Compositor {
 
     /// Sets the function that is told about toplevels. See [`Compositor::bind`] for the usual way.
     ///
-    /// Events that happened before are not lost, they are delivered right away.
+    /// Events that no handler has received yet are delivered right away. Those an earlier
+    /// handler got are not repeated: a new handler learns about a toplevel that exists already
+    /// only when it changes or is removed. The same goes for whatever else events tell about,
+    /// like whether idling is inhibited.
     ///
     /// The handler gets every [`Event`], not only those of toplevels, and there is one: this
     /// replaces the one set before. [`Compositor::bind`] sets one too, so calling this after
@@ -764,6 +770,9 @@ impl Compositor {
     /// told with [`Compositor::set_item_stacking`] or [`Compositor::set_stacking_order`],
     /// and without that the one that was activated last. `ShellSurfaceItem` tells its
     /// position by itself.
+    ///
+    /// The position is kept even if there is no toplevel with this id: one that gets the id
+    /// later starts with it.
     pub fn set_item_position(&self, id: u32, x: f32, y: f32) {
         if x.is_finite() && y.is_finite() {
             self.inner.with(|_, state| state.set_item_position(id, x, y));
@@ -997,12 +1006,21 @@ impl Compositor {
     /// Connects the compositor to the `WaylandCompositor` global of a Slint component.
     ///
     /// The UI is then kept up to date, and what it calls on the global reaches the clients.
-    /// The component has to export the global it imports from `@wayland_compositor`:
+    /// The global has to be part of the component, so export the one it imports from
+    /// `@wayland_compositor`:
     ///
     /// ```slint,ignore
     /// import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
     /// export { WaylandCompositor }
     /// ```
+    ///
+    /// Importing it is not enough. With Slint 1.19 a UI that uses the global, itself or with
+    /// an item like `ShellSurfaceItem`, has it without the export as well, but the export is
+    /// what gives the application's Rust code the name `WaylandCompositor` for it.
+    ///
+    /// A `.slint` file has to import all it needs from `@wayland_compositor` in one `import`
+    /// statement. With two of them, the code Slint 1.19 generates does not compile
+    /// (`field ... is already declared`).
     ///
     /// This takes over, for one component per compositor:
     ///
