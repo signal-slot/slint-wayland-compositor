@@ -647,8 +647,8 @@ nothing.
 
 **Proposal.** As it is for 0.1.0, which the documentation now says. If wanted later, add something
 next to what there is, for example `restore-width` and `restore-height` in `WaylandToplevel`. Do not
-change what `resize()` with 0x0 means: it leaves the size to the client, and a UI may ask for just
-that.
+change what `resize()` with 0x0 means: it leaves the size to the client (except while the toplevel is
+maximized or fullscreen, where no zero is sent), and a UI may ask for just that.
 
 **Before 0.1.0?** No. Fields of the `.slint` struct, a method and a callback of the global break
 nothing later, and fields of `Toplevel` neither once Q1 is done.

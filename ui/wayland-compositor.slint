@@ -138,7 +138,9 @@ export global WaylandCompositor {
     callback close(id: int);
     // Asks the client to give a toplevel this size. If the width or the height, rounded to
     // whole pixels, is not above zero or is not a finite number, the whole size is left to the
-    // client.
+    // client. While it is maximized or fullscreen, no size of zero is sent: the client is asked
+    // to keep the size it has, or to be as large as the output if it has none yet, and that is
+    // taken back when both states end.
     callback resize(id: int, width: length, height: length);
     // Tells the client that a toplevel fills the screen, upon which clients usually drop
     // their decoration. The size to fill is asked for with resize().
