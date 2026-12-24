@@ -59,8 +59,8 @@ use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
 use crate::buffer::{
-    image_from_buffer, image_from_single_pixel, is_showable, shm_layout, shows_source, Previous, ShmLayout, ShmMemory,
-    DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
+    image_from_buffer, image_from_single_pixel, is_showable, note_transforms, shm_layout, shows_source, Previous,
+    ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
@@ -1172,11 +1172,7 @@ impl State {
                     // had the same layout. This has to be looked at with every commit: the last
                     // one can have the layout of the image again, and smithay does not advance
                     // its counter for a buffer without damage, whatever its size or format.
-                    // With a transform damage is not used: smithay 0.7.0 gets damage in surface
-                    // coordinates wrong for some of them.
-                    let other_layout = seen.shm != shm_layout(&data);
-                    let damaged = seen.commit != Some(data.current_commit());
-                    if other_layout || (damaged && data.buffer_transform() != Transform::Normal) {
+                    if seen.shm != shm_layout(&data) {
                         seen.commit = None;
                     }
                 }
@@ -2218,6 +2214,7 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         self.presentation.commit(surface);
         move_subsurfaces(surface);
+        note_transforms(surface);
         on_commit_buffer_handler::<Self>(surface);
         // The state of a synchronized subsurface is applied when its parent commits.
         if !is_sync_subsurface(surface) {
