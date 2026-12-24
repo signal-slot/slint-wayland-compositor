@@ -332,6 +332,8 @@ pub struct State {
     /// The toplevel that got the press the buttons that are down began with, be it in a
     /// popup or a subsurface. Only this one can be moved or resized by its client.
     pressed_toplevel: Option<u32>,
+    /// Who may open a menu because of the pointer.
+    used_with_pointer: crate::popups::UsedWithPointer,
     /// The toplevel the pointer was taken from for a move or resize, until the pointer is
     /// reported anywhere again.
     pointer_taken_from: Option<u32>,
@@ -465,6 +467,7 @@ impl State {
             look_under_pointer: false,
             buttons_down: HashSet::new(),
             pressed_toplevel: None,
+            used_with_pointer: Default::default(),
             pointer_taken_from: None,
             toplevels: Vec::new(),
             next_id: 1,
@@ -1597,6 +1600,7 @@ impl State {
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
         let surface = focus.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(self, focus, &event);
+        self.used_with_pointer.moved(&pointer);
         pointer.frame(self);
         // Not `dragging`, which goes by the last drag that ended or began.
         if pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<Self>>().is_some()) == Some(true) {
@@ -1694,6 +1698,9 @@ impl State {
         pointer.button(self, &event);
         pointer.frame(self);
 
+        if pressed {
+            self.used_with_pointer.used(pointer.current_focus().as_ref());
+        }
         if pressed && self.buttons_down.len() == 1 {
             // Asked for after the press, which may have ended the grab of a popup and so have
             // given the pointer to another surface. Nobody has it when the button goes down
@@ -2374,7 +2381,7 @@ impl XdgShellHandler for State {
         // methods never get it, and their client may have no focus: a touch leaves none behind.
         if !for_typing
             && !self.has_active_toplevel(surface.wl_surface())
-            && !crate::popups::has_input(&seat, &self.activation, surface.wl_surface())
+            && !crate::popups::has_input(&seat, &self.activation, &self.used_with_pointer, surface.wl_surface())
         {
             return surface.send_popup_done();
         }
@@ -2601,8 +2608,12 @@ impl ClientDndGrabHandler for State {
         self.tell_drag_position();
     }
 
-    fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
+    fn dropped(&mut self, target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
         self.dragging = false;
+        // File managers ask with a menu what to do with it. The pointer comes back after this.
+        if validated {
+            self.used_with_pointer.used(target.as_ref());
+        }
         if let Some((icon, _)) = self.drag_icon.take() {
             self.leave_output(&icon);
         }
