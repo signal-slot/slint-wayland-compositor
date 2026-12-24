@@ -11,6 +11,8 @@ component Frame inherits Rectangle {
     in property <length> screen-height;
     // The z of this window, for the compositor to know which one is on top.
     in property <int> stacking;
+    // Where in the cascade a new window goes.
+    in property <int> place;
     callback raise();
 
     property <length> bar-height: toplevel.server-decorated && !toplevel.fullscreen ? 28px : 0px;
@@ -34,6 +36,10 @@ component Frame inherits Rectangle {
     }
 
     init => {
+        // Assigned once instead of bound: the index of a window changes when an earlier one
+        // goes away, which is not to move it.
+        root.x = 48px + Math.mod(root.place, 8) * 36px;
+        root.y = 48px + Math.mod(root.place, 8) * 36px;
         if root.filling {
             root.floating-x = root.x;
             root.floating-y = root.y;
@@ -183,8 +189,7 @@ export component MainWindow inherits Window {
     for toplevel[index] in WaylandCompositor.toplevels: Frame {
         property <int> order;
 
-        x: 48px + Math.mod(index, 8) * 36px;
-        y: 48px + Math.mod(index, 8) * 36px;
+        place: index;
         stacking: toplevel.fullscreen ? 2000000 : self.order;
         z: self.stacking;
         toplevel: toplevel;
