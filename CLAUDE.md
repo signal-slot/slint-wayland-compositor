@@ -17,6 +17,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor   # c
 cargo test --lib                         # unit tests of the library
 cargo test --test protocol               # the compositor against a real Wayland client, no screen needed
 cargo test --test protocol -- pointer    # only the tests whose name contains "pointer"
+cargo test -p minimal --test shell_surface_item   # the logic of ShellSurfaceItem, no screen needed
 
 cargo run -p minimal -- weston-terminal        # arguments are shell commands started as clients
 cargo run --release -p launcher                # lists the Slint demos it finds next to itself and in PATH
@@ -27,7 +28,7 @@ cargo build -p launcher --features bind-wayland-display            # needs the s
 cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
 ```
 
-`.github/workflows/ci.yml` runs fmt, clippy, the unit and protocol tests, rustdoc, `scripts/check-package.sh` and `scripts/smoke-test.sh` (see Tests) on Ubuntu 24.04 with these commands.
+`.github/workflows/ci.yml` runs fmt, clippy, the unit and protocol tests, the tests of `ShellSurfaceItem`, rustdoc, `scripts/check-package.sh` and `scripts/smoke-test.sh` (see Tests) on Ubuntu 24.04 with these commands.
 
 - `scripts/check-package.sh` packages the library, builds the documentation of the unpacked package, then builds a crate outside of the workspace that imports `@wayland_compositor` and starts it on an Xvfb of its own (the script names the packages it needs). `cargo package` refuses uncommitted changes without `--allow-dirty`. Output goes to `target/check-package`.
 - `scripts/test-latest-slint.sh` builds the workspace and runs the protocol tests against the newest published Slint, and puts `Cargo.lock` back afterwards. `.github/workflows/slint-latest.yml` runs it weekly. It needs `curl` and `jq`.
@@ -38,7 +39,9 @@ cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
 
 It has its own runner (`harness = false`) because the testing backend can be set up only once per process and everything has to happen on the thread of the event loop: a new test is a function added to `TESTS` in `tests/protocol/main.rs`. The `Io error` lines it prints are clients noticing that their compositor is gone, not failures.
 
-`scripts/smoke-test.sh` is the one test of the `.slint` side. It builds `examples/minimal` and its client `examples/minimal/examples/solid-window.rs` (one window of 320x240 in `#ff00ff`, in shared memory), starts them on a private Xvfb with a screen of 1280x800 and reads the pixels of that screen.
+`examples/minimal/tests/shell_surface_item.rs` tests the logic of `ShellSurfaceItem` on Slint's testing backend, without a compositor, a client or a screen: it shows made-up toplevels (`shell_surface_item.slint` next to it), sends window events and compares what the item calls with what it should. It covers the pointer, the wheel, keys, the focus, position and stacking, moving, resizing and a second finger (`HeldPress`). Like the protocol tests it has its own runner, with the list of tests in `TESTS`.
+
+`scripts/smoke-test.sh` tests that the `.slint` side draws. It builds `examples/minimal` and its client `examples/minimal/examples/solid-window.rs` (one window of 320x240 in `#ff00ff`, in shared memory), starts them on a private Xvfb with a screen of 1280x800 and reads the pixels of that screen.
 
 - It waits, for 30 s at the most, until `#ff00ff` fills exactly 48,76 to 367,315 (every pixel of it, and none anywhere else on the screen) and the compositor has printed its `Clients …` line. It then watches for 2 s for a panic in the output and for the compositor or the client to end, and looks at the pixels once more.
 - It needs `Xvfb` with GLX on Mesa's software rasterizer, the libraries winit loads at run time, a font, `python3` and `setsid`; the `apt-get` line of `ci.yml` has the packages. After a failure, `target/smoke-test` keeps a capture of the screen and what Xvfb and the programs printed (only what there is by then).
@@ -46,7 +49,7 @@ It has its own runner (`harness = false`) because the testing backend can be set
 - Slint renders through GLX there and the client uses shared memory: it says nothing about buffers on the GPU.
 - It depends on `examples/minimal`: the position of the first window (48,48), its 28 px title bar, the window of 1280x800 and the output line starting with `Clients `. The size and color of the client's window are written in both `solid-window.rs` and the script.
 
-It covers that `ShellSurfaceItem` draws the window of a client. Not covered, and to be verified by running an example and looking at it: input through the item, resizing, popups, `examples/launcher`, frame callbacks after rendering, commits that are presented (`weston-presentation-shm` prints what it is told) and buffers on the GPU.
+It covers that `ShellSurfaceItem` draws the window of a client. Neither it nor the tests of the item cover the following, to be verified by running an example and looking at it: input from a real pointer or keyboard through to a client, how resizing and popups look, `DragIcon`, the cursor, touch screens, `examples/launcher`, frame callbacks after rendering, commits that are presented (`weston-presentation-shm` prints what it is told) and buffers on the GPU.
 
 The demos the launcher starts are not part of this repository. `scripts/slint-demos.sh` clones the Slint release the library is built against into `target/slint` (or uses the checkout `SLINT_DIR` names) and builds them into `target/slint-demos/release`; put that directory in `PATH` when starting the launcher. In Slint, `demos/` and `examples/` are workspaces of their own, not members of the root workspace.
 `scripts/slint-demos.sh --bevy` adds the three examples that combine Slint and Bevy (`bevy_example`, `bevy_hosts_slint`, `bevy_hosts_slint_gpu`). They draw with wgpu, so they need the compositor to take dmabufs: a real GPU, which means a board, not Xvfb.

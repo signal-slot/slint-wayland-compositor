@@ -26,6 +26,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --lib
       - run: cargo test --test protocol
+      - run: cargo test -p minimal --test shell_surface_item
       - run: cargo doc --no-deps -p slint-wayland-compositor
         env:
           RUSTDOCFLAGS: -D warnings
