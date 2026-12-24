@@ -18,7 +18,7 @@ use smithay::desktop::{
 };
 use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerGrab,
+    AxisFrame, ButtonEvent, ClickGrab, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerGrab,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -59,6 +59,7 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
+use crate::backlog::{is_behind, Backlog, HeldPointer};
 use crate::buffer::{
     image_from_buffer, image_from_single_pixel, is_showable, note_transforms, shm_layout, shows_source, Previous,
     ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
@@ -93,12 +94,19 @@ pub struct ClientState {
     pub objects: Objects,
     /// Its devices for the clipboard and the primary selection, see `crate::limits`.
     pub selection_devices: Mutex<SelectionDevices>,
+    /// How much of what it was told it has not read, see `crate::backlog`.
+    pub backlog: Backlog,
 }
 
 impl ClientState {
+    /// For a client by our end of the connection to it, which has to go to the display next.
+    pub fn new(stream: &UnixStream) -> Self {
+        Self { backlog: Backlog::new(stream), ..Self::default() }
+    }
+
     /// For a client that may be an input method, and its process if that is known.
-    pub fn for_input_method(pid: Option<u32>) -> Self {
-        Self { input_method: true, pid, ..Self::default() }
+    pub fn for_input_method(stream: &UnixStream, pid: Option<u32>) -> Self {
+        Self { input_method: true, pid, ..Self::new(stream) }
     }
 
     pub fn is_input_method(client: &Client) -> bool {
@@ -108,7 +116,9 @@ impl ClientState {
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client_id: ClientId, reason: DisconnectReason) {
+        self.backlog.disconnected(&reason);
+    }
 }
 
 /// What the image of a surface was made of.
@@ -405,6 +415,10 @@ pub struct State {
     /// The toplevel the pointer was taken from for a move or resize, until the pointer is
     /// reported anywhere again.
     pointer_taken_from: Option<u32>,
+    /// What the client that has the pointer is told once it reads again.
+    held_pointer: Option<HeldPointer>,
+    /// The surface that was last told about the drag that is going on.
+    drag_over: Option<WlSurface>,
 
     toplevels: Vec<ToplevelEntry>,
     next_id: u32,
@@ -539,6 +553,8 @@ impl State {
             pressed_toplevel: None,
             used_with_pointer: Default::default(),
             pointer_taken_from: None,
+            held_pointer: None,
+            drag_over: None,
             toplevels: Vec::new(),
             next_id: 1,
             images: HashMap::new(),
@@ -1538,7 +1554,7 @@ impl State {
     /// notes since when callbacks are waiting.
     pub fn frames_waiting(&mut self) -> bool {
         let now = self.start.elapsed();
-        let mut waiting = self.presentation.is_waiting();
+        let mut waiting = self.presentation.is_waiting() || self.held_pointer.is_some();
         for entry in &mut self.toplevels {
             let callbacks = has_callbacks(entry.surface())
                 || PopupManager::popups_for_surface(entry.surface())
@@ -1559,14 +1575,18 @@ impl State {
             Occasion::Rendered => self.presentation.rendered(&self.output),
             Occasion::Timer => self.presentation.discard_expired(),
         }
+        if self.held_pointer.as_ref().is_some_and(|held| !is_behind(&held.surface)) {
+            self.release_pointer();
+        }
         let time = self.start.elapsed();
         self.follows_rendering |= occasion == Occasion::Rendered;
         for entry in &mut self.toplevels {
             if entry.frame.is_due(time, occasion, self.follows_rendering, entry.minimized) {
                 entry.window.send_frame(&self.output, time, Some(Duration::ZERO), |_, _| Some(self.output.clone()));
             }
-            // What a client asked for and the UI did not answer with a size of its own.
-            if entry.toplevel().is_initial_configure_sent() {
+            // What a client asked for and the UI did not answer with a size of its own, and the
+            // last size for one that was behind.
+            if entry.toplevel().is_initial_configure_sent() && !is_behind(entry.surface()) {
                 entry.toplevel().send_pending_configure();
             }
             // Not after rendering: the size may have been told just before it, and no callback of
@@ -1709,7 +1729,8 @@ impl State {
     pub fn pointer_leave(&mut self) {
         self.pointer_over = None;
         let Some(pointer) = self.seat.get_pointer() else { return };
-        let location = pointer.current_location();
+        let held = self.held_pointer.as_ref().and_then(|held| held.motion.as_ref());
+        let location = held.map_or_else(|| pointer.current_location(), |(_, location)| *location);
         self.move_pointer(None, location);
         self.kept_from_drag = None;
     }
@@ -1726,6 +1747,73 @@ impl State {
 
     fn move_pointer(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
         self.pointer_taken_from = None;
+        if let Some((surface, stays)) = self.motion_target() {
+            let stays = stays || focus.as_ref().is_some_and(|(to, _)| *to == surface);
+            if stays && is_behind(&surface) {
+                self.hold_pointer(surface).motion = Some((focus, location));
+                return;
+            }
+        }
+        // This motion takes the place of the one before it, which leaves what was scrolled.
+        if let Some(held) = &mut self.held_pointer {
+            held.motion = None;
+        }
+        self.release_pointer();
+        self.send_motion(focus, location);
+    }
+
+    /// The surface that is told when the pointer moves on it, and whether it also is when the
+    /// pointer moves elsewhere, as it is while a button is down.
+    fn motion_target(&self) -> Option<(WlSurface, bool)> {
+        let pointer = self.seat.get_pointer()?;
+        let grab = |_, grab: &dyn PointerGrab<Self>| {
+            (grab.downcast_ref::<DnDGrab<Self>>().is_some(), grab.downcast_ref::<ClickGrab<Self>>().is_some())
+        };
+        // During a drag no surface has the pointer.
+        match pointer.with_grab(grab) {
+            Some((true, _)) => self.drag_over.clone().map(|surface| (surface, false)),
+            click => pointer.current_focus().map(|surface| (surface, click == Some((false, true)))),
+        }
+    }
+
+    /// What is kept for the client of the surface that is told about the pointer.
+    fn hold_pointer(&mut self, surface: WlSurface) -> &mut HeldPointer {
+        if self.held_pointer.as_ref().is_some_and(|held| held.surface != surface) {
+            self.held_pointer = None;
+        }
+        self.held_pointer.get_or_insert(HeldPointer { surface, motion: None, scrolled: (0.0, 0.0) })
+    }
+
+    /// Tells the client that has the pointer what was kept for it, be it that it reads again or
+    /// that something follows that has to come after this. Not to be called by a grab of the
+    /// pointer, like everything else that asks the pointer for something.
+    fn release_pointer(&mut self) {
+        let Some(held) = self.held_pointer.take() else { return };
+        // The pointer can have been taken from the surface, for a drag or because it is gone.
+        if self.motion_target().is_none_or(|(surface, _)| surface != held.surface) {
+            return;
+        }
+        if let Some((focus, location)) = held.motion {
+            if focus.as_ref().is_none_or(|(surface, _)| surface.is_alive()) {
+                self.send_motion(focus, location);
+            }
+        }
+        if held.scrolled != (0.0, 0.0) {
+            self.send_axis(held.scrolled.0, held.scrolled.1);
+        }
+    }
+
+    /// The same before the client with the keyboard gets a key: scrolling means something else
+    /// with Ctrl. Another client is not told about keys, so typing must not fill its connection.
+    fn release_pointer_before_key(&mut self) {
+        let Some(held) = &self.held_pointer else { return };
+        let focus = self.seat.get_keyboard().and_then(|keyboard| keyboard.current_focus());
+        if focus.is_some_and(|focus| focus.id().same_client_as(&held.surface.id())) {
+            self.release_pointer();
+        }
+    }
+
+    fn send_motion(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
         let surface = focus.as_ref().map(|(surface, _)| surface.clone());
@@ -1735,6 +1823,7 @@ impl State {
         // Not `dragging`, which goes by the last drag that ended or began.
         if pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<Self>>().is_some()) == Some(true) {
             self.offers.drag_moved(&self.display_handle.backend_handle(), surface.as_ref());
+            self.drag_over = surface;
         }
     }
 
@@ -1786,10 +1875,15 @@ impl State {
             return;
         }
         keyboard.unset_grab(self);
-        let Some(active) = self.active_surface().cloned() else { return self.clear_keyboard_focus() };
+        let Some(active) = self.active_surface().cloned() else {
+            // Not clear_keyboard_focus(), which asks the pointer.
+            self.send_key_releases();
+            self.unset_keyboard_focus();
+            return;
+        };
         if popup.keyboard_grab_start_data().focus.as_ref() != Some(&active) {
             // Keys that are down belong to the window they were pressed in, menus included.
-            self.release_keys();
+            self.send_key_releases();
         }
         keyboard.set_focus(self, Some(active), SERIAL_COUNTER.next_serial());
     }
@@ -1832,6 +1926,7 @@ impl State {
     /// Keeps the pointer from the clients while the UI moves or resizes the window of this surface.
     fn take_pointer_from(&mut self, surface: &WlSurface) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        self.release_pointer();
         // The popup with the text field stays when it is the on-screen keyboard that is moved.
         if !self.popup_of_another_client_grabs(surface) {
             let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
@@ -1848,6 +1943,7 @@ impl State {
         if !changed {
             return;
         }
+        self.release_pointer();
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
         let event = ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
         pointer.button(self, &event);
@@ -1921,7 +2017,10 @@ impl State {
             state.size = Some(size);
             state.states.set(xdg_toplevel::State::Resizing);
         });
-        toplevel.send_pending_configure();
+        // For a client that is behind, the last size is sent with `send_frames()`.
+        if !is_behind(entry.surface()) {
+            toplevel.send_pending_configure();
+        }
     }
 
     fn end_resize(&mut self) {
@@ -1945,6 +2044,18 @@ impl State {
 
     /// Scrolls by a distance in logical pixels, in the direction Slint reports it.
     pub fn pointer_axis(&mut self, delta_x: f32, delta_y: f32) {
+        // Without a surface that has the pointer, as during a drag, nobody is told.
+        let Some(surface) = self.seat.get_pointer().and_then(|pointer| pointer.current_focus()) else { return };
+        if is_behind(&surface) {
+            let scrolled = &mut self.hold_pointer(surface).scrolled;
+            *scrolled = (scrolled.0 + delta_x, scrolled.1 + delta_y);
+            return;
+        }
+        self.release_pointer();
+        self.send_axis(delta_x, delta_y);
+    }
+
+    fn send_axis(&mut self, delta_x: f32, delta_y: f32) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         // Slint reports 60 pixels per wheel notch and how far the content moves.
         // Wayland wants 15 units per notch and how far the view moves.
@@ -2011,6 +2122,7 @@ impl State {
         if !pressed {
             for name in self.released_keys(keymap, text) {
                 if let Some(keycode) = self.pressed_keys.remove(&name) {
+                    self.release_pointer_before_key();
                     self.send_key(keycode, false);
                 }
             }
@@ -2022,6 +2134,8 @@ impl State {
         if self.pressed_keys.values().any(|k| *k == keycode) {
             return;
         }
+        self.release_pointer_before_key();
+        let Some(keymap) = &self.keymap else { return };
 
         // The window showing the compositor may use another keyboard layout than the keymap
         // the clients got. Then the character needs a different state of Shift or AltGr than
@@ -2066,6 +2180,14 @@ impl State {
     /// Releases every key that is down, as the user's keyboard is busy elsewhere from now
     /// on and nobody would tell the client that the keys went up.
     pub fn release_keys(&mut self) {
+        if !self.pressed_keys.is_empty() {
+            self.release_pointer_before_key();
+        }
+        self.send_key_releases();
+    }
+
+    /// The part of it that a grab of the pointer can ask for.
+    fn send_key_releases(&mut self) {
         let keys: Vec<Keycode> = self.pressed_keys.drain().map(|(_, keycode)| keycode).collect();
         for keycode in keys {
             self.send_key(keycode, false);
@@ -2161,7 +2283,8 @@ impl State {
         entry.filled_in = false;
         entry.keep_filled(output_size);
         let toplevel = entry.toplevel();
-        if toplevel.is_initial_configure_sent() {
+        // For a client that is behind, the last size is sent with `send_frames()`.
+        if toplevel.is_initial_configure_sent() && !is_behind(entry.surface()) {
             toplevel.send_pending_configure();
         }
     }
@@ -2241,6 +2364,11 @@ impl State {
     fn clear_keyboard_focus(&mut self) {
         self.close_menu_if(|_| true);
         self.release_keys();
+        self.unset_keyboard_focus();
+    }
+
+    /// The part of it that a grab of the pointer can ask for.
+    fn unset_keyboard_focus(&mut self) {
         if let Some(keyboard) = self.seat.get_keyboard() {
             // The grab of a menu that is gone is left to end_grab_without_popup().
             if !keyboard.is_grabbed() {
@@ -2781,6 +2909,7 @@ impl DataDeviceHandler for State {
 impl ClientDndGrabHandler for State {
     fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
         self.dragging = true;
+        self.drag_over = None;
         // The icon starts at the pointer, whatever was committed to the surface before.
         self.drag_icon = icon.clone().map(|icon| (icon, Point::default()));
         if let Some(icon) = &icon {

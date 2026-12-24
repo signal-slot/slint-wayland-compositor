@@ -1,0 +1,82 @@
+//! Clients that do not read what they are told.
+//!
+//! Everything a client is told waits in its socket until it reads. The kernel takes some hundreds
+//! of messages, whatever their size, wayland-backend and libwayland keep another 4096 bytes, and
+//! what does not fit ends the client. A pointer that moves over a window whose client is busy for
+//! some seconds is enough for that. A client that has a lot to read therefore only gets the last
+//! of what replaces what was before it, once it reads again: the position of the pointer, the sum
+//! of what was scrolled, the size of a window. `State` holds that back, this tells when to.
+
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+
+use smithay::reexports::wayland_server::backend::DisconnectReason;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Resource as _;
+use smithay::utils::{Logical, Point};
+
+use crate::state::ClientState;
+
+/// A client is behind when more than one part in this many of its socket is taken. The rest is for
+/// what cannot be left out, like buttons and keys.
+const SHARE: libc::c_int = 4;
+
+/// Our end of the connection to a client, to ask how much of it is taken, and how much may be.
+///
+/// The file descriptor belongs to the backend, which closes it only after it told that the client
+/// is disconnected. A duplicate would take another descriptor per client.
+#[derive(Default)]
+pub struct Backlog(Mutex<Option<(RawFd, libc::c_int)>>);
+
+impl Backlog {
+    /// The stream has to become the connection of the client this is for.
+    pub fn new(stream: &UnixStream) -> Self {
+        let mut size: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&size) as libc::socklen_t;
+        // SAFETY: the option is an int, and the size of one is passed.
+        let result = unsafe {
+            libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut size).cast(), &mut length)
+        };
+        Self(Mutex::new((result == 0).then(|| (stream.as_raw_fd(), size / SHARE))))
+    }
+
+    /// The client is gone, or ended because what it was told did not fit anymore.
+    ///
+    /// The Rust backend keeps a client it ended for that until there is something to read from any
+    /// client, and its windows would stay as long. Shutting the connection down is something to
+    /// read. libwayland ends the client by itself, and may have an error to send still.
+    pub fn disconnected(&self, reason: &DisconnectReason) {
+        let Some((connection, _)) = self.0.lock().unwrap().take() else { return };
+        if cfg!(not(feature = "bind-wayland-display")) && matches!(reason, DisconnectReason::ConnectionClosed) {
+            // SAFETY: this takes any number. The descriptor is still open, see above. It fails if
+            // the other end is gone, which is fine.
+            unsafe { libc::shutdown(connection, libc::SHUT_RDWR) };
+        }
+    }
+
+    fn is_behind(&self) -> bool {
+        let Some((connection, limit)) = *self.0.lock().unwrap() else { return false };
+        let mut unread: libc::c_int = 0;
+        // SAFETY: SIOCOUTQ, which is the same number as TIOCOUTQ, writes an int.
+        let result = unsafe { libc::ioctl(connection, libc::TIOCOUTQ, &mut unread) };
+        result == 0 && unread > limit
+    }
+}
+
+/// Whether the client of a surface has a lot to read before it gets to anything new.
+pub fn is_behind(surface: &WlSurface) -> bool {
+    surface.client().is_some_and(|client| client.get_data::<ClientState>().is_some_and(|data| data.backlog.is_behind()))
+}
+
+/// What the pointer did on a surface whose client is behind.
+pub struct HeldPointer {
+    /// What was told about the pointer last.
+    pub surface: WlSurface,
+    /// The last motion: what is below the pointer, and where that is, and where the pointer is.
+    pub motion: Option<Motion>,
+    /// How far it was scrolled in both directions, as Slint reports it.
+    pub scrolled: (f32, f32),
+}
+
+pub type Motion = (Option<(WlSurface, Point<f64, Logical>)>, Point<f64, Logical>);
