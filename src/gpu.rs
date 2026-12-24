@@ -11,7 +11,7 @@
 //! - with a protocol private to the driver, which the EGL of the compositor has to provide
 //!   (`EGL_WL_bind_wayland_display`). The drivers of Vivante GPUs work only this way.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
 use std::num::NonZeroU32;
 
@@ -69,13 +69,48 @@ pub struct GpuImporter {
     /// What became of the dmabufs clients created, by the id of their `wl_buffer`.
     dmabuf_images: HashMap<ObjectId, EglImage>,
     textures: HashMap<ObjectId, Texture>,
-    /// The number of pixels of every buffer that is kept, dmabuf or not.
-    pixels: HashMap<ObjectId, usize>,
-    pixel_limit: usize,
+    count: BufferCount,
     #[cfg(feature = "bind-wayland-display")]
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
     #[cfg(feature = "bind-wayland-display")]
     driver_buffers: DriverBuffers,
+}
+
+/// What the buffers that something is kept for take of the limits.
+struct BufferCount {
+    /// The number of pixels of every buffer that is kept, dmabuf or not.
+    pixels: HashMap<ObjectId, usize>,
+    pixel_limit: usize,
+}
+
+impl BufferCount {
+    /// Whether there is room for another buffer of this size.
+    fn admit(&self, width: usize, height: usize) -> Result<(), RefusalReason> {
+        if width > crate::buffer::MAX_DIMENSION || height > crate::buffer::MAX_DIMENSION {
+            return Err(RefusalReason::TooLarge);
+        }
+        let held: usize = self.pixels.values().sum();
+        if self.pixels.len() >= MAX_GPU_BUFFERS || held.saturating_add(width * height) > self.pixel_limit {
+            return Err(RefusalReason::MemoryLimit);
+        }
+        Ok(())
+    }
+
+    /// Takes those out of the destroyed buffers that no surface shows, and out of the count.
+    /// `shown` has the buffer of each surface, by the id of the surface. The others stay in
+    /// both: a surface goes on to show a buffer that its client has destroyed.
+    #[allow(clippy::mutable_key_type)] // neither the hash nor `==` read what can change
+    fn take_unshown(&mut self, dead: &mut Vec<ObjectId>, shown: &HashMap<ObjectId, ObjectId>) -> Vec<ObjectId> {
+        if dead.is_empty() {
+            return Vec::new();
+        }
+        let shown: HashSet<&ObjectId> = shown.values().collect();
+        let unshown: Vec<ObjectId> = dead.extract_if(.., |buffer| !shown.contains(buffer)).collect();
+        for buffer in &unshown {
+            self.pixels.remove(buffer);
+        }
+        unshown
+    }
 }
 
 /// The buffers of the driver's protocol that something is kept for.
@@ -150,8 +185,7 @@ impl GpuImporter {
             gl,
             dmabuf_images: HashMap::new(),
             textures: HashMap::new(),
-            pixels: HashMap::new(),
-            pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4,
+            count: BufferCount { pixels: HashMap::new(), pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4 },
             #[cfg(feature = "bind-wayland-display")]
             reader: None,
             #[cfg(feature = "bind-wayland-display")]
@@ -197,30 +231,18 @@ impl GpuImporter {
         if !FORMATS.contains(&dmabuf.format().code) {
             return Err(None);
         }
-        self.admit(dmabuf.width() as usize, dmabuf.height() as usize).map_err(Some)?;
+        self.count.admit(dmabuf.width() as usize, dmabuf.height() as usize).map_err(Some)?;
         self.egl.create_image_from_dmabuf(dmabuf).map_err(|_| None)
-    }
-
-    /// Whether there is room for another buffer of this size.
-    fn admit(&self, width: usize, height: usize) -> Result<(), RefusalReason> {
-        if width > crate::buffer::MAX_DIMENSION || height > crate::buffer::MAX_DIMENSION {
-            return Err(RefusalReason::TooLarge);
-        }
-        let held: usize = self.pixels.values().sum();
-        if self.pixels.len() >= MAX_GPU_BUFFERS || held.saturating_add(width * height) > self.pixel_limit {
-            return Err(RefusalReason::MemoryLimit);
-        }
-        Ok(())
     }
 
     /// Sets how much memory the buffers may take, at four bytes per pixel.
     pub fn set_memory_limit(&mut self, bytes: usize) {
-        self.pixel_limit = bytes / 4;
+        self.count.pixel_limit = bytes / 4;
     }
 
     /// Remembers what [`Self::check_dmabuf`] found out for the `wl_buffer` the dmabuf became.
     pub fn register_dmabuf(&mut self, buffer: ObjectId, image: EglImage, dmabuf: &Dmabuf) {
-        self.pixels.insert(buffer.clone(), dmabuf.width() as usize * dmabuf.height() as usize);
+        self.count.pixels.insert(buffer.clone(), dmabuf.width() as usize * dmabuf.height() as usize);
         self.dmabuf_images.insert(buffer, image);
     }
 
@@ -268,7 +290,7 @@ impl GpuImporter {
             }
             // These buffers show up when they are committed, so this is where they count.
             let (width, height) = (contents.size.w.max(0) as usize, contents.size.h.max(0) as usize);
-            self.admit(width, height).ok()?;
+            self.count.admit(width, height).ok()?;
             let (texture, image) = self.texture(
                 contents.image(0)?,
                 contents.size.w,
@@ -278,7 +300,7 @@ impl GpuImporter {
             )?;
             // Only now that nothing can fail anymore: `knows()` does not see a buffer without
             // a texture, so nothing would ever take it out of the count again.
-            self.pixels.insert(id.clone(), width * height);
+            self.count.pixels.insert(id.clone(), width * height);
             self.driver_buffers.0.push(id.clone());
             self.textures.insert(id, Texture { id: texture, image: image.clone(), _contents: Some(contents) });
             Some(image)
@@ -331,7 +353,7 @@ impl GpuImporter {
         let origin =
             if y_inverted { BorrowedOpenGLTextureOrigin::BottomLeft } else { BorrowedOpenGLTextureOrigin::TopLeft };
         // SAFETY: the texture exists until `forget()` deletes it, which happens when the
-        // buffer is destroyed and with that cannot be the content of a surface anymore.
+        // buffer is destroyed and no surface shows it anymore.
         let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
             .origin(origin)
             .build();
@@ -339,7 +361,7 @@ impl GpuImporter {
     }
 
     /// The buffers of the driver's protocol that are gone since this was last asked, for
-    /// [`Self::forget`]. Does not need the OpenGL context.
+    /// [`Self::forget_unshown`]. Does not need the OpenGL context.
     #[cfg(feature = "bind-wayland-display")]
     pub fn take_gone_driver_buffers(&mut self) -> Vec<ObjectId> {
         self.driver_buffers.take_gone()
@@ -350,8 +372,18 @@ impl GpuImporter {
         Vec::new()
     }
 
+    /// Frees what belongs to those of the destroyed buffers that no surface shows, and takes
+    /// them out of `dead`. `shown` has the buffer of each surface that shows one on the GPU.
+    /// The OpenGL context has to be current.
+    #[allow(clippy::mutable_key_type)] // see `BufferCount::take_unshown()`
+    pub fn forget_unshown(&mut self, dead: &mut Vec<ObjectId>, shown: &HashMap<ObjectId, ObjectId>) {
+        for buffer in self.count.take_unshown(dead, shown) {
+            self.forget(&buffer);
+        }
+    }
+
     /// Frees what belongs to a buffer. The OpenGL context has to be current.
-    pub fn forget(&mut self, buffer: &ObjectId) {
+    fn forget(&mut self, buffer: &ObjectId) {
         if let Some(texture) = self.textures.remove(buffer) {
             // SAFETY: the context is current and the texture is one of ours.
             unsafe { self.gl.DeleteTextures(1, &texture.id.get()) };
@@ -359,7 +391,6 @@ impl GpuImporter {
         if let Some(image) = self.dmabuf_images.remove(buffer) {
             self.destroy_image(image);
         }
-        self.pixels.remove(buffer);
     }
 
     pub fn destroy_image(&self, image: EglImage) {
@@ -508,5 +539,49 @@ mod tests {
         kept.remove(&old);
         assert_eq!(kept.get(&new), Some(&"new"));
         assert_eq!(buffers.0, [new]);
+    }
+
+    /// Room for two of the buffers below, which have one pixel.
+    fn count_of(buffers: &[&ObjectId]) -> BufferCount {
+        BufferCount { pixels: buffers.iter().map(|buffer| ((*buffer).clone(), 1)).collect(), pixel_limit: 2 }
+    }
+
+    #[test]
+    #[allow(clippy::mutable_key_type)] // see `BufferCount::take_unshown()`
+    fn texture_stays_and_counts_while_a_surface_shows_its_buffer() {
+        let mut server = Fixture::new();
+        let (buffer, other) = (server.create_buffer(FIRST), server.create_buffer(FIRST + 1));
+        // Any ids do for the surfaces.
+        let surfaces = [server.create_buffer(FIRST + 2), server.create_buffer(FIRST + 3)];
+        let mut count = count_of(&[&buffer, &other]);
+        let mut shown = HashMap::from(surfaces.clone().map(|surface| (surface, buffer.clone())));
+        let mut buffers = DriverBuffers(vec![buffer.clone(), other.clone()]);
+        server.destroy_buffer(FIRST);
+        let mut dead = buffers.take_gone();
+        assert_eq!(dead, std::slice::from_ref(&buffer));
+
+        assert_eq!(count.take_unshown(&mut dead, &shown), [], "two surfaces show it");
+        assert!(count.admit(1, 1).is_err(), "still counted");
+        shown.insert(surfaces[0].clone(), other);
+        assert_eq!(count.take_unshown(&mut dead, &shown), [], "one surface shows it");
+        assert!(count.admit(1, 1).is_err(), "still counted");
+        shown.remove(&surfaces[1]);
+        assert_eq!(count.take_unshown(&mut dead, &shown), [buffer], "no surface shows it");
+        assert!(count.admit(1, 1).is_ok(), "no longer counted");
+        assert_eq!(dead, []);
+        assert_eq!(count.take_unshown(&mut dead, &shown), [], "told once");
+    }
+
+    #[test]
+    #[allow(clippy::mutable_key_type)] // see `BufferCount::take_unshown()`
+    fn texture_goes_at_once_if_no_surface_shows_its_buffer() {
+        let server = Fixture::new();
+        let (shown, unshown) = (server.create_buffer(FIRST), server.create_buffer(FIRST + 1));
+        let surface = server.create_buffer(FIRST + 2);
+        let mut count = count_of(&[&shown, &unshown]);
+        let mut dead = vec![shown.clone(), unshown.clone()];
+        assert_eq!(count.take_unshown(&mut dead, &HashMap::from([(surface, shown.clone())])), [unshown]);
+        assert_eq!(dead, std::slice::from_ref(&shown));
+        assert_eq!(count.pixels.keys().collect::<Vec<_>>(), [&shown]);
     }
 }
