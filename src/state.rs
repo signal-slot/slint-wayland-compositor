@@ -1238,7 +1238,7 @@ impl State {
     }
 
     /// Whether the active toplevel is of the client of this surface. The keyboard can be
-    /// elsewhere: activate() leaves it to a menu that is open, until that is closed.
+    /// elsewhere: a client that has only the pointer can open a menu, which takes it.
     fn has_active_toplevel(&self, surface: &WlSurface) -> bool {
         self.active_surface().is_some_and(|active| active.id().same_client_as(&surface.id()))
     }
@@ -1272,6 +1272,28 @@ impl State {
         if let Some(popup) = ended {
             self.end_keyboard_grab(&popup);
         }
+    }
+
+    /// Closes the menu that has the keyboard if this is so for the surface of its toplevel, and
+    /// gives the keyboard to the active toplevel. While the menu is open, it ignores a new focus.
+    ///
+    /// Menus of input methods never have the keyboard, and are left to the click that closes them.
+    fn close_menu_if(&mut self, is_to_close: impl FnOnce(&WlSurface) -> bool) {
+        // The keyboard is only ever grabbed for popups. Without that the pointer must not be asked
+        // for anything, as it may be its grab that is just ending.
+        let grab = self.seat.get_keyboard().and_then(|keyboard| keyboard.grab_start_data());
+        if !grab.and_then(|grab| grab.focus).is_some_and(|toplevel| is_to_close(&toplevel)) {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        let popup = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>().map(|grab| grab.popup()));
+        let Some(mut popup) = popup.flatten() else { return };
+        // Before the menu is closed, so that keys that are down are released in there.
+        self.end_keyboard_grab(&popup);
+        popup.ungrab(PopupUngrabStrategy::All);
+        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
+        pointer.unset_grab(self, serial, time);
+        pointer.frame(self);
     }
 
     /// Whether a popup has a grab that is not of the client of this surface.
@@ -1503,8 +1525,9 @@ impl State {
                 focus = Some(entry.surface().clone());
             }
         }
+        self.close_menu_if(|toplevel| Some(toplevel) != focus.as_ref());
         if let (Some(keyboard), Some(focus)) = (self.seat.get_keyboard(), focus) {
-            // While a menu is open the keyboard stays there, end_keyboard_grab() makes up for it.
+            // What still has a grab is a menu of this toplevel, which keeps the keyboard.
             if !keyboard.is_grabbed() && keyboard.current_focus().as_ref() != Some(&focus) {
                 // Keys that are down belong to the window they were pressed in.
                 self.release_keys();
@@ -1563,7 +1586,10 @@ impl State {
         entry.minimized = minimized;
         self.dirty.insert(id);
         if minimized {
+            let surface = entry.surface().clone();
             self.deactivate(id);
+            // One that was not active can have a menu with the keyboard, too.
+            self.close_menu_if(|toplevel| *toplevel == surface);
         }
     }
 
@@ -1593,16 +1619,14 @@ impl State {
         }
     }
 
-    /// Nobody gets keys anymore, and none is down. A menu that is open keeps the keyboard until
-    /// it is closed, see end_keyboard_grab().
+    /// Nobody gets keys anymore, and none is down. A menu that is open is closed.
     fn clear_keyboard_focus(&mut self) {
+        self.close_menu_if(|_| true);
         self.release_keys();
         if let Some(keyboard) = self.seat.get_keyboard() {
-            if !keyboard.is_grabbed() {
-                keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
-                // smithay calls focus_changed() only when there is a new focus.
-                self.text_inputs.set_focus(None);
-            }
+            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            // smithay calls focus_changed() only when there is a new focus.
+            self.text_inputs.set_focus(None);
         }
     }
 

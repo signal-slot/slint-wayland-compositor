@@ -33,6 +33,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCa
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod hostile_xdg;
+mod menu_switch;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -3398,6 +3399,37 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
     ("menu_focus_is_not_held_by_a_menu_that_was_refused", menu_focus::is_not_held_by_a_menu_that_was_refused),
+    ("menu_switch_activated_window_gets_the_keys", menu_switch::activated_window_gets_the_keys),
+    (
+        "menu_switch_activated_window_gets_the_keys_from_nested_menus",
+        menu_switch::activated_window_gets_the_keys_from_nested_menus,
+    ),
+    (
+        "menu_switch_activated_window_of_the_same_client_gets_the_keys",
+        menu_switch::activated_window_of_the_same_client_gets_the_keys,
+    ),
+    ("menu_switch_activated_window_keeps_its_own_menu", menu_switch::activated_window_keeps_its_own_menu),
+    ("menu_switch_keys_are_released_in_the_menu", menu_switch::keys_are_released_in_the_menu),
+    ("menu_switch_menu_of_an_input_method_stays_open", menu_switch::menu_of_an_input_method_stays_open),
+    ("menu_switch_minimized_window_hands_on_the_keys", menu_switch::minimized_window_hands_on_the_keys),
+    ("menu_switch_minimized_only_window_gets_no_keys", menu_switch::minimized_only_window_gets_no_keys),
+    (
+        "menu_switch_minimized_window_that_is_not_active_gets_no_keys",
+        menu_switch::minimized_window_that_is_not_active_gets_no_keys,
+    ),
+    ("menu_switch_closed_window_hands_on_the_keys", menu_switch::closed_window_hands_on_the_keys),
+    (
+        "menu_switch_closed_window_that_leaves_its_menu_hands_on_the_keys",
+        menu_switch::closed_window_that_leaves_its_menu_hands_on_the_keys,
+    ),
+    (
+        "menu_switch_closed_only_window_leaves_the_keys_to_the_next",
+        menu_switch::closed_only_window_leaves_the_keys_to_the_next,
+    ),
+    (
+        "menu_switch_closed_window_that_is_not_active_hands_on_the_keys",
+        menu_switch::closed_window_that_is_not_active_hands_on_the_keys,
+    ),
     ("last_window_takes_the_keyboard_with_it", last_window_takes_the_keyboard_with_it),
     ("button_reported_twice_is_down_once", button_reported_twice_is_down_once),
     ("client_with_an_impossible_buffer_is_disconnected", client_with_an_impossible_buffer_is_disconnected),

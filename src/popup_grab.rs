@@ -34,6 +34,11 @@ impl PointerGrabOfPopup {
         Self { grab: PopupPointerGrab::new(&popup), popup }
     }
 
+    /// The grab, to end it and close its popups with.
+    pub fn popup(&self) -> PopupGrab<State> {
+        self.popup.clone()
+    }
+
     /// Whether the popup is still there and belongs to another client than the surface.
     pub fn is_of_another_client(&self, surface: &WlSurface) -> bool {
         !self.popup.has_ended()
