@@ -2396,6 +2396,8 @@ impl State {
         let surface = entry.surface().clone();
         (entry.moving, entry.maximized, entry.fullscreen, entry.minimized) = (false, false, false, false);
         (entry.resize_edges, entry.resize_settling) = (0, None);
+        // No size is asked for anymore, so none was answered or filled in either.
+        (entry.answered, entry.filled_in) = (None, false);
         // It is configured again when the client asks for that with its next commit, and not
         // before. smithay notices only then that the content is gone.
         entry.toplevel().reset_initial_configure_sent();

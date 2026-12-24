@@ -3733,6 +3733,7 @@ const TESTS: &[(&str, fn())] = &[
     ("unmap_closes_the_menu", unmap::closes_the_menu),
     ("unmap_closes_other_popups", unmap::closes_other_popups),
     ("unmap_starts_the_window_over", unmap::starts_the_window_over),
+    ("unmap_forgets_that_a_size_was_answered", unmap::forgets_that_a_size_was_answered),
     ("unmap_takes_the_pointer", unmap::takes_the_pointer),
     ("unmap_releases_the_button_of_its_press", unmap::releases_the_button_of_its_press),
     ("unmap_ends_a_move_and_a_resize", unmap::ends_a_move_and_a_resize),
