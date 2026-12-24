@@ -107,6 +107,9 @@ pub struct State {
     popup_role: Option<(xdg_surface::XdgSurface, xdg_popup::XdgPopup)>,
     /// Size and color to draw when the compositor has configured the toplevel.
     content: Option<(i32, i32, u32)>,
+    /// Draw whenever the compositor has configured the toplevel. Without this the client only
+    /// acknowledges that and commits nothing, as one may that looks the same in every state.
+    pub draw_when_configured: bool,
     /// Draw the window as a single pixel buffer that a viewport scales to its size.
     pub single_pixel: bool,
     single_pixel_manager: Option<wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1>,
@@ -899,6 +902,7 @@ impl Client {
             toplevel: None,
             popup_role: None,
             content: None,
+            draw_when_configured: true,
             single_pixel: false,
             single_pixel_manager: None,
             viewporter: None,
@@ -1055,7 +1059,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
                     (content.0, content.1) = (width, height);
                 }
             }
-            state.draw(qh);
+            if state.draw_when_configured {
+                state.draw(qh);
+            }
         }
     }
 }

@@ -4,6 +4,7 @@
 //! only those whose name contains the argument.
 
 mod accept;
+mod activated_state;
 mod activation_order;
 mod client;
 mod hostile_limits;
@@ -3357,6 +3358,9 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_icon_follows_the_pointer_across_windows", drag_icon_follows_the_pointer_across_windows),
     ("drag_icon_goes_when_the_drag_is_over", drag_icon_goes_when_the_drag_is_over),
     ("drag_icon_counts_towards_the_limit_of_shared_memory", drag_icon_counts_towards_the_limit_of_shared_memory),
+    ("activated_without_commit_follows_every_switch", activated_state::follows_every_switch),
+    ("activated_without_commit_goes_on_when_the_active_window_closes", activated_state::goes_on_when_closed),
+    ("activated_without_commit_ends_when_the_only_window_is_minimized", activated_state::ends_when_minimized),
     ("keys_are_released_when_the_keyboard_goes_elsewhere", keys_are_released_when_the_keyboard_goes_elsewhere),
     ("activating_a_window_that_is_gone_changes_nothing", activating_a_window_that_is_gone_changes_nothing),
     ("activation_order_decides_who_follows_a_minimized_window", activation_order::follows_a_minimized_window),
