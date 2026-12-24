@@ -669,11 +669,16 @@ impl Compositor {
     /// text of unknown origin. `WaylandCompositor.launch-shell-command()` in `.slint` code
     /// ends up here.
     ///
-    /// Returns the id of the shell's process, or the error that kept `sh` from starting. A
-    /// command the shell cannot run is not an error here: the shell starts, and complains on
-    /// the standard error it shares with the application.
+    /// The shell is the `sh` found in `PATH`. It gets what [`Compositor::spawn_program`] says
+    /// a program gets, and passes that on to what it starts, unless `command` changes it.
+    ///
+    /// Returns the id of the shell's process. What the shell runs as a process of its own has
+    /// another id, which its toplevels carry. Fails like [`Compositor::spawn_program`] does
+    /// for `sh`. A command the shell cannot run is not an error here: the shell starts, and
+    /// complains on the standard error it shares with the application.
     pub fn spawn_shell_command(&self, command: &str) -> std::io::Result<u32> {
-        self.spawn_program("sh", ["-c", command])
+        // Without `--`, a command that begins with `-` would be read as options of the shell.
+        self.spawn_program("sh", ["-c", "--", command])
     }
 
     /// Starts a program as a client of this compositor, without a shell in between: the
@@ -682,29 +687,69 @@ impl Compositor {
     /// Returns the id of the process, which the toplevels of the client carry as
     /// [`Toplevel::pid`] unless the program hands over to another process.
     ///
-    /// Fails if the program cannot be started. The error is that of
-    /// [`std::process::Command::spawn`] and does not name the program.
+    /// # What the program gets
+    ///
+    /// The environment of the application, with `WAYLAND_DISPLAY` set to
+    /// [`Compositor::socket_name`] and without `WAYLAND_SOCKET`. Everything else is passed
+    /// on, also what is meant for the application itself, such as `DISPLAY` or
+    /// `SLINT_BACKEND`: a program that prefers X11 opens its windows on the X server of the
+    /// application, and a Slint program is told to use the backend the application was told
+    /// to use. `env` can change that, as in `spawn_program("env", ["-u", "DISPLAY", …])`.
+    ///
+    /// Also passed on are the working directory, standard input, output and error, the
+    /// process group, the user and its groups, the signals that the calling thread blocks
+    /// and those the application ignores (except `SIGPIPE`, which is reset), and every file
+    /// descriptor of the application that is not close-on-exec. The compositor's own
+    /// descriptors are all close-on-exec. As the program is in the same process group, a
+    /// `SIGINT` typed into the terminal reaches it, and if it signals its whole group
+    /// (`kill 0` in a shell command), that signals the application as well.
+    ///
+    /// # When it ends
+    ///
+    /// A thread waits for the program, so that it does not stay behind as a zombie. Nothing
+    /// ends the program when the compositor is dropped or the application exits: it loses
+    /// its connection, and keeps running if it does not care. What the program starts itself
+    /// is not waited for.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the program, or the thread that waits for it, cannot be started. Nothing is
+    /// running then. The error does not name the program.
     pub fn spawn_program<I, S>(&self, program: impl AsRef<std::ffi::OsStr>, arguments: I) -> std::io::Result<u32>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
         let mut command = std::process::Command::new(program);
-        command.args(arguments);
+        // `WAYLAND_SOCKET` would be a connection to another compositor, which the program
+        // would use instead of ours.
+        command.args(arguments).env_remove("WAYLAND_SOCKET");
         self.spawn(command)
     }
 
     fn spawn(&self, mut command: std::process::Command) -> std::io::Result<u32> {
-        let mut child = command.env("WAYLAND_DISPLAY", self.socket_name()).spawn()?;
+        command.env("WAYLAND_DISPLAY", self.socket_name());
+        // Nobody is interested in how it ends, but it has to be reaped. The thread for that
+        // comes first: without one, nothing is started.
+        let (started, program) = std::sync::mpsc::channel::<std::process::Child>();
+        std::thread::Builder::new().spawn(move || program.recv().map(|mut child| child.wait()))?;
+        // std panics when a command with a `pre_exec` cannot be executed while `SIGCHLD` is
+        // ignored, as it then fails to wait for the process.
+        let child = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command.spawn()))
+            .unwrap_or_else(|_| Err(std::io::Error::other("the program cannot be executed")))?;
         let pid = child.id();
-        // Nobody is interested in how it ends, but it has to be reaped.
-        std::thread::spawn(move || child.wait());
+        // The thread is there until it has been sent something or `started` is dropped.
+        let _ = started.send(child);
         Ok(pid)
     }
 
     /// Starts a program that may be the input method: an on-screen keyboard, for example,
     /// that types into the text fields of the other clients with input-method-v2. Like
-    /// [`Compositor::spawn_program`], this runs no shell and returns the id of the process.
+    /// [`Compositor::spawn_program`], this passes the arguments on as they are and returns
+    /// the id of the process, and the program gets what is described there, except that
+    /// `WAYLAND_SOCKET` is set to its connection. Unlike there, with glibc an executable
+    /// script without a `#!` line is not refused but run by `/bin/sh`. The toplevels of the
+    /// connection carry the returned id as [`Toplevel::pid`], whichever process made them.
     ///
     /// An input method learns what is in the text fields the user types into, passwords
     /// included, and can type anything. Clients therefore cannot be one just by asking: the
@@ -712,7 +757,8 @@ impl Compositor {
     /// and to clients added with [`Compositor::add_input_method`]. Further connections it
     /// opens by itself are clients like any other. The programs it starts before it connects
     /// inherit the connection, which is how a wrapper script can start the input method.
-    /// libwayland keeps it to the program once it has connected.
+    /// libwayland keeps it to the program once it has connected; other implementations of
+    /// the protocol may not.
     ///
     /// One input method is in use at a time, the first one that asks for it. Others are told
     /// that they are unavailable. [`Compositor::commit_text`] and its neighbours work with
@@ -729,8 +775,13 @@ impl Compositor {
     /// input method that grabs the keyboard gets no keys: they go on to the client with the
     /// focus.
     ///
-    /// Fails if the connection cannot be made or the program cannot be started, like
-    /// [`Compositor::spawn_program`].
+    /// Fails if the connection cannot be made, and like [`Compositor::spawn_program`] if the
+    /// program cannot be started. Should the compositor fail to take its end of the
+    /// connection after the program was started, the error is returned all the same and the
+    /// program keeps running without it. While `SIGCHLD` is ignored, a program that cannot
+    /// be executed makes the standard library panic: the panic is caught and returned as an
+    /// error, but its message is printed, and an application built with `panic = "abort"`
+    /// ends.
     pub fn spawn_input_method<I, S>(&self, program: impl AsRef<std::ffi::OsStr>, arguments: I) -> std::io::Result<u32>
     where
         I: IntoIterator<Item = S>,

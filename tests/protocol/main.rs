@@ -40,6 +40,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod frame_callbacks;
 mod hostile_xdg;
+mod program_start;
 mod rebind;
 
 /// A compositor without UI, and what it would have told one.
@@ -3542,6 +3543,19 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("sizes_that_are_no_sizes_do_no_harm", sizes_that_are_no_sizes_do_no_harm),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),
+    (
+        "program_does_not_get_the_wayland_socket_of_the_application",
+        program_start::program_does_not_get_the_wayland_socket_of_the_application,
+    ),
+    (
+        "program_is_not_started_without_a_thread_to_wait_for_it",
+        program_start::program_is_not_started_without_a_thread_to_wait_for_it,
+    ),
+    (
+        "program_that_cannot_be_executed_is_an_error_with_sigchld_ignored",
+        program_start::program_that_cannot_be_executed_is_an_error_with_sigchld_ignored,
+    ),
+    ("program_of_a_shell_command_is_not_read_as_options", program_start::shell_command_is_not_read_as_options),
     ("hostile_xdg_window_geometry_without_a_size", hostile_xdg::window_geometry_without_a_size),
     ("hostile_xdg_window_geometry_of_extreme_size", hostile_xdg::window_geometry_of_extreme_size),
     ("hostile_xdg_negative_minimum_and_maximum_size", hostile_xdg::negative_minimum_and_maximum_size),
@@ -3592,6 +3606,9 @@ const TESTS: &[(&str, fn())] = &[
 fn main() {
     if std::env::args().any(|argument| argument == AS_INPUT_METHOD) {
         return run_as_input_method();
+    }
+    if let Some(case) = std::env::args().skip_while(|argument| argument != program_start::AS_STARTER).nth(1) {
+        return program_start::starter(&case);
     }
     // Sockets of the tests do not belong next to those of a session.
     // The name is short, as the path of a socket in it is limited.
