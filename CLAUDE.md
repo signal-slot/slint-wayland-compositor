@@ -34,7 +34,7 @@ cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
 
 ### Tests
 
-`tests/protocol` runs a `Compositor` without UI on Slint's testing backend and talks to it with a real Wayland client on another thread (`tests/protocol/client.rs`). It needs no display, GPU or Wayland session, and uses a runtime directory of its own. It covers what `src/state.rs` does: windows appearing and changing, frame callbacks without rendering, shared memory content and its damage, subsurfaces and popups, pointer, keys, activation, activation tokens, sizing, closing, moves and resizes asked for by clients, maximized/fullscreen/minimized, decoration, the cursor, the output scale, text input, clipboard, primary selection, drag and drop and its icon, idle inhibition, the limits on buffers, on the MIME types of selections and drags and on what the UI can ask for.
+`tests/protocol` runs a `Compositor` without UI on Slint's testing backend and talks to it with a real Wayland client on another thread (`tests/protocol/client.rs`). It needs no display, GPU or Wayland session, and uses a runtime directory of its own. It covers what `src/state.rs` does: windows appearing and changing, frame callbacks without rendering, shared memory content and its damage, subsurfaces and popups, pointer, keys, activation, activation tokens, sizing, closing, moves and resizes asked for by clients, maximized/fullscreen/minimized, decoration, the cursor, the output scale, text input, clipboard, primary selection, drag and drop and its icon, idle inhibition, the limits on buffers, on the MIME types of selections and drags, on what clients pile up on their surfaces and on what the UI can ask for.
 
 It has its own runner (`harness = false`) because the testing backend can be set up only once per process and everything has to happen on the thread of the event loop: a new test is a function added to `TESTS` in `tests/protocol/main.rs`. The `Io error` lines it prints are clients noticing that their compositor is gone, not failures.
 
@@ -106,6 +106,29 @@ smithay 0.7.0 panics over some values a client can send, and a panic in a reques
 - `wl_shm_pool.resize` to zero or less, and `wl_subsurface.place_above`/`place_below` with the surface itself, are protocol errors: post it and do not forward.
 - Rectangles of `wl_surface.damage`, `damage_buffer`, `wl_region.add` and `subtract` are ignored when their size is negative, and otherwise cut down to 0..`MAX_EXTENT` (2^24) in both directions. smithay asserts and overflows on them only in debug builds, but in release builds, too, damage of `INT32_MAX` by `INT32_MAX`, which clients send for "everything", came to nothing with a buffer scale and a transform.
 - The tests are in `tests/protocol/hostile_requests.rs`, with `hostile` in their names.
+
+### What a client can pile up on its surfaces (`src/limits.rs`)
+
+smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces recursively. `src/limits.rs` has the limits as constants, `src/requests.rs` and the `Dispatch` for `wp_presentation` in `src/presentation.rs` (which takes the place of `delegate_presentation!`) ask it. A client that goes beyond one is disconnected. The tests are in `tests/protocol/hostile_limits.rs` and repeat the numbers.
+
+| Limit | Constant | Value | Error |
+|---|---|---|---|
+| Subsurfaces nested below the root | `MAX_SUBSURFACE_DEPTH` | 32 | `wl_subcompositor.bad_parent` |
+| Surfaces in a tree, root included | `MAX_TREE_SURFACES` | 1024 | `wl_subcompositor.bad_parent` |
+| Commits of a surface that wait for its parent | `MAX_WAITING_COMMITS` | 4096 | `wl_display.no_memory` |
+| Rectangles in the regions of those commits | `MAX_WAITING_RECTANGLES` | 262144 | `wl_display.no_memory` |
+| Rectangles of a region | `MAX_REGION_RECTANGLES` | 4096 | `wl_display.no_memory` |
+| Frame callbacks of a surface | `MAX_FRAME_CALLBACKS` | 4096 | `wl_display.no_memory` |
+| Presentation feedback of a surface that is not applied | `MAX_FEEDBACK` | 4096 | `wl_display.no_memory` |
+| Pools of shared memory of a client | `MAX_SHM_POOLS` | 512 | `wl_display.no_memory` |
+
+- `check_subsurface()` counts the levels above the new parent and those below the surface that becomes a child, as chains can be built from both ends. It walks both trees, which is fine because they were within the limits before.
+- smithay does not show the commits that wait. `Sent` is a cached state with running totals, which goes through the same queue: pending minus current is what waits. Whatever else is to be limited per surface until it is applied can be counted there.
+- smithay keeps the memory and the file descriptor of a pool as long as the pool or any buffer made from it, and a buffer the client has destroyed as long as a surface shows it. `ShmPools` (in `ClientState`, so that it goes with the client) therefore has a token per pool that is shared by its buffers, and weak references to the data of destroyed buffers. Those are only looked at when the limit is reached.
+- `identify()` tells the id of an object that is being created, for which there is no other way: it initializes the object with a placeholder, which smithay then replaces. It also is what has to be done before an error is posted without forwarding a request that creates an object.
+- wayland-server has no type for `wl_display`: `end_client()` looks the object up. libwayland-server (`bind-wayland-display`) does not give it away, then the error is posted on the object of the request, with the same code.
+- The limits are per surface, except for the pools. The number of surfaces, of regions and of buffers of a client and the damage of a commit are not limited.
+- In the tests, the request that is too much has to be the last one: a client that writes after it was disconnected may only see that writing failed. libwayland-client reports `wl_display.no_memory` as `ENOMEM`.
 
 ### Geometry and input
 

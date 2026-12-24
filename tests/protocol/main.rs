@@ -6,6 +6,7 @@
 mod accept;
 mod activation_order;
 mod client;
+mod hostile_limits;
 mod hostile_moves;
 mod hostile_popups;
 mod hostile_requests;
@@ -3441,6 +3442,31 @@ const TESTS: &[(&str, fn())] = &[
         "hostile_xdg_extreme_positioner_places_the_popup_at_the_limit",
         hostile_xdg::extreme_positioner_places_the_popup_at_the_limit,
     ),
+    ("hostile_limits_subsurfaces_nested_from_the_root_down", hostile_limits::subsurfaces_nested_from_the_root_down),
+    ("hostile_limits_subsurfaces_nested_from_the_leaf_up", hostile_limits::subsurfaces_nested_from_the_leaf_up),
+    (
+        "hostile_limits_subsurfaces_nested_by_joining_two_chains",
+        hostile_limits::subsurfaces_nested_by_joining_two_chains,
+    ),
+    ("hostile_limits_subsurfaces_nested_as_deep_as_allowed", hostile_limits::subsurfaces_nested_as_deep_as_allowed),
+    ("hostile_limits_subsurfaces_too_many_in_a_tree", hostile_limits::subsurfaces_too_many_in_a_tree),
+    ("hostile_limits_subsurfaces_as_many_as_allowed", hostile_limits::subsurfaces_as_many_as_allowed),
+    ("hostile_limits_commits_that_wait_for_the_parent", hostile_limits::commits_that_wait_for_the_parent),
+    ("hostile_limits_commits_the_parent_takes_in_time", hostile_limits::commits_the_parent_takes_in_time),
+    ("hostile_limits_regions_that_wait_with_commits", hostile_limits::regions_that_wait_with_commits),
+    ("hostile_limits_regions_that_wait_within_the_limit", hostile_limits::regions_that_wait_within_the_limit),
+    ("hostile_limits_region_of_too_many_rectangles", hostile_limits::region_of_too_many_rectangles),
+    ("hostile_limits_region_of_as_many_rectangles_as_allowed", hostile_limits::region_of_as_many_rectangles_as_allowed),
+    (
+        "hostile_limits_frame_callbacks_of_a_surface_that_is_not_shown",
+        hostile_limits::frame_callbacks_of_a_surface_that_is_not_shown,
+    ),
+    ("hostile_limits_frame_callbacks_within_the_limit", hostile_limits::frame_callbacks_within_the_limit),
+    ("hostile_limits_feedback_nobody_commits_for", hostile_limits::feedback_nobody_commits_for),
+    ("hostile_limits_feedback_within_the_limit", hostile_limits::feedback_within_the_limit),
+    ("hostile_limits_pools_beyond_the_limit", hostile_limits::pools_beyond_the_limit),
+    ("hostile_limits_pools_within_the_limit", hostile_limits::pools_within_the_limit),
+    ("hostile_limits_pools_with_many_buffers", hostile_limits::pools_with_many_buffers),
     ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),
 ];
 
