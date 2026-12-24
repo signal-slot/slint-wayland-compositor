@@ -14,7 +14,7 @@ use smithay::backend::renderer::utils::{
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager,
-    PopupUngrabStrategy, Window, WindowSurfaceType,
+    PopupUngrabStrategy, Window,
 };
 use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
@@ -889,7 +889,7 @@ impl State {
                 }
             }
         });
-        for (popup, location) in PopupManager::popups_for_surface(surface) {
+        for (popup, location) in crate::popup_order::bottom_to_top(surface) {
             let mut popup_geometry = popup.geometry();
             if popup_geometry.size.w <= 0 || popup_geometry.size.h <= 0 {
                 // A popup without window geometry is what its surfaces cover.
@@ -1363,7 +1363,7 @@ impl State {
             let mut surfaces = Vec::new();
             let mut add = |surface: &WlSurface, _| surfaces.push(surface.id());
             self.collect_views(entry.surface(), Point::default(), false, &mut add);
-            for (popup, _) in PopupManager::popups_for_surface(entry.surface()) {
+            for (popup, _) in crate::popup_order::bottom_to_top(entry.surface()) {
                 self.collect_views(popup.wl_surface(), Point::default(), true, &mut add);
             }
             shown.extend(surfaces.into_iter().take(entry.told_views));
@@ -1507,9 +1507,7 @@ impl State {
         // The UI works relative to the window geometry, smithay relative to the surface.
         let offset = entry.window.geometry().loc.to_f64();
         let location = Point::<f64, Logical>::from((x as f64, y as f64));
-        let focus = entry
-            .window
-            .surface_under(location + offset, WindowSurfaceType::ALL)
+        let focus = crate::popup_order::surface_under(&entry.window, location + offset)
             .map(|(surface, origin)| (surface, origin.to_f64() - offset));
         self.pointer_over = Some((id, x, y));
         self.move_pointer(focus, location);
