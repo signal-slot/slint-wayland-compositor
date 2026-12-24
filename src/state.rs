@@ -173,6 +173,8 @@ pub struct State {
     shm_state: ShmState,
     seat_state: SeatState<State>,
     data_device_state: DataDeviceState,
+    /// What the sources of selections and drags offer, see `crate::selection`.
+    pub selection_sources: crate::selection::SelectionSources,
     popups: PopupManager,
     seat: Seat<State>,
     output: Output,
@@ -293,6 +295,7 @@ impl State {
             primary_selection_state: PrimarySelectionState::new::<State>(dh),
             shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
             data_device_state: DataDeviceState::new::<State>(dh),
+            selection_sources: Default::default(),
             seat_state,
             popups: PopupManager::default(),
             seat,
@@ -1879,9 +1882,7 @@ smithay::delegate_dmabuf!(State);
 // xdg_shell is in `crate::xdg_requests`.
 smithay::delegate_xdg_decoration!(State);
 smithay::delegate_seat!(State);
-smithay::delegate_data_device!(State);
 smithay::delegate_output!(State);
-smithay::delegate_primary_selection!(State);
 smithay::delegate_cursor_shape!(State);
 smithay::delegate_fractional_scale!(State);
 smithay::delegate_viewporter!(State);

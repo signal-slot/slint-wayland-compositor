@@ -5,6 +5,7 @@
 
 mod client;
 mod hostile_moves;
+mod hostile_selection;
 
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
@@ -3154,6 +3155,19 @@ const TESTS: &[(&str, fn())] = &[
     ("clients_draw_for_the_scale_of_the_output", clients_draw_for_the_scale_of_the_output),
     ("clipboard_goes_from_client_to_client", clipboard_goes_from_client_to_client),
     ("primary_selection_goes_from_client_to_client", primary_selection_goes_from_client_to_client),
+    (
+        "hostile_clipboard_leaves_the_next_client_connected",
+        hostile_selection::hostile_clipboard_leaves_the_next_client_connected,
+    ),
+    (
+        "hostile_primary_selection_leaves_the_next_client_connected",
+        hostile_selection::hostile_primary_selection_leaves_the_next_client_connected,
+    ),
+    ("hostile_drag_leaves_its_target_connected", hostile_selection::hostile_drag_leaves_its_target_connected),
+    (
+        "hostile_number_of_types_is_cut_for_each_source",
+        hostile_selection::hostile_number_of_types_is_cut_for_each_source,
+    ),
     ("text_is_dragged_from_window_to_window", text_is_dragged_from_window_to_window),
     ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
     ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),
