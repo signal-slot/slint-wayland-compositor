@@ -73,3 +73,87 @@ pub fn has_callbacks(surface: &WlSurface) -> bool {
     );
     waiting
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When the client of these tests began to wait.
+    const ASKED: Duration = Duration::from_secs(10);
+    /// The smallest step in time there is.
+    const TICK: Duration = Duration::from_nanos(1);
+
+    fn waiting(in_frame: bool) -> FrameWait {
+        let mut wait = FrameWait { in_frame, ..FrameWait::default() };
+        wait.note(true, ASKED);
+        wait
+    }
+
+    #[test]
+    fn rendering_serves_what_was_in_the_frame() {
+        // Right away: nobody has to have waited for any time.
+        assert!(waiting(true).is_due(ASKED, Occasion::Rendered, true, false));
+    }
+
+    #[test]
+    fn rendering_does_not_serve_what_was_not_in_the_frame() {
+        // However long it has been waiting: that is up to the timer.
+        let later = ASKED + WHILE_MINIMIZED;
+        assert!(!waiting(false).is_due(later, Occasion::Rendered, true, false));
+    }
+
+    #[test]
+    fn rendering_does_not_serve_a_minimized_toplevel() {
+        // It may have been minimized after the frame began.
+        assert!(!waiting(true).is_due(ASKED, Occasion::Rendered, true, true));
+    }
+
+    #[test]
+    fn timer_serves_who_has_waited_without_a_frame() {
+        for in_frame in [false, true] {
+            let wait = waiting(in_frame);
+            let due = ASKED + WITHOUT_FRAME;
+            assert!(!wait.is_due(ASKED, Occasion::Timer, true, false));
+            assert!(!wait.is_due(due - TICK, Occasion::Timer, true, false));
+            assert!(wait.is_due(due, Occasion::Timer, true, false));
+        }
+    }
+
+    #[test]
+    fn timer_serves_minimized_toplevels_more_rarely() {
+        let wait = waiting(false);
+        let due = ASKED + WHILE_MINIMIZED;
+        // Whether Slint tells about its frames makes no difference.
+        for follows_rendering in [false, true] {
+            assert!(!wait.is_due(ASKED + WITHOUT_FRAME, Occasion::Timer, follows_rendering, true));
+            assert!(!wait.is_due(due - TICK, Occasion::Timer, follows_rendering, true));
+            assert!(wait.is_due(due, Occasion::Timer, follows_rendering, true));
+        }
+    }
+
+    #[test]
+    fn timer_serves_at_once_when_slint_does_not_tell_about_frames() {
+        assert!(waiting(false).is_due(ASKED, Occasion::Timer, false, false));
+    }
+
+    #[test]
+    fn timer_serves_nobody_who_is_not_waiting() {
+        let later = ASKED + WHILE_MINIMIZED;
+        let mut served = waiting(false);
+        served.note(false, later);
+        for wait in [FrameWait::default(), served] {
+            for follows_rendering in [false, true] {
+                assert!(!wait.is_due(later, Occasion::Timer, follows_rendering, false));
+                assert!(!wait.is_due(later, Occasion::Timer, follows_rendering, true));
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_counts_from_when_it_began() {
+        let mut wait = waiting(false);
+        // Noted again by a later tick of the timer.
+        wait.note(true, ASKED + WITHOUT_FRAME - TICK);
+        assert!(wait.is_due(ASKED + WITHOUT_FRAME, Occasion::Timer, true, false));
+    }
+}
