@@ -74,14 +74,13 @@ system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`
 
 At run time a compositor needs the libraries it is linked to, `libfontconfig1` and `libxkbcommon0`,
 and others that it only loads while it runs, so that neither the build nor `ldd` asks for them.
-Where Slint renders with OpenGL, one of them is libEGL (`libegl1`, with a driver like Mesa's
-`libegl-mesa0`), even on X11, where Slint may render with GLX from `libgl1` and `libglx-mesa0`.
-Without `libEGL.so.1` a compositor on X11 that renders like that panics at its first frame
-(`Failed to load LibEGL`), and one in a Wayland session does not start; Slint's software renderer
-works without it on X11. On X11 it also needs `libx11-6`, `libx11-xcb1`, `libxcursor1`, `libxi6`
-and `libxkbcommon-x11-0`, in a Wayland session `libwayland-client0` and `libwayland-egl1`, and with
-`bind-wayland-display` `libwayland-server0`. These are what Slint's winit backend was seen to load;
-the linuxkms backend was not looked at.
+Buffers of clients on the GPU need libEGL (`libegl1`, with a driver like Mesa's `libegl-mesa0`). A
+compositor on X11 also runs without `libEGL.so.1`, with Slint rendering with GLX from `libgl1` and
+`libglx-mesa0`: clients then use shared memory. In a Wayland session Slint's OpenGL renderers need
+libEGL themselves, and a compositor does not start without it. On X11 it also needs `libx11-6`,
+`libx11-xcb1`, `libxcursor1`, `libxi6` and `libxkbcommon-x11-0`, in a Wayland session
+`libwayland-client0` and `libwayland-egl1`, and with `bind-wayland-display` `libwayland-server0`.
+These are what Slint's winit backend was seen to load; the linuxkms backend was not looked at.
 
 ## Slint versions
 
