@@ -21,6 +21,8 @@ export struct WaylandToplevel {
     id: int,
     // The process of the client, zero if it is not known.
     pid: int,
+    // What the client calls the window, and the name it gives for its application. Either
+    // can be empty.
     title: string,
     app-id: string,
     // Size of the window without shadows.
@@ -28,8 +30,9 @@ export struct WaylandToplevel {
     height: length,
     // The toplevel is the one that got activated last.
     activated: bool,
-    // The toplevel is that of an input method, like an on-screen keyboard. It types into the
-    // others and leaves the keyboard focus to them, so it is never activated.
+    // The toplevel is that of a client that was started or added as an input method, like an
+    // on-screen keyboard, whether or not it is the one in use. Input methods type into the
+    // others and leave the keyboard focus to them, so it is never activated.
     input-method: bool,
     // The client agreed to not draw a title bar and borders itself.
     server-decorated: bool,
@@ -60,7 +63,8 @@ export struct WaylandToplevel {
 
 // The compositor. Its Rust counterpart is connected with Compositor::bind(), which sets the
 // properties and handles the callbacks: the application only reads the former and calls the
-// latter. A callback with the id of a toplevel does nothing if there is no such toplevel.
+// latter. A callback with the id of a toplevel does nothing if there is no such toplevel,
+// except for item-moved, which keeps the position for a toplevel that gets the id later.
 export global WaylandCompositor {
     // The value of WAYLAND_DISPLAY with which clients reach the compositor.
     in property <string> socket-name;
@@ -69,10 +73,12 @@ export global WaylandCompositor {
     // What clients want the pointer to look like while it is over a toplevel: the CSS
     // name of a pointer ("none" for no pointer), or nothing when it is cursor-image.
     in property <string> cursor-name: "default";
+    // The pointer as the client draws it, in use while cursor-name is empty.
     in property <image> cursor-image;
     // The pixel of the image that is where the pointer is.
     in property <length> cursor-hotspot-x;
     in property <length> cursor-hotspot-y;
+    // The size to draw the image in.
     in property <length> cursor-width;
     in property <length> cursor-height;
     // A visible client wants the screen to stay on. The compositor does nothing about
@@ -86,8 +92,8 @@ export global WaylandCompositor {
     in property <bool> text-input-active;
     // The id of the toplevel it is in, zero while there is none.
     in property <int> text-input-toplevel;
-    // The area around the text cursor, relative to the top left corner of the toplevel. Width
-    // and height are zero if the client does not tell.
+    // The area around the text cursor, relative to the top left corner of the toplevel. All
+    // four are zero if the client does not tell.
     in property <length> text-input-x;
     in property <length> text-input-y;
     in property <length> text-input-width;
@@ -111,12 +117,14 @@ export global WaylandCompositor {
     in property <length> drag-x;
     in property <length> drag-y;
 
-    // Makes a toplevel the active one, which is where key events go.
+    // Makes a toplevel the active one, which is where key events go, and ends its being
+    // minimized. For that of an input method it only does the latter.
     callback activate(id: int);
     // Asks the client to close a toplevel.
     callback close(id: int);
-    // Asks the client to give a toplevel this size. If the width or the height is zero, the
-    // size is left to the client.
+    // Asks the client to give a toplevel this size. If the width or the height, rounded to
+    // whole pixels, is not above zero or is not a finite number, the whole size is left to the
+    // client.
     callback resize(id: int, width: length, height: length);
     // Tells the client that a toplevel fills the screen, upon which clients usually drop
     // their decoration. The size to fill is asked for with resize().
@@ -133,7 +141,9 @@ export global WaylandCompositor {
     callback launch-shell-command(command: string);
 
     // Input, as ShellSurfaceItem forwards it. Positions are relative to the toplevel,
-    // buttons are Linux input event codes, text is that of a KeyEvent.
+    // buttons are Linux input event codes, text is that of a KeyEvent, and the deltas of
+    // pointer-scrolled are those of a scroll-event. A button is not checked: a negative one
+    // reaches the client as a large unsigned number.
     callback pointer-moved(id: int, x: length, y: length);
     callback pointer-left();
     callback pointer-button(button: int, pressed: bool);
@@ -144,13 +154,15 @@ export global WaylandCompositor {
     // Characters are Unicode code points here, while the character-count of a string counts
     // what looks like one character, which can be several of them.
 
-    // Inserts text at the cursor, in place of the selection and the preedit text.
+    // Inserts text at the cursor, in place of the selection and the preedit text. An empty
+    // text does nothing.
     callback commit-text(text: string);
     // Shows text at the cursor that is still being composed, in place of the last one. An
     // empty text ends that. The cursor in it is counted in characters, negative for none.
     callback set-preedit-text(text: string, cursor: int);
     // Deletes characters before and after the cursor, if the client tells what is there. Not
     // all do: for a Backspace key, use key(Key.Backspace, true) and key(Key.Backspace, false).
+    // A negative number counts as zero.
     callback delete-surrounding-text(before: int, after: int);
 
     // The item that shows a toplevel is at this position in the window. This is what lets
@@ -158,6 +170,7 @@ export global WaylandCompositor {
     callback item-moved(id: int, x: length, y: length);
     // The item that shows a toplevel is this near to the user: of two that overlap, the
     // one with the higher z is on top, which is where something that is dragged arrives.
+    // Every z counts as told here, also a negative one, and is above not having told any.
     callback item-stacked(id: int, z: int);
     // The keyboard is busy elsewhere from now on: no key is down anymore.
     callback keys-released();
@@ -176,7 +189,7 @@ export global WaylandCompositor {
 export component ShellSurfaceItem {
     // What to show, an element of WaylandCompositor.toplevels.
     in property <WaylandToplevel> toplevel;
-    // Take the keyboard focus and activate the toplevel as soon as it shows up.
+    // Call activate() when the item is created.
     in property <bool> focus-on-create: true;
     // Follow the pointer when the client asks for the window to be moved, which is what
     // dragging a title bar drawn by the client does, and keep the other edges in place when
@@ -328,7 +341,8 @@ export component ShellSurfaceItem {
         return MouseCursor.default;
     }
 
-    // Takes the keyboard focus and makes the toplevel the active one.
+    // Takes the keyboard focus and makes the toplevel the active one. For that of an input
+    // method it does neither, and only ends its being minimized.
     public function activate() {
         // The keyboard stays with the toplevel that an input method types into.
         if !root.toplevel.input-method {
