@@ -34,6 +34,7 @@ mod submenu;
 mod subsurface_moves;
 mod transforms;
 mod viewport;
+mod viewport_children;
 
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
@@ -3846,6 +3847,31 @@ const TESTS: &[(&str, fn())] = &[
         "viewport_only_the_source_counts_towards_the_memory_limit",
         viewport::only_the_source_counts_towards_the_memory_limit,
     ),
+    ("viewport_popup_source_without_destination", viewport_children::popup::without_destination),
+    ("viewport_popup_source_with_destination", viewport_children::popup::with_destination),
+    ("viewport_popup_source_changes_alone", viewport_children::popup::changes_alone),
+    ("viewport_popup_source_is_taken_back", viewport_children::popup::is_taken_back),
+    ("viewport_popup_source_with_fractions", viewport_children::popup::with_fractions),
+    ("viewport_popup_source_with_a_buffer_scale", viewport_children::popup::with_a_buffer_scale),
+    ("viewport_popup_subsurface_source_without_destination", viewport_children::popup_subsurface::without_destination),
+    ("viewport_popup_subsurface_source_with_destination", viewport_children::popup_subsurface::with_destination),
+    ("viewport_popup_subsurface_source_changes_alone", viewport_children::popup_subsurface::changes_alone),
+    ("viewport_popup_subsurface_source_is_taken_back", viewport_children::popup_subsurface::is_taken_back),
+    ("viewport_popup_subsurface_source_with_fractions", viewport_children::popup_subsurface::with_fractions),
+    ("viewport_popup_subsurface_source_with_a_buffer_scale", viewport_children::popup_subsurface::with_a_buffer_scale),
+    ("viewport_cursor_source_without_destination", viewport_children::cursor::without_destination),
+    ("viewport_cursor_source_with_destination", viewport_children::cursor::with_destination),
+    ("viewport_cursor_source_changes_alone", viewport_children::cursor::changes_alone),
+    ("viewport_cursor_source_is_taken_back", viewport_children::cursor::is_taken_back),
+    ("viewport_cursor_source_with_fractions", viewport_children::cursor::with_fractions),
+    ("viewport_cursor_source_with_a_buffer_scale", viewport_children::cursor::with_a_buffer_scale),
+    ("viewport_drag_icon_source_without_destination", viewport_children::drag_icon::without_destination),
+    ("viewport_drag_icon_source_with_destination", viewport_children::drag_icon::with_destination),
+    ("viewport_drag_icon_source_changes_alone", viewport_children::drag_icon::changes_alone),
+    ("viewport_drag_icon_source_is_taken_back", viewport_children::drag_icon::is_taken_back),
+    ("viewport_drag_icon_source_with_fractions", viewport_children::drag_icon::with_fractions),
+    ("viewport_drag_icon_source_with_a_buffer_scale", viewport_children::drag_icon::with_a_buffer_scale),
+    ("viewport_drag_icon_offset_is_of_the_surface", viewport_children::offset_is_of_the_surface),
     ("viewport_hostile_sources_end_only_the_client", viewport::hostile_sources_end_only_the_client),
     (
         "buffer_of_another_size_with_little_damage_is_shown_whole",
