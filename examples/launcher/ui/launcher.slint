@@ -297,7 +297,9 @@ component ClientWindow inherits Rectangle {
         : root.transitioning ? root.float-height + self.bar-height : surface.height + self.bar-height;
     animate x, y, width, height { duration: root.move-duration; easing: ease-in-out; }
     clip: root.fill || root.transitioning;
-    background: root.transitioning ? Style.card : transparent;
+    // A shadow is cast by the background, and a floating window with a title bar of ours has one:
+    // the window's own surface covers it, and translucent parts of the client show it.
+    background: root.transitioning || (toplevel.server-decorated && !root.fill) ? Style.card : transparent;
 
     // Long enough for the client to have drawn in the new size, and for the size it ends
     // up with to have been animated to.
@@ -310,7 +312,9 @@ component ClientWindow inherits Rectangle {
     }
     visible: !toplevel.minimized && (!root.fill-mode || toplevel.activated);
     drop-shadow-blur: toplevel.server-decorated && !root.fill ? 24px : 0px;
-    drop-shadow-color: #000000a0;
+    // Slint draws a shadow without blur too, as an image of the size of the window, unless its
+    // colour is transparent.
+    drop-shadow-color: toplevel.server-decorated && !root.fill ? #000000a0 : transparent;
 
     // Windows fade in.
     property <float> appear: 0;
