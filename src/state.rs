@@ -156,6 +156,8 @@ const EDGE_LEFT: u32 = 4;
 const EDGE_RIGHT: u32 = 8;
 /// How long a client has to draw in the size a resize ended with.
 const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
+/// How many [`Event::BufferRefused`] are kept while there is no handler.
+const MAX_KEPT_REFUSALS: usize = 64;
 
 impl ToplevelEntry {
     fn toplevel(&self) -> &ToplevelSurface {
@@ -296,8 +298,10 @@ pub struct State {
     gpu_memory_limit: usize,
     /// Toplevels the UI has to be updated about.
     dirty: HashSet<u32>,
-    /// Events waiting to be delivered to the UI.
+    /// Events waiting to be delivered to the UI, filled by [`State::queue`].
     pub events: Vec<Event>,
+    /// A handler has been set. Until then only what is current is kept of the events.
+    pub has_handler: bool,
 }
 
 impl State {
@@ -404,6 +408,7 @@ impl State {
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
             dirty: HashSet::new(),
             events: Vec::new(),
+            has_handler: false,
             display_handle,
         };
         state.update_output();
@@ -460,6 +465,72 @@ impl State {
         positioner.get_unconstrained_geometry(Rectangle::new(origin, self.output_size.into()))
     }
 
+    /// Queues an event for the UI.
+    ///
+    /// Until there is a handler, nothing takes the events, and each frame of a client would
+    /// stay in memory with its [`Event::ToplevelChanged`]. What a new event outdates is
+    /// dropped therefore. Nobody has been told anything yet, so a toplevel that is gone needs
+    /// no [`Event::ToplevelRemoved`]. With a handler, nothing is dropped: events that are
+    /// queued while it runs are all for it to get.
+    fn queue(&mut self, event: Event) {
+        if self.has_handler {
+            return self.events.push(event);
+        }
+        // Takes the place of the queued event that matches, or goes to the end.
+        let in_place = |events: &mut Vec<Event>, event: Event, matches: &dyn Fn(&Event) -> bool| match events
+            .iter_mut()
+            .find(|queued| matches(queued))
+        {
+            Some(queued) => *queued = event,
+            None => events.push(event),
+        };
+        match &event {
+            // In its place, so that toplevels stay in the order they appeared in, ahead of
+            // what names them.
+            Event::ToplevelChanged(new) => {
+                let id = new.id;
+                return in_place(
+                    &mut self.events,
+                    event,
+                    &|queued| matches!(queued, Event::ToplevelChanged(old) if old.id == id),
+                );
+            }
+            Event::ToplevelRemoved(id) => {
+                return self.events.retain(|queued| !matches!(queued, Event::ToplevelChanged(old) if old.id == *id));
+            }
+            // In its place, so that it stays ahead of where the drag is.
+            Event::DragChanged { active, .. } => {
+                if !active {
+                    self.events.retain(|queued| !matches!(queued, Event::DragMoved { .. }));
+                }
+                return in_place(&mut self.events, event, &|queued| matches!(queued, Event::DragChanged { .. }));
+            }
+            // These tell how something is now. The last one goes to the end, after whatever
+            // toplevel it names.
+            Event::CursorChanged(_)
+            | Event::IdleInhibitedChanged(_)
+            | Event::TextInputChanged(_)
+            | Event::InputMethodConnectedChanged(_)
+            | Event::DragMoved { .. } => {
+                let kind = std::mem::discriminant(&event);
+                self.events.retain(|queued| std::mem::discriminant(queued) != kind);
+            }
+            // This tells what happened. Clients can have it happen without end, so the same
+            // one is kept once, and of different ones only the latest.
+            Event::BufferRefused(new) => {
+                let new = *new;
+                self.events.retain(|queued| !matches!(queued, Event::BufferRefused(old) if *old == new));
+                let refusals = self.events.iter().filter(|queued| matches!(queued, Event::BufferRefused(_))).count();
+                if refusals >= MAX_KEPT_REFUSALS {
+                    if let Some(oldest) = self.events.iter().position(|q| matches!(q, Event::BufferRefused(_))) {
+                        self.events.remove(oldest);
+                    }
+                }
+            }
+        }
+        self.events.push(event);
+    }
+
     pub fn mark_all_dirty(&mut self) {
         self.dirty.extend(self.toplevels.iter().map(|t| t.id));
     }
@@ -476,9 +547,9 @@ impl State {
             self.tell_drag_position();
         }
         // `refresh()` tells these only when they change.
-        self.events.push(Event::IdleInhibitedChanged(self.idle.inhibited()));
-        self.events.push(Event::TextInputChanged(self.text_inputs.told()));
-        self.events.push(Event::InputMethodConnectedChanged(self.text_inputs.input_method.connected()));
+        self.queue(Event::IdleInhibitedChanged(self.idle.inhibited()));
+        self.queue(Event::TextInputChanged(self.text_inputs.told()));
+        self.queue(Event::InputMethodConnectedChanged(self.text_inputs.input_method.connected()));
     }
 
     /// Sizes the output clients see, which they use to size maximized or fullscreen content.
@@ -647,10 +718,10 @@ impl State {
             self.retry_refused();
         }
         if std::mem::take(&mut self.cursor_changed) {
-            self.events.push(Event::CursorChanged(self.describe_cursor()));
+            self.queue(Event::CursorChanged(self.describe_cursor()));
         }
         if std::mem::take(&mut self.drag_changed) {
-            self.events.push(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
+            self.queue(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
         }
         self.leave_what_is_refused();
         let mut dirty: Vec<u32> = self.dirty.drain().collect();
@@ -662,20 +733,24 @@ impl State {
                 let info = self.describe(&self.toplevels[index]);
                 self.toplevels[index].announced = true;
                 self.toplevels[index].told_views = info.views.len();
-                self.events.push(Event::ToplevelChanged(info));
+                self.queue(Event::ToplevelChanged(info));
             } else if std::mem::take(&mut self.toplevels[index].announced) {
-                self.events.push(Event::ToplevelRemoved(id));
+                self.queue(Event::ToplevelRemoved(id));
             }
         }
         let inhibited = self.idle.surfaces().any(|surface| self.is_visible(surface));
         if let Some(inhibited) = self.idle.update(inhibited) {
-            self.events.push(Event::IdleInhibitedChanged(inhibited));
+            self.queue(Event::IdleInhibitedChanged(inhibited));
         }
         // What a text field is relative to changes without its client saying a word about it.
         let place = self.text_inputs.active().and_then(|(surface, _)| self.position_in_toplevel(surface));
-        self.events.extend(self.text_inputs.changes(place).map(Event::TextInputChanged));
+        if let Some(text_input) = self.text_inputs.changes(place) {
+            self.queue(Event::TextInputChanged(text_input));
+        }
         let input_method = self.text_inputs.input_method.connection_change();
-        self.events.extend(input_method.map(Event::InputMethodConnectedChanged));
+        if let Some(connected) = input_method {
+            self.queue(Event::InputMethodConnectedChanged(connected));
+        }
         self.note_gone_driver_buffers();
     }
 
@@ -938,7 +1013,7 @@ impl State {
         let known = self.refused.insert(surface.id(), (surface.clone(), reason));
         if known.is_none_or(|(_, before)| before != reason) {
             let toplevel = self.toplevel_of(surface);
-            self.events.push(Event::BufferRefused(BufferRefusal { toplevel, reason }));
+            self.queue(Event::BufferRefused(BufferRefusal { toplevel, reason }));
         }
     }
 
@@ -1399,7 +1474,7 @@ impl State {
     /// Tells the UI where in its window to draw what is dragged.
     fn tell_drag_position(&mut self) {
         if let Some((x, y)) = self.pointer_position {
-            self.events.push(Event::DragMoved { x, y });
+            self.queue(Event::DragMoved { x, y });
         }
     }
 
@@ -2049,7 +2124,7 @@ impl DmabufHandler for State {
             Err(reason) => {
                 // The client is told that it cannot have this buffer, the UI why.
                 if let Some(reason) = reason {
-                    self.events.push(Event::BufferRefused(BufferRefusal { toplevel: None, reason }));
+                    self.queue(Event::BufferRefused(BufferRefusal { toplevel: None, reason }));
                 }
                 return notifier.failed();
             }
@@ -2119,7 +2194,7 @@ impl XdgShellHandler for State {
             self.resize = None;
         }
         if entry.announced {
-            self.events.push(Event::ToplevelRemoved(entry.id));
+            self.queue(Event::ToplevelRemoved(entry.id));
         }
         // What the compositor decided, whether or not the client has answered it.
         let was_active =

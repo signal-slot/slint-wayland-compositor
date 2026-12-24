@@ -842,8 +842,18 @@ impl Compositor {
 
     /// Sets the function that is told about toplevels. See [`Compositor::bind`] for the usual way.
     ///
-    /// Events that no handler has received yet are delivered right away. Those an earlier
-    /// handler got are not repeated: a new handler learns about a toplevel that exists already
+    /// Events that no handler has received yet are delivered right away. Before the first
+    /// handler is set, only what is current is kept of them:
+    ///
+    /// - The last [`Event::ToplevelChanged`] of each toplevel there is, in the order they
+    ///   appeared in. Of a toplevel that came and went meanwhile there is neither that nor
+    ///   [`Event::ToplevelRemoved`].
+    /// - The last of each other event that tells how something is, like
+    ///   [`Event::CursorChanged`]. [`Event::DragMoved`] is left out once the drag has ended.
+    /// - [`Event::BufferRefused`] once for each [`BufferRefusal`], and the latest 64 of
+    ///   those. The toplevel it names may be gone.
+    ///
+    /// Those an earlier handler got are not repeated: a new handler learns about a toplevel that exists already
     /// only when it changes or is removed. The same goes for whatever else events tell about,
     /// like whether idling is inhibited.
     ///
@@ -857,6 +867,7 @@ impl Compositor {
     /// [`slint::Timer::single_shot`] with a duration of zero.
     pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static) {
         self.inner.handler.replace(Some(Box::new(handler)));
+        self.inner.core.borrow_mut().state.has_handler = true;
         self.inner.deliver_events();
     }
 

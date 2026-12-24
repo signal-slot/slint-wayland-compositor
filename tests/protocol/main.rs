@@ -20,6 +20,7 @@ mod hostile_requests;
 mod hostile_selection;
 mod input_region;
 mod key_levels;
+mod late_handler;
 mod menu_focus;
 mod menu_switch;
 mod refusals;
@@ -3249,6 +3250,18 @@ fn dropped_compositor_frees_its_socket() {
 const TESTS: &[(&str, fn())] = &[
     ("window_appears_with_its_content", window_appears_with_its_content),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
+    ("late_handler_gets_the_last_frame_of_each_toplevel", late_handler::gets_the_last_frame_of_each_toplevel),
+    ("late_handler_gets_nothing_of_a_toplevel_that_is_gone", late_handler::gets_nothing_of_a_toplevel_that_is_gone),
+    ("late_handler_gets_how_things_are_and_not_how_they_were", late_handler::gets_how_things_are_and_not_how_they_were),
+    (
+        "late_handler_gets_one_position_of_a_drag_and_none_once_it_ended",
+        late_handler::gets_one_position_of_a_drag_and_none_once_it_ended,
+    ),
+    (
+        "late_handler_gets_each_refusal_once_and_not_without_end",
+        late_handler::gets_each_refusal_once_and_not_without_end,
+    ),
+    ("late_handler_a_handler_gets_every_change_it_causes", late_handler::a_handler_gets_every_change_it_causes),
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
