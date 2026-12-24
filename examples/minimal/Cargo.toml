@@ -12,7 +12,16 @@ slint-wayland-compositor = { path = "../.." }
 [build-dependencies]
 slint-build = { workspace = true }
 
-# For examples/solid-window.rs, the client of scripts/smoke-test.sh.
 [dev-dependencies]
+# For tests/shell_surface_item.rs. Touches have no public event in Slint: i-slint-core has the one
+# its backends use. It comes with slint anyway, which requires exactly its own version of it.
+i-slint-backend-testing = "1.19"
+i-slint-core = { version = "1.19", default-features = false }
+# For examples/solid-window.rs, the client of scripts/smoke-test.sh.
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+# One process can set up the Slint testing backend only once, so the tests bring their own runner.
+[[test]]
+name = "shell_surface_item"
+harness = false

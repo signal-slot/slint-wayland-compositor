@@ -1,0 +1,501 @@
+//! Tests of the logic of `ShellSurfaceItem`, without a screen, a compositor or a client: the
+//! toplevels are made up, window events are sent to a window on Slint's testing backend, and what
+//! the item calls in `WaylandCompositor` is compared with what it should.
+//!
+//! `cargo test -p minimal --test shell_surface_item` runs all of them, with `-- <part of a name>`
+//! only those whose name contains the argument.
+//!
+//! Time is that of the testing backend. It stands still unless a test lets it go on.
+//!
+//! Slint follows a release, and the wheel, with a move to where the pointer is anyway. The item
+//! passes that on like any other, which is why such a move is among what the tests expect.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use i_slint_backend_testing::mock_elapsed_time;
+use i_slint_core::input::TouchPhase;
+use i_slint_core::lengths::LogicalPoint;
+use i_slint_core::platform::InternalEvent;
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, VecModel};
+use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
+
+// Written by the build script, apart from the UI of the example.
+include!(concat!(env!("OUT_DIR"), "/shell_surface_item.rs"));
+
+use Call::*;
+
+/// What the item told, in `WaylandCompositor` or with a callback of its own.
+#[derive(Clone, Debug, PartialEq)]
+enum Call {
+    Activate(i32),
+    PointerMoved(i32, f32, f32),
+    PointerLeft,
+    PointerButton(i32, bool),
+    PointerScrolled(f32, f32),
+    Key(String, bool),
+    KeysReleased,
+    ItemMoved(i32, f32, f32),
+    ItemStacked(i32, i32),
+    ResizeDragged(i32, f32, f32),
+    /// The callbacks of the item.
+    Pressed(i32),
+    Dragged(i32, f32, f32),
+}
+
+const LEFT: i32 = 272;
+const RIGHT: i32 = 273;
+const MIDDLE: i32 = 274;
+
+/// Where the item of the first toplevel is in the window, and that of the second.
+const FIRST: (f32, f32) = (100.0, 50.0);
+const SECOND: (f32, f32) = (400.0, 50.0);
+
+/// A toplevel of 200 by 100 pixels without popups.
+fn toplevel(id: i32) -> WaylandToplevel {
+    WaylandToplevel {
+        id,
+        width: 200.0,
+        height: 100.0,
+        input_width: 200.0,
+        input_height: 100.0,
+        views: ModelRc::new(VecModel::from(vec![view(0.0, 0.0, 200.0, 100.0, false)])),
+        ..Default::default()
+    }
+}
+
+fn view(x: f32, y: f32, width: f32, height: f32, popup: bool) -> WaylandView {
+    WaylandView { x, y, width, height, popup, ..Default::default() }
+}
+
+struct Fixture {
+    ui: TestWindow,
+    toplevels: Rc<VecModel<WaylandToplevel>>,
+    calls: Rc<RefCell<Vec<Call>>>,
+}
+
+impl Fixture {
+    /// A window that shows the toplevels, after what the items told when they were created.
+    fn new(toplevels: Vec<WaylandToplevel>) -> Self {
+        let fixture = Self::created(toplevels, |_| ());
+        fixture.take();
+        fixture
+    }
+
+    /// A window that shows the toplevels, with the calls made so far still to be taken.
+    fn created(toplevels: Vec<WaylandToplevel>, set_up: impl FnOnce(&TestWindow)) -> Self {
+        let ui = TestWindow::new().unwrap();
+        let toplevels = Rc::new(VecModel::from(toplevels));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let record = |calls: &Rc<RefCell<Vec<Call>>>| {
+            let calls = calls.clone();
+            move |call| calls.borrow_mut().push(call)
+        };
+
+        let global = ui.global::<WaylandCompositor>();
+        let push = record(&calls);
+        global.on_activate(move |id| push(Activate(id)));
+        let push = record(&calls);
+        global.on_pointer_moved(move |id, x, y| push(PointerMoved(id, x, y)));
+        let push = record(&calls);
+        global.on_pointer_left(move || push(PointerLeft));
+        let push = record(&calls);
+        global.on_pointer_button(move |button, pressed| push(PointerButton(button, pressed)));
+        let push = record(&calls);
+        global.on_pointer_scrolled(move |x, y| push(PointerScrolled(x, y)));
+        let push = record(&calls);
+        global.on_key(move |text, pressed| push(Key(text.into(), pressed)));
+        let push = record(&calls);
+        global.on_keys_released(move || push(KeysReleased));
+        let push = record(&calls);
+        global.on_item_moved(move |id, x, y| push(ItemMoved(id, x, y)));
+        let push = record(&calls);
+        global.on_item_stacked(move |id, z| push(ItemStacked(id, z)));
+        let push = record(&calls);
+        global.on_resize_dragged(move |id, x, y| push(ResizeDragged(id, x, y)));
+        let push = record(&calls);
+        ui.on_pressed(move |id| push(Pressed(id)));
+        let push = record(&calls);
+        ui.on_dragged(move |id, x, y| push(Dragged(id, x, y)));
+
+        set_up(&ui);
+        global.set_toplevels(ModelRc::from(toplevels.clone()));
+        ui.show().unwrap();
+        // Focus is only taken by, and keys only go to, a window that is active.
+        ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let fixture = Self { ui, toplevels, calls };
+        fixture.settle();
+        fixture
+    }
+
+    /// Has Slint create items and run `changed` callbacks, without time going by.
+    fn settle(&self) {
+        // One callback can change what another one waits for.
+        for _ in 0..3 {
+            mock_elapsed_time(Duration::ZERO);
+        }
+    }
+
+    /// What was called since the last time.
+    fn take(&self) -> Vec<Call> {
+        self.settle();
+        self.calls.take()
+    }
+
+    /// Changes a toplevel the way the compositor does: its row is replaced, the item stays.
+    fn change(&self, row: usize, change: impl FnOnce(&mut WaylandToplevel)) {
+        let mut toplevel = self.toplevels.row_data(row).unwrap();
+        change(&mut toplevel);
+        self.toplevels.set_row_data(row, toplevel);
+        self.settle();
+    }
+
+    fn send(&self, event: WindowEvent) {
+        self.ui.window().dispatch_event(event);
+    }
+
+    /// Moves the mouse to a position relative to where an item was at first.
+    fn move_to(&self, item: (f32, f32), x: f32, y: f32) {
+        self.send(WindowEvent::PointerMoved { position: LogicalPosition::new(item.0 + x, item.1 + y) });
+    }
+
+    fn press(&self, item: (f32, f32), x: f32, y: f32, button: PointerEventButton) {
+        self.send(WindowEvent::PointerPressed { position: LogicalPosition::new(item.0 + x, item.1 + y), button });
+    }
+
+    fn release(&self, item: (f32, f32), x: f32, y: f32, button: PointerEventButton) {
+        self.send(WindowEvent::PointerReleased { position: LogicalPosition::new(item.0 + x, item.1 + y), button });
+    }
+
+    fn key(&self, text: &str, pressed: bool) {
+        let text = text.into();
+        self.send(if pressed { WindowEvent::KeyPressed { text } } else { WindowEvent::KeyReleased { text } });
+    }
+
+    /// What a finger does, at a position relative to where an item was at first.
+    fn touch(&self, finger: i32, phase: TouchPhase, item: (f32, f32), x: f32, y: f32) {
+        self.send(WindowEvent::internal(InternalEvent::Touch {
+            id: finger,
+            position: LogicalPoint::new(item.0 + x, item.1 + y),
+            phase,
+            event_time: None,
+            history: Default::default(),
+        }));
+    }
+}
+
+/// What a press of a button makes the item tell.
+fn press_calls(id: i32, x: f32, y: f32, button: i32) -> Vec<Call> {
+    vec![Activate(id), Pressed(id), PointerMoved(id, x, y), PointerButton(button, true)]
+}
+
+fn click_and_motion() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), press_calls(1, 30.0, 40.0, LEFT));
+    // Outside of the item, too, while the button is down.
+    fixture.move_to(FIRST, -7.0, 45.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, -7.0, 45.0)]);
+    fixture.move_to(FIRST, 35.0, 45.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 35.0, 45.0)]);
+    fixture.release(FIRST, 35.0, 45.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 35.0, 45.0)]);
+
+    fixture.move_to(SECOND, 5.0, 6.0);
+    let calls = fixture.take();
+    assert!(calls.contains(&PointerMoved(2, 5.0, 6.0)) && calls.contains(&PointerLeft), "{calls:?}");
+    // Where there is no item.
+    fixture.move_to(SECOND, 5.0, 300.0);
+    assert_eq!(fixture.take(), [PointerLeft]);
+}
+
+fn other_buttons() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    for (button, code) in [(PointerEventButton::Right, RIGHT), (PointerEventButton::Middle, MIDDLE)] {
+        fixture.move_to(FIRST, 1.0, 2.0);
+        fixture.take();
+        fixture.press(FIRST, 1.0, 2.0, button);
+        assert_eq!(fixture.take(), press_calls(1, 1.0, 2.0, code));
+        fixture.release(FIRST, 1.0, 2.0, button);
+        assert_eq!(fixture.take(), [PointerButton(code, false), PointerMoved(1, 1.0, 2.0)]);
+    }
+}
+
+/// Positions stay relative to the window when a popup reaches out of it.
+fn positions_with_a_popup() {
+    let mut with_popup = toplevel(1);
+    with_popup.views =
+        ModelRc::new(VecModel::from(vec![view(0.0, 0.0, 200.0, 100.0, false), view(-20.0, -10.0, 50.0, 50.0, true)]));
+    (with_popup.input_x, with_popup.input_y) = (-20.0, -10.0);
+    (with_popup.input_width, with_popup.input_height) = (220.0, 110.0);
+    let fixture = Fixture::new(vec![with_popup]);
+    fixture.move_to(FIRST, -15.0, -5.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, -15.0, -5.0)]);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)]);
+}
+
+fn wheel() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    fixture.take();
+    let position = LogicalPosition::new(FIRST.0 + 30.0, FIRST.1 + 40.0);
+    fixture.send(WindowEvent::PointerScrolled { position, delta_x: 3.0, delta_y: -60.0 });
+    assert_eq!(fixture.take(), [PointerScrolled(3.0, -60.0), PointerMoved(1, 30.0, 40.0)]);
+}
+
+fn keys() {
+    let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_focus_on_create(true));
+    assert!(fixture.take().contains(&Activate(1)));
+    fixture.key("a", true);
+    assert_eq!(fixture.take(), [Key("a".into(), true)]);
+    // Clients repeat keys on their own.
+    fixture.send(WindowEvent::KeyPressRepeated { text: "a".into() });
+    assert_eq!(fixture.take(), []);
+    fixture.key("a", false);
+    assert_eq!(fixture.take(), [Key("a".into(), false)]);
+}
+
+fn focus() {
+    let fixture = Fixture::created(vec![toplevel(1)], |_| ());
+    assert!(!fixture.take().contains(&Activate(1)), "activated without focus-on-create");
+    fixture.key("a", true);
+    fixture.key("a", false);
+    assert_eq!(fixture.take(), [], "keys without the focus");
+
+    // A click takes it.
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.take();
+    fixture.key("b", true);
+    assert_eq!(fixture.take(), [Key("b".into(), true)]);
+
+    fixture.ui.invoke_focus_elsewhere();
+    assert_eq!(fixture.take(), [KeysReleased]);
+    fixture.key("b", false);
+    assert_eq!(fixture.take(), []);
+
+    // So does being activated by something else, which the item does not tell again.
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    assert_eq!(fixture.take(), []);
+    fixture.key("c", true);
+    assert_eq!(fixture.take(), [Key("c".into(), true)]);
+}
+
+/// An input method leaves the focus with the window it types into.
+fn focus_and_input_methods() {
+    let mut keyboard = toplevel(2);
+    keyboard.input_method = true;
+    let fixture = Fixture::new(vec![toplevel(1), keyboard]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.take();
+    fixture.press(SECOND, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(SECOND, 30.0, 40.0, PointerEventButton::Left);
+    let calls = fixture.take();
+    assert!(calls.contains(&PointerButton(LEFT, true)) && !calls.contains(&KeysReleased), "{calls:?}");
+    fixture.key("a", true);
+    assert_eq!(fixture.take(), [Key("a".into(), true)]);
+}
+
+fn position_and_stacking() {
+    let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_stacking(4));
+    let calls = fixture.take();
+    assert!(calls.contains(&ItemStacked(1, 4)), "{calls:?}");
+    let last = calls.iter().rfind(|call| matches!(call, ItemMoved(..)));
+    assert_eq!(last, Some(&ItemMoved(1, FIRST.0, FIRST.1)), "{calls:?}");
+
+    // The position is that in the window, whatever it is that moves.
+    fixture.ui.set_desk_x(25.0);
+    assert_eq!(fixture.take(), [ItemMoved(1, FIRST.0 + 25.0, FIRST.1)]);
+
+    fixture.ui.set_stacking(7);
+    assert_eq!(fixture.take(), [ItemStacked(1, 7)]);
+    // This tells nothing.
+    fixture.ui.set_stacking(-1);
+    assert_eq!(fixture.take(), []);
+}
+
+/// The client asked for the window to be moved: the item follows the pointer.
+fn moving() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| toplevel.moving = true);
+    fixture.take();
+    fixture.move_to(FIRST, 42.0, 35.0);
+    let calls = fixture.take();
+    assert_eq!(calls[0], Dragged(1, 12.0, -5.0));
+    assert_eq!(calls.last(), Some(&ItemMoved(1, FIRST.0 + 12.0, FIRST.1 - 5.0)));
+    assert!(!calls.iter().any(|call| matches!(call, PointerMoved(..))), "{calls:?}");
+    // From where the item is by now.
+    fixture.move_to(FIRST, 43.0, 35.0);
+    let calls = fixture.take();
+    assert_eq!(calls, [Dragged(1, 1.0, 0.0), ItemMoved(1, FIRST.0 + 13.0, FIRST.1 - 5.0)]);
+
+    fixture.release(FIRST, 43.0, 35.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| toplevel.moving = false);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), Dragged(1, 0.0, 0.0)]);
+    fixture.move_to(FIRST, 43.0, 36.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 41.0)]);
+}
+
+/// Without `move-enabled` the item only tells.
+fn moving_is_up_to_the_ui() {
+    let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_move_enabled(false));
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| toplevel.moving = true);
+    fixture.take();
+    fixture.move_to(FIRST, 42.0, 35.0);
+    assert_eq!(fixture.take(), [Dragged(1, 12.0, -5.0)]);
+}
+
+/// The client asked for the window to be resized by its top left corner.
+fn resizing() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 3.0, 4.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 5));
+    fixture.take();
+    fixture.move_to(FIRST, -7.0, -16.0);
+    assert_eq!(fixture.take(), [ResizeDragged(1, -10.0, -20.0)]);
+
+    // The client draws in the new size: the opposite corner stays.
+    let grow = |toplevel: &mut WaylandToplevel| {
+        (toplevel.width, toplevel.height) = (210.0, 120.0);
+        (toplevel.input_width, toplevel.input_height) = (210.0, 120.0);
+    };
+    fixture.change(0, grow);
+    let calls = fixture.take();
+    assert!(calls.contains(&Dragged(1, -10.0, 0.0)) && calls.contains(&Dragged(1, 0.0, -20.0)), "{calls:?}");
+    let last = calls.iter().rfind(|call| matches!(call, ItemMoved(..)));
+    assert_eq!(last, Some(&ItemMoved(1, FIRST.0 - 10.0, FIRST.1 - 20.0)), "{calls:?}");
+
+    // The distance is that from the press, although the item is elsewhere now.
+    fixture.move_to(FIRST, -2.0, -6.0);
+    assert_eq!(fixture.take(), [ResizeDragged(1, -5.0, -10.0)]);
+    fixture.release(FIRST, -2.0, -6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), ResizeDragged(1, -5.0, -10.0)]);
+}
+
+/// Resized by the bottom right corner, the item stays where it is.
+fn resizing_away_from_the_origin() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 198.0, 97.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+    fixture.take();
+    fixture.move_to(FIRST, 208.0, 117.0);
+    assert_eq!(fixture.take(), [ResizeDragged(1, 10.0, 20.0)]);
+    fixture.change(0, |toplevel| (toplevel.width, toplevel.height) = (210.0, 120.0));
+    assert_eq!(fixture.take(), []);
+}
+
+/// Puts one finger on the first toplevel and then another one, which Slint takes for a release.
+fn two_fingers(fixture: &Fixture) {
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+    assert_eq!(fixture.take(), press_calls(1, 30.0, 40.0, LEFT));
+    fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)], "the client was told about the second finger");
+}
+
+/// The second finger comes and goes: for the client, the first has been down all the time.
+fn second_finger_does_not_click() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    two_fingers(&fixture);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 150.0, 60.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)]);
+    // Nothing is left that would end the press.
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+    fixture.touch(0, TouchPhase::Moved, FIRST, 31.0, 42.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 31.0, 42.0)]);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 31.0, 42.0);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 31.0, 42.0), PointerLeft]);
+}
+
+/// The first finger is lifted while the second stays: its release comes before the new press.
+fn first_finger_is_lifted() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    two_fingers(&fixture);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+    let mut expected = vec![PointerButton(LEFT, false)];
+    expected.extend(press_calls(1, 150.0, 60.0, LEFT));
+    assert_eq!(fixture.take(), expected);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 150.0, 60.0);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 150.0, 60.0), PointerLeft]);
+}
+
+/// Both fingers stay: after 500 ms the button is released, outside of the window for that not to
+/// be a click.
+fn held_press_ends() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    two_fingers(&fixture);
+    mock_elapsed_time(Duration::from_millis(499));
+    assert_eq!(fixture.take(), [], "too early");
+    mock_elapsed_time(Duration::from_millis(1));
+    // The left edge is the nearest.
+    assert_eq!(fixture.take(), [PointerMoved(1, -10.0, 40.0), PointerButton(LEFT, false), PointerLeft]);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), [], "ended twice");
+}
+
+/// The toplevel goes while its press is held: the item of another one releases the button.
+fn held_press_of_a_closed_toplevel() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    two_fingers(&fixture);
+    fixture.toplevels.remove(0);
+    fixture.take();
+    mock_elapsed_time(Duration::from_millis(599));
+    assert_eq!(fixture.take(), [], "too early");
+    mock_elapsed_time(Duration::from_millis(1));
+    assert_eq!(fixture.take(), [PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft]);
+}
+
+const TESTS: &[(&str, fn())] = &[
+    ("click_and_motion", click_and_motion),
+    ("other_buttons", other_buttons),
+    ("positions_with_a_popup", positions_with_a_popup),
+    ("wheel", wheel),
+    ("keys", keys),
+    ("focus", focus),
+    ("focus_and_input_methods", focus_and_input_methods),
+    ("position_and_stacking", position_and_stacking),
+    ("moving", moving),
+    ("moving_is_up_to_the_ui", moving_is_up_to_the_ui),
+    ("resizing", resizing),
+    ("resizing_away_from_the_origin", resizing_away_from_the_origin),
+    ("second_finger_does_not_click", second_finger_does_not_click),
+    ("first_finger_is_lifted", first_finger_is_lifted),
+    ("held_press_ends", held_press_ends),
+    ("held_press_of_a_closed_toplevel", held_press_of_a_closed_toplevel),
+];
+
+fn main() {
+    // Nothing here needs the event loop: the time and what depends on it go on when a test says so.
+    i_slint_backend_testing::init_no_event_loop();
+
+    let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
+    let mut failed = Vec::new();
+    let mut count = 0;
+    for (name, test) in TESTS {
+        if !filter.is_empty() && !filter.iter().any(|part| name.contains(part.as_str())) {
+            continue;
+        }
+        count += 1;
+        match std::panic::catch_unwind(test) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(_) => {
+                println!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+
+    println!("\n{} passed, {} failed", count - failed.len(), failed.len());
+    if !failed.is_empty() {
+        println!("failed: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+}

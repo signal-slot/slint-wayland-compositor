@@ -1,0 +1,46 @@
+// The UI of shell_surface_item.rs: an item for every toplevel, the first at 100, 50 and the
+// others 300 to the right of the one before.
+
+import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
+export { WaylandCompositor }
+
+export component TestWindow inherits Window {
+    in property <bool> focus-on-create;
+    in property <bool> move-enabled: true;
+    in property <int> stacking: -1;
+    // Moves what the items are in.
+    in property <length> desk-x;
+
+    callback pressed(id: int);
+    callback dragged(id: int, delta-x: length, delta-y: length);
+
+    // Takes the keyboard focus away from the items.
+    public function focus-elsewhere() {
+        elsewhere.focus();
+    }
+
+    width: 1000px;
+    height: 600px;
+
+    elsewhere := FocusScope { }
+
+    Rectangle {
+        x: root.desk-x;
+        width: 1000px;
+
+        for toplevel[index] in WaylandCompositor.toplevels: ShellSurfaceItem {
+            x: 100px + index * 300px;
+            y: 50px;
+            toplevel: toplevel;
+            focus-on-create: root.focus-on-create;
+            move-enabled: root.move-enabled;
+            stacking: root.stacking;
+            pressed => {
+                root.pressed(toplevel.id);
+            }
+            dragged(delta-x, delta-y) => {
+                root.dragged(toplevel.id, delta-x, delta-y);
+            }
+        }
+    }
+}
