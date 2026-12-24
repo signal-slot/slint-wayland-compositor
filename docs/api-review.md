@@ -1,11 +1,16 @@
 # Review of the public API before 0.1.0
 
-For the owner, to decide from before publishing. **Nothing proposed here has been applied**: the
-sources, the examples and the tests are unchanged.
+For the owner, to decide from before publishing. The review changed no sources. Of what it
+proposes, only the fix of `set_item_position()` ([Q13](#q13-ids-of-toplevels-that-are-gone)) has
+been applied since.
 
 It describes commit `e5a787f` with Slint 1.19.0; line numbers are those of that commit. "Tests" are
 `tests/protocol/main.rs`. *Tried* means that the change was compiled or run in a copy outside of
 the repository, see [What was tried](#what-was-tried).
+
+The tables of names and [the documentation faults](#documentation-that-is-wrong-or-missing) were
+compared again with commit `3b2ebd5`. Names added since `e5a787f` are in the tables, and what has
+changed since is marked "since". Everything else, the findings included, was not reviewed anew.
 
 Cargo treats 0.1 to 0.2 as a breaking step, so nothing here is final after 0.1.0. What a later
 change costs is a 0.2.0 and an edit in every application.
@@ -54,6 +59,7 @@ The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible
 | `Event::ToplevelChanged` | keep |
 | `Event::ToplevelRemoved` | Q3 |
 | `Event::CursorChanged`, `IdleInhibitedChanged`, `TextInputChanged` | keep |
+| `Event::InputMethodConnectedChanged` (added since `e5a787f`) | keep |
 | `Event::DragChanged` with `active`, `icon` | Q1 (fields of a variant) |
 | `Event::DragMoved` with `x`, `y` | Q1 (fields of a variant) |
 | `Event::BufferRefused` | Q2 (does not reach an application that uses `bind()`) |
@@ -89,12 +95,13 @@ The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible
 | `add_input_method()` | keep; `UnixStream` is from the standard library |
 | `gpu_buffers_unavailable_reason()` | Q8 |
 | `idle_inhibited()` | keep |
+| `input_method_connected()` (added since `e5a787f`) | keep |
 | `set_output_size()` | Q10 |
 | `set_output_scale()` | keep |
 | `set_shm_memory_limit()`, `set_gpu_memory_limit()` | keep; getters can be added |
 | `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13 |
 | `resize_drag()` | Q3, Q7 |
-| `set_item_position()` | Q3, Q7, Q13 (keeps unknown ids) |
+| `set_item_position()` | Q3, Q7, Q13 |
 | `set_item_stacking()` | Q3, Q7, Q9 |
 | `set_stacking_order()` | Q3 |
 | `pointer_motion()` | Q3, Q7 |
@@ -134,6 +141,7 @@ The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible
 | Property | Verdict |
 |---|---|
 | `socket-name`, `toplevels`, `idle-inhibited` | keep |
+| `input-method-connected` (added since `e5a787f`) | keep |
 | `cursor-name`, `cursor-image`, `cursor-hotspot-x`, `cursor-hotspot-y`, `cursor-width`, `cursor-height` | keep |
 | `text-input-active`, `text-input-toplevel`, `text-input-x`, `text-input-y`, `text-input-width`, `text-input-height`, `text-input-sensitive` | keep |
 | `text-input-purpose` | Q15 |
@@ -452,6 +460,9 @@ the id later starts with it. `set_item_stacking()` checks for this.
 **Proposal.** Keep the signatures. Add `toplevel(id) -> Option<Toplevel>` when somebody needs to ask.
 Fix `set_item_position()`, which is not breaking.
 
+**Since:** `set_item_position()` is fixed (`17fb880`): like `set_item_stacking()`, it keeps nothing
+for an unknown id. The bug described above is gone, the rest stands.
+
 **Breaks.** Nothing in `examples/` or the tests.
 
 ### Q14: raw input in the global
@@ -503,18 +514,25 @@ whether a button is down. The item cannot get such a property later, and users c
 
 ## Documentation that is wrong or missing
 
-Found on the way, not corrected here:
+Found on the way, with the state at `3b2ebd5`. The line numbers are still those of `e5a787f`.
 
-- `src/lib.rs:404`: methods with an unknown id "do nothing". `set_item_position()` does (Q13).
-- `src/lib.rs:599`: events that happened before "are not lost". Those that went to an earlier handler
-  are (Q2).
-- `src/lib.rs:959`: the component "has to export the global". With Slint 1.19 it is enough that the
-  UI uses it (tried). Exporting it is still good advice: Rust code needs it to name the global.
-- Missing: a `.slint` file must import everything from `@wayland_compositor` in one statement. With
-  two, the code Slint 1.19 generates does not compile ("field … is already declared", tried).
-- `ui/wayland-compositor.slint:115`: `resize()` leaves the size to the client also for negative
-  values, not only for zero.
-- `examples/launcher/src/main.rs:125`: "Quotes a word for the shell." is above `main()`.
+- **Corrected** (by the code, `17fb880`). `src/lib.rs:404`: methods with an unknown id "do nothing".
+  `set_item_position()` did (Q13).
+- **Corrected.** `src/lib.rs:599`: events that happened before "are not lost". Those that went to an
+  earlier handler are (Q2). The documentation of `set_event_handler()` now says so.
+- **Corrected.** `src/lib.rs:959`: the component "has to export the global". With Slint 1.19 it is
+  enough that the UI uses it (tried). The documentation of `bind()` now says so, and why exporting
+  it is still good advice: Rust code needs it to name the global.
+- **Corrected.** Missing: a `.slint` file must import everything from `@wayland_compositor` in one
+  statement. With two, the code Slint 1.19 generates does not compile ("field … is already
+  declared", tried). The documentation of `bind()` now says so.
+- **Corrected.** `ui/wayland-compositor.slint:115`: `resize()` leaves the size to the client also for
+  negative values, not only for zero.
+- **Open.** `examples/launcher/src/main.rs:125`: "Quotes a word for the shell." is above `main()`.
+- **Open** (new since, from `17fb880`). The comment of the global `WaylandCompositor` in
+  `ui/wayland-compositor.slint` says that `item-moved` "keeps the position for a toplevel that gets
+  the id later". It does not anymore (Q13): like the other callbacks, it does nothing for an unknown
+  id.
 
 ## What was tried
 
