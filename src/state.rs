@@ -325,7 +325,15 @@ impl State {
         let mut state = Self {
             start: Instant::now(),
             compositor_state: CompositorState::new::<State>(dh),
-            xdg_shell_state: XdgShellState::new::<State>(dh),
+            // Without the window menu, which nobody would show.
+            xdg_shell_state: XdgShellState::new_with_capabilities::<State>(
+                dh,
+                [
+                    xdg_toplevel::WmCapabilities::Fullscreen,
+                    xdg_toplevel::WmCapabilities::Maximize,
+                    xdg_toplevel::WmCapabilities::Minimize,
+                ],
+            ),
             xdg_decoration_state: XdgDecorationState::new::<State>(dh),
             activation: Activation::new(dh),
             cursor_shape_state: CursorShapeManagerState::new::<State>(dh),
@@ -1802,6 +1810,10 @@ impl State {
 
     /// Sets what a toplevel is to be. Without `send` the client learns about it together
     /// with the size the UI answers with, or with the next frame if there is no answer.
+    ///
+    /// Clients are promised a configure for each of these requests. If nothing is left that it
+    /// could go out with, it is sent here: the client asked for what is the case already, or it
+    /// asked for a change (`waiting`) and the UI takes that back.
     fn set_toplevel_state(&mut self, id: u32, which: xdg_toplevel::State, on: bool, send: bool) {
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         match which {
@@ -1810,9 +1822,11 @@ impl State {
             _ => {}
         }
         let toplevel = entry.toplevel();
+        let waiting = toplevel.has_pending_changes();
         toplevel.with_pending_state(|state| if on { state.states.set(which) } else { state.states.unset(which) });
-        if send && toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+        let due = if toplevel.has_pending_changes() { send } else { waiting || !send };
+        if due && toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
         }
         self.dirty.insert(id);
     }
@@ -2186,23 +2200,30 @@ impl XdgShellHandler for State {
 impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         // Leave decorating to the UI for every client that is able to go without.
-        self.set_decoration_mode(toplevel, DecorationMode::ServerSide);
+        self.set_decoration_mode(toplevel, Some(DecorationMode::ServerSide));
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
-        self.set_decoration_mode(toplevel, mode);
+        self.set_decoration_mode(toplevel, Some(mode));
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        self.set_decoration_mode(toplevel, DecorationMode::ServerSide);
+        self.set_decoration_mode(toplevel, Some(DecorationMode::ServerSide));
     }
 }
 
 impl State {
-    fn set_decoration_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
-        toplevel.with_pending_state(|state| state.decoration_mode = Some(mode));
+    /// Without a mode it is up to the client whether the toplevel is decorated.
+    ///
+    /// Clients are promised a configure for every request, also for one that changes nothing.
+    /// Only if a change waits for the answer of the UI, that is sent with it and is enough.
+    pub fn set_decoration_mode(&mut self, toplevel: ToplevelSurface, mode: Option<DecorationMode>) {
+        let waiting = toplevel.has_pending_changes();
+        let changed = toplevel.with_pending_state(|state| std::mem::replace(&mut state.decoration_mode, mode) != mode);
         if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+            if changed || !waiting {
+                toplevel.send_configure();
+            }
             limit_configures(&self.display_handle, toplevel.wl_surface());
         }
     }
@@ -2295,8 +2316,7 @@ impl OutputHandler for State {}
 
 // wl_compositor and wl_shm are in `crate::requests`.
 smithay::delegate_dmabuf!(State);
-// xdg_shell is in `crate::xdg_requests`.
-smithay::delegate_xdg_decoration!(State);
+// xdg_shell and its decoration are in `crate::xdg_requests`.
 // wl_seat and what is made with it, and wl_output, are in `crate::objects`.
 smithay::delegate_cursor_shape!(State);
 smithay::delegate_fractional_scale!(State);
