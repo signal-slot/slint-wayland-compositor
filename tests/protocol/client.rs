@@ -89,6 +89,9 @@ pub struct Log {
     pub clipboard: Vec<String>,
     /// The same for the primary selection.
     pub primary: Vec<String>,
+    /// How often this client was told that there is no clipboard, and no primary selection.
+    pub no_clipboard: usize,
+    pub no_primary: usize,
     /// The MIME types of the clipboards and drags of others, in the order they were told.
     pub offered_types: Vec<String>,
     /// What happened to this client as the target of a drag: "enter x y", "motion x y",
@@ -139,6 +142,9 @@ pub struct State {
     data_device: Option<wl_data_device::WlDataDevice>,
     /// What this client offers as selection.
     selection: Option<String>,
+    /// All it has made to copy and drag from, and to select from.
+    pub sources: Vec<wl_data_source::WlDataSource>,
+    pub primary_sources: Vec<primary_source::ZwpPrimarySelectionSourceV1>,
     /// MIME types to offer in addition to that of the text.
     pub more_types: Vec<String>,
     /// File descriptors that have to live until the compositor got them.
@@ -364,6 +370,7 @@ impl State {
         // Not before, as the compositor tells this client about its own selection as well.
         self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         self.selection = Some(text.into());
+        self.sources.push(source);
     }
 
     /// Offers text as the primary selection, like selecting it does.
@@ -374,6 +381,7 @@ impl State {
         // Not before, as the compositor tells this client about its own selection as well.
         self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         self.selection = Some(text.into());
+        self.primary_sources.push(source);
     }
 
     /// Another device for the clipboard, next to the one every client here has.
@@ -469,6 +477,7 @@ impl State {
         }
         self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), origin, icon, serial);
         self.selection = Some(text.into());
+        self.sources.push(source);
     }
 
     /// The surface of the popup opened last.
@@ -1107,6 +1116,8 @@ impl Client {
             data_device_manager: None,
             data_device: None,
             selection: None,
+            sources: Vec::new(),
+            primary_sources: Vec::new(),
             more_types: Vec::new(),
             in_flight: Vec::new(),
             button_serial: 0,
@@ -1598,6 +1609,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                 state.in_flight.push(write);
                 state.offer = Some(offer);
             }
+            wl_data_device::Event::Selection { id: None } => state.log.lock().unwrap().no_clipboard += 1,
             wl_data_device::Event::Enter { serial, x, y, id: Some(offer), .. } => {
                 offer.accept(serial, Some(TEXT.into()));
                 if offer.version() >= wl_data_offer::REQ_SET_ACTIONS_SINCE {
@@ -1768,11 +1780,15 @@ impl Dispatch<primary_device::ZwpPrimarySelectionDeviceV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let primary_device::Event::Selection { id: Some(offer) } = event {
-            let write = read_into(state.log.clone(), |log, text| log.primary.push(text));
-            offer.receive(TEXT.into(), write.as_fd());
-            state.in_flight.push(write);
-            state.primary_offer = Some(offer);
+        match event {
+            primary_device::Event::Selection { id: Some(offer) } => {
+                let write = read_into(state.log.clone(), |log, text| log.primary.push(text));
+                offer.receive(TEXT.into(), write.as_fd());
+                state.in_flight.push(write);
+                state.primary_offer = Some(offer);
+            }
+            primary_device::Event::Selection { id: None } => state.log.lock().unwrap().no_primary += 1,
+            _ => {}
         }
     }
 

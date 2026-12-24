@@ -24,6 +24,7 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::z
 use smithay::reexports::wayland_server::backend::protocol::{Argument, Message};
 use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_data_offer::{self, WlDataOffer};
+use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::SERIAL_COUNTER;
@@ -116,40 +117,102 @@ pub fn answered(handle: &Handle, shell: &ShellClient) {
     }
 }
 
+/// What a selection or a drag comes from.
+struct Source {
+    client: ClientId,
+    /// The `wl_data_source`, or that of the primary selection.
+    id: ObjectId,
+    /// It was destroyed, by its client or with it. smithay does not look at that by itself.
+    gone: bool,
+}
+
+impl Source {
+    fn new(client: ClientId, id: ObjectId) -> Self {
+        Self { client, id, gone: false }
+    }
+}
+
 /// The clients that what is offered comes from, and who was told about it.
 #[derive(Default)]
 pub struct Offers {
     /// The client that was last given the keyboard, which is the one that can set a selection.
     focused: Option<ClientId>,
-    clipboard: Option<ClientId>,
-    primary: Option<ClientId>,
-    drag: Option<ClientId>,
+    /// The source a client asks to make a selection, while smithay decides about that.
+    asked_for: Option<ObjectId>,
+    clipboard: Option<Source>,
+    primary: Option<Source>,
+    drag: Option<Source>,
     /// The surface the drag was over when its offers were last looked at.
     drag_over: Option<ObjectId>,
+    /// What the client of that surface was offered for the drag.
+    drag_offers: Vec<ObjectId>,
 }
 
 impl Offers {
+    /// To be called before smithay handles a request to set a selection, as it does not tell which
+    /// source that is.
+    pub fn selection_asked_for(&mut self, source: Option<ObjectId>) {
+        self.asked_for = source;
+    }
+
     /// The client that has the keyboard has set or cleared a selection.
-    pub fn selection_changed(&mut self, target: SelectionTarget, is_set: bool) {
-        let source = self.focused.clone().filter(|_| is_set);
+    pub fn selection_changed(&mut self, target: SelectionTarget) {
+        let source = self.focused.clone().zip(self.asked_for.take()).map(|(client, id)| Source::new(client, id));
         match target {
             SelectionTarget::Clipboard => self.clipboard = source,
             SelectionTarget::Primary => self.primary = source,
         }
     }
 
+    /// Takes note of a source that was destroyed, if it is that of a selection or of the drag.
+    pub fn source_destroyed(&mut self, id: &ObjectId) {
+        for source in [&mut self.clipboard, &mut self.primary, &mut self.drag].into_iter().flatten() {
+            source.gone |= source.id == *id;
+        }
+    }
+
+    /// Whether the source of this selection was destroyed. The selection is forgotten if so.
+    pub fn take_lost_selection(&mut self, target: SelectionTarget) -> bool {
+        let selection = match target {
+            SelectionTarget::Clipboard => &mut self.clipboard,
+            SelectionTarget::Primary => &mut self.primary,
+        };
+        selection.take_if(|source| source.gone).is_some()
+    }
+
+    /// Whether the source of the drag was destroyed before it was dropped.
+    pub fn has_lost_drag(&self) -> bool {
+        self.drag.as_ref().is_some_and(|source| source.gone)
+    }
+
+    /// The offers of the drag that the client it is over has.
+    pub fn take_drag_offers(&mut self) -> Vec<ObjectId> {
+        std::mem::take(&mut self.drag_offers)
+    }
+
     /// To be called when smithay has told the client that gets the keyboard about the selections.
     pub fn focus_changed(&mut self, handle: &Handle, client: Option<&Client>) {
         self.focused = client.map(|client| client.id());
         if let Some(client) = client {
-            check_offers::<WlDataOffer>(handle, client, self.clipboard.as_ref());
-            check_offers::<ZwpPrimarySelectionOfferV1>(handle, client, self.primary.as_ref());
+            check_offers::<WlDataOffer>(handle, client, self.clipboard.as_ref().map(|source| &source.client));
+            check_offers::<ZwpPrimarySelectionOfferV1>(
+                handle,
+                client,
+                self.primary.as_ref().map(|source| &source.client),
+            );
         }
     }
 
-    pub fn drag_started(&mut self, source: Option<Client>) {
-        self.drag = source.map(|client| client.id());
+    pub fn drag_started(&mut self, source: Option<&WlDataSource>) {
+        self.drag = source.and_then(|source| Some(Source::new(source.client()?.id(), source.id())));
         self.drag_over = None;
+        self.drag_offers.clear();
+    }
+
+    /// It was dropped, or is over without that. What becomes of the source is up to its client then.
+    pub fn drag_ended(&mut self) {
+        self.drag = None;
+        self.drag_offers.clear();
     }
 
     /// Whether what was dragged last is offered to other clients. If not, only the client that
@@ -166,8 +229,10 @@ impl Offers {
             return;
         }
         self.drag_over = over;
+        self.drag_offers.clear();
         if let Some(client) = surface.and_then(Resource::client) {
-            check_offers::<WlDataOffer>(handle, &client, self.drag.as_ref());
+            let source = self.drag.as_ref().map(|source| &source.client);
+            self.drag_offers = check_offers::<WlDataOffer>(handle, &client, source);
         }
     }
 }
@@ -176,20 +241,43 @@ impl Offers {
 /// other request of it is handled.
 ///
 /// smithay does not say which ones those are. Of the others, only those of the client's own
-/// selection have no limit yet: they get one here, too, which does no harm.
-fn check_offers<Offer: Resource>(handle: &Handle, client: &Client, source: Option<&ClientId>) {
-    let Some(source) = source else { return };
+/// selection have no limit yet: they get one here, too, which does no harm. Returns all that got one.
+fn check_offers<Offer: Resource>(handle: &Handle, client: &Client, source: Option<&ClientId>) -> Vec<ObjectId> {
+    let Some(source) = source else { return Vec::new() };
     let mut offers = Vec::new();
     let _ = handle.with_all_objects_for(client.id(), |object| {
         if object.interface().name == Offer::interface().name {
             offers.push(object);
         }
     });
-    for id in offers {
-        let Ok(offer) = handle.get_object_data::<State>(id.clone()) else { continue };
-        if !offer.is::<CheckedOffer>() {
-            let _ = handle.set_object_data::<State>(id, Arc::new(CheckedOffer { offer, source: source.clone() }));
+    offers.retain(|id| {
+        let Ok(offer) = handle.get_object_data::<State>(id.clone()) else { return false };
+        if offer.is::<CheckedOffer>() {
+            return false;
         }
+        let checked = Arc::new(CheckedOffer { offer, source: source.clone() });
+        handle.set_object_data::<State>(id.clone(), checked).is_ok()
+    });
+    offers
+}
+
+/// Has smithay take the offers of a drag for not accepted, as if their client had said so. The end
+/// of the drag is no drop then.
+///
+/// To move the drag away from its target is not enough: when the surface it began in is gone,
+/// smithay ends it as soon as the pointer is asked for anything, with a drop where it was last.
+/// Offers of selections, see [`check_offers`], take no notice of this.
+pub fn refuse_drag(handle: &Handle, state: &mut State, offers: Vec<ObjectId>) {
+    for id in offers {
+        // The client may be gone, or done with it.
+        let (Ok(offer), Ok(client)) = (handle.get_object_data::<State>(id.clone()), handle.get_client(id.clone()))
+        else {
+            continue;
+        };
+        // The serial, which smithay does not look at, and no MIME type.
+        let args = [Argument::Uint(0), Argument::Str(None)].into_iter().collect();
+        let accept_nothing = Message { sender_id: id, opcode: wl_data_offer::REQ_ACCEPT_OPCODE, args };
+        offer.request(handle, state, client, accept_nothing);
     }
 }
 
