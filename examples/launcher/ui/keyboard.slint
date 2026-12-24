@@ -1,0 +1,324 @@
+import { Palette } from "std-widgets.slint";
+import { WaylandCompositor } from "@wayland_compositor";
+
+// Takes no focus when it is pressed: that stays with the window that is typed into.
+component KeyCap inherits Rectangle {
+    in property <string> text;
+    in property <bool> highlighted;
+    callback clicked <=> touch.clicked;
+
+    // For a finger.
+    height: 48px;
+    border-radius: 6px;
+    background: touch.pressed ? Palette.accent-background
+        : root.highlighted ? Palette.background.mix(Palette.foreground, 0.55)
+        : Palette.background.mix(Palette.foreground, 0.78);
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        touch.clicked();
+    }
+
+    Text {
+        text: root.text;
+        color: touch.pressed ? Palette.accent-foreground : Palette.foreground;
+        font-size: 20px;
+    }
+
+    touch := TouchArea { }
+}
+
+// A row of keys that type what is written on them.
+component CharacterKeys inherits HorizontalLayout {
+    in property <[string]> characters;
+    in property <length> key-width;
+    callback typed(character: string);
+
+    spacing: 6px;
+
+    for character in root.characters: KeyCap {
+        width: root.key-width;
+        text: character;
+        clicked => {
+            root.typed(character);
+        }
+    }
+}
+
+// Types into the text field of a client. It is there while a client has one, unless an input
+// method client brings a keyboard of its own.
+//
+// The height is the same whatever the keys are, so that windows need not change their size
+// when the text field does.
+export component Keyboard inherits Rectangle {
+    // Whether the keyboard is to be seen, and the toplevel it types into. Both outlast the
+    // text field for a moment.
+    out property <bool> shown;
+    out property <int> toplevel;
+
+    // There is something to type into. What was typed into a text field must not end up in
+    // whatever has the focus after it.
+    property <bool> wanted: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
+
+    // On the way from one text field to the next there is none for a moment, which is not to
+    // be seen. When the keyboard appears, windows move and change their size: a tap on a text
+    // field should be over by then, or the client takes it for a selection with the pointer.
+    Timer {
+        interval: 250ms;
+        running: root.shown != root.wanted;
+        triggered => {
+            root.shown = root.wanted;
+        }
+    }
+
+    property <string> purpose: "normal";
+    // "letters", "symbols" or "digits".
+    property <string> page: "letters";
+    // For the next letter only. Among the symbols it shows the rest of them.
+    property <bool> shift;
+
+    // Remembers what is about the text field, as it is not known anymore once it is gone.
+    function follow() {
+        if !root.wanted {
+            return;
+        }
+        root.toplevel = WaylandCompositor.text-input-toplevel;
+        if root.purpose != WaylandCompositor.text-input-purpose {
+            root.purpose = WaylandCompositor.text-input-purpose;
+            root.start();
+        }
+    }
+    function start() {
+        root.shift = false;
+        root.page = root.purpose == "digits" || root.purpose == "number" || root.purpose == "phone" || root.purpose == "pin" || root.purpose == "date" || root.purpose == "time" || root.purpose == "datetime" ? "digits" : "letters";
+    }
+    changed wanted => {
+        root.follow();
+    }
+    property <int> text-input-toplevel: WaylandCompositor.text-input-toplevel;
+    changed text-input-toplevel => {
+        root.follow();
+    }
+    property <string> text-input-purpose: WaylandCompositor.text-input-purpose;
+    changed text-input-purpose => {
+        root.follow();
+    }
+    changed shown => {
+        if !root.shown {
+            root.start();
+        }
+    }
+
+    function type(text: string) {
+        if root.wanted {
+            WaylandCompositor.commit-text(text);
+        }
+        if root.page == "letters" {
+            root.shift = false;
+        }
+    }
+    // Not every client deletes when it is told to with delete-surrounding-text(), but all of
+    // them know these keys.
+    function press(key: string) {
+        if root.wanted {
+            WaylandCompositor.key(key, true);
+            WaylandCompositor.key(key, false);
+        }
+    }
+    function show-page(page: string) {
+        root.page = page;
+        root.shift = false;
+    }
+
+    property <length> gap: 6px;
+    property <length> key-width: (root.width - 2 * root.gap - 9 * root.gap) / 10;
+    // Two of these and seven keys are as wide as ten keys.
+    property <length> wide-key-width: 1.5 * root.key-width + 0.5 * root.gap;
+    property <length> pad-key-width: (root.width - 2 * root.gap - 5 * root.gap) / 6;
+
+    property <[[string]]> characters: root.page == "letters" ? (root.shift ? [
+        ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+        ["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+        ["Z", "X", "C", "V", "B", "N", "M"],
+    ] : [
+        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
+        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
+        ["z", "x", "c", "v", "b", "n", "m"],
+    ]) : (root.shift ? [
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+        ["[", "]", "{", "}", "<", ">", "^", "~", "|", "\\"],
+        ["(", ")", "`", "€", "£", "°", "§"],
+    ] : [
+        ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+        ["@", "#", "$", "%", "&", "*", "-", "_", "+", "="],
+        ["/", "!", "?", ":", ";", "'", "\""],
+    ]);
+
+    visible: root.shown;
+    height: 4 * 48px + 5 * root.gap;
+    // Opaque, as small GPUs are slow at blending.
+    background: Palette.background.mix(Palette.foreground, 0.92);
+
+    // What is between the keys is not for the window below, and neither is the wheel.
+    TouchArea {
+        scroll-event => {
+            accept
+        }
+    }
+
+    if root.page != "digits": VerticalLayout {
+        padding: root.gap;
+        spacing: root.gap;
+
+        HorizontalLayout {
+            CharacterKeys {
+                characters: root.characters[0];
+                key-width: root.key-width;
+                typed(character) => {
+                    root.type(character);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+
+            CharacterKeys {
+                characters: root.characters[1];
+                key-width: root.key-width;
+                typed(character) => {
+                    root.type(character);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: root.gap;
+
+            KeyCap {
+                width: root.wide-key-width;
+                text: root.page == "letters" ? "Shift" : "More";
+                highlighted: root.shift;
+                clicked => {
+                    root.shift = !root.shift;
+                }
+            }
+
+            CharacterKeys {
+                characters: root.characters[2];
+                key-width: root.key-width;
+                typed(character) => {
+                    root.type(character);
+                }
+            }
+
+            KeyCap {
+                width: root.wide-key-width;
+                text: "Backspace";
+                clicked => {
+                    root.press(Key.Backspace);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: root.gap;
+
+            KeyCap {
+                width: root.wide-key-width;
+                text: root.page == "letters" ? "?123" : "abc";
+                clicked => {
+                    root.show-page(root.page == "letters" ? "symbols" : "letters");
+                }
+            }
+
+            KeyCap {
+                width: root.key-width;
+                text: ",";
+                clicked => {
+                    root.type(",");
+                }
+            }
+
+            KeyCap {
+                horizontal-stretch: 1;
+                text: "Space";
+                clicked => {
+                    root.type(" ");
+                }
+            }
+
+            KeyCap {
+                width: root.key-width;
+                text: ".";
+                clicked => {
+                    root.type(".");
+                }
+            }
+
+            KeyCap {
+                width: root.wide-key-width;
+                text: "Return";
+                clicked => {
+                    root.press(Key.Return);
+                }
+            }
+        }
+    }
+
+    // Numbers, phone numbers, dates and times.
+    if root.page == "digits": HorizontalLayout {
+        padding: root.gap;
+        spacing: root.gap;
+
+        VerticalLayout {
+            spacing: root.gap;
+
+            for row in [
+                ["1", "2", "3", "-", "+"],
+                ["4", "5", "6", "/", ":"],
+                ["7", "8", "9", "*", "#"],
+                [",", "0", ".", "(", ")"],
+            ]: CharacterKeys {
+                characters: row;
+                key-width: root.pad-key-width;
+                typed(character) => {
+                    root.type(character);
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: root.gap;
+
+            KeyCap {
+                text: "Backspace";
+                clicked => {
+                    root.press(Key.Backspace);
+                }
+            }
+
+            KeyCap {
+                text: "Space";
+                clicked => {
+                    root.type(" ");
+                }
+            }
+
+            KeyCap {
+                text: "abc";
+                clicked => {
+                    root.show-page("letters");
+                }
+            }
+
+            KeyCap {
+                text: "Return";
+                clicked => {
+                    root.press(Key.Return);
+                }
+            }
+        }
+    }
+}
