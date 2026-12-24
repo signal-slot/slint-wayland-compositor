@@ -43,7 +43,27 @@ impl Menu {
         compositor.pointer_motion(on.id, 10.0, 10.0);
         compositor.pointer_button(BTN_LEFT, true);
         compositor.pointer_button(BTN_LEFT, false);
+        // The press is what a menu is opened for, and tells the client of a menu to close it.
+        self.catch_up();
         self.fixture.settle();
+    }
+
+    /// Waits until the compositor has done what the clients were told to do, and the clients
+    /// know all it has told them until then. A busy machine can take longer than any pause.
+    fn catch_up(&self) {
+        for client in [&self.first, &self.second] {
+            // The answer comes after everything that was sent before it: that a commit will
+            // not be shown, as its surface is gone. This takes no window.
+            let answers = client.log(|log| log.presentation.len());
+            client.run(|state, qh| {
+                let (surface, xdg_surface) = state.new_xdg_surface(qh);
+                state.ask_for_feedback_of(qh, &surface, 0);
+                surface.commit();
+                xdg_surface.destroy();
+                surface.destroy();
+            });
+            self.fixture.wait("the client to catch up", || client.log(|log| log.presentation.len()) > answers);
+        }
     }
 
     fn open(&self, client: &Client, title: &str) {
@@ -63,12 +83,14 @@ impl Menu {
     /// Types a letter, and tells which keys the clients got of it.
     fn type_a(&self) -> (Keys, Keys) {
         // Whatever the end of the menu leads to has happened then.
+        self.catch_up();
         self.fixture.settle();
         let clear = |client: &Client| client.log.lock().unwrap().keys.clear();
         clear(&self.first);
         clear(&self.second);
         self.fixture.compositor.key("a", true);
         self.fixture.compositor.key("a", false);
+        self.catch_up();
         self.fixture.settle();
         (self.first.log(|log| log.keys.clone()), self.second.log(|log| log.keys.clone()))
     }
@@ -227,6 +249,8 @@ pub fn follows_after_nested_menus() {
     for _ in 0..3 {
         menu.click(&menu.one);
         open_nested(&menu.first, &menus);
+        // Before the next press, and before the other window is activated.
+        menu.catch_up();
         menu.fixture.settle();
     }
     let close_last = || {
