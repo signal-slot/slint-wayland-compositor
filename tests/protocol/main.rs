@@ -59,6 +59,7 @@ mod hover_menu;
 mod popup_edges;
 mod program_start;
 mod rebind;
+mod resize_drift;
 mod several_windows;
 mod shell_answers;
 
@@ -3425,6 +3426,12 @@ const TESTS: &[(&str, fn())] = &[
     ("compositor_sizes_and_closes_windows", compositor_sizes_and_closes_windows),
     ("client_asks_to_be_moved", client_asks_to_be_moved),
     ("client_asks_to_be_resized", client_asks_to_be_resized),
+    ("resize_drift_last_size_after_the_release", resize_drift::last_size_after_the_release),
+    ("resize_drift_release_right_after_the_last_size", resize_drift::release_right_after_the_last_size),
+    ("resize_drift_bottom_right_corner_moves_nothing", resize_drift::bottom_right_corner_moves_nothing),
+    ("resize_drift_own_size_right_after_moves_nothing", resize_drift::own_size_right_after_moves_nothing),
+    ("resize_drift_own_size_after_the_item_moved", resize_drift::own_size_after_the_item_moved_moves_nothing),
+    ("resize_drift_size_that_never_comes_moves_nothing", resize_drift::size_that_never_comes_moves_nothing),
     ("client_size_of_a_grown_client_stays", client_size::of_a_grown_client_stays),
     ("client_size_is_that_of_the_window_geometry", client_size::is_that_of_the_window_geometry),
     (

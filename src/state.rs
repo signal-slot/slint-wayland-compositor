@@ -138,8 +138,8 @@ struct ToplevelEntry {
     /// The edges (values of `xdg_toplevel.resize_edge`) that follow the pointer, and after
     /// that until the client has caught up with the last size it was asked for.
     resize_edges: u32,
-    /// The size the resize ended with, and until when the client may catch up with it.
-    resize_settling: Option<(Size<i32, Logical>, Duration)>,
+    /// The client may still have to catch up with the size the resize ended with.
+    resize_settling: Option<ResizeSettling>,
     /// The size of the last commit, and the size asked for that the client has answered last,
     /// see `keep_size()`.
     drawn: Size<i32, Logical>,
@@ -154,6 +154,20 @@ struct ResizeGrab {
     id: u32,
     edges: u32,
     initial_size: Size<i32, Logical>,
+}
+
+/// The button that a toplevel was resized with is up, but `ToplevelEntry::resize_edges` still count.
+struct ResizeSettling {
+    /// The last size the client was asked for, and until when it may draw in it.
+    size: Size<i32, Logical>,
+    deadline: Duration,
+    /// It did. The UI is told this size until the edges go, whatever the client makes of it: a
+    /// size of its own must neither move the item nor hide the last step from it.
+    reached: bool,
+    /// The timer has seen that it did, or that the time is up. The edges go with the next tick:
+    /// the item moves by a change of the size in a `changed` callback, which Slint runs after its
+    /// timers, and it has to find the edges then.
+    over: bool,
 }
 
 const EDGE_TOP: u32 = 1;
@@ -172,6 +186,22 @@ impl ToplevelEntry {
 
     fn surface(&self) -> &WlSurface {
         self.toplevel().wl_surface()
+    }
+
+    /// Notes with a commit whether the client has drawn in the last size of a resize.
+    fn follow_settling(&mut self) {
+        let size = self.window.geometry().size;
+        if let Some(last) = &mut self.resize_settling {
+            last.reached |= size == last.size;
+        }
+    }
+
+    /// The size the UI is told.
+    fn told_size(&self) -> Size<i32, Logical> {
+        match &self.resize_settling {
+            Some(last) if last.reached => last.size,
+            _ => self.window.geometry().size,
+        }
     }
 
     /// Whether this is the active toplevel. This is what the compositor decided last: a client
@@ -914,6 +944,7 @@ impl State {
         let toplevel = entry.toplevel();
         let surface = toplevel.wl_surface();
         let geometry = entry.window.geometry();
+        let told_size = entry.told_size();
 
         // Everything is positioned relative to the origin of the window geometry, so that
         // client side shadows end up outside of the item showing the toplevel.
@@ -969,8 +1000,8 @@ impl State {
             pid: entry.pid,
             title,
             app_id,
-            width: geometry.size.w as f32,
-            height: geometry.size.h as f32,
+            width: told_size.w as f32,
+            height: told_size.h as f32,
             activated: entry.is_active(),
             input_method: entry.input_method,
             server_decorated: current.decoration_mode == Some(DecorationMode::ServerSide),
@@ -1466,11 +1497,15 @@ impl State {
             if entry.toplevel().is_initial_configure_sent() {
                 entry.toplevel().send_pending_configure();
             }
-            if let Some((size, deadline)) = entry.resize_settling {
-                if time >= deadline || entry.window.geometry().size == size {
+            // Not after rendering: the size may have been told just before it, and no callback of
+            // the item has run since.
+            if let (Occasion::Timer, Some(last)) = (occasion, &mut entry.resize_settling) {
+                if last.over {
                     entry.resize_settling = None;
                     entry.resize_edges = 0;
                     self.dirty.insert(entry.id);
+                } else {
+                    last.over = last.reached || time >= last.deadline;
                 }
             }
         }
@@ -1769,14 +1804,13 @@ impl State {
             state.size
         });
         toplevel.send_pending_configure();
-        // The item showing the toplevel keeps the opposite edges in place until the
-        // client has drawn in the last size.
-        match size {
-            Some(size) if entry.window.geometry().size != size => {
-                entry.resize_settling = Some((size, self.start.elapsed() + RESIZE_SETTLE_TIME));
-            }
-            _ => entry.resize_edges = 0,
-        }
+        // The item showing the toplevel keeps the opposite edges in place until the client has
+        // drawn in the last size and the item has moved by it. It may not have, even if the
+        // client has the size already.
+        let drawn = entry.window.geometry().size;
+        let size = size.unwrap_or(drawn);
+        let deadline = self.start.elapsed() + RESIZE_SETTLE_TIME;
+        entry.resize_settling = Some(ResizeSettling { size, deadline, reached: drawn == size, over: false });
         self.dirty.insert(grab.id);
     }
 
@@ -2199,6 +2233,7 @@ impl CompositorHandler for State {
                 // A client can have this again and again by taking the content away.
                 limit_configures(&self.display_handle, surface);
             } else {
+                entry.follow_settling();
                 entry.keep_size();
             }
         } else if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
