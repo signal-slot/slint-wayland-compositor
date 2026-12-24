@@ -13,6 +13,8 @@ component Frame inherits Rectangle {
     in property <int> stacking;
     // Where in the cascade a new window goes.
     in property <int> place;
+    // Changes when the task bar asks for this window.
+    in property <int> asked-for;
     callback raise();
 
     property <length> bar-height: toplevel.server-decorated && !toplevel.fullscreen ? 28px : 0px;
@@ -36,6 +38,10 @@ component Frame inherits Rectangle {
     }
 
     init => {
+        // A window that is active from the start does not change to it.
+        if root.active {
+            root.raise();
+        }
         // Assigned once instead of bound: the index of a window changes when an earlier one
         // goes away, which is not to move it.
         root.x = 48px + Math.mod(root.place, 8) * 36px;
@@ -75,6 +81,12 @@ component Frame inherits Rectangle {
     // Windows that are activated from the task bar come to the front as well.
     changed active => {
         if root.active {
+            root.raise();
+        }
+    }
+    // One that is active already does not change either, and it can be covered all the same.
+    changed asked-for => {
+        if root.asked-for > 0 {
             root.raise();
         }
     }
@@ -187,6 +199,9 @@ component Frame inherits Rectangle {
 export component MainWindow inherits Window {
     // Grows with every window that is raised above the others.
     property <int> top;
+    // The window last asked for in the task bar, and a count for asking again to be a change.
+    property <int> asked-id;
+    property <int> asked-count;
 
     title: "Slint Wayland Compositor (" + WaylandCompositor.socket-name + ")";
     preferred-width: 1280px;
@@ -197,6 +212,7 @@ export component MainWindow inherits Window {
         property <int> order;
 
         place: index;
+        asked-for: toplevel.id == root.asked-id ? root.asked-count : 0;
         stacking: toplevel.fullscreen ? 2000000 : self.order;
         z: self.stacking;
         toplevel: toplevel;
@@ -256,6 +272,8 @@ export component MainWindow inherits Window {
                 activate := TouchArea {
                     clicked => {
                         WaylandCompositor.activate(toplevel.id);
+                        root.asked-id = toplevel.id;
+                        root.asked-count += 1;
                     }
                 }
             }
