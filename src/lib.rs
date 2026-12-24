@@ -69,7 +69,7 @@ mod requests;
 // Stands in for `delegate_seat!` and `delegate_output!` of smithay.
 mod objects;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
@@ -1251,6 +1251,86 @@ impl ToplevelModel {
     }
 }
 
+/// Has Slint show the cursor a client asked for without waiting for the pointer to move: Slint
+/// 1.19 applies the `mouse-cursor` of a `TouchArea` only while it handles a pointer event, and
+/// a client names its cursor in answer to one. Slint therefore gets another motion to where the
+/// pointer already is. The client must not hear of that one: if it changes its cursor with
+/// every motion, this would never end.
+///
+/// Belongs to one [`Compositor::bind`], so that nothing of it is left for the next.
+#[derive(Default)]
+struct CursorNudge {
+    /// The toplevel the UI reported the pointer to last and where that was in the window,
+    /// until the pointer leaves.
+    pointer: Cell<Option<(u32, (f32, f32))>>,
+    /// The motion is about to be made up.
+    pending: Cell<bool>,
+    /// The toplevel the motion is for, while Slint handles it.
+    toplevel: Cell<Option<u32>>,
+}
+
+impl CursorNudge {
+    /// Makes up the motion once Slint is back in its event loop.
+    fn schedule<C: slint::ComponentHandle + 'static>(self: &Rc<Self>, inner: &Weak<Inner>, component: slint::Weak<C>) {
+        if self.pending.replace(true) {
+            return;
+        }
+        let (nudge, inner) = (Rc::downgrade(self), inner.clone());
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            let Some(nudge) = nudge.upgrade() else { return };
+            nudge.pending.set(false);
+            let (Some(inner), Some(component)) = (inner.upgrade(), component.upgrade()) else { return };
+            // The callbacks of a component that was bound before keep this alive.
+            if !std::ptr::eq(inner.bound_window.get(), component.window()) {
+                return;
+            }
+            let Some((id, (x, y))) = nudge.pointer.get() else { return };
+            // Not during a drag, a move or a resize, which take the pointer from the client.
+            let on_item = inner.core.borrow().state.pointer_on_item();
+            if on_item.map(|(id, _)| id) != Some(id) {
+                return;
+            }
+            // The UI may drop the compositor while it handles the motion.
+            drop(inner);
+            let position = slint::LogicalPosition::new(x, y);
+            nudge.make_up_motion(id, || {
+                component.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
+            });
+        });
+    }
+
+    /// Runs `motion`, and keeps what it reports for the toplevel from its client. That ends
+    /// with `motion`, also if it panics.
+    fn make_up_motion(&self, id: u32, motion: impl FnOnce()) {
+        struct Reset<'a>(&'a Cell<Option<u32>>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+        self.toplevel.set(Some(id));
+        let _reset = Reset(&self.toplevel);
+        motion();
+    }
+
+    /// What `WaylandCompositor.pointer-moved` does.
+    fn pointer_moved(&self, compositor: &Compositor, id: u32, x: f32, y: f32) {
+        // If something else is at the pointer by now, that does hear of it.
+        if self.toplevel.get() == Some(id) {
+            return;
+        }
+        compositor.pointer_motion(id, x, y);
+        let on_item = compositor.inner.core.borrow().state.pointer_on_item();
+        self.pointer.set(on_item.filter(|(on, _)| *on == id));
+    }
+
+    /// What `WaylandCompositor.pointer-left` does.
+    fn pointer_left(&self, compositor: &Compositor) {
+        self.pointer.set(None);
+        compositor.pointer_leave();
+    }
+}
+
 impl Compositor {
     /// Connects the compositor to the `WaylandCompositor` global of a Slint component.
     ///
@@ -1399,10 +1479,13 @@ impl Compositor {
 
         let model = ToplevelModel::default();
         global.set_toplevels(model.toplevels.clone().into());
+        let nudge = Rc::new(CursorNudge::default());
         let weak = component.as_weak();
+        let (cursor_nudge, inner) = (nudge.clone(), Rc::downgrade(&self.inner));
         model.cursor.replace(Some(Box::new(move |cursor| {
             let Some(component) = weak.upgrade() else { return };
             let global = component.global::<ui::WaylandCompositor>();
+            let shown = global.get_cursor_name();
             match cursor {
                 Cursor::Hidden => global.set_cursor_name("none".into()),
                 Cursor::Named(name) => global.set_cursor_name(name.into()),
@@ -1414,6 +1497,10 @@ impl Compositor {
                     global.set_cursor_width(width);
                     global.set_cursor_height(height);
                 }
+            }
+            // The item draws another picture without that.
+            if global.get_cursor_name() != shown {
+                cursor_nudge.schedule(&inner, weak.clone());
             }
         })));
         let weak = component.as_weak();
@@ -1499,10 +1586,10 @@ impl Compositor {
         global.on_item_stacked(move |id, z| c.set_item_stacking(id as u32, z));
         let c = self.clone();
         global.on_resize(move |id, width, height| c.resize(id as u32, width, height));
+        let (c, pointer) = (self.clone(), nudge.clone());
+        global.on_pointer_moved(move |id, x, y| pointer.pointer_moved(&c, id as u32, x, y));
         let c = self.clone();
-        global.on_pointer_moved(move |id, x, y| c.pointer_motion(id as u32, x, y));
-        let c = self.clone();
-        global.on_pointer_left(move || c.pointer_leave());
+        global.on_pointer_left(move || nudge.pointer_left(&c));
         let c = self.clone();
         global.on_pointer_button(move |button, pressed| c.pointer_button(button as u32, pressed));
         let c = self.clone();
@@ -1530,5 +1617,23 @@ impl Compositor {
                 eprintln!("slint-wayland-compositor: cannot launch {program:?}: {error}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CursorNudge;
+
+    #[test]
+    fn motion_that_panics_is_over() {
+        let nudge = CursorNudge::default();
+        let motion = || {
+            assert_eq!(nudge.toplevel.get(), Some(7));
+            // Without the message of a panic.
+            std::panic::resume_unwind(Box::new(()));
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nudge.make_up_motion(7, motion)));
+        assert!(result.is_err());
+        assert_eq!(nudge.toplevel.get(), None);
     }
 }

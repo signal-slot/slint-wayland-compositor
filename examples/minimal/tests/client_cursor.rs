@@ -1,0 +1,380 @@
+//! Tests that `ShellSurfaceItem` shows the cursor a client asks for without another movement of
+//! the pointer: a compositor bound to a window on Slint's testing backend, which tells what
+//! cursor Slint gave it, and a real Wayland client that names its cursor in answer to motions.
+//!
+//! `cargo test -p minimal --test client_cursor` runs all of them, with `-- <part of a name>`
+//! only those whose name contains the argument.
+
+use std::any::Any;
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use i_slint_backend_testing::testing_backend::TestingWindow;
+use i_slint_core::cursor::MouseCursorInner;
+use i_slint_core::items::BuiltInMouseCursor;
+use i_slint_core::window::WindowInner;
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model};
+use slint_wayland_compositor::Compositor;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+// Written by the build script, apart from the UI of the example.
+include!(concat!(env!("OUT_DIR"), "/shell_surface_item.rs"));
+
+/// The size of the client's window.
+const WIDTH: i32 = 200;
+const HEIGHT: i32 = 100;
+/// Where the item of the only toplevel is in the window.
+const ITEM: (f32, f32) = (100.0, 50.0);
+/// Where nothing is.
+const NOWHERE: (f32, f32) = (20.0, 20.0);
+/// Which cursor the client wants depends on the half of its window.
+const TEXT: (f32, f32) = (ITEM.0 + 30.0, ITEM.1 + 40.0);
+const CROSSHAIR: (f32, f32) = (ITEM.0 + 150.0, ITEM.1 + 40.0);
+
+/// What the client got and is to do, for both threads.
+#[derive(Default)]
+struct Shared {
+    enters: AtomicU32,
+    motions: AtomicU32,
+    /// How often it named a cursor.
+    answers: AtomicU32,
+    /// Name another cursor with every motion.
+    alternate: Mutex<bool>,
+    /// Name this one now.
+    now: Mutex<Option<Shape>>,
+}
+
+struct Client {
+    shared: Arc<Shared>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    shapes: Option<WpCursorShapeManagerV1>,
+    device: Option<WpCursorShapeDeviceV1>,
+    surface: Option<wl_surface::WlSurface>,
+    serial: u32,
+}
+
+impl Client {
+    /// Runs a client with a window on a thread of its own until the compositor is gone.
+    fn start(compositor: &Compositor) -> Arc<Shared> {
+        let shared = Arc::new(Shared::default());
+        let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join(compositor.socket_name());
+        let connection = Connection::from_socket(UnixStream::connect(path).unwrap()).unwrap();
+        let mut client = Self {
+            shared: shared.clone(),
+            compositor: None,
+            shm: None,
+            wm_base: None,
+            seat: None,
+            shapes: None,
+            device: None,
+            surface: None,
+            serial: 0,
+        };
+        std::thread::spawn(move || {
+            let mut queue = connection.new_event_queue::<Self>();
+            let qh = queue.handle();
+            connection.display().get_registry(&qh, ());
+            if queue.roundtrip(&mut client).is_err() {
+                return;
+            }
+            let surface = client.compositor.as_ref().expect("wl_compositor").create_surface(&qh, ());
+            let xdg_surface = client.wm_base.as_ref().expect("xdg_wm_base").get_xdg_surface(&surface, &qh, ());
+            let toplevel = xdg_surface.get_toplevel(&qh, ());
+            toplevel.set_title("cursor".into());
+            surface.commit();
+            client.surface = Some(surface);
+            let pointer = client.seat.as_ref().expect("wl_seat").get_pointer(&qh, ());
+            client.device = Some(client.shapes.as_ref().expect("cursor shapes").get_pointer(&pointer, &qh, ()));
+            while queue.roundtrip(&mut client).is_ok() {
+                if let Some(shape) = client.shared.now.lock().unwrap().take() {
+                    client.name(shape);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        shared
+    }
+
+    fn name(&self, shape: Shape) {
+        self.device.as_ref().expect("a pointer").set_shape(self.serial, shape);
+        self.shared.answers.fetch_add(1, SeqCst);
+    }
+
+    fn answer(&self, x: f64) {
+        let left = if *self.shared.alternate.lock().unwrap() {
+            self.shared.answers.load(SeqCst) & 1 == 0
+        } else {
+            x < f64::from(WIDTH) / 2.0
+        };
+        self.name(if left { Shape::Text } else { Shape::Crosshair });
+    }
+
+    fn draw(&self, qh: &QueueHandle<Self>) {
+        let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("pixels");
+        let mut file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.write_all(&vec![0xff; (WIDTH * HEIGHT * 4) as usize]).unwrap();
+        let pool = self.shm.as_ref().expect("wl_shm").create_pool(file.as_fd(), WIDTH * HEIGHT * 4, qh, ());
+        let buffer = pool.create_buffer(0, WIDTH, HEIGHT, WIDTH * 4, wl_shm::Format::Xrgb8888, qh, ());
+        let surface = self.surface.as_ref().expect("a window");
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, WIDTH, HEIGHT);
+        surface.commit();
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+    fn event(
+        client: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global { name, interface, .. } = event else { return };
+        match interface.as_str() {
+            "wl_compositor" => client.compositor = Some(registry.bind(name, 4, qh, ())),
+            "wl_shm" => client.shm = Some(registry.bind(name, 1, qh, ())),
+            "xdg_wm_base" => client.wm_base = Some(registry.bind(name, 1, qh, ())),
+            "wl_seat" => client.seat = Some(registry.bind(name, 5, qh, ())),
+            "wp_cursor_shape_manager_v1" => client.shapes = Some(registry.bind(name, 1, qh, ())),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
+    fn event(
+        client: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            client.draw(qh);
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter { serial, surface_x, .. } => {
+                client.serial = serial;
+                client.shared.enters.fetch_add(1, SeqCst);
+                client.answer(surface_x);
+            }
+            wl_pointer::Event::Motion { surface_x, .. } => {
+                client.shared.motions.fetch_add(1, SeqCst);
+                client.answer(surface_x);
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(Client: wl_compositor::WlCompositor);
+delegate_noop!(Client: wl_shm_pool::WlShmPool);
+delegate_noop!(Client: WpCursorShapeManagerV1);
+delegate_noop!(Client: WpCursorShapeDeviceV1);
+delegate_noop!(Client: ignore wl_shm::WlShm);
+delegate_noop!(Client: ignore wl_seat::WlSeat);
+delegate_noop!(Client: ignore wl_surface::WlSurface);
+delegate_noop!(Client: ignore wl_buffer::WlBuffer);
+delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+
+fn run_event_loop_for(duration: Duration) {
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::SingleShot, duration, || slint::quit_event_loop().unwrap());
+    slint::run_event_loop_until_quit().unwrap();
+}
+
+fn wait(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        run_event_loop_for(Duration::from_millis(5));
+    }
+}
+
+/// A window that shows the toplevels of the compositor.
+fn bound_window(compositor: &Compositor) -> TestWindow {
+    let ui = TestWindow::new().unwrap();
+    compositor.bind(&ui);
+    ui.show().unwrap();
+    wait("the window of the client", || {
+        ui.global::<WaylandCompositor>().get_toplevels().iter().any(|toplevel| toplevel.width == WIDTH as f32)
+    });
+    ui
+}
+
+fn move_to(ui: &TestWindow, (x, y): (f32, f32)) {
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+}
+
+/// The cursor Slint gave the window.
+fn cursor(ui: &TestWindow) -> MouseCursorInner {
+    let adapter = WindowInner::from_pub(ui.window()).window_adapter();
+    let window = adapter.internal(i_slint_core::InternalToken).unwrap() as &dyn Any;
+    window.downcast_ref::<TestingWindow>().expect("the testing backend").mouse_cursor()
+}
+
+fn wait_for_cursor(ui: &TestWindow, expected: BuiltInMouseCursor) {
+    let expected = MouseCursorInner::BuiltIn(expected);
+    wait(&format!("{expected:?}"), || cursor(ui) == expected);
+}
+
+fn cursor_follows_the_client() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    move_to(&ui, NOWHERE);
+    // Entering is one movement, each of the others one more.
+    move_to(&ui, TEXT);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Text);
+    move_to(&ui, CROSSHAIR);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Crosshair);
+    move_to(&ui, TEXT);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Text);
+    // The pointer rests.
+    *client.now.lock().unwrap() = Some(Shape::Help);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Help);
+    run_event_loop_for(Duration::from_millis(100));
+    assert_eq!((client.enters.load(SeqCst), client.motions.load(SeqCst)), (1, 2));
+    // Neither a client that is out of reach nor a made-up motion brings its cursor back.
+    move_to(&ui, NOWHERE);
+    *client.now.lock().unwrap() = Some(Shape::Text);
+    run_event_loop_for(Duration::from_millis(100));
+    assert_eq!(cursor(&ui), MouseCursorInner::BuiltIn(BuiltInMouseCursor::Default));
+}
+
+fn cursor_follows_while_a_button_is_down() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    move_to(&ui, TEXT);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Text);
+    let position = LogicalPosition::new(TEXT.0, TEXT.1);
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+    *client.now.lock().unwrap() = Some(Shape::Grabbing);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Grabbing);
+}
+
+fn alternating_client_comes_to_rest() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    *client.alternate.lock().unwrap() = true;
+    let ui = bound_window(&compositor);
+    move_to(&ui, TEXT);
+    wait("the client to be entered", || client.enters.load(SeqCst) == 1);
+    for step in 1..=3 {
+        move_to(&ui, (TEXT.0 + step as f32, TEXT.1));
+        wait("the motion", || client.motions.load(SeqCst) == step);
+    }
+    run_event_loop_for(Duration::from_millis(500));
+    assert_eq!((client.enters.load(SeqCst), client.motions.load(SeqCst)), (1, 3));
+    // The fourth answer.
+    wait_for_cursor(&ui, BuiltInMouseCursor::Crosshair);
+}
+
+fn only_the_window_bound_last_is_moved_in() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let first = bound_window(&compositor);
+    move_to(&first, TEXT);
+    wait_for_cursor(&first, BuiltInMouseCursor::Text);
+    let second = bound_window(&compositor);
+    let before = cursor(&first);
+    *client.now.lock().unwrap() = Some(Shape::Help);
+    wait("the new name", || second.global::<WaylandCompositor>().get_cursor_name() == "help");
+    run_event_loop_for(Duration::from_millis(100));
+    assert_eq!(cursor(&first), before);
+
+    move_to(&second, CROSSHAIR);
+    wait_for_cursor(&second, BuiltInMouseCursor::Crosshair);
+    // The same window again: its items are new, and so is all that is known about the pointer.
+    compositor.bind(&second);
+    move_to(&second, TEXT);
+    wait_for_cursor(&second, BuiltInMouseCursor::Text);
+}
+
+const TESTS: &[(&str, fn())] = &[
+    ("cursor_follows_the_client", cursor_follows_the_client),
+    ("cursor_follows_while_a_button_is_down", cursor_follows_while_a_button_is_down),
+    ("alternating_client_comes_to_rest", alternating_client_comes_to_rest),
+    ("only_the_window_bound_last_is_moved_in", only_the_window_bound_last_is_moved_in),
+];
+
+fn main() {
+    // Sockets of the tests do not belong next to those of a session. The path of one is limited.
+    let runtime_dir = std::env::temp_dir().join(format!("cc-{}", std::process::id()));
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    // SAFETY: no other thread is running yet.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
+    i_slint_backend_testing::init_integration_test_with_system_time();
+
+    let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
+    let mut failed = Vec::new();
+    let mut count = 0;
+    for (name, test) in TESTS {
+        if !filter.is_empty() && !filter.iter().any(|part| name.contains(part.as_str())) {
+            continue;
+        }
+        count += 1;
+        match std::panic::catch_unwind(test) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(_) => {
+                println!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+
+    println!("\n{} passed, {} failed", count - failed.len(), failed.len());
+    if !failed.is_empty() {
+        println!("failed: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+}
