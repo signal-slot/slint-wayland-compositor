@@ -191,8 +191,6 @@ Yours to decide, faults first. Publishing this list decides none of them.
   a branch fails on the second run, one that names a commit on the first.
 - `ci.yml`, unlike `slint-latest.yml`, restricts neither `permissions` nor `persist-credentials`;
   `slint-latest.yml` installs `clippy` and `rustfmt` without using them.
-- `ci.yml` does not name `libegl1`, which the smoke test loads where it is there (it passes without),
-  and the comment at the top of `scripts/smoke-test.sh` names neither EGL nor the X11 libraries.
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
 - The examples in the crate's documentation are marked `ignore`, so the doc tests check nothing,
   and CI does not run `cargo test --lib`.
