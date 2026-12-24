@@ -1,34 +1,42 @@
-//! How many MIME types the clipboard, the primary selection and a drag can have.
+//! How many MIME types the clipboard, the primary selection and a drag can have, and what
+//! becomes of the devices of clients that are gone.
 //!
 //! smithay keeps every type a client offers and sends all of them to the next client that
 //! gets the keyboard focus or has something dragged over it. That client is disconnected if
 //! they do not fit into its connection, so the client that offers them could end others.
-//! The requests of sources are therefore looked at here before smithay gets them, which is
-//! all this module adds: what follows are `delegate_data_device!` and
-//! `delegate_primary_selection!`, written out except for the sources.
+//! The requests of sources are therefore looked at here before smithay gets them.
+//!
+//! smithay also keeps every device (`wl_data_device` and that of the primary selection) in a list
+//! it goes through whenever the focus changes, and takes one off only when the client asks for
+//! its destruction. Nearly all clients just disconnect. The devices that are gone are therefore
+//! noted here, and smithay is told with the request the client did not send.
+//!
+//! That is all this module adds to `delegate_data_device!` and `delegate_primary_selection!`,
+//! which it takes the place of.
 
 use std::collections::HashMap;
 
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
-    zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
-    zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+    zwp_primary_selection_device_manager_v1::{self, ZwpPrimarySelectionDeviceManagerV1},
+    zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
     zwp_primary_selection_source_v1::{self, ZwpPrimarySelectionSourceV1},
 };
 use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::{
-    wl_data_device::WlDataDevice,
-    wl_data_device_manager::WlDataDeviceManager,
+    wl_data_device::{self, WlDataDevice},
+    wl_data_device_manager::{self, WlDataDeviceManager},
     wl_data_source::{self, WlDataSource},
 };
 use smithay::reexports::wayland_server::{
-    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
+    delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
 };
 use smithay::wayland::selection::data_device::{DataDeviceState, DataDeviceUserData, DataSourceUserData};
 use smithay::wayland::selection::primary_selection::{
     PrimaryDeviceManagerGlobalData, PrimaryDeviceUserData, PrimarySelectionState, PrimarySourceUserData,
 };
 
-use crate::state::State;
+use crate::limits::{end_client, identify, SelectionDevices};
+use crate::state::{ClientState, State};
 
 /// How many MIME types a source can offer. Office programs offer some dozens.
 pub const MAX_TYPES: usize = 256;
@@ -143,12 +151,164 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceUserData> for State {
     }
 }
 
-delegate_global_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
-delegate_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
-delegate_dispatch!(State: [WlDataDevice: DataDeviceUserData] => DataDeviceState);
+/// Devices that are gone, but may still be in the list of smithay. Those a client released itself
+/// are not; to have smithay look for them once more does no harm.
+#[derive(Default)]
+pub struct GoneDevices {
+    clipboard: Vec<WlDataDevice>,
+    primary: Vec<ZwpPrimarySelectionDeviceV1>,
+}
 
+/// Does something with the number of devices of a client, if it is still there.
+fn with_devices<T>(
+    resource: &impl Resource,
+    client: ClientId,
+    f: impl FnOnce(&mut SelectionDevices) -> T,
+) -> Option<T> {
+    let data = resource.handle().upgrade()?.get_client_data(client).ok()?;
+    let data = (*data).downcast_ref::<ClientState>()?;
+    let mut devices = data.selection_devices.lock().unwrap();
+    Some(f(&mut devices))
+}
+
+/// To be called before smithay makes a device: has it forget those that are gone, so that they do
+/// not pile up, and counts the new one.
+///
+/// This cannot be done as soon as a device is gone, as a request can only be forwarded while one is
+/// handled. Which client that is from does not matter to smithay here.
+fn before_new_device(
+    state: &mut State,
+    client: &Client,
+    manager: &impl Resource,
+    display: &DisplayHandle,
+    data_init: &mut DataInit<'_, State>,
+) -> Result<(), &'static str> {
+    let gone = std::mem::take(&mut state.gone_devices);
+    for device in gone.clipboard {
+        let Some(data) = device.data::<DataDeviceUserData>() else { continue };
+        let release = wl_data_device::Request::Release;
+        <DataDeviceState as Dispatch<_, _, State>>::request(state, client, &device, release, data, display, data_init);
+    }
+    for device in gone.primary {
+        let Some(data) = device.data::<PrimaryDeviceUserData>() else { continue };
+        let destroy = zwp_primary_selection_device_v1::Request::Destroy;
+        <PrimarySelectionState as Dispatch<_, _, State>>::request(
+            state, client, &device, destroy, data, display, data_init,
+        );
+    }
+    with_devices(manager, client.id(), SelectionDevices::add).unwrap_or(Ok(()))
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        manager: &WlDataDeviceManager,
+        request: wl_data_device_manager::Request,
+        data: &(),
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wl_data_device_manager::Request;
+        let request = match request {
+            Request::GetDataDevice { id, seat } => {
+                if let Err(message) = before_new_device(state, client, manager, display, data_init) {
+                    let _ = identify(id, data_init);
+                    return end_client(display, manager, message);
+                }
+                Request::GetDataDevice { id, seat }
+            }
+            other => other,
+        };
+        <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, manager, request, data, display, data_init);
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, manager: &WlDataDeviceManager, data: &()) {
+        <DataDeviceState as Dispatch<_, _, Self>>::destroyed(state, client, manager, data);
+    }
+}
+
+impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        device: &WlDataDevice,
+        request: wl_data_device::Request,
+        data: &DataDeviceUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, device, request, data, display, data_init);
+    }
+
+    /// Also called when the client disconnects.
+    fn destroyed(state: &mut Self, client: ClientId, device: &WlDataDevice, data: &DataDeviceUserData) {
+        with_devices(device, client.clone(), SelectionDevices::remove);
+        state.gone_devices.clipboard.push(device.clone());
+        <DataDeviceState as Dispatch<_, _, Self>>::destroyed(state, client, device, data);
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        manager: &ZwpPrimarySelectionDeviceManagerV1,
+        request: zwp_primary_selection_device_manager_v1::Request,
+        data: &(),
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use zwp_primary_selection_device_manager_v1::Request;
+        let request = match request {
+            Request::GetDevice { id, seat } => {
+                if let Err(message) = before_new_device(state, client, manager, display, data_init) {
+                    let _ = identify(id, data_init);
+                    return end_client(display, manager, message);
+                }
+                Request::GetDevice { id, seat }
+            }
+            other => other,
+        };
+        <PrimarySelectionState as Dispatch<_, _, Self>>::request(
+            state, client, manager, request, data, display, data_init,
+        );
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, manager: &ZwpPrimarySelectionDeviceManagerV1, data: &()) {
+        <PrimarySelectionState as Dispatch<_, _, Self>>::destroyed(state, client, manager, data);
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        device: &ZwpPrimarySelectionDeviceV1,
+        request: zwp_primary_selection_device_v1::Request,
+        data: &PrimaryDeviceUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <PrimarySelectionState as Dispatch<_, _, Self>>::request(
+            state, client, device, request, data, display, data_init,
+        );
+    }
+
+    /// Also called when the client disconnects.
+    fn destroyed(
+        state: &mut Self,
+        client: ClientId,
+        device: &ZwpPrimarySelectionDeviceV1,
+        data: &PrimaryDeviceUserData,
+    ) {
+        with_devices(device, client.clone(), SelectionDevices::remove);
+        state.gone_devices.primary.push(device.clone());
+        <PrimarySelectionState as Dispatch<_, _, Self>>::destroyed(state, client, device, data);
+    }
+}
+
+delegate_global_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
 delegate_global_dispatch!(State: [
     ZwpPrimarySelectionDeviceManagerV1: PrimaryDeviceManagerGlobalData
 ] => PrimarySelectionState);
-delegate_dispatch!(State: [ZwpPrimarySelectionDeviceManagerV1: ()] => PrimarySelectionState);
-delegate_dispatch!(State: [ZwpPrimarySelectionDeviceV1: PrimaryDeviceUserData] => PrimarySelectionState);

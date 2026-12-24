@@ -64,7 +64,7 @@ use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
-use crate::limits::{Regions, ShmPools};
+use crate::limits::{Regions, SelectionDevices, ShmPools};
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
@@ -86,6 +86,8 @@ pub struct ClientState {
     pub shm_pools: Mutex<ShmPools>,
     /// How many objects it has that smithay keeps in lists.
     pub objects: Objects,
+    /// Its devices for the clipboard and the primary selection, see `crate::limits`.
+    pub selection_devices: Mutex<SelectionDevices>,
 }
 
 impl ClientState {
@@ -196,6 +198,8 @@ pub struct State {
     data_device_state: DataDeviceState,
     /// What the sources of selections and drags offer, see `crate::selection`.
     pub selection_sources: crate::selection::SelectionSources,
+    /// Devices for selections that smithay has to be told to forget, see `crate::selection`.
+    pub gone_devices: crate::selection::GoneDevices,
     /// The size of the regions of clients, see `crate::limits`.
     pub regions: Regions,
     popups: PopupManager,
@@ -345,6 +349,7 @@ impl State {
             shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
             data_device_state: DataDeviceState::new::<State>(dh),
             selection_sources: Default::default(),
+            gone_devices: Default::default(),
             seat_state,
             regions: Regions::default(),
             popups: PopupManager::default(),

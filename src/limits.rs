@@ -68,6 +68,11 @@ pub const MAX_LISTED_OBJECTS: usize = 4096;
 /// has some hundreds of them.
 const MAX_CONFIGURES: usize = 4096;
 
+/// How many devices for the clipboard and the primary selection a client can have together.
+/// smithay goes through those of all clients whenever the focus changes. Toolkits make one of
+/// each per seat.
+const MAX_SELECTION_DEVICES: usize = 256;
+
 /// `wl_display.error.no_memory`. There is no Rust type for the interface on the server side.
 const NO_MEMORY: u32 = 2;
 
@@ -273,6 +278,26 @@ impl Regions {
     /// Forgets a region that is gone.
     pub fn forget(&mut self, region: &WlRegion) {
         self.0.remove(&region.id());
+    }
+}
+
+/// The number of devices for selections one client has.
+#[derive(Default)]
+pub struct SelectionDevices(usize);
+
+impl SelectionDevices {
+    /// Counts another device.
+    pub fn add(&mut self) -> Result<(), &'static str> {
+        if self.0 == MAX_SELECTION_DEVICES {
+            return Err("too many devices for selections");
+        }
+        self.0 += 1;
+        Ok(())
+    }
+
+    /// Forgets a device that is gone.
+    pub fn remove(&mut self) {
+        self.0 = self.0.saturating_sub(1);
     }
 }
 
