@@ -163,7 +163,7 @@ const STARTING: &str = "Starting ";
 #[derive(Default)]
 struct Starting {
     demos: RefCell<Vec<(&'static str, Process)>>,
-    // Runs only while there is something to wait for.
+    // Runs only while there is something to wait for, so that an idle launcher sleeps.
     timer: slint::Timer,
 }
 
@@ -171,7 +171,8 @@ impl Starting {
     fn add(self: &Rc<Self>, ui: &LauncherWindow, title: &'static str, process: Process) {
         {
             let mut demos = self.demos.borrow_mut();
-            demos.retain(|(_, other)| other.pid != process.pid);
+            // What became of an earlier start of this demo is of no interest anymore.
+            demos.retain(|&(other_title, other)| other_title != title && other.pid != process.pid);
             demos.push((title, process));
         }
         ui.global::<Launcher>().set_status(format!("{STARTING}{title} …").into());
@@ -187,13 +188,21 @@ impl Starting {
         });
     }
 
-    /// Forgets those that have a window by now, or ended without one.
+    /// Forgets those that have a window by now, and those that ended without one, which the
+    /// status line says.
     fn look(&self, ui: &LauncherWindow) {
         let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
         let mut demos = self.demos.borrow_mut();
         let before = demos.len();
-        demos.retain(|(_, process)| {
-            process.is_running() && !toplevels.iter().any(|toplevel| toplevel.pid == process.pid as i32)
+        demos.retain(|&(title, process)| {
+            if toplevels.iter().any(|toplevel| toplevel.pid == process.pid as i32) {
+                return false;
+            }
+            let running = process.is_running();
+            if !running {
+                ui.global::<Launcher>().set_status(format!("{title} ended without showing a window").into());
+            }
+            running
         });
         if demos.is_empty() {
             self.timer.stop();
