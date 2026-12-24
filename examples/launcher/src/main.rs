@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct CatalogEntry {
     binary: &'static str,
@@ -140,7 +140,7 @@ fn started_at(pid: u32) -> Option<u64> {
 
 /// A process the launcher started. The system gives the id of one that is gone to another
 /// sooner or later, which the start time tells apart.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Process {
     pid: u32,
     started_at: Option<u64>,
@@ -156,26 +156,97 @@ impl Process {
     }
 }
 
-/// What the status line begins with while a demo has yet to show its window.
-const STARTING: &str = "Starting ";
+/// The demos that were started and have no window yet, and what went wrong last: all that the
+/// status line tells.
+#[derive(Default)]
+struct Progress {
+    /// The one asked for last is at the end.
+    demos: Vec<(&'static str, Process)>,
+    /// An error, and until when it is shown.
+    error: Option<(String, Instant)>,
+}
 
-/// The demos that were started and have no window yet, the one asked for last at the end.
+impl Progress {
+    /// How long an error is shown, unless another demo is started before that. It hides which
+    /// demos are still starting meanwhile.
+    const ERROR_SHOWN: Duration = Duration::from_secs(5);
+
+    fn add(&mut self, title: &'static str, process: Process) {
+        // What became of an earlier start of this demo is of no interest anymore.
+        self.demos.retain(|&(other_title, other)| other_title != title && other.pid != process.pid);
+        self.demos.push((title, process));
+        self.error = None;
+    }
+
+    fn fail(&mut self, error: String, now: Instant) {
+        self.error = Some((error, now + Self::ERROR_SHOWN));
+    }
+
+    /// Whether the process has yet to show its first window. One that had a window and closed
+    /// it does not count: it may be about to end, or stay without a window for good.
+    fn waits_for(&self, process: Process) -> bool {
+        self.demos.iter().any(|&(_, other)| other == process)
+    }
+
+    /// Forgets the demos that have a window by now, those that ended without one, which is an
+    /// error, and an error that was shown for long enough.
+    fn update(&mut self, now: Instant, has_window: impl Fn(Process) -> bool, is_running: impl Fn(Process) -> bool) {
+        self.error.take_if(|(_, until)| *until <= now);
+        let mut ended = None;
+        self.demos.retain(|&(title, process)| {
+            if has_window(process) {
+                return false;
+            }
+            let running = is_running(process);
+            if !running {
+                ended = Some(title);
+            }
+            running
+        });
+        if let Some(title) = ended {
+            self.fail(format!("{title} ended without showing a window"), now);
+        }
+    }
+
+    /// Whether `update()` has nothing to do until something is added.
+    fn is_settled(&self) -> bool {
+        self.demos.is_empty() && self.error.is_none()
+    }
+
+    fn status(&self) -> String {
+        match (&self.error, self.demos.last()) {
+            (Some((error, _)), _) => error.clone(),
+            (None, Some((title, _))) => format!("Starting {title} …"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// Keeps the status line in step with the demos that are starting.
 #[derive(Default)]
 struct Starting {
-    demos: RefCell<Vec<(&'static str, Process)>>,
+    progress: RefCell<Progress>,
     // Runs only while there is something to wait for, so that an idle launcher sleeps.
     timer: slint::Timer,
 }
 
 impl Starting {
     fn add(self: &Rc<Self>, ui: &LauncherWindow, title: &'static str, process: Process) {
-        {
-            let mut demos = self.demos.borrow_mut();
-            // What became of an earlier start of this demo is of no interest anymore.
-            demos.retain(|&(other_title, other)| other_title != title && other.pid != process.pid);
-            demos.push((title, process));
-        }
-        ui.global::<Launcher>().set_status(format!("{STARTING}{title} …").into());
+        self.progress.borrow_mut().add(title, process);
+        self.watch(ui);
+    }
+
+    fn fail(self: &Rc<Self>, ui: &LauncherWindow, error: String) {
+        self.progress.borrow_mut().fail(error, Instant::now());
+        self.watch(ui);
+    }
+
+    fn waits_for(&self, process: Process) -> bool {
+        self.progress.borrow().waits_for(process)
+    }
+
+    fn watch(self: &Rc<Self>, ui: &LauncherWindow) {
+        self.show(ui);
         if self.timer.running() {
             return;
         }
@@ -188,31 +259,18 @@ impl Starting {
         });
     }
 
-    /// Forgets those that have a window by now, and those that ended without one, which the
-    /// status line says.
     fn look(&self, ui: &LauncherWindow) {
         let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
-        let mut demos = self.demos.borrow_mut();
-        let before = demos.len();
-        demos.retain(|&(title, process)| {
-            if toplevels.iter().any(|toplevel| toplevel.pid == process.pid as i32) {
-                return false;
-            }
-            let running = process.is_running();
-            if !running {
-                ui.global::<Launcher>().set_status(format!("{title} ended without showing a window").into());
-            }
-            running
-        });
-        if demos.is_empty() {
+        let has_window = |process: Process| toplevels.iter().any(|toplevel| toplevel.pid == process.pid as i32);
+        self.progress.borrow_mut().update(Instant::now(), has_window, Process::is_running);
+        if self.progress.borrow().is_settled() {
             self.timer.stop();
         }
-        let launcher = ui.global::<Launcher>();
-        // An error that was reported meanwhile stays.
-        if demos.len() != before && launcher.get_status().starts_with(STARTING) {
-            let status = demos.last().map(|(title, _)| format!("{STARTING}{title} …"));
-            launcher.set_status(status.unwrap_or_default().into());
-        }
+        self.show(ui);
+    }
+
+    fn show(&self, ui: &LauncherWindow) {
+        ui.global::<Launcher>().set_status(self.progress.borrow().status().into());
     }
 }
 
@@ -381,11 +439,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui = ui.unwrap();
             let started = running.borrow().get(entry.binary).copied();
             if let Some(process) = started.filter(|process| process.is_running()) {
-                // Without a window it is still on its way to the first one.
-                if !windows.raise(&ui, process.pid) {
-                    starting.add(&ui, entry.title, process);
+                if windows.raise(&ui, process.pid) {
+                    return;
                 }
-                return;
+                if starting.waits_for(process) {
+                    starting.add(&ui, entry.title, process);
+                    return;
+                }
+                // It closed its window and may never open another: start the demo anew.
             }
             // `env` sets the backend of the client, without a shell in between.
             let mut arguments = vec![std::ffi::OsString::from(format!("SLINT_BACKEND={client_backend}"))];
@@ -398,8 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     starting.add(&ui, entry.title, process);
                 }
                 Err(error) => {
-                    let status = format!("Failed to start {}: {error}", entry.binary);
-                    ui.global::<Launcher>().set_status(status.into());
+                    starting.fail(&ui, format!("Failed to start {}: {error}", entry.binary));
                 }
             }
         }
@@ -426,4 +486,94 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // window that is shown, and with it the compositor, whose socket would stay behind.
     let _ = ui.hide();
     Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PUZZLE: Process = Process { pid: 10, started_at: Some(100) };
+    const CAROUSEL: Process = Process { pid: 11, started_at: Some(110) };
+
+    fn after(seconds: u64, start: Instant) -> Instant {
+        start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn waits_only_for_the_first_window() {
+        let now = Instant::now();
+        let mut progress = Progress::default();
+        progress.add("Puzzle", PUZZLE);
+        progress.update(now, |_| false, |_| true);
+        assert!(progress.waits_for(PUZZLE));
+        assert_eq!(progress.status(), "Starting Puzzle …");
+
+        progress.update(now, |_| true, |_| true);
+        assert!(!progress.waits_for(PUZZLE));
+        assert!(progress.is_settled());
+        // The window is closed, the process still runs.
+        progress.update(now, |_| false, |_| true);
+        assert!(!progress.waits_for(PUZZLE));
+        assert_eq!(progress.status(), "");
+    }
+
+    #[test]
+    fn does_not_wait_for_another_process_with_the_same_id() {
+        let mut progress = Progress::default();
+        progress.add("Puzzle", PUZZLE);
+        assert!(!progress.waits_for(Process { started_at: Some(200), ..PUZZLE }));
+    }
+
+    #[test]
+    fn asking_again_keeps_one_entry_and_tells_it() {
+        let mut progress = Progress::default();
+        progress.add("Puzzle", PUZZLE);
+        progress.add("Carousel", CAROUSEL);
+        progress.add("Puzzle", PUZZLE);
+        assert_eq!(progress.demos.len(), 2);
+        assert_eq!(progress.status(), "Starting Puzzle …");
+    }
+
+    #[test]
+    fn an_error_hides_what_is_starting_only_for_a_while() {
+        // Whichever was started first.
+        for order in [[("Puzzle", PUZZLE), ("Carousel", CAROUSEL)], [("Carousel", CAROUSEL), ("Puzzle", PUZZLE)]] {
+            let start = Instant::now();
+            let mut progress = Progress::default();
+            for (title, process) in order {
+                progress.add(title, process);
+            }
+            let is_running = |process| process == PUZZLE;
+            progress.update(start, |_| false, is_running);
+            assert_eq!(progress.status(), "Carousel ended without showing a window");
+            progress.update(after(4, start), |_| false, is_running);
+            assert_eq!(progress.status(), "Carousel ended without showing a window");
+            progress.update(after(5, start), |_| false, is_running);
+            assert_eq!(progress.status(), "Starting Puzzle …");
+            progress.update(after(6, start), |process| process == PUZZLE, is_running);
+            assert_eq!(progress.status(), "");
+            assert!(progress.is_settled());
+        }
+    }
+
+    #[test]
+    fn an_error_goes_although_nothing_else_is_starting() {
+        let start = Instant::now();
+        let mut progress = Progress::default();
+        progress.fail("Failed".into(), start);
+        progress.update(after(4, start), |_| false, |_| false);
+        assert_eq!(progress.status(), "Failed");
+        assert!(!progress.is_settled());
+        progress.update(after(5, start), |_| false, |_| false);
+        assert_eq!(progress.status(), "");
+        assert!(progress.is_settled());
+    }
+
+    #[test]
+    fn starting_a_demo_replaces_an_error() {
+        let mut progress = Progress::default();
+        progress.fail("Failed".into(), Instant::now());
+        progress.add("Puzzle", PUZZLE);
+        assert_eq!(progress.status(), "Starting Puzzle …");
+    }
 }
