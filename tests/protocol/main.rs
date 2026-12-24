@@ -11,6 +11,7 @@ mod client;
 mod cursor_scale;
 mod hostile_configures;
 mod hostile_devices;
+mod hostile_drags;
 mod hostile_limits;
 mod hostile_moves;
 mod hostile_objects;
@@ -3416,6 +3417,11 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_move_of_a_window_without_the_press", hostile_moves::hostile_move_of_a_window_without_the_press),
     ("hostile_checks_let_subsurfaces_and_popups_move", hostile_moves::hostile_checks_let_subsurfaces_and_popups_move),
     ("hostile_minimum_size_does_no_harm", hostile_moves::hostile_minimum_size_does_no_harm),
+    ("hostile_drags_with_the_press_of_another_client", hostile_drags::with_the_press_of_another_client),
+    ("hostile_drags_during_the_drag_of_another_client", hostile_drags::during_the_drag_of_another_client),
+    ("hostile_drags_twice_with_one_press", hostile_drags::twice_with_one_press),
+    ("hostile_drags_checks_let_subsurfaces_and_popups_drag", hostile_drags::checks_let_subsurfaces_and_popups_drag),
+    ("hostile_drags_checks_let_the_pointer_leave_first", hostile_drags::checks_let_the_pointer_leave_first),
     ("client_asks_to_be_maximized", client_asks_to_be_maximized),
     ("shell_window_menu_is_not_announced", shell_answers::window_menu_is_not_announced),
     ("shell_states_that_are_the_case_are_answered", shell_answers::states_that_are_the_case_are_answered),

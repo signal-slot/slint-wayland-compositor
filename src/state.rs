@@ -2025,6 +2025,24 @@ impl State {
         self.pressed_toplevel.is_some() && self.pressed_toplevel == self.id_of(toplevel)
     }
 
+    /// Whether a client can start a drag from this surface of its own: only with the press that is
+    /// going on in one of its toplevels, and only if nothing is being dragged yet.
+    ///
+    /// Unlike for a move, the surface need not be part of the toplevel with the press: a menu may
+    /// have closed since. smithay looks at the serial, which is no secret and stays that of the
+    /// press during a drag. A second drag would take the place of the first, which then tells the
+    /// UI that dragging is over.
+    pub fn can_start_drag(&self, origin: &WlSurface) -> bool {
+        let pressed = self.pressed_toplevel.and_then(|id| self.entry(id));
+        pressed.is_some_and(|entry| entry.surface().id().same_client_as(&origin.id())) && !self.has_drag_grab()
+    }
+
+    /// Whether the pointer is that of a drag.
+    fn has_drag_grab(&self) -> bool {
+        let is_drag = |_, grab: &dyn PointerGrab<State>| grab.downcast_ref::<DnDGrab<State>>().is_some();
+        self.seat.get_pointer().and_then(|pointer| pointer.with_grab(is_drag)).unwrap_or(false)
+    }
+
     fn id_of(&self, toplevel: &ToplevelSurface) -> Option<u32> {
         self.toplevels.iter().find(|t| t.toplevel() == toplevel).map(|t| t.id)
     }
