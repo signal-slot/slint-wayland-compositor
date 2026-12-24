@@ -215,6 +215,9 @@ component ClientWindow inherits Rectangle {
     property <length> bar-height: (toplevel.server-decorated && !root.fill) || root.restorable ? 48px : 0px;
     // The buttons at the right end of the title bar.
     property <length> buttons-width: 96px;
+    // Where the title bar ends to the eye: the buttons stay in the window of the launcher, as
+    // long as there is room for them and for a part to drag the window by.
+    property <length> bar-width: clamp(root.drag-right - root.x, min(root.width, 120px + root.buttons-width), root.width);
     // The size to go back to when the window floats again. Windows that never floated
     // get a size that suits most of the demos.
     property <length> float-width: 800px;
@@ -410,7 +413,7 @@ component ClientWindow inherits Rectangle {
         // Ends where the buttons begin.
         TouchArea {
             x: 0;
-            width: max(0px, parent.width - root.buttons-width);
+            width: max(0px, root.bar-width - root.buttons-width);
             moved => {
                 if !root.fill {
                     root.move(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
@@ -426,7 +429,7 @@ component ClientWindow inherits Rectangle {
 
         Text {
             x: 12px;
-            width: parent.width - 16px - root.buttons-width;
+            width: root.bar-width - 16px - root.buttons-width;
             horizontal-alignment: left;
             vertical-alignment: center;
             overflow: elide;
@@ -437,14 +440,14 @@ component ClientWindow inherits Rectangle {
 
         // A window that fills the area has no use for being out of the way of others.
         if !root.restorable: MinimizeButton {
-            x: parent.width - 96px;
+            x: root.bar-width - 96px;
             clicked => {
                 WaylandCompositor.set-minimized(toplevel.id, true);
             }
         }
 
         if root.restorable: RestoreButton {
-            x: parent.width - 96px;
+            x: root.bar-width - 96px;
             clicked => {
                 WaylandCompositor.set-fullscreen(toplevel.id, false);
                 WaylandCompositor.set-maximized(toplevel.id, false);
@@ -452,7 +455,7 @@ component ClientWindow inherits Rectangle {
         }
 
         CloseButton {
-            x: parent.width - self.width;
+            x: root.bar-width - self.width;
             clicked => {
                 WaylandCompositor.close(toplevel.id);
             }
@@ -654,6 +657,10 @@ export component LauncherWindow inherits Window {
     property <length> item-height: 5rem;
     property <length> item-spacing: 8px;
     property <length> list-width: 330px;
+    // What of the height of the launcher's window the list of minimized windows leaves to the
+    // rest of the column: 229px for the padding, the heading, the mode switch, the status line and
+    // the spacing between them, and 100px for the demos, which is one entry and part of the next.
+    property <length> beside-minimized: 229px + 100px;
     // Grows with every window that is raised above the others.
     property <int> top;
     // The active window fills the space next to the list, instead of all windows floating.
@@ -821,7 +828,8 @@ export component LauncherWindow inherits Window {
             // scrolls rather than pushing the demos out of the list.
             if !root.fill-mode: Flickable {
                 // Half a row more than three, to show that there are others.
-                height: min(minimized-list.preferred-height, 3.5 * 48px);
+                // On a low screen less, but never less than one and a half.
+                height: min(minimized-list.preferred-height, 3.5 * 48px, max(1.5 * 48px, root.height - root.beside-minimized));
 
                 minimized-list := VerticalLayout {
                     alignment: start;
@@ -969,7 +977,8 @@ export component LauncherWindow inherits Window {
     keyboard := Keyboard {
         x: root.width - self.width;
         y: root.height - self.height;
-        width: max(560px, root.width - root.area-x);
+        // Over the list where the space beside it is narrow, but not beyond a narrow screen.
+        width: min(root.width, max(560px, root.width - root.area-x));
     }
 
     // Brings the keyboard back that was put away. Below the list it covers nothing, except for a

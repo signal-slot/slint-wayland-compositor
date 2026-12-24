@@ -51,6 +51,8 @@ export component KeyCap inherits Rectangle {
     // Wait until the finger is lifted, for a key that goes away: what is below it must not get
     // the rest of the touch.
     in property <bool> on-release;
+    // Smaller for a label that is too long for its key on a narrow keyboard.
+    in property <length> font-size: 20px;
     callback tapped;
 
     // The press that is going on began on this key.
@@ -72,7 +74,7 @@ export component KeyCap inherits Rectangle {
     Text {
         text: root.text;
         color: touch.pressed ? Palette.accent-foreground : Palette.foreground;
-        font-size: 20px;
+        font-size: root.font-size;
     }
 
     touch := TouchArea {
@@ -363,6 +365,7 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 width: root.wide-key-width;
                 text: "Backspace";
+                font-size: min(20px, self.width / 6);
                 tapped => {
                     root.press(Key.Backspace);
                 }
@@ -383,6 +386,7 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 width: root.key-width;
                 text: "Hide";
+                font-size: min(20px, self.width / 2.6);
                 on-release: true;
                 tapped => {
                     root.put-away-now();
@@ -416,6 +420,7 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 width: root.wide-key-width;
                 text: "Return";
+                font-size: min(20px, self.width / 4);
                 tapped => {
                     root.press(Key.Return);
                 }
@@ -451,6 +456,7 @@ export component Keyboard inherits Rectangle {
 
             KeyCap {
                 text: "Backspace";
+                font-size: min(20px, self.width / 6);
                 tapped => {
                     root.press(Key.Backspace);
                 }
