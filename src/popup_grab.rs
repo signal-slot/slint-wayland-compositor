@@ -7,6 +7,13 @@
 //! And smithay gives the keyboard back to the window of the popup when the grab ends, whatever has
 //! been activated meanwhile. `State::end_keyboard_grab()` therefore ends that of the keyboard
 //! first, wherever smithay is about to, which then finds nothing left to do.
+//!
+//! Every menu that opens in another one gets a grab of its own, which takes the place of the one
+//! before. That one must leave the keyboard alone then: it would take the new grab of the
+//! keyboard for its own if the client names the same serial for both, as it does for a submenu
+//! that opens without another click.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::backend::input::ButtonState;
 use smithay::desktop::{PopupGrab, PopupPointerGrab};
@@ -27,11 +34,18 @@ type PointerFocus = Option<(WlSurface, Point<f64, Logical>)>;
 pub struct PointerGrabOfPopup {
     popup: PopupGrab<State>,
     grab: PopupPointerGrab<State>,
+    /// Whether the keyboard is no business of this grab anymore.
+    handed_over: AtomicBool,
 }
 
 impl PointerGrabOfPopup {
     pub fn new(popup: PopupGrab<State>) -> Self {
-        Self { grab: PopupPointerGrab::new(&popup), popup }
+        Self { grab: PopupPointerGrab::new(&popup), popup, handed_over: AtomicBool::new(false) }
+    }
+
+    /// Leaves the keyboard to the grab that is about to take the place of this one.
+    pub fn hand_over(&self) {
+        self.handed_over.store(true, Ordering::Relaxed);
     }
 
     /// Whether the popup is still there and belongs to another client than the surface.
@@ -98,6 +112,9 @@ impl PointerGrab<State> for PointerGrabOfPopup {
     }
 
     fn unset(&mut self, state: &mut State) {
+        if self.handed_over.load(Ordering::Relaxed) {
+            return;
+        }
         state.end_keyboard_grab(&self.popup);
         self.grab.unset(state);
     }

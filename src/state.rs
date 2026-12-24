@@ -2008,6 +2008,10 @@ impl XdgShellHandler for State {
         if let Some(keyboard) = keyboard {
             keyboard.set_focus(self, grab.current_grab(), serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+            // Of the menu this one opens in, if there is one.
+            if let Some(pointer) = &pointer {
+                pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>().map(|grab| grab.hand_over()));
+            }
         }
         if let Some(pointer) = pointer {
             pointer.set_grab(self, PointerGrabOfPopup::new(grab), serial, Focus::Keep);
