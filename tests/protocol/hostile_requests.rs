@@ -76,6 +76,20 @@ pub fn hostile_pool_size_ends_only_the_client() {
     }
 }
 
+/// A viewport can leave a surface without a size. smithay computes a negative size for damage
+/// that has none in it, and asserts against that.
+pub fn hostile_empty_damage_with_a_viewport_does_no_harm() {
+    for (position, length) in [(5, 0), (i32::MAX, i32::MAX), (0, 1), (5, 5)] {
+        let scene = Scene::new();
+        scene.hostile.run(move |state, qh| {
+            state.window_viewport(qh).set_source(0.0, 0.0, 0.5, 0.5);
+            state.paint_with_damage(qh, 10, BLUE, |surface| surface.damage(position, position, length, length));
+        });
+        scene.fixture.settle();
+        scene.expect_bystander_is_served();
+    }
+}
+
 pub fn hostile_stacking_on_itself_ends_only_the_client() {
     for above in [true, false] {
         let scene = Scene::new();
