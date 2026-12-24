@@ -8,6 +8,7 @@ mod activated_state;
 mod activation_order;
 mod brackets;
 mod client;
+mod cursor_scale;
 mod hostile_configures;
 mod hostile_limits;
 mod hostile_moves;
@@ -3383,6 +3384,10 @@ const TESTS: &[(&str, fn())] = &[
     ("scale_popup_without_its_role_leaves_the_output", scale::popup_without_its_role_leaves_the_output),
     ("scale_drag_icon_leaves_the_output", scale::drag_icon_leaves_the_output),
     ("clipboard_goes_from_client_to_client", clipboard_goes_from_client_to_client),
+    ("cursor_scale_fractional_cursor_is_one_to_one", cursor_scale::fractional_cursor_is_shown_one_to_one),
+    ("cursor_scale_fractional_drag_icon_is_one_to_one", cursor_scale::fractional_drag_icon_is_shown_one_to_one),
+    ("cursor_scale_change_tells_both_again", cursor_scale::change_of_the_scale_tells_both_again),
+    ("cursor_scale_whole_scale_keeps_the_logical_size", cursor_scale::whole_scale_keeps_the_logical_size),
     ("primary_selection_goes_from_client_to_client", primary_selection_goes_from_client_to_client),
     (
         "hostile_clipboard_leaves_the_next_client_connected",

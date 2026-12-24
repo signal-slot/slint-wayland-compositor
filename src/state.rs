@@ -33,7 +33,7 @@ use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     get_children, get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward,
     CompositorClientState, CompositorHandler, CompositorState, RectangleKind, SubsurfaceCachedState, SurfaceAttributes,
-    TraversalAction,
+    SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -471,8 +471,11 @@ impl State {
         for surface in self.all_root_surfaces() {
             self.send_scale(&surface);
         }
-        // The size of a view depends on the scale, see shown_size().
+        // The sizes of views, the cursor and the icon of a drag depend on the scale, see
+        // shown_size().
         self.mark_all_dirty();
+        self.cursor_changed = true;
+        self.drag_changed |= self.drag_icon.is_some();
     }
 
     fn update_output(&mut self) {
@@ -559,18 +562,13 @@ impl State {
                         .get::<CursorImageSurfaceData>()
                         .map(|data| data.lock().unwrap().hotspot)
                         .unwrap_or_default();
-                    let size = states
-                        .data_map
-                        .get::<RendererSurfaceStateUserData>()
-                        .and_then(|data| data.lock().unwrap().view())
-                        .map(|view| view.dst)
-                        .unwrap_or_default();
+                    let (width, height) = self.surface_shown_size(states, image).unwrap_or_default();
                     Cursor::Image {
                         image: image.clone(),
                         hotspot_x: hotspot.x as f32,
                         hotspot_y: hotspot.y as f32,
-                        width: size.w as f32,
-                        height: size.h as f32,
+                        width,
+                        height,
                     }
                 })
             }
@@ -586,18 +584,8 @@ impl State {
     fn describe_drag_icon(&self) -> Option<DragIcon> {
         let (surface, offset) = self.drag_icon.as_ref()?;
         let (_, image) = self.images.get(&surface.id())?;
-        let size = with_states(surface, |states| {
-            let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
-            let view = data.lock().unwrap().view()?;
-            Some(view.dst)
-        })?;
-        Some(DragIcon {
-            image: image.clone(),
-            offset_x: offset.x as f32,
-            offset_y: offset.y as f32,
-            width: size.w as f32,
-            height: size.h as f32,
-        })
+        let (width, height) = with_states(surface, |states| self.surface_shown_size(states, image))?;
+        Some(DragIcon { image: image.clone(), offset_x: offset.x as f32, offset_y: offset.y as f32, width, height })
     }
 
     fn is_drag_icon(&self, surface: &WlSurface) -> bool {
@@ -808,6 +796,13 @@ impl State {
             input_height: input.size.h as f32,
             views,
         }
+    }
+
+    /// [`State::shown_size()`] of what a surface shows, if it shows anything.
+    fn surface_shown_size(&self, states: &SurfaceData, image: &slint::Image) -> Option<(f32, f32)> {
+        let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
+        let view = data.view()?;
+        Some(self.shown_size(&data, &view, image))
     }
 
     /// The size to show the image of a surface in, in logical pixels. A client that draws for
