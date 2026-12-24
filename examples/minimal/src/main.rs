@@ -31,6 +31,42 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Vec<St
     Ok(starts)
 }
 
+/// Calls `start` once the window has a size, which clients are then told is that of their
+/// screen. A program that connects earlier would choose its size for a screen of 1920x1080.
+///
+/// The window gets its size when it is created, soon after the event loop starts, whether or
+/// not it is ever drawn. Should it have none after two seconds, `start` is called all the same.
+/// Waiting ends when the returned timer is dropped.
+fn when_window_is_sized<C: slint::ComponentHandle + 'static>(
+    ui: &C,
+    compositor: &slint_wayland_compositor::Compositor,
+    start: impl FnOnce() + 'static,
+) -> std::rc::Rc<slint::Timer> {
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let (ui, compositor) = (ui.as_weak(), compositor.clone());
+    let (weak, mut start) = (std::rc::Rc::downgrade(&timer), Some(start));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(10), move || {
+        let Some(ui) = ui.upgrade() else { return };
+        let (size, scale) = (ui.window().size(), ui.window().scale_factor());
+        if size.width > 0 && size.height > 0 {
+            // `bind()` gets to this with the next frame or a little later only.
+            let logical = size.to_logical(scale);
+            compositor.set_output_size(logical.width.round() as u32, logical.height.round() as u32);
+            compositor.set_output_scale(scale);
+        } else if std::time::Instant::now() < deadline {
+            return;
+        }
+        if let Some(timer) = weak.upgrade() {
+            timer.stop();
+        }
+        if let Some(start) = start.take() {
+            start();
+        }
+    });
+    timer
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before the window opens: a mistake on the command line ends the program right away.
     let starts = parse_arguments(std::env::args().skip(1)).unwrap_or_else(|error| {
@@ -43,13 +79,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     compositor.bind(&ui);
 
     println!("Listening on WAYLAND_DISPLAY={}", compositor.socket_name());
-    for start in starts {
-        // The user's own command line: this is what running it in a shell is for.
-        match start {
-            Start::Client(command) => compositor.spawn_shell_command(&command)?,
-            Start::InputMethod(command) => compositor.spawn_input_method("sh", ["-c", &command])?,
-        };
-    }
+    let spawner = compositor.clone();
+    let _starting = when_window_is_sized(&ui, &compositor, move || {
+        for start in starts {
+            // The user's own command line: this is what running it in a shell is for.
+            let started = match start {
+                Start::Client(command) => spawner.spawn_shell_command(&command),
+                Start::InputMethod(command) => spawner.spawn_input_method("sh", ["-c", &command]),
+            };
+            if let Err(error) = started {
+                eprintln!("minimal: cannot start a program: {error}");
+            }
+        }
+    });
 
     let status = compositor.clone();
     slint::Timer::single_shot(std::time::Duration::from_secs(1), move || {
