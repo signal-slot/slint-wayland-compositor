@@ -51,6 +51,7 @@ mod activation;
 mod buffer;
 mod frames;
 mod gpu;
+mod gpu_pass;
 mod idle;
 mod input_method;
 mod keymap;
