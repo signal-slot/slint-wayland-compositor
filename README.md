@@ -132,6 +132,10 @@ system on Slint's linuxkms backend, see its README.
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
 - presentation-time: clients learn which of their commits were shown and which were not. The time
   is when Slint had rendered the frame, see below.
+- What a client can pile up on its surfaces is limited: how deep and how large trees of subsurfaces
+  are, the commits of subsurfaces that wait for the parent, the rectangles of regions, frame
+  callbacks, presentation feedback and pools of shared memory. The limits are far above what
+  toolkits need. A client that goes beyond one is disconnected, the others are served as before.
 
 Tested with Slint 1.19 (see [Slint versions](#slint-versions)) on a desktop, and without a
 windowing system on:

@@ -465,7 +465,7 @@ impl State {
         self.ask_for_feedback_of(qh, self.surface.as_ref().expect("a window"), label);
     }
 
-    fn ask_for_feedback_of(&self, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, label: u32) {
+    pub fn ask_for_feedback_of(&self, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface, label: u32) {
         self.presentation.as_ref().expect("wp_presentation").feedback(surface, qh, label);
     }
 
@@ -780,8 +780,28 @@ impl State {
         (surface, subsurface)
     }
 
+    /// Makes a surface a subsurface of another one, whether that is allowed or not.
+    pub fn make_subsurface(
+        &self,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        parent: &wl_surface::WlSurface,
+    ) {
+        self.subcompositor.as_ref().expect("wl_subcompositor").get_subsurface(surface, parent, qh, ());
+    }
+
     /// Creates a pool of shared memory and says it has another size now.
     pub fn resize_pool(&self, qh: &QueueHandle<Self>, size: i32) {
+        self.pool(qh).resize(size);
+    }
+
+    /// A buffer of a few pixels.
+    pub fn small_buffer(&self, qh: &QueueHandle<Self>, pool: &wl_shm_pool::WlShmPool) -> wl_buffer::WlBuffer {
+        pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, qh, ())
+    }
+
+    /// Creates a pool of 4096 bytes of shared memory.
+    pub fn pool(&self, qh: &QueueHandle<Self>) -> wl_shm_pool::WlShmPool {
         // SAFETY: plain libc calls on a file descriptor that is owned right away.
         let fd = unsafe {
             let fd = libc::memfd_create(c"test-pool".as_ptr(), libc::MFD_CLOEXEC);
@@ -789,8 +809,7 @@ impl State {
             assert_eq!(libc::ftruncate(fd, 4096), 0, "ftruncate failed");
             OwnedFd::from_raw_fd(fd)
         };
-        let pool = self.shm.as_ref().expect("wl_shm").create_pool(fd.as_fd(), 4096, qh, ());
-        pool.resize(size);
+        self.shm.as_ref().expect("wl_shm").create_pool(fd.as_fd(), 4096, qh, ())
     }
 }
 

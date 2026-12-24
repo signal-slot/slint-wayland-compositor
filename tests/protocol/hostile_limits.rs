@@ -1,0 +1,438 @@
+//! Clients that pile up more on their surfaces than the compositor wants to keep, and others
+//! that stay just below that. The limits are in `src/limits.rs`.
+
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use wayland_client::backend::WaylandError;
+use wayland_client::protocol::{wl_subcompositor, wl_surface::WlSurface};
+use wayland_client::{Connection, QueueHandle};
+
+use super::client::State;
+use super::hostile_requests::Scene;
+use super::{run_event_loop_for, BLUE};
+
+const MAX_SUBSURFACE_DEPTH: usize = 32;
+const MAX_TREE_SURFACES: usize = 1024;
+const MAX_WAITING_COMMITS: usize = 4096;
+const MAX_WAITING_RECTANGLES: usize = 1 << 18;
+const MAX_REGION_RECTANGLES: usize = 4096;
+const MAX_FRAME_CALLBACKS: usize = 4096;
+const MAX_FEEDBACK: usize = 4096;
+const MAX_SHM_POOLS: usize = 512;
+
+/// Sends what there is to send. That can be more than the connection holds, so this waits for
+/// the compositor to read. If the client was disconnected there is nothing to wait for.
+fn flush(connection: &Connection) {
+    while let Err(WaylandError::Io(error)) = connection.flush() {
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits until the compositor has handled all there is. The connection may still be full.
+fn wait_until_handled(connection: &Connection) {
+    while let Err(WaylandError::Io(error)) = connection.roundtrip() {
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Reads until the compositor has disconnected the client. Nothing may be sent meanwhile: that
+/// fails when the compositor is faster, and then this is the error the connection remembers.
+fn wait_for_error(connection: &Connection) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connection.backend().last_error().is_none() && Instant::now() < deadline {
+        match connection.prepare_read() {
+            Some(guard) => drop(guard.read()),
+            None => drop(connection.backend().dispatch_inner_queue()),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Scene {
+    /// Has the hostile client do something that is allowed, and returns when the compositor has
+    /// handled it.
+    fn send(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
+        self.run_and_wait(command, wait_until_handled);
+    }
+
+    /// Has the hostile client do something it is disconnected for. That has to be the last
+    /// request.
+    fn send_too_much(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
+        self.run_and_wait(command, wait_for_error);
+    }
+
+    fn run_and_wait(
+        &self,
+        command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static,
+        wait: fn(&Connection),
+    ) {
+        let connection = self.hostile.connection.clone();
+        let (done, is_done) = channel();
+        self.hostile.run(move |state, qh| {
+            command(state, qh, &connection);
+            // Otherwise the error of a failed write would take the place of the one there is.
+            if connection.backend().last_error().is_none() {
+                flush(&connection);
+                wait(&connection);
+            }
+            done.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while is_done.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "timed out waiting for the requests to be handled");
+            run_event_loop_for(Duration::from_millis(5));
+        }
+    }
+
+    /// The hostile client is gone as it went beyond a limit its interface has no error for, and
+    /// only that client.
+    fn expect_no_memory(&self, interface: &str) {
+        const NO_MEMORY: u32 = 2;
+        self.fixture.wait("the hostile window to be removed", || self.fixture.toplevel("hostile").is_none());
+        let error = || self.hostile.connection.backend().last_error();
+        self.fixture.wait("the error", || error().is_some());
+        match error().unwrap() {
+            // libwayland-client makes an error number of this error of the wl_display.
+            WaylandError::Io(error) => assert_eq!(error.raw_os_error(), Some(libc::ENOMEM), "{error:?}"),
+            WaylandError::Protocol(error) => {
+                // libwayland-server does not let the compositor name the wl_display.
+                let interface = if cfg!(feature = "bind-wayland-display") { interface } else { "wl_display" };
+                assert_eq!((error.object_interface.as_str(), error.code), (interface, NO_MEMORY), "{error:?}");
+            }
+        }
+        self.expect_bystander_is_served();
+    }
+
+    /// The client is still there, and what it draws is shown.
+    fn expect_not_disturbed(&self) {
+        assert!(self.hostile.connection.backend().last_error().is_none());
+        self.hostile.run(|state, qh| state.paint(qh, 90, 60, BLUE));
+        self.fixture.wait_for_toplevel("hostile", |t| t.width == 90.0);
+        self.expect_bystander_is_served();
+    }
+}
+
+fn new_surface(state: &State, qh: &QueueHandle<State>) -> WlSurface {
+    state.compositor().create_surface(qh, ())
+}
+
+/// Surfaces that are subsurfaces of each other, the outermost first.
+fn chain(state: &State, qh: &QueueHandle<State>, length: usize, from_the_leaf: bool) -> Vec<WlSurface> {
+    let surfaces: Vec<_> = (0..length).map(|_| new_surface(state, qh)).collect();
+    let mut pairs: Vec<_> = surfaces.windows(2).collect();
+    if from_the_leaf {
+        pairs.reverse();
+    }
+    for pair in pairs {
+        state.make_subsurface(qh, &pair[1], &pair[0]);
+    }
+    surfaces
+}
+
+const BAD_PARENT: u32 = wl_subcompositor::Error::BadParent as u32;
+
+pub fn subsurfaces_nested_from_the_root_down() {
+    let scene = Scene::new();
+    // One surface more than there are levels, as the root is none.
+    scene.send_too_much(|state, qh, _| drop(chain(state, qh, MAX_SUBSURFACE_DEPTH + 2, false)));
+    scene.expect_error("wl_subcompositor", BAD_PARENT);
+}
+
+pub fn subsurfaces_nested_from_the_leaf_up() {
+    let scene = Scene::new();
+    scene.send_too_much(|state, qh, _| drop(chain(state, qh, MAX_SUBSURFACE_DEPTH + 2, true)));
+    scene.expect_error("wl_subcompositor", BAD_PARENT);
+}
+
+pub fn subsurfaces_nested_by_joining_two_chains() {
+    let scene = Scene::new();
+    scene.send_too_much(|state, qh, _| {
+        let upper = chain(state, qh, MAX_SUBSURFACE_DEPTH / 2 + 1, false);
+        let lower = chain(state, qh, MAX_SUBSURFACE_DEPTH / 2 + 1, true);
+        state.make_subsurface(qh, &lower[0], upper.last().unwrap());
+    });
+    scene.expect_error("wl_subcompositor", BAD_PARENT);
+}
+
+pub fn subsurfaces_nested_as_deep_as_allowed() {
+    for from_the_leaf in [false, true] {
+        let scene = Scene::new();
+        scene.send(move |state, qh, _| {
+            // The window is the root.
+            let surfaces = chain(state, qh, MAX_SUBSURFACE_DEPTH, from_the_leaf);
+            state.make_subsurface(qh, &surfaces[0], state.surface());
+            surfaces.iter().rev().for_each(WlSurface::commit);
+            state.commit();
+        });
+        scene.expect_not_disturbed();
+    }
+}
+
+/// Puts as many subsurfaces next to each other into the window as it can have.
+fn fill_tree(scene: &Scene) {
+    scene.send(|state, qh, connection| {
+        for _ in 0..MAX_TREE_SURFACES - 1 {
+            state.empty_subsurface(qh).0.commit();
+            flush(connection);
+        }
+        state.commit();
+    });
+}
+
+pub fn subsurfaces_too_many_in_a_tree() {
+    let scene = Scene::new();
+    fill_tree(&scene);
+    scene.send_too_much(|state, qh, _| drop(state.empty_subsurface(qh)));
+    scene.expect_error("wl_subcompositor", BAD_PARENT);
+}
+
+pub fn subsurfaces_as_many_as_allowed() {
+    let scene = Scene::new();
+    fill_tree(&scene);
+    scene.expect_not_disturbed();
+}
+
+type Command = Box<dyn FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send>;
+
+/// Commits a synchronized subsurface this often, and the window between the rounds.
+fn commit_subsurface(rounds: usize, count: usize) -> Command {
+    Box::new(move |state, qh, connection| {
+        let (surface, _) = state.empty_subsurface(qh);
+        for round in 0..rounds {
+            if round > 0 {
+                state.commit();
+            }
+            for _ in 0..count {
+                surface.commit();
+                flush(connection);
+            }
+        }
+    })
+}
+
+pub fn commits_that_wait_for_the_parent() {
+    let scene = Scene::new();
+    scene.send_too_much(commit_subsurface(1, MAX_WAITING_COMMITS + 1));
+    scene.expect_no_memory("wl_surface");
+}
+
+pub fn commits_the_parent_takes_in_time() {
+    let scene = Scene::new();
+    scene.send(commit_subsurface(3, MAX_WAITING_COMMITS));
+    scene.expect_not_disturbed();
+}
+
+/// Commits a synchronized subsurface with a region of the largest size.
+fn commit_subsurface_with_region(rounds: usize, count: usize) -> Command {
+    Box::new(move |state, qh, connection| {
+        let (surface, _) = state.empty_subsurface(qh);
+        let region = state.compositor().create_region(qh, ());
+        for i in 0..MAX_REGION_RECTANGLES as i32 {
+            region.add(0, i, 10, 1);
+            flush(connection);
+        }
+        surface.set_input_region(Some(&region));
+        for round in 0..rounds {
+            if round > 0 {
+                state.commit();
+            }
+            for _ in 0..count {
+                surface.commit();
+            }
+        }
+    })
+}
+
+pub fn regions_that_wait_with_commits() {
+    let scene = Scene::new();
+    scene.send_too_much(commit_subsurface_with_region(1, MAX_WAITING_RECTANGLES / MAX_REGION_RECTANGLES + 1));
+    scene.expect_no_memory("wl_surface");
+}
+
+pub fn regions_that_wait_within_the_limit() {
+    let scene = Scene::new();
+    scene.send(commit_subsurface_with_region(3, MAX_WAITING_RECTANGLES / MAX_REGION_RECTANGLES));
+    scene.expect_not_disturbed();
+}
+
+/// Makes regions of this many rectangles, added and subtracted in turn.
+fn make_regions(regions: usize, rectangles: usize) -> Command {
+    Box::new(move |state, qh, connection| {
+        for _ in 0..regions {
+            let region = state.compositor().create_region(qh, ());
+            for i in 0..rectangles as i32 {
+                match i % 2 {
+                    0 => region.add(0, i, 10, 1),
+                    _ => region.subtract(5, i, 1, 1),
+                }
+                flush(connection);
+            }
+        }
+    })
+}
+
+pub fn region_of_too_many_rectangles() {
+    let scene = Scene::new();
+    scene.send_too_much(make_regions(1, MAX_REGION_RECTANGLES + 1));
+    scene.expect_no_memory("wl_region");
+}
+
+pub fn region_of_as_many_rectangles_as_allowed() {
+    let scene = Scene::new();
+    scene.send(make_regions(3, MAX_REGION_RECTANGLES));
+    scene.expect_not_disturbed();
+}
+
+/// Asks for frame callbacks of a surface that is never shown, with a commit after so many.
+fn ask_for_frames(subsurface: bool, count: usize, per_commit: usize) -> Command {
+    Box::new(move |state, qh, connection| {
+        let surface = if subsurface { state.empty_subsurface(qh).0 } else { new_surface(state, qh) };
+        for i in 1..=count {
+            surface.frame(qh, ());
+            if i % per_commit == 0 {
+                surface.commit();
+            }
+            flush(connection);
+        }
+    })
+}
+
+pub fn frame_callbacks_of_a_surface_that_is_not_shown() {
+    // Not committed, applied, and waiting for the parent: all of them count.
+    for (subsurface, per_commit) in [(false, usize::MAX), (false, 3), (true, 3)] {
+        let scene = Scene::new();
+        scene.send_too_much(ask_for_frames(subsurface, MAX_FRAME_CALLBACKS + 1, per_commit));
+        scene.expect_no_memory("wl_surface");
+    }
+}
+
+pub fn frame_callbacks_within_the_limit() {
+    let scene = Scene::new();
+    for (subsurface, per_commit) in [(false, usize::MAX), (false, 3), (true, 3)] {
+        scene.send(ask_for_frames(subsurface, MAX_FRAME_CALLBACKS, per_commit));
+    }
+    // Those of a window are sent, and then there is room again.
+    for _ in 0..3 {
+        let before = scene.hostile.log(|log| log.frames);
+        scene.send(|state, qh, connection| {
+            for _ in 0..MAX_FRAME_CALLBACKS / 2 {
+                state.surface().frame(qh, ());
+                flush(connection);
+            }
+            state.commit();
+        });
+        let all = before + MAX_FRAME_CALLBACKS as u32 / 2;
+        scene.fixture.wait("the frame callbacks", || scene.hostile.log(|log| log.frames >= all));
+    }
+    scene.expect_not_disturbed();
+}
+
+fn ask_for_feedback(rounds: usize, count: usize) -> Command {
+    Box::new(move |state, qh, connection| {
+        let surface = new_surface(state, qh);
+        for round in 0..rounds {
+            if round > 0 {
+                surface.commit();
+            }
+            for _ in 0..count {
+                state.ask_for_feedback_of(qh, &surface, round as u32);
+                flush(connection);
+            }
+        }
+    })
+}
+
+pub fn feedback_nobody_commits_for() {
+    let scene = Scene::new();
+    scene.send_too_much(ask_for_feedback(1, MAX_FEEDBACK + 1));
+    scene.expect_no_memory("wp_presentation");
+}
+
+pub fn feedback_within_the_limit() {
+    let scene = Scene::new();
+    scene.send(ask_for_feedback(3, MAX_FEEDBACK));
+    scene.expect_not_disturbed();
+}
+
+/// How a client can hold on to a pool.
+#[derive(Clone, Copy)]
+enum Hold {
+    /// It keeps the pool.
+    Pool,
+    /// It destroys the pool and keeps a buffer.
+    Buffer,
+    /// It destroys the buffer, too, while a surface shows it.
+    Surface,
+    /// It does not, and only makes one after the other.
+    Not,
+}
+
+/// Creates pools. The window of the client has one or two as well, so when it is one too many has
+/// to be looked at.
+fn make_pools(count: usize, hold: Hold) -> Command {
+    Box::new(move |state, qh, connection| {
+        for i in 0..count {
+            let pool = state.pool(qh);
+            if !matches!(hold, Hold::Pool) {
+                let buffer = state.small_buffer(qh, &pool);
+                pool.destroy();
+                if let Hold::Surface = hold {
+                    let surface = new_surface(state, qh);
+                    surface.attach(Some(&buffer), 0, 0);
+                    surface.commit();
+                }
+                if !matches!(hold, Hold::Buffer) {
+                    buffer.destroy();
+                }
+            }
+            if i < MAX_SHM_POOLS - 10 {
+                flush(connection);
+            } else {
+                wait_until_handled(connection);
+                if connection.backend().last_error().is_some() {
+                    return;
+                }
+            }
+        }
+    })
+}
+
+pub fn pools_beyond_the_limit() {
+    for hold in [Hold::Pool, Hold::Buffer, Hold::Surface] {
+        let scene = Scene::new();
+        scene.send_too_much(make_pools(MAX_SHM_POOLS + 1, hold));
+        scene.expect_no_memory("wl_shm");
+    }
+}
+
+pub fn pools_within_the_limit() {
+    for hold in [Hold::Pool, Hold::Buffer, Hold::Surface] {
+        let scene = Scene::new();
+        // Those that are gone do not count.
+        scene.send(make_pools(3 * MAX_SHM_POOLS, Hold::Not));
+        scene.send(make_pools(MAX_SHM_POOLS - 10, hold));
+        scene.expect_not_disturbed();
+    }
+}
+
+/// Any number of buffers can be made from one pool.
+pub fn pools_with_many_buffers() {
+    let scene = Scene::new();
+    scene.send(|state, qh, connection| {
+        let pool = state.pool(qh);
+        for _ in 0..4 * MAX_SHM_POOLS {
+            state.small_buffer(qh, &pool);
+            flush(connection);
+        }
+        pool.destroy();
+    });
+    scene.send(make_pools(MAX_SHM_POOLS - 10, Hold::Pool));
+    scene.expect_not_disturbed();
+}

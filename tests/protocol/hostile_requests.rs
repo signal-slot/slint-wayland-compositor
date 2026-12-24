@@ -17,14 +17,14 @@ const TRANSFORMS: [Transform; 8] = [
 ];
 
 /// A compositor with a hostile client and one that has nothing to do with it.
-struct Scene {
-    fixture: Fixture,
-    hostile: Client,
+pub struct Scene {
+    pub fixture: Fixture,
+    pub hostile: Client,
     bystander: Client,
 }
 
 impl Scene {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let fixture = Fixture::new();
         let (hostile, _) = fixture.client_with_window("hostile", 200, 100, RED);
         let (bystander, _) = fixture.client_with_window("bystander", 200, 100, RED);
@@ -32,7 +32,7 @@ impl Scene {
     }
 
     /// The hostile client is gone because of this error, and only that client.
-    fn expect_error(&self, interface: &str, code: u32) {
+    pub fn expect_error(&self, interface: &str, code: u32) {
         self.fixture.wait("the hostile window to be removed", || self.fixture.toplevel("hostile").is_none());
         self.fixture.wait("the error", || self.hostile.connection.protocol_error().is_some());
         let error = self.hostile.connection.protocol_error().unwrap();
@@ -40,7 +40,7 @@ impl Scene {
         self.expect_bystander_is_served();
     }
 
-    fn expect_bystander_is_served(&self) {
+    pub fn expect_bystander_is_served(&self) {
         let toplevel = self.fixture.toplevel("bystander").expect("the window of the bystander");
         self.fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
         self.fixture.wait("the pointer to enter", || self.bystander.log(|log| !log.pointer.is_empty()));

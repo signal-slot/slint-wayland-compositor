@@ -1,30 +1,32 @@
 //! Requests of `wl_compositor` and `wl_shm` objects that are checked before smithay sees them.
 //!
 //! smithay 0.7.0 panics over some values a client can send here. A panic in a request handler
-//! ends the compositor, and with it every other client. The interfaces that is about are
-//! dispatched by hand below: what is wrong with a request is dealt with, and everything else is
-//! forwarded. The rest of the file is what `delegate_compositor!` and `delegate_shm!` stand for,
-//! without these interfaces.
+//! ends the compositor, and with it every other client. It also keeps whatever a client piles
+//! up, for which `crate::limits` has the limits. The interfaces that is about are dispatched by
+//! hand below: what is wrong with a request is dealt with, and everything else is forwarded. The
+//! rest of the file is what `delegate_compositor!` and `delegate_shm!` stand for, without these
+//! interfaces.
 
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::{
-    wl_buffer::WlBuffer,
+    wl_buffer::{self, WlBuffer},
     wl_callback::WlCallback,
     wl_compositor::WlCompositor,
     wl_region::{self, WlRegion},
     wl_shm::{self, WlShm},
     wl_shm_pool::{self, WlShmPool},
-    wl_subcompositor::WlSubcompositor,
+    wl_subcompositor::{self, WlSubcompositor},
     wl_subsurface::{self, WlSubsurface},
     wl_surface::{self, WlSurface},
 };
 use smithay::reexports::wayland_server::{
-    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource as _,
+    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
 };
 use smithay::wayland::compositor::{CompositorState, RegionUserData, SubsurfaceUserData, SurfaceUserData};
 use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
-use crate::state::State;
+use crate::limits::{self, end_client, identify, ShmPools};
+use crate::state::{ClientState, State};
 
 /// Where damage and regions end, in both directions. No surface gets anywhere near it, and what
 /// is within it can still be multiplied by a buffer scale of up to 127 without overflowing.
@@ -63,7 +65,19 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
                 return;
             }
         }
+        if let Request::Commit = &request {
+            if let Err(message) = limits::count_commit(surface) {
+                return end_client(display, surface, message);
+            }
+        }
+        let is_callback = matches!(request, Request::Frame { .. });
         <CompositorState as Dispatch<_, _, Self>>::request(state, client, surface, request, data, display, data_init);
+        // Not before, as smithay is what initializes the callback.
+        if is_callback {
+            if let Err(message) = limits::count_callback(surface) {
+                end_client(display, surface, message);
+            }
+        }
     }
 
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
@@ -86,12 +100,53 @@ impl Dispatch<WlRegion, RegionUserData> for State {
             if !clip(x, y, width, height) {
                 return;
             }
+            if let Err(message) = state.regions.count_rectangle(region) {
+                return end_client(display, region, message);
+            }
         }
         <CompositorState as Dispatch<_, _, Self>>::request(state, client, region, request, data, display, data_init);
     }
 
     fn destroyed(state: &mut Self, client: ClientId, region: &WlRegion, data: &RegionUserData) {
+        state.regions.forget(region);
         <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, region, data);
+    }
+}
+
+impl Dispatch<WlSubcompositor, ()> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        subcompositor: &WlSubcompositor,
+        request: wl_subcompositor::Request,
+        data: &(),
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wl_subcompositor::Request;
+        let request = match request {
+            Request::GetSubsurface { id, surface, parent } => {
+                if let Err(message) = limits::check_subsurface(&surface, &parent) {
+                    let _ = identify(id, data_init);
+                    return subcompositor.post_error(wl_subcompositor::Error::BadParent, message);
+                }
+                Request::GetSubsurface { id, surface, parent }
+            }
+            other => other,
+        };
+        <CompositorState as Dispatch<_, _, Self>>::request(
+            state,
+            client,
+            subcompositor,
+            request,
+            data,
+            display,
+            data_init,
+        );
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, subcompositor: &WlSubcompositor, data: &()) {
+        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, subcompositor, data);
     }
 }
 
@@ -124,6 +179,46 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
     }
 }
 
+/// Does something with what is known about the pools of a client, if it is still there. All of
+/// that goes with the client.
+fn with_pools(resource: &impl Resource, client: ClientId, f: impl FnOnce(&mut ShmPools)) {
+    let data = resource.handle().upgrade().and_then(|handle| handle.get_client_data(client).ok());
+    if let Some(data) = data.as_ref().and_then(|data| (**data).downcast_ref::<ClientState>()) {
+        f(&mut data.shm_pools.lock().unwrap());
+    }
+}
+
+impl Dispatch<WlShm, ()> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        shm: &WlShm,
+        request: wl_shm::Request,
+        data: &(),
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wl_shm::Request;
+        let request = match request {
+            Request::CreatePool { id, fd, size } => {
+                let (id, pool) = identify(id, data_init);
+                let mut added = Ok(());
+                with_pools(shm, client.id(), |pools| added = pools.add_pool(pool));
+                if let Err(message) = added {
+                    return end_client(display, shm, message);
+                }
+                Request::CreatePool { id, fd, size }
+            }
+            other => other,
+        };
+        <ShmState as Dispatch<_, _, Self>>::request(state, client, shm, request, data, display, data_init);
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, shm: &WlShm, data: &()) {
+        <ShmState as Dispatch<_, _, Self>>::destroyed(state, client, shm, data);
+    }
+}
+
 impl Dispatch<WlShmPool, ShmPoolUserData> for State {
     fn request(
         state: &mut Self,
@@ -134,16 +229,44 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for State {
         display: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        // smithay posts the same error, but goes on with the size.
-        if let wl_shm_pool::Request::Resize { size: ..=0 } = request {
-            pool.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
-            return;
-        }
+        use wl_shm_pool::Request;
+        let request = match request {
+            // smithay posts the same error, but goes on with the size.
+            Request::Resize { size: ..=0 } => {
+                return pool.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
+            }
+            Request::CreateBuffer { id, offset, width, height, stride, format } => {
+                let (id, buffer) = identify(id, data_init);
+                with_pools(pool, client.id(), |pools| pools.add_buffer(buffer, &pool.id()));
+                Request::CreateBuffer { id, offset, width, height, stride, format }
+            }
+            other => other,
+        };
         <ShmState as Dispatch<_, _, Self>>::request(state, client, pool, request, data, display, data_init);
     }
 
     fn destroyed(state: &mut Self, client: ClientId, pool: &WlShmPool, data: &ShmPoolUserData) {
+        with_pools(pool, client.clone(), |pools| pools.pool_destroyed(&pool.id()));
         <ShmState as Dispatch<_, _, Self>>::destroyed(state, client, pool, data);
+    }
+}
+
+impl Dispatch<WlBuffer, ShmBufferUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        buffer: &WlBuffer,
+        request: wl_buffer::Request,
+        data: &ShmBufferUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <ShmState as Dispatch<_, _, Self>>::request(state, client, buffer, request, data, display, data_init);
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, buffer: &WlBuffer, data: &ShmBufferUserData) {
+        with_pools(buffer, client.clone(), |pools| pools.buffer_destroyed(buffer));
+        <ShmState as Dispatch<_, _, Self>>::destroyed(state, client, buffer, data);
     }
 }
 
@@ -152,9 +275,6 @@ delegate_global_dispatch!(State: [WlCompositor: ()] => CompositorState);
 delegate_global_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 delegate_dispatch!(State: [WlCompositor: ()] => CompositorState);
 delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
-delegate_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 
 // The rest of `delegate_shm!`.
 delegate_global_dispatch!(State: [WlShm: ()] => ShmState);
-delegate_dispatch!(State: [WlShm: ()] => ShmState);
-delegate_dispatch!(State: [WlBuffer: ShmBufferUserData] => ShmState);

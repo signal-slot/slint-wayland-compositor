@@ -54,6 +54,7 @@ mod gpu;
 mod idle;
 mod input_method;
 mod keymap;
+mod limits;
 mod popup_grab;
 mod popups;
 mod presentation;

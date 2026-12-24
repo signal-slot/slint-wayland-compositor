@@ -10,14 +10,22 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use smithay::output::Output;
-use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind;
-use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::{
+    wp_presentation::{self, WpPresentation},
+    wp_presentation_feedback::{Kind, WpPresentationFeedback},
+};
+use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{DisplayHandle, Resource};
+use smithay::reexports::wayland_server::{
+    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
+};
 use smithay::utils::{Clock, ClockSource, Monotonic};
 use smithay::wayland::compositor::{add_pre_commit_hook, with_states, Cacheable};
-use smithay::wayland::presentation::{PresentationFeedbackCachedState, PresentationState, Refresh};
+use smithay::wayland::presentation::{
+    PresentationFeedbackCachedState, PresentationFeedbackState, PresentationState, Refresh,
+};
 
+use crate::limits::{count_feedback, end_client};
 use crate::state::State;
 
 /// How long a commit waits for a frame that shows it. Longer than any renderer takes for a
@@ -184,4 +192,41 @@ impl Presentation {
     }
 }
 
-smithay::delegate_presentation!(State);
+// What follows is what `delegate_presentation!` stands for, with a limit on the requests.
+
+impl Dispatch<WpPresentation, u32> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        presentation: &WpPresentation,
+        request: wp_presentation::Request,
+        data: &u32,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let surface = match &request {
+            wp_presentation::Request::Feedback { surface, .. } => Some(surface.clone()),
+            _ => None,
+        };
+        <PresentationState as Dispatch<_, _, Self>>::request(
+            state,
+            client,
+            presentation,
+            request,
+            data,
+            display,
+            data_init,
+        );
+        // Not before, as smithay is what initializes the feedback.
+        if let Some(Err(message)) = surface.as_ref().map(count_feedback) {
+            end_client(display, presentation, message);
+        }
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, presentation: &WpPresentation, data: &u32) {
+        <PresentationState as Dispatch<_, _, Self>>::destroyed(state, client, presentation, data);
+    }
+}
+
+delegate_global_dispatch!(State: [WpPresentation: u32] => PresentationState);
+delegate_dispatch!(State: [WpPresentationFeedback: ()] => PresentationFeedbackState);

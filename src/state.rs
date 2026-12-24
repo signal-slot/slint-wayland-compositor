@@ -1,6 +1,7 @@
 //! The Wayland side of the compositor: protocol state and smithay handlers.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use slint::Image;
@@ -59,6 +60,7 @@ use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
+use crate::limits::{Regions, ShmPools};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
 use crate::text_input::TextInputs;
@@ -72,6 +74,8 @@ pub struct ClientState {
     input_method: bool,
     /// The process, where asking the connection for it would not tell.
     pid: Option<u32>,
+    /// Its pools of shared memory, see `crate::limits`.
+    pub shm_pools: Mutex<ShmPools>,
 }
 
 impl ClientState {
@@ -176,6 +180,8 @@ pub struct State {
     data_device_state: DataDeviceState,
     /// What the sources of selections and drags offer, see `crate::selection`.
     pub selection_sources: crate::selection::SelectionSources,
+    /// The size of the regions of clients, see `crate::limits`.
+    pub regions: Regions,
     popups: PopupManager,
     seat: Seat<State>,
     output: Output,
@@ -304,6 +310,7 @@ impl State {
             data_device_state: DataDeviceState::new::<State>(dh),
             selection_sources: Default::default(),
             seat_state,
+            regions: Regions::default(),
             popups: PopupManager::default(),
             seat,
             output,
