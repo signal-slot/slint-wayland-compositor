@@ -14,7 +14,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings   # clean
 cargo fmt --check                                                      # clean; rustfmt.toml sets 120 columns
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor   # clean; every public item is documented
 
-cargo test --lib                         # unit tests of the library; CI does not run them
+cargo test --lib                         # unit tests of the library
 cargo test --test protocol               # the compositor against a real Wayland client, no screen needed
 cargo test --test protocol -- pointer    # only the tests whose name contains "pointer"
 
@@ -27,7 +27,7 @@ cargo build -p launcher --features bind-wayland-display            # needs the s
 cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
 ```
 
-`.github/workflows/ci.yml` runs fmt, clippy, the protocol tests, rustdoc, `scripts/check-package.sh` and `scripts/smoke-test.sh` (see Tests) on Ubuntu 24.04 with these commands.
+`.github/workflows/ci.yml` runs fmt, clippy, the unit and protocol tests, rustdoc, `scripts/check-package.sh` and `scripts/smoke-test.sh` (see Tests) on Ubuntu 24.04 with these commands.
 
 - `scripts/check-package.sh` packages the library, builds the documentation of the unpacked package, then builds a crate outside of the workspace that imports `@wayland_compositor` and starts it on an Xvfb of its own (the script names the packages it needs). `cargo package` refuses uncommitted changes without `--allow-dirty`. Output goes to `target/check-package`.
 - `scripts/test-latest-slint.sh` builds the workspace and runs the protocol tests against the newest published Slint, and puts `Cargo.lock` back afterwards. `.github/workflows/slint-latest.yml` runs it weekly. It needs `curl` and `jq`.
