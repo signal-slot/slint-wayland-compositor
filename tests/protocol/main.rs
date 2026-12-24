@@ -37,6 +37,7 @@ mod scale;
 mod submenu;
 mod subsurface_moves;
 mod transforms;
+mod unmap;
 mod viewport;
 
 mod busy_client;
@@ -3727,6 +3728,21 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_pointer_click_is_no_good_without_the_keyboard", menu_pointer::click_is_no_good_without_the_keyboard),
     ("menu_pointer_click_is_no_good_after_another_window", menu_pointer::click_is_no_good_after_another_window),
     ("menu_pointer_click_is_no_good_after_nobody", menu_pointer::click_is_no_good_after_nobody),
+    ("unmap_hands_on_the_focus", unmap::hands_on_the_focus),
+    ("unmap_of_the_only_window_leaves_the_focus_with_nobody", unmap::of_the_only_window_leaves_the_focus_with_nobody),
+    ("unmap_closes_the_menu", unmap::closes_the_menu),
+    ("unmap_closes_other_popups", unmap::closes_other_popups),
+    ("unmap_starts_the_window_over", unmap::starts_the_window_over),
+    ("unmap_takes_the_pointer", unmap::takes_the_pointer),
+    ("unmap_releases_the_button_of_its_press", unmap::releases_the_button_of_its_press),
+    ("unmap_ends_a_move_and_a_resize", unmap::ends_a_move_and_a_resize),
+    ("unmap_of_a_drag_target_is_not_dropped_on", unmap::of_a_drag_target_is_not_dropped_on),
+    ("unmap_of_a_drag_source_leaves_the_drag_going", unmap::of_a_drag_source_leaves_the_drag_going),
+    ("unmap_of_an_input_method_ends_its_press_and_menu", unmap::of_an_input_method_ends_its_press_and_menu),
+    ("unmap_refuses_a_menu_in_the_hidden_window", unmap::refuses_a_menu_in_the_hidden_window),
+    ("unmap_keeps_a_popup_in_the_hidden_window_from_view", unmap::keeps_a_popup_in_the_hidden_window_from_view),
+    ("destroyed_window_releases_the_button_of_its_press", unmap::destroyed_window_releases_the_button_of_its_press),
+    ("destroyed_window_leaves_its_drag_going", unmap::destroyed_window_leaves_its_drag_going),
     ("menu_switch_activated_window_gets_the_keys", menu_switch::activated_window_gets_the_keys),
     (
         "menu_switch_activated_window_gets_the_keys_from_nested_menus",
