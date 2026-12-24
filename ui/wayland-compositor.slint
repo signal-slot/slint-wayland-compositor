@@ -220,10 +220,21 @@ export component ShellSurfaceItem {
         }
     }
 
-    // Where in the window the button went down. Unlike the position in the item, this
-    // does not change when the item moves under the pointer.
+    // Where the pointer was with the last event, relative to the item, and where the item was
+    // in the window then. `mouse-x` and `mouse-y` of the TouchArea are relative to an area that
+    // changes when a menu opens or closes, while they only change with the next event: they are
+    // good for nothing but to work this out at the beginning of an event.
+    property <length> pointer-x;
+    property <length> pointer-y;
+    property <length> pointer-window-x;
+    property <length> pointer-window-y;
+    // Where the button went down, relative to the item.
     property <length> press-x;
     property <length> press-y;
+    // The same in the window. Unlike the position in the item, this does not change when the
+    // item moves under the pointer.
+    property <length> press-window-x;
+    property <length> press-window-y;
     property <length> last-width;
     property <length> last-height;
     property <length> window-x: root.absolute-position.x;
@@ -436,20 +447,30 @@ export component ShellSurfaceItem {
         mouse-cursor: root.cursor(WaylandCompositor.cursor-name);
 
         pointer-event(event) => {
+            // Before anything that can open or close a menu. There is no position when the
+            // events are cancelled.
+            if event.kind != PointerEventKind.cancel {
+                root.pointer-x = self.x + self.mouse-x;
+                root.pointer-y = self.y + self.mouse-y;
+                root.pointer-window-x = root.window-x;
+                root.pointer-window-y = root.window-y;
+            }
             if event.kind == PointerEventKind.move {
                 if root.toplevel.moving {
-                    root.shift(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    root.shift(root.pointer-x - root.press-x, root.pointer-y - root.press-y);
                 } else if root.toplevel.resizing {
-                    WaylandCompositor.resize-dragged(root.toplevel.id, self.absolute-position.x + self.mouse-x - root.press-x, self.absolute-position.y + self.mouse-y - root.press-y);
+                    WaylandCompositor.resize-dragged(root.toplevel.id, root.pointer-window-x + root.pointer-x - root.press-window-x, root.pointer-window-y + root.pointer-y - root.press-window-y);
                 } else {
-                    WaylandCompositor.pointer-moved(root.toplevel.id, self.x + self.mouse-x, self.y + self.mouse-y);
+                    WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
                 }
             } else if event.kind == PointerEventKind.down {
+                root.press-x = root.pointer-x;
+                root.press-y = root.pointer-y;
+                root.press-window-x = root.pointer-window-x + root.pointer-x;
+                root.press-window-y = root.pointer-window-y + root.pointer-y;
                 root.activate();
                 root.pressed();
-                root.press-x = self.absolute-position.x + self.mouse-x;
-                root.press-y = self.absolute-position.y + self.mouse-y;
-                WaylandCompositor.pointer-moved(root.toplevel.id, self.x + self.mouse-x, self.y + self.mouse-y);
+                WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
                 if root.button-code(event.button) != 0 {
                     WaylandCompositor.pointer-button(root.button-code(event.button), true);
                 }
@@ -472,10 +493,10 @@ export component ShellSurfaceItem {
         }
     }
 
-    // The pointer as the client draws it.
+    // The pointer as the client draws it. It stays where the pointer is when the item moves.
     if input.has-hover && WaylandCompositor.cursor-name == "" && !root.toplevel.moving && !root.toplevel.resizing: Image {
-        x: input.x + input.mouse-x - WaylandCompositor.cursor-hotspot-x;
-        y: input.y + input.mouse-y - WaylandCompositor.cursor-hotspot-y;
+        x: root.pointer-x + root.pointer-window-x - root.window-x - WaylandCompositor.cursor-hotspot-x;
+        y: root.pointer-y + root.pointer-window-y - root.window-y - WaylandCompositor.cursor-hotspot-y;
         width: WaylandCompositor.cursor-width;
         height: WaylandCompositor.cursor-height;
         source: WaylandCompositor.cursor-image;
