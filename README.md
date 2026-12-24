@@ -152,7 +152,12 @@ windowing system on:
   borrowed textures for not premultiplied. Skia is fine.
 - Buffer transforms are not applied: what a client draws rotated or flipped, and says so with
   `wl_surface.set_buffer_transform`, is shown the way it is in the buffer.
-- Touch arrives as a pointer: Slint has no multi touch events, so there is no `wl_touch`.
+- Touch arrives as a pointer: Slint has no multi touch events, so there is no `wl_touch`. Clients see
+  one finger at a time. A second finger does not make a click for the client while the first is
+  down, but it can cost one: a press during which a second finger stays down for more than half a
+  second ends without a click, and so does a tap when the second finger is on something that is not
+  the window of a client. If the first finger is still down when the second lifts after that half
+  second, it counts as a new press. This was checked with simulated touches only, not on a touch screen.
 - Popups of input methods (`zwp_input_popup_surface_v2`), like lists of candidates, are not shown,
   and an input method that grabs the keyboard gets no keys: they go on to the focused client. So
   input methods that compose text from the keys of a keyboard do not work, on-screen keyboards do.
