@@ -338,6 +338,9 @@ pub fn starts_a_drag_from_a_menu_of_a_minimized_window() {
     let (client, toplevel) = client_in_use(&fixture);
     compositor.pointer_button(BTN_LEFT, true);
     wait_for_pointer(&fixture, &client, PointerEvent::Button(BTN_LEFT, true));
+    // No toplevel is active from now on. The window still has the pointer, so its menu gets the
+    // keyboard. One that was open already would be closed.
+    compositor.set_minimized(toplevel.id, true);
     client.run(|state, qh| {
         state.grab_popups = true;
         state.open_popup(qh, 20, 30, 250, 100, BLUE);
@@ -345,8 +348,6 @@ pub fn starts_a_drag_from_a_menu_of_a_minimized_window() {
     fixture.wait_for_toplevel("busy", |t| t.views.len() == 2);
     compositor.pointer_motion(toplevel.id, 30.0, 40.0);
     wait_for_pointer(&fixture, &client, PointerEvent::Enter(10.0, 10.0));
-    // No toplevel is active from now on, and the menu keeps the keyboard.
-    compositor.set_minimized(toplevel.id, true);
     compositor.key("a", true);
     fixture.wait("the key", || client.log(|log| log.keys == [(KEY_A, true)]));
 
