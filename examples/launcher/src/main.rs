@@ -421,6 +421,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    ui.run()?;
-    Ok(())
+    let result = ui.run();
+    // When the display server went away, run() fails with the window still shown. Slint keeps a
+    // window that is shown, and with it the compositor, whose socket would stay behind.
+    let _ = ui.hide();
+    Ok(result?)
 }
