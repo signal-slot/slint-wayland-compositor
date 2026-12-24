@@ -8,7 +8,7 @@ use smithay::input::Seat;
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource as _};
-use smithay::utils::SERIAL_COUNTER;
+use smithay::utils::{Serial, SERIAL_COUNTER};
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
@@ -26,6 +26,9 @@ pub struct Activation {
     tokens: XdgActivationState,
     /// The client that was last given the keyboard. It may have been taken away since.
     focused_client: Option<ClientId>,
+    /// The toplevel that has the keyboard, itself or with a menu, and a serial from when it got
+    /// it. The keyboard has been nowhere else since.
+    focused_toplevel: Option<(u32, Serial)>,
     /// The toplevel a client activated with a token, and when, until `State` follows. The
     /// last request wins.
     requested: Option<(u32, Instant)>,
@@ -33,12 +36,26 @@ pub struct Activation {
 
 impl Activation {
     pub fn new(display_handle: &DisplayHandle) -> Self {
-        Self { tokens: XdgActivationState::new::<State>(display_handle), focused_client: None, requested: None }
+        Self {
+            tokens: XdgActivationState::new::<State>(display_handle),
+            focused_client: None,
+            focused_toplevel: None,
+            requested: None,
+        }
     }
 
-    /// Tells which client got the keyboard.
-    pub fn set_focused_client(&mut self, client: Option<ClientId>) {
+    /// Tells which client got the keyboard, and with which of its toplevels or a menu of it.
+    pub fn focus_changed(&mut self, client: Option<ClientId>, toplevel: Option<u32>) {
         self.focused_client = client;
+        if self.focused_toplevel.map(|(id, _)| id) != toplevel {
+            // Not the serial of the enter: for a menu, that is one the client picked.
+            self.focused_toplevel = toplevel.map(|id| (id, SERIAL_COUNTER.next_serial()));
+        }
+    }
+
+    /// Tells that nobody has the keyboard anymore.
+    pub fn focus_lost(&mut self) {
+        self.focused_toplevel = None;
     }
 
     /// Whether this client was the last to get the keyboard.
@@ -64,6 +81,10 @@ impl Activation {
 
     /// Whether a client may hand over the focus: it has the keyboard, and refers to
     /// something that happened since it got it.
+    ///
+    /// The keyboard goes from a window to its menu and back with an enter each. What happened
+    /// before the last of them still counts, as the client had the keyboard all along: a menu
+    /// is often closed before the program is started that was picked in it with a click.
     fn is_valid(&self, data: &XdgActivationTokenData) -> bool {
         let Some((serial, seat)) = &data.serial else { return false };
         // There is no serial of the last enter while nobody has the keyboard.
@@ -74,7 +95,9 @@ impl Activation {
             return false;
         };
         let has_focus = data.client_id.is_some() && data.client_id == self.focused_client;
-        has_focus && serial.is_no_older_than(&enter) && *serial < SERIAL_COUNTER.next_serial()
+        let is_recent = serial.is_no_older_than(&enter)
+            || self.focused_toplevel.is_some_and(|(_, since)| serial.is_no_older_than(&since));
+        has_focus && is_recent && *serial < SERIAL_COUNTER.next_serial()
     }
 }
 

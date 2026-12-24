@@ -19,6 +19,7 @@ mod hostile_selection;
 mod input_region;
 mod key_levels;
 mod menu_focus;
+mod menu_pointer;
 mod menu_switch;
 mod refusals;
 mod scale;
@@ -3469,6 +3470,20 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
     ("menu_focus_is_not_held_by_a_menu_that_was_refused", menu_focus::is_not_held_by_a_menu_that_was_refused),
+    ("menu_pointer_returns_to_the_window", menu_pointer::returns_to_the_window),
+    ("menu_pointer_clicks_the_window_without_moving", menu_pointer::clicks_the_window_without_moving),
+    ("menu_pointer_waits_for_the_button", menu_pointer::waits_for_the_button),
+    ("menu_pointer_that_left_stays_away", menu_pointer::that_left_stays_away),
+    ("menu_pointer_stays_away_from_a_minimized_window", menu_pointer::stays_away_from_a_minimized_window),
+    ("menu_pointer_stays_away_after_a_move", menu_pointer::stays_away_after_a_move),
+    ("menu_pointer_goes_to_the_window_it_is_over", menu_pointer::goes_to_the_window_it_is_over),
+    ("menu_pointer_stays_where_a_click_closed_the_menu", menu_pointer::stays_where_a_click_closed_the_menu),
+    ("menu_pointer_returns_without_the_keyboard", menu_pointer::returns_without_the_keyboard),
+    ("menu_pointer_stays_with_an_input_method", menu_pointer::stays_with_an_input_method),
+    ("menu_pointer_click_is_good_for_a_late_token", menu_pointer::click_is_good_for_a_late_token),
+    ("menu_pointer_click_is_no_good_without_the_keyboard", menu_pointer::click_is_no_good_without_the_keyboard),
+    ("menu_pointer_click_is_no_good_after_another_window", menu_pointer::click_is_no_good_after_another_window),
+    ("menu_pointer_click_is_no_good_after_nobody", menu_pointer::click_is_no_good_after_nobody),
     ("menu_switch_activated_window_gets_the_keys", menu_switch::activated_window_gets_the_keys),
     (
         "menu_switch_activated_window_gets_the_keys_from_nested_menus",
