@@ -1,7 +1,8 @@
 //! The Wayland side of the compositor: protocol state and smithay handlers.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use slint::Image;
@@ -174,6 +175,9 @@ impl ToplevelEntry {
 }
 
 pub struct State {
+    /// The clients that were added, for [`Self::disconnect_clients`]. Those that are gone
+    /// are taken out when the next one comes.
+    clients: Vec<ClientId>,
     start: Instant,
     display_handle: DisplayHandle,
     compositor_state: CompositorState,
@@ -331,6 +335,7 @@ impl State {
         let _global = output.create_global::<State>(dh);
 
         let mut state = Self {
+            clients: Vec::new(),
             start: Instant::now(),
             compositor_state: CompositorState::new::<State>(dh),
             // Without the window menu, which nobody would show.
@@ -923,6 +928,28 @@ impl State {
         self.mark_all_dirty();
         // Dropping a large buffer can make room for a smaller one that was refused before.
         self.shm_freed |= more || self.shm_memory.total() < used;
+    }
+
+    /// Takes our end of the connection to a client. All clients have to come in here.
+    pub fn add_client(&mut self, stream: UnixStream, data: ClientState) -> std::io::Result<()> {
+        let handle = self.display_handle.backend_handle();
+        self.clients.retain(|client| handle.get_client_data(client.clone()).is_ok());
+        let client = self.display_handle.insert_client(stream, Arc::new(data))?;
+        self.clients.push(client.id());
+        Ok(())
+    }
+
+    /// Ends all connections and returns one of those that were ended, if there were any. The
+    /// destructors are called by the next dispatch for it.
+    pub fn disconnect_clients(&mut self) -> Option<ClientId> {
+        let handle = self.display_handle.backend_handle();
+        // `with_all_clients()` of the handle does not return with libwayland
+        // (wayland-backend 0.3.17), so they are kept track of here.
+        for client in &self.clients {
+            // Does nothing for one that is gone.
+            handle.kill_client(client.clone(), DisconnectReason::ConnectionClosed);
+        }
+        std::mem::take(&mut self.clients).pop()
     }
 
     /// Sets how much the buffers on the GPU may take. Buffers that exist stay.

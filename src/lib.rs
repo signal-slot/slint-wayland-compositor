@@ -75,7 +75,6 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -413,6 +412,26 @@ struct Inner {
     tasks: RefCell<Vec<slint::JoinHandle<()>>>,
 }
 
+impl Drop for Inner {
+    /// Disconnects the clients while there still is a state to tell about it. Dropping the
+    /// display alone calls no `destroyed()`, and only there does smithay break the cycle that
+    /// keeps a surface, with its buffer and the shared memory of that. The events this makes
+    /// are not delivered.
+    fn drop(&mut self) {
+        // What a panic left behind may make this panic as well, which would end the process.
+        if std::thread::panicking() {
+            return;
+        }
+        let Core { display, state } = self.core.get_mut();
+        if let Some(client) = state.disconnect_clients() {
+            // Calls the destructors, of all clients. With the backend that does not use
+            // libwayland, `dispatch_clients()` does that only if there is something to read.
+            // Nothing the client sent is handled anymore, which is reported as an error.
+            let _ = display.backend().dispatch_single_client(state, client);
+        }
+    }
+}
+
 impl Inner {
     /// Runs `f` on the compositor state and takes care of everything that results from it.
     fn with<R>(&self, f: impl FnOnce(&mut Display<State>, &mut State) -> R) -> R {
@@ -623,10 +642,10 @@ impl Compositor {
             // Whether the failure that keeps clients waiting was reported already.
             let mut reported = false;
             while let Some(inner) = readable(&weak, |inner| &inner.socket_ready).await {
-                let error = inner.with(|display, _| loop {
+                let error = inner.with(|_, state| loop {
                     match inner.socket.accept() {
                         Ok(Some(stream)) => {
-                            let _ = display.handle().insert_client(stream, Arc::new(ClientState::default()));
+                            let _ = state.add_client(stream, ClientState::default());
                         }
                         Ok(None) => {
                             reported = false;
@@ -826,8 +845,7 @@ impl Compositor {
     }
 
     fn insert_input_method(&self, stream: UnixStream, pid: Option<u32>) -> std::io::Result<()> {
-        let data = Arc::new(ClientState::for_input_method(pid));
-        self.inner.with(|display, _| display.handle().insert_client(stream, data)).map(|_| ())
+        self.inner.with(|_, state| state.add_client(stream, ClientState::for_input_method(pid)))
     }
 
     /// Whether a client is the input method: one that was added with
