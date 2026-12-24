@@ -243,6 +243,8 @@ pub struct State {
     /// the active one is put aside, and the best guess at how those are stacked that the UI
     /// says nothing about.
     activation_order: Vec<u32>,
+    /// The active toplevel was destroyed, and none has taken its place yet.
+    destroyed_active: Option<u32>,
     /// A client drags something around.
     dragging: bool,
     /// Whom the selections and what is dragged come from, see `crate::receive`.
@@ -372,6 +374,7 @@ impl State {
             item_positions: HashMap::new(),
             item_stacking: HashMap::new(),
             activation_order: Vec::new(),
+            destroyed_active: None,
             dragging: false,
             offers: Default::default(),
             drag_icon: None,
@@ -618,6 +621,7 @@ impl State {
     /// Turns everything that changed since the last call into events for the UI.
     pub fn refresh(&mut self) {
         self.popups.cleanup();
+        self.follow_destroyed();
         self.end_grab_without_popup();
         // First of all, as the rest goes by what has an image.
         self.convert_committed();
@@ -678,9 +682,7 @@ impl State {
         if self.refused.is_empty() {
             return;
         }
-        let Some(pointer) = self.seat.get_pointer() else { return };
-        let popup = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>()?.open_menu()).flatten();
-        let Some(mut popup) = popup else { return };
+        let Some(popup) = self.open_menu() else { return };
         // From the menu that has the keyboard down to the window, until something is refused.
         let Some(mut part) = popup.current_grab() else { return };
         while !self.refused.contains_key(&part.id()) {
@@ -691,9 +693,20 @@ impl State {
             let Some(parent) = parent else { return };
             part = parent;
         }
+        self.close_menu(popup);
+    }
+
+    /// The grab of the menu that is open.
+    fn open_menu(&self) -> Option<PopupGrab<State>> {
+        let pointer = self.seat.get_pointer()?;
+        pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>()?.open_menu()).flatten()
+    }
+
+    fn close_menu(&mut self, mut popup: PopupGrab<State>) {
         // Before the menu is closed, so that keys that are down are released in there.
         self.end_keyboard_grab(&popup);
         popup.ungrab(PopupUngrabStrategy::All);
+        let Some(pointer) = self.seat.get_pointer() else { return };
         let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
         pointer.unset_grab(self, serial, time);
         pointer.frame(self);
@@ -1380,7 +1393,7 @@ impl State {
     }
 
     /// Whether the active toplevel is of the client of this surface. The keyboard can be
-    /// elsewhere: activate() leaves it to a menu that is open, until that is closed.
+    /// elsewhere: a client that has only the pointer can open a menu, which takes it.
     fn has_active_toplevel(&self, surface: &WlSurface) -> bool {
         self.active_surface().is_some_and(|active| active.id().same_client_as(&surface.id()))
     }
@@ -1413,6 +1426,22 @@ impl State {
         });
         if let Some(popup) = ended {
             self.end_keyboard_grab(&popup);
+        }
+    }
+
+    /// Closes the menu that has the keyboard if this is so for the surface of its toplevel, and
+    /// gives the keyboard to the active toplevel. While the menu is open, it ignores a new focus.
+    ///
+    /// Menus of input methods never have the keyboard, and are left to the click that closes them.
+    fn close_menu_if(&mut self, is_to_close: impl FnOnce(&WlSurface) -> bool) {
+        // The keyboard is only ever grabbed for popups. Without that the pointer must not be asked
+        // for anything, as it may be its grab that is just ending.
+        let grab = self.seat.get_keyboard().and_then(|keyboard| keyboard.grab_start_data());
+        if !grab.and_then(|grab| grab.focus).is_some_and(|toplevel| is_to_close(&toplevel)) {
+            return;
+        }
+        if let Some(popup) = self.open_menu() {
+            self.close_menu(popup);
         }
     }
 
@@ -1701,8 +1730,10 @@ impl State {
                 focus = Some(entry.surface().clone());
             }
         }
+        self.close_menu_if(|toplevel| Some(toplevel) != focus.as_ref());
         if let (Some(keyboard), Some(focus)) = (self.seat.get_keyboard(), focus) {
-            // While a menu is open the keyboard stays there, end_keyboard_grab() makes up for it.
+            // What still has a grab is a menu of this toplevel, which keeps the keyboard, or one
+            // that is gone, which end_grab_without_popup() makes up for.
             if !keyboard.is_grabbed() && keyboard.current_focus().as_ref() != Some(&focus) {
                 // Keys that are down belong to the window they were pressed in.
                 self.release_keys();
@@ -1761,7 +1792,10 @@ impl State {
         entry.minimized = minimized;
         self.dirty.insert(id);
         if minimized {
+            let surface = entry.surface().clone();
             self.deactivate(id);
+            // One that was not active can have a menu with the keyboard, too.
+            self.close_menu_if(|toplevel| *toplevel == surface);
         }
     }
 
@@ -1795,11 +1829,28 @@ impl State {
         }
     }
 
-    /// Nobody gets keys anymore, and none is down. A menu that is open keeps the keyboard until
-    /// it is closed, see end_keyboard_grab().
+    /// Makes up for toplevels that were destroyed: the one that was used before becomes the
+    /// active one again, and a menu does not outlive its window.
+    ///
+    /// Not to be called while the objects of a client are destroyed. The focus leaves a surface of
+    /// that client, or comes to its next window, and telling it so panics with libwayland-server
+    /// (`bind-wayland-display`), which ends the compositor.
+    fn follow_destroyed(&mut self) {
+        if let Some(id) = self.destroyed_active.take() {
+            if self.active_surface().is_none() {
+                self.activate_next(id);
+            }
+        }
+        let windows: Vec<WlSurface> = self.toplevels.iter().map(|entry| entry.surface().clone()).collect();
+        self.close_menu_if(|toplevel| !windows.contains(toplevel));
+    }
+
+    /// Nobody gets keys anymore, and none is down. A menu that is open is closed.
     fn clear_keyboard_focus(&mut self) {
+        self.close_menu_if(|_| true);
         self.release_keys();
         if let Some(keyboard) = self.seat.get_keyboard() {
+            // The grab of a menu that is gone is left to end_grab_without_popup().
             if !keyboard.is_grabbed() {
                 keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
                 // smithay calls focus_changed() only when there is a new focus.
@@ -2034,14 +2085,14 @@ impl XdgShellHandler for State {
         if entry.announced {
             self.events.push(Event::ToplevelRemoved(entry.id));
         }
-        // The window that was used before becomes the active one again.
         // What the compositor decided, whether or not the client has answered it.
         let was_active =
             entry.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated));
         if !was_active {
             return;
         }
-        self.activate_next(entry.id);
+        // Not now, as the client may be going away with all it has: see follow_destroyed().
+        self.destroyed_active = Some(entry.id);
         self.limit_configures_of_client(&surface.wl_surface().id());
     }
 
@@ -2071,6 +2122,8 @@ impl XdgShellHandler for State {
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
+        // Which window is active counts below.
+        self.follow_destroyed();
         let for_typing = surface.wl_surface().client().is_some_and(|client| ClientState::is_input_method(&client));
         // A menu gets the keyboard for as long as it is open. One of a client that the user is
         // not dealing with would take the keys from the window they are meant for. Those of input
