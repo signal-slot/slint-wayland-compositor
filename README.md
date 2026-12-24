@@ -147,16 +147,16 @@ system on Slint's linuxkms backend, see its README.
   without a copy: linux-dmabuf, and with the `bind-wayland-display` feature the protocol of drivers
   that have their own (Vivante). How much memory either kind may take is limited
   (`Compositor::set_shm_memory_limit()` and `set_gpu_memory_limit()`). Buffers on the GPU were seen
-  to work on boards of the table below; the protocol tests have no GPU, and later changes to this
-  code were not tried on one.
+  to work on boards of the table below; the protocol tests have no GPU.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter).
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
-  This was tested without a real GPU or board: the tests render nothing, so they cover what happens
-  without a frame, and no frame rates were measured with it.
+  The tests render nothing, so they cover what happens without a frame. On the STM32MP257F-DK and
+  the reTerminal of the table below, clients got one round of callbacks per rendered frame, also
+  below 60 Hz.
 - presentation-time: clients learn which of their commits were shown and which were not. The time
   is when Slint had rendered the frame, see below. The protocol tests cover which commits are
   discarded; what is reported as shown was not checked on a real GPU or board.
@@ -177,18 +177,25 @@ windowing system on:
 | Board | GPU | Result |
 |---|---|---|
 | Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1920x1080 for the launcher and a Slint demo as client, with FemtoVG and with Skia |
-| STM32MP257F-DK | Vivante | Skia at 1280x720: 60 fps for the launcher alone, 38 to 46 with a Slint demo animating with Skia, 30 with FemtoVG |
-| reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 60 fps at 1280x720 (rotated panel) for the launcher and a Slint demo as client, with touch; boots into the launcher |
+| STM32MP257F-DK | Vivante | Skia at 1280x720: 60 fps for the launcher alone, 35 with a Slint demo animating with Skia, 25 to 26 with FemtoVG |
+| reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel): 60 fps with the launcher on Skia and a Slint demo as client; with the launcher on FemtoVG and a demo redrawing every frame, 40 to 45 in full screen mode and 59 in a window; with touch; can be set up to boot into the launcher |
 
-These figures are from before clients were paced by the frames of Slint, and were not measured again.
+The figures of the Raspberry Pi 5 are from before clients were paced by the frames of Slint, and
+were not measured again. The other frame rates were measured with Slint 1.19.0, on 2026-12-23 by
+the clock of the STM32MP257F-DK and on 2026-12-24 on the reTerminal, which also drove an HDMI
+display then.
 
 ## What does not
 
-- Translucent parts of buffers on the GPU come out too dark with the FemtoVG renderer, which takes
-  borrowed textures for not premultiplied. Skia is fine.
+- Translucent parts of buffers on the GPU come out too dark, with the FemtoVG and with the Skia
+  renderer: both take borrowed textures for not premultiplied. Buffers in shared memory are right.
+- Buffers of a driver's own protocol (`bind-wayland-display`) are not freed by the compositor when
+  the client destroys them or is gone. On the STM32MP257F-DK, after about 270 starts of clients with
+  full-size windows, new clients got no buffers until the launcher was restarted.
 - Buffer transforms are not applied: what a client draws rotated or flipped, and says so with
   `wl_surface.set_buffer_transform`, is shown the way it is in the buffer.
-- Touch arrives as a pointer: Slint has no multi touch events, so there is no `wl_touch`. Clients see
+- Touch arrives as a pointer: Slint has no public way to send or receive more than one finger,
+  though it recognises two-finger gestures inside, so there is no `wl_touch`. Clients see
   one finger at a time. A second finger does not make a click for the client while the first is
   down, but it can cost one: a press during which a second finger stays down for more than half a
   second ends without a click, and so does a tap when the second finger is on something that is not
