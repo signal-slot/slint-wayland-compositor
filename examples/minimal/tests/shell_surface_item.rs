@@ -18,8 +18,9 @@ use i_slint_backend_testing::mock_elapsed_time;
 use i_slint_core::input::TouchPhase;
 use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
-use slint::platform::{PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, VecModel};
+use i_slint_core::window::WindowInner;
+use slint::platform::{Key as KeyName, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString, VecModel};
 use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
 
 // Written by the build script, apart from the UI of the example.
@@ -302,6 +303,182 @@ fn focus_and_input_methods() {
     assert_eq!(fixture.take(), [Key("a".into(), true)]);
 }
 
+/// The modifiers by the names of their left and their right key. Slint has one name for both Alt
+/// keys.
+fn modifiers() -> [(SharedString, SharedString); 4] {
+    [
+        (KeyName::Control.into(), KeyName::ControlR.into()),
+        (KeyName::Shift.into(), KeyName::ShiftR.into()),
+        (KeyName::Alt.into(), KeyName::Alt.into()),
+        (KeyName::Meta.into(), KeyName::MetaR.into()),
+    ]
+}
+
+/// Two toplevels, the first of which has the keyboard, and the mouse over the second.
+fn first_has_the_keyboard() -> Fixture {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.move_to(SECOND, 5.0, 6.0);
+    fixture.take();
+    fixture
+}
+
+/// What a press on the second toplevel tells when it takes the keyboard from the first, with these
+/// keys held.
+fn press_with_modifiers(held: &[&str]) -> Vec<Call> {
+    let mut calls = vec![KeysReleased, Activate(2)];
+    calls.extend(held.iter().map(|key| Key(key.to_string(), true)));
+    calls.extend([Pressed(2), PointerMoved(2, 5.0, 6.0), PointerButton(LEFT, true)]);
+    calls
+}
+
+/// A click moves the keyboard while a modifier is held: the client learns about it before the
+/// button, once, and about its release, whichever of the two keys it is.
+fn modifiers_go_along_with_the_focus() {
+    for (left, right) in modifiers() {
+        for held in [&left, &right] {
+            let fixture = first_has_the_keyboard();
+            fixture.key(held, true);
+            assert_eq!(fixture.take(), [Key(held.to_string(), true)]);
+            fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+            assert_eq!(fixture.take(), press_with_modifiers(&[&left]));
+            fixture.move_to(SECOND, 50.0, 60.0);
+            assert_eq!(fixture.take(), [PointerMoved(2, 50.0, 60.0)]);
+            fixture.release(SECOND, 50.0, 60.0, PointerEventButton::Left);
+            assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(2, 50.0, 60.0)]);
+
+            fixture.key(held, false);
+            let calls = fixture.take();
+            let released = calls.iter().filter(|call| **call == Key(left.to_string(), false)).count();
+            assert_eq!(released, 1, "{calls:?}");
+            assert!(!calls.iter().any(|call| matches!(call, Key(_, true))), "{calls:?}");
+            // From here on it is a key like any other.
+            fixture.key(held, true);
+            fixture.key(held, false);
+            assert_eq!(fixture.take(), [Key(held.to_string(), true), Key(held.to_string(), false)]);
+        }
+    }
+}
+
+/// The modifier went up before the click, or while the button is down.
+fn modifiers_are_not_pressed_again() {
+    let control: SharedString = KeyName::Control.into();
+    let fixture = first_has_the_keyboard();
+    fixture.key(&control, true);
+    fixture.key(&control, false);
+    fixture.take();
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), press_with_modifiers(&[]));
+
+    let fixture = first_has_the_keyboard();
+    fixture.key(&control, true);
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.take();
+    fixture.key(&control, false);
+    assert_eq!(fixture.take(), [Key(control.to_string(), false)]);
+    fixture.move_to(SECOND, 50.0, 60.0);
+    fixture.release(SECOND, 50.0, 60.0, PointerEventButton::Left);
+    let calls = fixture.take();
+    assert!(!calls.iter().any(|call| matches!(call, Key(..))), "{calls:?}");
+}
+
+/// Both keys of a modifier are held: it stays down until the last one goes up.
+fn both_keys_of_a_modifier() {
+    let (left, right): (SharedString, SharedString) = (KeyName::Control.into(), KeyName::ControlR.into());
+    for (first, last) in [(&left, &right), (&right, &left)] {
+        let fixture = first_has_the_keyboard();
+        fixture.key(&left, true);
+        fixture.key(&right, true);
+        fixture.take();
+        fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+        assert_eq!(fixture.take(), press_with_modifiers(&[&left]));
+        fixture.key(first, false);
+        assert!(!fixture.take().contains(&Key(left.to_string(), false)), "released with the first");
+        fixture.key(last, false);
+        assert!(fixture.take().contains(&Key(left.to_string(), false)), "not released with the last");
+    }
+}
+
+/// Slint learned that a modifier is up without a release of the key, as it happens with winit: the
+/// next event of any kind tells the client.
+fn modifiers_that_go_without_a_release() {
+    let shift: SharedString = KeyName::Shift.into();
+    let released = Key(shift.to_string(), false);
+    let click_with_shift = || {
+        let fixture = first_has_the_keyboard();
+        fixture.key(&shift, true);
+        fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+        fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Left);
+        fixture.take();
+        WindowInner::from_pub(fixture.ui.window()).release_modifiers_not_held(Default::default());
+        fixture
+    };
+    let fixture = click_with_shift();
+    // Also over the window that does not have the keyboard.
+    fixture.move_to(FIRST, 1.0, 2.0);
+    assert_eq!(fixture.take()[0], released);
+
+    let fixture = click_with_shift();
+    fixture.key("a", true);
+    assert_eq!(fixture.take(), [released.clone(), Key("a".into(), true)]);
+
+    let fixture = click_with_shift();
+    let position = LogicalPosition::new(SECOND.0 + 5.0, SECOND.1 + 6.0);
+    fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+    assert_eq!(fixture.take()[..2], [released, PointerScrolled(0.0, 60.0)]);
+}
+
+/// The focus moves on while the modifier is held: to the next window with it, elsewhere without.
+fn modifiers_and_the_next_focus() {
+    let (control, shift): (SharedString, SharedString) = (KeyName::Control.into(), KeyName::Shift.into());
+    let fixture = first_has_the_keyboard();
+    fixture.key(&control, true);
+    fixture.key(&shift, true);
+    fixture.take();
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), press_with_modifiers(&[&control, &shift]));
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.key(&shift, false);
+    fixture.take();
+
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    let calls = fixture.take();
+    let keys: Vec<&Call> = calls.iter().filter(|call| matches!(call, Key(..) | KeysReleased)).collect();
+    assert_eq!(keys, [&KeysReleased, &Key(control.to_string(), true)]);
+
+    fixture.ui.invoke_focus_elsewhere();
+    assert_eq!(fixture.take(), [KeysReleased]);
+    fixture.key(&control, false);
+    fixture.move_to(FIRST, 31.0, 40.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 31.0, 40.0)]);
+}
+
+/// Nothing is told about modifiers where the focus stays: in the window that has it, and with a
+/// click on an input method.
+fn modifiers_where_the_focus_stays() {
+    let control: SharedString = KeyName::Control.into();
+    let mut keyboard = toplevel(2);
+    keyboard.input_method = true;
+    let fixture = Fixture::new(vec![toplevel(1), keyboard]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.key(&control, true);
+    fixture.take();
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), press_calls(1, 30.0, 40.0, LEFT));
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.move_to(SECOND, 5.0, 6.0);
+    fixture.take();
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), press_calls(2, 5.0, 6.0, LEFT));
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.take();
+    fixture.key(&control, false);
+    assert_eq!(fixture.take(), [Key(control.to_string(), false)]);
+}
+
 fn position_and_stacking() {
     let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_stacking(4));
     let calls = fixture.take();
@@ -480,10 +657,9 @@ fn finger_moves_on_during_a_drag() {
 fn finger_moves_on_without_a_drag() {
     let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
     // The item of the second toplevel knows nothing about the first, hence the position.
-    let mut expected = vec![PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft];
+    // The first item loses the keyboard focus to it before it is activated.
+    let mut expected = vec![PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft, KeysReleased];
     expected.extend(press_calls(2, 5.0, 6.0, LEFT));
-    // The first item loses the keyboard focus to the second.
-    expected.push(KeysReleased);
     assert_eq!(finger_moves_to_another_toplevel(&fixture, false), expected);
 }
 
@@ -555,6 +731,12 @@ const TESTS: &[(&str, fn())] = &[
     ("keys", keys),
     ("focus", focus),
     ("focus_and_input_methods", focus_and_input_methods),
+    ("modifiers_go_along_with_the_focus", modifiers_go_along_with_the_focus),
+    ("modifiers_are_not_pressed_again", modifiers_are_not_pressed_again),
+    ("both_keys_of_a_modifier", both_keys_of_a_modifier),
+    ("modifiers_that_go_without_a_release", modifiers_that_go_without_a_release),
+    ("modifiers_and_the_next_focus", modifiers_and_the_next_focus),
+    ("modifiers_where_the_focus_stays", modifiers_where_the_focus_stays),
     ("position_and_stacking", position_and_stacking),
     ("moving", moving),
     ("moving_is_up_to_the_ui", moving_is_up_to_the_ui),
