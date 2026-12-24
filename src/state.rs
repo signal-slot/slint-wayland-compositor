@@ -1758,7 +1758,9 @@ impl XdgShellHandler for State {
             self.events.push(Event::ToplevelRemoved(entry.id));
         }
         // The window that was used before becomes the active one again.
-        let was_active = entry.toplevel().current_state().states.contains(xdg_toplevel::State::Activated);
+        // What the compositor decided, whether or not the client has answered it.
+        let was_active =
+            entry.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated));
         if !was_active {
             return;
         }
