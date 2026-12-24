@@ -41,10 +41,11 @@ use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandle
 use smithay::wayland::fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
-    set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, DnDGrab, ServerDndGrabHandler,
+    clear_data_device_selection, set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
+    DnDGrab, ServerDndGrabHandler,
 };
 use smithay::wayland::selection::primary_selection::{
-    set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
+    clear_primary_selection, set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
@@ -309,7 +310,7 @@ pub struct State {
     /// A client drags something around.
     dragging: bool,
     /// Whom the selections and what is dragged come from, see `crate::receive`.
-    offers: crate::receive::Offers,
+    pub offers: crate::receive::Offers,
     /// The surface that follows the pointer meanwhile, and where its top left corner is
     /// relative to the pointer.
     drag_icon: Option<(WlSurface, Point<i32, Logical>)>,
@@ -780,6 +781,8 @@ impl State {
 
     /// Turns everything that changed since the last call into events for the UI.
     pub fn refresh(&mut self) {
+        // Before anything else asks for the pointer.
+        self.end_what_lost_its_source();
         self.popups.cleanup();
         self.follow_destroyed();
         self.end_grab_without_popup();
@@ -1605,6 +1608,31 @@ impl State {
         // Not `dragging`, which goes by the last drag that ended or began.
         if pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<Self>>().is_some()) == Some(true) {
             self.offers.drag_moved(&self.display_handle.backend_handle(), surface.as_ref());
+        }
+    }
+
+    /// Ends the drag and the selections whose source was destroyed, by its client, which is how
+    /// some cancel a drag, or with it. Nothing is dropped, and the client that has the keyboard is
+    /// told that there is nothing to paste anymore.
+    fn end_what_lost_its_source(&mut self) {
+        if self.offers.has_lost_drag() {
+            let offers = self.offers.take_drag_offers();
+            crate::receive::refuse_drag(&self.display_handle.backend_handle(), self, offers);
+            // Away from the target, or it would get the pointer with the end of the drag.
+            let Some(pointer) = self.seat.get_pointer() else { return };
+            self.move_pointer(None, pointer.current_location());
+            let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
+            pointer.unset_grab(self, serial, time);
+            pointer.frame(self);
+            self.offers.drag_ended();
+            // What is under the pointer gets it once the button is up.
+            self.look_under_pointer = true;
+        }
+        if self.offers.take_lost_selection(SelectionTarget::Clipboard) {
+            clear_data_device_selection(&self.display_handle, &self.seat);
+        }
+        if self.offers.take_lost_selection(SelectionTarget::Primary) {
+            clear_primary_selection(&self.display_handle, &self.seat);
         }
     }
 
@@ -2583,8 +2611,8 @@ impl SelectionHandler for State {
     type SelectionUserData = ();
 
     /// Called for the client that has the keyboard only.
-    fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
-        self.offers.selection_changed(target, source.is_some());
+    fn new_selection(&mut self, target: SelectionTarget, _source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.offers.selection_changed(target);
     }
 }
 
@@ -2603,13 +2631,14 @@ impl ClientDndGrabHandler for State {
             self.send_scale(icon);
         }
         self.drag_changed = true;
-        self.offers.drag_started(source.and_then(|source| source.client()));
+        self.offers.drag_started(source.as_ref());
         // The pointer may not move for a while.
         self.tell_drag_position();
     }
 
     fn dropped(&mut self, target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
         self.dragging = false;
+        self.offers.drag_ended();
         // File managers ask with a menu what to do with it. The pointer comes back after this.
         if validated {
             self.used_with_pointer.used(target.as_ref());

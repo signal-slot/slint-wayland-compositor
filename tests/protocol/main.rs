@@ -24,6 +24,7 @@ mod hostile_selection;
 mod input_region;
 mod key_levels;
 mod late_handler;
+mod lost_source;
 mod menu_focus;
 mod menu_pointer;
 mod menu_switch;
@@ -3496,6 +3497,38 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_devices_of_clients_that_left_are_forgotten", hostile_devices::of_clients_that_left_are_forgotten),
     ("hostile_devices_beyond_the_limit", hostile_devices::beyond_the_limit),
     ("hostile_devices_that_were_released_do_not_count", hostile_devices::that_were_released_do_not_count),
+    ("lost_source_drag_ends_when_its_source_is_destroyed", lost_source::drag_ends_when_its_source_is_destroyed),
+    ("lost_source_drag_ends_when_its_client_disconnects", lost_source::drag_ends_when_its_client_disconnects),
+    ("lost_source_drag_ends_over_the_window_it_is_from", lost_source::drag_ends_over_the_window_it_is_from),
+    ("lost_source_drag_ends_over_nothing", lost_source::drag_ends_over_nothing),
+    (
+        "lost_source_drag_goes_on_when_another_source_is_destroyed",
+        lost_source::drag_goes_on_when_another_source_is_destroyed,
+    ),
+    (
+        "lost_source_drop_arrives_when_the_source_is_destroyed_after_it",
+        lost_source::drop_arrives_when_the_source_is_destroyed_after_it,
+    ),
+    (
+        "lost_source_clipboard_is_empty_when_its_source_is_destroyed",
+        lost_source::clipboard_is_empty_when_its_source_is_destroyed,
+    ),
+    (
+        "lost_source_clipboard_is_empty_when_its_client_disconnects",
+        lost_source::clipboard_is_empty_when_its_client_disconnects,
+    ),
+    (
+        "lost_source_primary_selection_is_empty_when_its_source_is_destroyed",
+        lost_source::primary_selection_is_empty_when_its_source_is_destroyed,
+    ),
+    (
+        "lost_source_primary_selection_is_empty_when_its_client_disconnects",
+        lost_source::primary_selection_is_empty_when_its_client_disconnects,
+    ),
+    (
+        "lost_source_selection_stays_when_another_source_is_destroyed",
+        lost_source::selection_stays_when_another_source_is_destroyed,
+    ),
     ("text_is_dragged_from_window_to_window", text_is_dragged_from_window_to_window),
     ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
     ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),

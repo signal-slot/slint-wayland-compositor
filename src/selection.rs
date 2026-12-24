@@ -14,6 +14,9 @@
 //! A drag is only started for the client that got the press which is going on, and only one at a
 //! time. smithay goes by the serial of the press alone.
 //!
+//! smithay does not notice when the source of a selection or a drag goes away. What came from it is
+//! noted in `crate::receive::Offers`, and ended by `State::end_what_lost_its_source()`.
+//!
 //! That is all this module adds to `delegate_data_device!` and `delegate_primary_selection!`,
 //! which it takes the place of.
 
@@ -112,6 +115,7 @@ impl Dispatch<WlDataSource, DataSourceUserData> for State {
     /// Also called when the client disconnects.
     fn destroyed(state: &mut Self, client: ClientId, source: &WlDataSource, data: &DataSourceUserData) {
         state.selection_sources.forget(&source.id());
+        state.offers.source_destroyed(&source.id());
         <DataDeviceState as Dispatch<_, _, Self>>::destroyed(state, client, source, data);
     }
 }
@@ -150,6 +154,7 @@ impl Dispatch<ZwpPrimarySelectionSourceV1, PrimarySourceUserData> for State {
         data: &PrimarySourceUserData,
     ) {
         state.selection_sources.forget(&source.id());
+        state.offers.source_destroyed(&source.id());
         <PrimarySelectionState as Dispatch<_, _, Self>>::destroyed(state, client, source, data);
     }
 }
@@ -248,6 +253,9 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
                 return;
             }
         }
+        if let wl_data_device::Request::SetSelection { source, .. } = &request {
+            state.offers.selection_asked_for(source.as_ref().map(Resource::id));
+        }
         <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, device, request, data, display, data_init);
     }
 
@@ -300,6 +308,9 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for State {
         display: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        if let zwp_primary_selection_device_v1::Request::SetSelection { source, .. } = &request {
+            state.offers.selection_asked_for(source.as_ref().map(Resource::id));
+        }
         <PrimarySelectionState as Dispatch<_, _, Self>>::request(
             state, client, device, request, data, display, data_init,
         );
