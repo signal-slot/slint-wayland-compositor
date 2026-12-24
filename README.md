@@ -93,7 +93,8 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 
 [`examples/minimal`](examples/minimal) shows a small on-screen keyboard while a text field of a client
 has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all there is to it. It stays
-away while an input method client is connected, which brings a keyboard of its own.
+away while an input method client is connected, which brings a keyboard of its own:
+`--input-method <command>` starts one.
 
 [`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
 the demos it starts are Wayland clients that show up inside it. It also runs without a windowing
@@ -101,8 +102,10 @@ system on Slint's linuxkms backend, see its README.
 
 ## What works
 
-- xdg-shell windows with subsurfaces and popups, server side and client side decoration.
-- Pointer and keyboard, the cursor of clients, moving and resizing started by clients.
+- xdg-shell windows with subsurfaces and popups, server side and client side decoration
+  (xdg-decoration).
+- Pointer and keyboard, the cursor of clients, as an image of theirs or by name (cursor-shape),
+  moving and resizing started by clients.
 - Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
@@ -124,18 +127,31 @@ system on Slint's linuxkms backend, see its README.
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and, where Slint renders with OpenGL ES on EGL, on the GPU
   without a copy: linux-dmabuf, and with the `bind-wayland-display` feature the protocol of drivers
-  that have their own (Vivante).
+  that have their own (Vivante). How much memory either kind may take is limited
+  (`Compositor::set_shm_memory_limit()` and `set_gpu_memory_limit()`). Buffers on the GPU were seen
+  to work on boards of the table below; the protocol tests have no GPU, and later changes to this
+  code were not tried on one.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
-- An output that follows the size and scale of the Slint window.
+- An output that follows the size and scale of the Slint window. Clients can draw for scales that
+  are not whole numbers (fractional-scale and viewporter).
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
+  This was tested without a real GPU or board: the tests render nothing, so they cover what happens
+  without a frame, and no frame rates were measured with it.
 - presentation-time: clients learn which of their commits were shown and which were not. The time
-  is when Slint had rendered the frame, see below.
+  is when Slint had rendered the frame, see below. The protocol tests cover which commits are
+  discarded; what is reported as shown was not checked on a real GPU or board.
 - What a client can pile up on its surfaces is limited: how deep and how large trees of subsurfaces
   are, the commits of subsurfaces that wait for the parent, the rectangles of regions, frame
   callbacks, presentation feedback and pools of shared memory. The limits are far above what
   toolkits need. A client that goes beyond one is disconnected, the others are served as before.
+- Some of what clients should not do is checked: a number of invalid values end the client or are
+  ignored, a popup gets the keyboard only if its client is in use, only the client that got the
+  press can start a move or resize, and no more than 256 MIME types (16 KiB of names) of a
+  selection or a drag are passed on.
+- When no client can be accepted, for example because the process is out of file descriptors, that
+  is reported once and tried again every 100 ms.
 
 Tested with Slint 1.19 (see [Slint versions](#slint-versions)) on a desktop, and without a
 windowing system on:
@@ -145,6 +161,8 @@ windowing system on:
 | Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1920x1080 for the launcher and a Slint demo as client, with FemtoVG and with Skia |
 | STM32MP257F-DK | Vivante | Skia at 1280x720: 60 fps for the launcher alone, 38 to 46 with a Slint demo animating with Skia, 30 with FemtoVG |
 | reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 60 fps at 1280x720 (rotated panel) for the launcher and a Slint demo as client, with touch; boots into the launcher |
+
+These figures are from before clients were paced by the frames of Slint, and were not measured again.
 
 ## What does not
 
@@ -180,9 +198,11 @@ windowing system on:
 
 ```sh
 cargo test --test protocol
+cargo test --lib
 ```
 
-runs the compositor against a real Wayland client, without a screen, GPU or Wayland session.
+The first runs the compositor against a real Wayland client, without a screen, GPU or Wayland
+session, the second the unit tests of the library.
 
 ## License
 
