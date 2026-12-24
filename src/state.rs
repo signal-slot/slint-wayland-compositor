@@ -31,8 +31,9 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward, CompositorClientState,
-    CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes, TraversalAction,
+    get_children, get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward,
+    CompositorClientState, CompositorHandler, CompositorState, RectangleKind, SubsurfaceCachedState, SurfaceAttributes,
+    TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -415,7 +416,7 @@ impl State {
         self.toplevels.iter().find(|t| *t.surface() == root).map(|t| t.id)
     }
 
-    fn mark_all_dirty(&mut self) {
+    pub fn mark_all_dirty(&mut self) {
         self.dirty.extend(self.toplevels.iter().map(|t| t.id));
     }
 
@@ -1769,6 +1770,22 @@ fn root_surface(surface: &WlSurface) -> WlSurface {
     root
 }
 
+/// Moves the subsurfaces of a surface that commits to where they were told to be, which is state
+/// of the parent. smithay applies it with the next commit of a desynchronized subsurface itself,
+/// which may never come. It has moved the synchronized ones already.
+fn move_subsurfaces(surface: &WlSurface) {
+    // What is in a synchronized subsurface waits with it.
+    if is_sync_subsurface(surface) {
+        return;
+    }
+    for child in get_children(surface).iter().filter(|child| !is_sync_subsurface(child)) {
+        with_states(child, |states| {
+            let mut state = states.cached_state.get::<SubsurfaceCachedState>();
+            state.current().location = state.pending().location;
+        });
+    }
+}
+
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -1787,6 +1804,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         self.presentation.commit(surface);
+        move_subsurfaces(surface);
         on_commit_buffer_handler::<Self>(surface);
         // The state of a synchronized subsurface is applied when its parent commits.
         if !is_sync_subsurface(surface) {
