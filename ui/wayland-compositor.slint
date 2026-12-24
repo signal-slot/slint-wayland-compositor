@@ -424,6 +424,67 @@ export component ShellSurfaceItem {
         WaylandCompositor.pointer-button(root.button-code(PointerEventButton.left), false);
     }
 
+    // Whether the view is a popup that is at this place. There is none outside of the model.
+    pure function popup-at(x: length, y: length, index: int) -> bool {
+        let view = root.toplevel.views[index];
+        return view.popup && x >= view.x && x < view.x + view.width && y >= view.y && y < view.y + view.height;
+    }
+
+    // The same for any of the eight views before `end`.
+    pure function popup-in-eight(x: length, y: length, end: int) -> bool {
+        return root.popup-at(x, y, end - 1)
+            || root.popup-at(x, y, end - 2)
+            || root.popup-at(x, y, end - 3)
+            || root.popup-at(x, y, end - 4)
+            || root.popup-at(x, y, end - 5)
+            || root.popup-at(x, y, end - 6)
+            || root.popup-at(x, y, end - 7)
+            || root.popup-at(x, y, end - 8);
+    }
+
+    // A popup is at this place. Only the 64 views on top are looked at: functions have no loops,
+    // and cannot call themselves. A popup further down, below that many surfaces of other popups
+    // and submenus, is missed.
+    pure function popup-covers(x: length, y: length) -> bool {
+        let end = root.toplevel.views.length;
+        return root.popup-in-eight(x, y, end)
+            || root.popup-in-eight(x, y, end - 8)
+            || root.popup-in-eight(x, y, end - 16)
+            || root.popup-in-eight(x, y, end - 24)
+            || root.popup-in-eight(x, y, end - 32)
+            || root.popup-in-eight(x, y, end - 40)
+            || root.popup-in-eight(x, y, end - 48)
+            || root.popup-in-eight(x, y, end - 56);
+    }
+
+    // Moves the pointer to the corner of the window that is the farthest from it among those
+    // without a popup, or out of the window if there is none.
+    function move-pointer-off-popups() {
+        let far-x = root.pointer-x < root.width / 2 ? root.width - 1px : 0px;
+        let far-y = root.pointer-y < root.height / 2 ? root.height - 1px : 0px;
+        let near-x = root.width - 1px - far-x;
+        let near-y = root.height - 1px - far-y;
+        // Of the two corners next to the farthest one, the one to try first keeps the far side
+        // of the direction in which that counts for more.
+        let keep-x = abs(root.pointer-x - root.width / 2) / 1px * (root.width / 1px) >= abs(root.pointer-y - root.height / 2) / 1px * (root.height / 1px);
+        let second-x = keep-x ? far-x : near-x;
+        let second-y = keep-x ? near-y : far-y;
+        let third-x = keep-x ? near-x : far-x;
+        let third-y = keep-x ? far-y : near-y;
+        if !root.popup-covers(far-x, far-y) {
+            WaylandCompositor.pointer-moved(root.toplevel.id, far-x, far-y);
+        } else if !root.popup-covers(second-x, second-y) {
+            WaylandCompositor.pointer-moved(root.toplevel.id, second-x, second-y);
+        } else if !root.popup-covers(third-x, third-y) {
+            WaylandCompositor.pointer-moved(root.toplevel.id, third-x, third-y);
+        } else if !root.popup-covers(near-x, near-y) {
+            WaylandCompositor.pointer-moved(root.toplevel.id, near-x, near-y);
+        } else {
+            // A popup can reach out of the window: go beyond where the item takes the pointer.
+            WaylandCompositor.pointer-moved(root.toplevel.id, min(root.toplevel.input-x, 0px) - 10px, min(root.toplevel.input-y, 0px) - 10px);
+        }
+    }
+
     // Ends a press that is held back without a click. Wayland cannot take a press back, but most
     // clients do not count it as a click when the pointer is elsewhere by the time of the
     // release, and what they drag is not dropped on anything.
@@ -434,11 +495,9 @@ export component ShellSurfaceItem {
             // Only the item of that toplevel knows more.
             WaylandCompositor.pointer-moved(HeldPress.toplevel, -10px, -10px);
         } else if root.toplevel.views[root.toplevel.views.length - 1].popup {
-            // A menu with a grab only gets the release while the pointer is on its client: use
-            // the corner of the window that is the farthest away.
-            WaylandCompositor.pointer-moved(root.toplevel.id,
-                root.pointer-x < root.width / 2 ? root.width - 1px : 0px,
-                root.pointer-y < root.height / 2 ? root.height - 1px : 0px);
+            // A menu with a grab only gets the release while the pointer is on its client: stay
+            // on the window if possible, but not on a menu, for no entry to be chosen.
+            root.move-pointer-off-popups();
         } else {
             // Across the nearest edge, for what follows the pointer to change little.
             let to-side = min(root.pointer-x, root.width - root.pointer-x);

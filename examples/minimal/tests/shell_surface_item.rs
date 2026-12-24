@@ -509,6 +509,44 @@ fn held_press_on_a_menu_ends() {
     }
 }
 
+/// A press on a menu that reaches the farthest corner is cancelled: the release is not on the
+/// menu, nor on any other popup.
+fn held_press_on_a_large_menu_ends() {
+    // Where a popup is, and its size.
+    type Popup = (f32, f32, f32, f32);
+    // The popups, bottom most first, and where the pointer goes.
+    let cases: [(&[Popup], (f32, f32)); 5] = [
+        (&[(20.0, 20.0, 180.0, 80.0)], (199.0, 0.0)),
+        (&[(10.0, 10.0, 250.0, 150.0)], (199.0, 0.0)),
+        // A submenu, with the farthest corner on the menu below it.
+        (&[(20.0, 20.0, 180.0, 80.0), (10.0, 30.0, 60.0, 50.0)], (199.0, 0.0)),
+        // Every corner is covered.
+        (&[(0.0, 0.0, 250.0, 150.0)], (-10.0, -10.0)),
+        // And the menu reaches out of the window.
+        (&[(-20.0, -20.0, 250.0, 150.0)], (-30.0, -30.0)),
+    ];
+    for (popups, (to_x, to_y)) in cases {
+        let mut with_menu = toplevel(1);
+        let mut views = vec![view(0.0, 0.0, 200.0, 100.0, false)];
+        for &(x, y, width, height) in popups {
+            views.push(view(x, y, width, height, true));
+            (with_menu.input_x, with_menu.input_y) = (with_menu.input_x.min(x), with_menu.input_y.min(y));
+        }
+        with_menu.views = ModelRc::new(VecModel::from(views));
+        let fixture = Fixture::new(vec![with_menu]);
+        fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+        assert_eq!(fixture.take(), press_calls(1, 30.0, 40.0, LEFT));
+        fixture.touch(1, TouchPhase::Started, FIRST, 100.0, 40.0);
+        assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)]);
+        mock_elapsed_time(Duration::from_millis(500));
+        assert_eq!(
+            fixture.take(),
+            [PointerMoved(1, to_x, to_y), PointerButton(LEFT, false), PointerLeft],
+            "{popups:?}"
+        );
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("click_and_motion", click_and_motion),
     ("other_buttons", other_buttons),
@@ -529,6 +567,7 @@ const TESTS: &[(&str, fn())] = &[
     ("finger_moves_on_during_a_drag", finger_moves_on_during_a_drag),
     ("finger_moves_on_without_a_drag", finger_moves_on_without_a_drag),
     ("held_press_on_a_menu_ends", held_press_on_a_menu_ends),
+    ("held_press_on_a_large_menu_ends", held_press_on_a_large_menu_ends),
 ];
 
 fn main() {
