@@ -11,9 +11,14 @@
 # Slint renders with FemtoVG through GLX on a software rasterizer: this says nothing about
 # buffers on the GPU.
 #
-# Needs Xvfb with GLX (Mesa's software rasterizer), a font, and python3. After a failure,
-# target/smoke-test has a capture of the screen and what the programs printed. The output ends
-# with the reason, below those logs.
+# Needs what building the library needs, Xvfb with GLX (Mesa's software rasterizer), a font,
+# python3, setsid, EGL, and the X11 libraries winit loads at run time (Debian: xvfb
+# libgl1-mesa-dri libglx-mesa0 fonts-dejavu-core libegl1 libxkbcommon-x11-0 libx11-xcb1
+# libxcursor1 libxi6). The test passes without EGL as well: the compositor then has its
+# clients use shared memory.
+#
+# After a failure, target/smoke-test has a capture of the screen and what the programs
+# printed. The output ends with the reason, below those logs.
 set -e
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
