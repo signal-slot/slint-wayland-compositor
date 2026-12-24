@@ -50,6 +50,7 @@ use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTa
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ShellClient, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
@@ -139,6 +140,10 @@ struct ToplevelEntry {
     resize_edges: u32,
     /// The size the resize ended with, and until when the client may catch up with it.
     resize_settling: Option<(Size<i32, Logical>, Duration)>,
+    /// The size of the last commit, and the size asked for that the client has answered last,
+    /// see `keep_size()`.
+    drawn: Size<i32, Logical>,
+    answered: Option<Size<i32, Logical>>,
     frame: FrameWait,
     /// How many views the UI knows.
     told_views: usize,
@@ -173,6 +178,50 @@ impl ToplevelEntry {
     /// may answer that late, or never if it draws nothing new for it.
     fn is_active(&self) -> bool {
         self.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated))
+    }
+
+    /// Called when the client has committed. If it changed its size by itself after it had
+    /// answered the one it was asked for, the new one takes the place of that: every configure
+    /// names a size, also one that is only about a state, and would undo the change. No size would
+    /// not do: GTK 3 then goes back to one it remembers.
+    ///
+    /// This sends nothing, and changes what was sent last along with what is sent next, so that
+    /// nothing else takes it for a change either.
+    fn keep_size(&mut self) {
+        let size = self.window.geometry().size;
+        // Noted with every commit, whatever is made of it: a client that is asked for the size it
+        // has already may acknowledge that and draw nothing.
+        let before = std::mem::replace(&mut self.drawn, size);
+        let answered = &mut self.answered;
+        with_states(self.window.toplevel().expect("only xdg toplevels are tracked").wl_surface(), |states| {
+            let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return };
+            let mut data = data.lock().unwrap();
+            if !data.pending_configures().is_empty() || size.w <= 0 || size.h <= 0 {
+                return;
+            }
+            let Some(told) = &mut data.last_acked else { return };
+            // Without a size it is up to the client anyway.
+            let Some(asked) = told.size else { return };
+            // There the size is not the client's choice. What it commits next may still be large.
+            let imposed =
+                [xdg_toplevel::State::Maximized, xdg_toplevel::State::Fullscreen, xdg_toplevel::State::Resizing];
+            if imposed.into_iter().any(|state| told.states.contains(state)) {
+                *answered = None;
+                return;
+            }
+            // The first commit after another size was asked for is the answer, unless the client
+            // had that size before. It can be in a size the client prefers, or in the old one if it
+            // draws later: both are no reason to forget what was asked for.
+            let is_answer = *answered != Some(asked) && before != asked;
+            *answered = Some(asked);
+            if !is_answer && size != before {
+                *answered = Some(size);
+                told.size = Some(size);
+                if let Some(next) = data.server_pending.as_mut().filter(|next| next.size == Some(asked)) {
+                    next.size = Some(size);
+                }
+            }
+        });
     }
 }
 
@@ -2136,12 +2185,14 @@ impl CompositorHandler for State {
         self.cursor_changed |= self.is_cursor(surface);
         self.commit_drag_icon(surface);
 
-        if let Some(entry) = self.toplevels.iter().find(|t| t.surface() == surface) {
+        if let Some(entry) = self.toplevels.iter_mut().find(|t| t.surface() == surface) {
             entry.window.on_commit();
             if !entry.toplevel().is_initial_configure_sent() {
                 entry.toplevel().send_configure();
                 // A client can have this again and again by taking the content away.
                 limit_configures(&self.display_handle, surface);
+            } else {
+                entry.keep_size();
             }
         } else if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
             if !popup.is_initial_configure_sent() {
@@ -2255,6 +2306,8 @@ impl XdgShellHandler for State {
             minimized: false,
             resize_edges: 0,
             resize_settling: None,
+            drawn: Size::default(),
+            answered: None,
             frame: FrameWait::default(),
             told_views: 0,
         });
