@@ -539,6 +539,29 @@ export component LauncherWindow inherits Window {
         }
     }
 
+    // The keys go back to the list when no window is left that can have them: all are closed or
+    // minimized. Slint takes the focus from an item that goes away and gives it to nothing.
+    // While such a window is left, the compositor activates one, and its item takes the
+    // keyboard. `activated` is not asked, as it can lag behind.
+    //
+    // A pixel for every such window, as Slint cannot count the elements of a model. Without an
+    // alignment the layout would limit the height of the launcher's window to these pixels.
+    keyboard-windows := VerticalLayout {
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.minimized || toplevel.input-method ? 0px : 1px;
+        }
+    }
+    property <bool> no-keyboard-window: keyboard-windows.preferred-height == 0;
+    changed no-keyboard-window => {
+        if root.no-keyboard-window {
+            key-handler.focus();
+        }
+    }
+
     // The decoration behind everything. Small GPUs are slow at filling the screen, so it is
     // drawn once into a layer instead of in three passes every frame, and only where the
     // windows do not cover it anyway.
