@@ -20,6 +20,7 @@ depends on work that was not merged when this was written.
 cargo build --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --lib
 cargo test --test protocol
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
 cargo package -p slint-wayland-compositor      # no "warning:" lines
