@@ -52,6 +52,8 @@ pub struct Log {
     pub close_requested: bool,
     /// How many single pixel buffers the compositor gave back.
     pub single_pixel_releases: u32,
+    /// The same for buffers in shared memory.
+    pub shm_releases: u32,
     /// Every activation token the client got, whatever it is good for.
     pub activation_tokens: Vec<String>,
     pub pointer: Vec<PointerEvent>,
@@ -605,6 +607,30 @@ impl State {
         surface.commit();
     }
 
+    /// Draws the subsurface made last again. It shows with the next commit of the window.
+    pub fn paint_subsurface(&self, qh: &QueueHandle<Self>, width: i32, height: i32, color: u32) {
+        let surface = self.subsurface.as_ref().expect("a subsurface");
+        surface.attach(Some(&self.buffer(qh, width, height, color)), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+    }
+
+    /// Shows a buffer whose memory is missing: the file behind it is empty.
+    pub fn paint_without_memory(&self, qh: &QueueHandle<Self>, width: i32, height: i32) {
+        // SAFETY: plain libc calls on a file descriptor that is owned right away.
+        let fd = unsafe {
+            let fd = libc::memfd_create(c"test-empty".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "memfd_create failed");
+            OwnedFd::from_raw_fd(fd)
+        };
+        let pool = self.shm.as_ref().expect("wl_shm").create_pool(fd.as_fd(), width * height * 4, qh, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, qh, ());
+        let surface = self.surface();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+    }
+
     fn buffer(&self, qh: &QueueHandle<Self>, width: i32, height: i32, color: u32) -> wl_buffer::WlBuffer {
         let pixels = color.to_le_bytes().repeat((width * height) as usize);
         self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels)
@@ -1063,7 +1089,7 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
 
 impl Dispatch<wl_buffer::WlBuffer, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
         _: &(),
@@ -1071,6 +1097,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
+            state.log.lock().unwrap().shm_releases += 1;
             buffer.destroy();
         }
     }

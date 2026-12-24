@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use client::{Client, Damage, PointerEvent};
@@ -18,6 +19,7 @@ use slint_wayland_compositor::{
     TextInputPurpose, Toplevel,
 };
 use wayland_client::protocol::{wl_output::Transform, wl_shm::Format};
+use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
@@ -114,6 +116,30 @@ impl Fixture {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             run_event_loop_for(Duration::from_millis(5));
         }
+    }
+
+    /// Has a client do something while the compositor is busy, which then finds all the
+    /// requests at once.
+    fn run_at_once(
+        &self,
+        client: &Client,
+        command: impl FnOnce(&mut client::State, &QueueHandle<client::State>) + Send + 'static,
+    ) {
+        let (ready, is_ready) = channel();
+        let (go, may_go) = channel::<()>();
+        let (done, is_done) = channel();
+        let connection = client.connection.clone();
+        client.run(move |state, qh| {
+            ready.send(()).unwrap();
+            may_go.recv().unwrap();
+            command(state, qh);
+            connection.flush().expect("room for all the requests");
+            done.send(()).unwrap();
+        });
+        // The client may be waiting for an answer of the compositor until then.
+        self.wait("the client", || is_ready.try_recv().is_ok());
+        go.send(()).unwrap();
+        is_done.recv_timeout(Duration::from_secs(5)).expect("the client to be done");
     }
 
     /// Lets the event loop run for a while, for things that are expected not to happen.
@@ -2994,6 +3020,138 @@ fn shared_memory_after_a_single_pixel_is_shown_whole_whatever_its_damage() {
     assert_shows(&toplevel, DamagedWindow::SIZE, drawing(2));
 }
 
+fn commits_handled_together_are_converted_once() {
+    let window = DamagedWindow::new();
+    let (fixture, client) = (&window.fixture, &window.client);
+    let releases = || client.log(|log| log.shm_releases);
+    fixture.wait("the first buffer to be released", || releases() == 1);
+
+    // Each says that other rows have changed than the one before. Had any but the last been
+    // converted, these rows would show what is in that buffer.
+    let paint = |numbers: std::ops::RangeInclusive<u32>| {
+        fixture.run_at_once(client, move |state, qh| {
+            for number in numbers {
+                let damage = [Damage::Buffer(0, number as i32, 100, 1)];
+                state.paint_pixels(qh, DamagedWindow::SIZE, Format::Argb8888, move |_, _| number, &damage);
+            }
+        });
+    };
+    paint(11..=13);
+    let toplevel = fixture.wait_for_toplevel("one", |t| color_of(t) == drawing(1)(0, 0) && releases() >= 4);
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| if (11..=13).contains(&y) { 13 } else { drawing(1)(x, y) });
+    fixture.settle();
+    // The one from before and the two that were replaced, but not the one that is shown.
+    assert_eq!(releases(), 4);
+
+    // The damage of that many commits is not known anymore.
+    paint(1..=50);
+    let toplevel = fixture.wait_for_toplevel("one", |t| color_of(t) == 50);
+    assert_shows(&toplevel, DamagedWindow::SIZE, |_, _| 50);
+    fixture.settle();
+    assert_eq!(releases(), 54);
+}
+
+fn damage_of_commits_handled_together_adds_up() {
+    let window = DamagedWindow::new();
+    let left = |x, y| drawing(if x < 10 { 2 } else { 1 })(x, y);
+    let both = move |x, y| if y >= 50 { drawing(3)(x, y) } else { left(x, y) };
+    window.fixture.run_at_once(&window.client, move |state, qh| {
+        state.paint_pixels(qh, DamagedWindow::SIZE, Format::Argb8888, left, &[Damage::Buffer(0, 0, 10, 60)]);
+        state.paint_pixels(qh, DamagedWindow::SIZE, Format::Argb8888, both, &[Damage::Buffer(0, 50, 100, 10)]);
+        // This one changes nothing.
+        state.paint_pixels(qh, DamagedWindow::SIZE, Format::Argb8888, both, &[]);
+    });
+    let toplevel = window.fixture.wait_for_toplevel("one", |t| color_of(t) == drawing(2)(0, 0));
+    assert_shows(&toplevel, DamagedWindow::SIZE, both);
+}
+
+fn other_buffer_in_between_voids_the_damage() {
+    let window = DamagedWindow::new();
+    let little = [Damage::Surface(0, 0, 2, 2)];
+    let between = [
+        ((60, 100), Format::Argb8888, Transform::Normal),
+        (DamagedWindow::SIZE, Format::Xrgb8888, Transform::Normal),
+        (DamagedWindow::SIZE, Format::Argb8888, Transform::_180),
+    ];
+    let mut shown = 1;
+    for (size, format, transform) in between {
+        // Without damage smithay does not even count the commits. A transform only matters
+        // for what the damage means.
+        let damages: &[&[Damage]] = if transform == Transform::Normal { &[&[], &little] } else { &[&little] };
+        for damage in damages {
+            // In the end the buffer is like the one that is shown, with other content.
+            let number = 5 - shown;
+            let before = window.fixture.toplevel("one").unwrap().views[0].image.clone();
+            let damage = damage.to_vec();
+            window.fixture.run_at_once(&window.client, move |state, qh| {
+                state.surface().set_buffer_transform(transform);
+                state.paint_pixels(qh, size, format, drawing(2), &damage);
+                state.surface().set_buffer_transform(Transform::Normal);
+                state.paint_pixels(qh, DamagedWindow::SIZE, Format::Argb8888, drawing(number), &damage);
+            });
+            let toplevel = window.fixture.wait_for_toplevel("one", |t| t.views[0].image != before);
+            assert_shows(&toplevel, DamagedWindow::SIZE, drawing(number));
+            shown = number;
+        }
+    }
+}
+
+fn buffer_that_was_replaced_is_not_refused() {
+    let window = DamagedWindow::new();
+    let whole = [Damage::Buffer(0, 0, i32::MAX, i32::MAX)];
+    window.fixture.run_at_once(&window.client, move |state, qh| {
+        state.paint_pixels(qh, (20000, 1), Format::Argb8888, drawing(2), &whole);
+        state.paint_pixels(qh, DamagedWindow::SIZE, Format::Argb8888, drawing(3), &whole);
+    });
+    let toplevel = window.fixture.wait_for_toplevel("one", |t| color_of(t) == drawing(3)(0, 0));
+    assert_shows(&toplevel, DamagedWindow::SIZE, drawing(3));
+    assert_eq!(*window.fixture.refusals.borrow(), []);
+}
+
+fn surfaces_can_swap_their_shared_memory() {
+    let fixture = Fixture::new();
+    // Room for 100x100 and 20x20 pixels, and a bit.
+    fixture.compositor.set_shm_memory_limit(50_000);
+    let (client, _) = fixture.client_with_window("one", 100, 100, RED);
+    client.run(|state, qh| state.add_subsurface(qh, 0, 0, 20, 20, BLUE));
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+
+    // Whichever of them is looked at first, there is room for both in the end.
+    for (window, subsurface) in [(20, 100), (100, 20)] {
+        client.run(move |state, qh| {
+            state.paint_subsurface(qh, subsurface, subsurface, BLUE);
+            state.paint(qh, window, window, RED);
+        });
+        fixture.wait_for_toplevel("one", |t| {
+            t.views.iter().map(|view| view.image.size().width).eq([window as u32, subsurface as u32])
+        });
+        assert_eq!(*fixture.refusals.borrow(), []);
+    }
+}
+
+fn client_without_the_memory_of_its_buffer_is_disconnected() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 100, 60, RED);
+    // The client does not send anything after that: it has to be told by itself.
+    let (go_on, may_go_on) = channel::<()>();
+    let connection = client.connection.clone();
+    client.run(move |state, qh| {
+        state.paint_without_memory(qh, 100, 60);
+        connection.flush().unwrap();
+        let _ = may_go_on.recv();
+    });
+    fixture.wait("the window to go", || fixture.toplevel("one").is_none());
+    fixture.settle();
+    // Fails with what it is told, or because there is nothing to read.
+    let _ = client.connection.prepare_read().unwrap().read();
+    assert!(client.connection.protocol_error().is_some(), "the client is not told");
+    go_on.send(()).unwrap();
+    fixture.wait("the client to be disconnected", || !client.is_connected());
+
+    let (_other, other) = fixture.client_with_window("other", 50, 50, BLUE);
+    assert_eq!(color_of(&other), BLUE);
+}
+
 fn sizes_that_are_no_sizes_do_no_harm() {
     let fixture = Fixture::new();
     let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
@@ -3211,6 +3369,15 @@ const TESTS: &[(&str, fn())] = &[
     (
         "shared_memory_after_a_single_pixel_is_shown_whole_whatever_its_damage",
         shared_memory_after_a_single_pixel_is_shown_whole_whatever_its_damage,
+    ),
+    ("commits_handled_together_are_converted_once", commits_handled_together_are_converted_once),
+    ("damage_of_commits_handled_together_adds_up", damage_of_commits_handled_together_adds_up),
+    ("other_buffer_in_between_voids_the_damage", other_buffer_in_between_voids_the_damage),
+    ("buffer_that_was_replaced_is_not_refused", buffer_that_was_replaced_is_not_refused),
+    ("surfaces_can_swap_their_shared_memory", surfaces_can_swap_their_shared_memory),
+    (
+        "client_without_the_memory_of_its_buffer_is_disconnected",
+        client_without_the_memory_of_its_buffer_is_disconnected,
     ),
     ("sizes_that_are_no_sizes_do_no_harm", sizes_that_are_no_sizes_do_no_harm),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),

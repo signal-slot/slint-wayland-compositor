@@ -1,7 +1,11 @@
 //! Conversion of client buffers into `slint::Image`.
 
+use std::collections::HashMap;
+
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm};
+use smithay::reexports::wayland_server::backend::ObjectId;
+use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface};
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Buffer as BufferCoord, Rectangle};
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
@@ -11,13 +15,55 @@ pub const SHM_FORMATS: [wl_shm::Format; 2] = [wl_shm::Format::Argb8888, wl_shm::
 
 /// The largest buffer that is shown, in either direction.
 pub const MAX_DIMENSION: usize = 16384;
-/// The largest shm buffer that is shown. Every commit copies the buffer, so without a limit
+/// The largest shm buffer that is shown. What is shown is a copy of it, so without a limit
 /// a client could have the compositor allocate whatever the client's pool holds.
 pub const MAX_SHM_PIXELS: usize = 8192 * 8192;
 /// How much memory the copies of all shm buffers together may take, unless
 /// `Compositor::set_shm_memory_limit()` says otherwise. One buffer can be within its own
 /// limit, many of them on many surfaces still add up.
 pub const DEFAULT_SHM_MEMORY_LIMIT: usize = 1 << 30;
+
+/// The memory that the copies of shm buffers take: that of each surface, and all together.
+#[derive(Default)]
+pub struct ShmMemory {
+    held: HashMap<ObjectId, (usize, WlSurface)>,
+    total: usize,
+}
+
+impl ShmMemory {
+    /// What the copy for a surface takes, zero if there is none.
+    pub fn of(&self, surface: &WlSurface) -> usize {
+        self.held.get(&surface.id()).map_or(0, |(size, _)| *size)
+    }
+
+    /// What all of them take but the one for a surface.
+    pub fn of_others(&self, surface: &WlSurface) -> usize {
+        self.total - self.of(surface)
+    }
+
+    /// Replaces what the copy for a surface takes.
+    pub fn set(&mut self, surface: &WlSurface, size: usize) {
+        self.total = self.of_others(surface) + size;
+        self.held.insert(surface.id(), (size, surface.clone()));
+    }
+
+    /// Returns whether there was a copy for the surface.
+    pub fn remove(&mut self, surface: &WlSurface) -> bool {
+        self.total = self.of_others(surface);
+        self.held.remove(&surface.id()).is_some()
+    }
+
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    /// The surfaces there are copies for, those with the largest first.
+    pub fn largest_first(&self) -> Vec<WlSurface> {
+        let mut held: Vec<_> = self.held.values().collect();
+        held.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        held.into_iter().map(|(_, surface)| surface.clone()).collect()
+    }
+}
 
 /// What has to stay the same for the image of one wl_shm buffer to be the base of the next.
 #[derive(Clone, Copy, PartialEq)]
