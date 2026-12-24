@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use slint::Image;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
-use smithay::backend::renderer::utils::{on_commit_buffer_handler, CommitCounter, RendererSurfaceStateUserData};
+use smithay::backend::renderer::utils::{
+    on_commit_buffer_handler, CommitCounter, RendererSurfaceState, RendererSurfaceStateUserData, SurfaceView,
+};
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
     find_popup_root_surface, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupUngrabStrategy, Window,
@@ -408,6 +410,8 @@ impl State {
         for surface in self.all_root_surfaces() {
             self.send_scale(&surface);
         }
+        // The size of a view depends on the scale, see shown_size().
+        self.mark_all_dirty();
     }
 
     fn update_output(&mut self) {
@@ -447,14 +451,32 @@ impl State {
     /// Tells the surfaces of a tree which scale to draw for, in the ways they understand.
     fn send_scale(&self, surface: &WlSurface) {
         let scale = self.scale;
+        // A surface that lost its role can still be committed, but is not on the output.
+        let on_output = self.toplevel_of(surface).is_some() || self.is_cursor(surface) || self.is_drag_icon(surface);
         with_surface_tree_upward(
             surface,
             (),
             |_, _, _| TraversalAction::DoChildren(()),
             |surface, states, _| {
+                // Some clients go by the scale of the outputs each surface is on.
+                if on_output {
+                    self.output.enter(surface);
+                }
                 send_surface_state(surface, states, scale.ceil() as i32, Transform::Normal);
                 with_fractional_scale(states, |fractional| fractional.set_preferred_scale(scale));
             },
+            |_, _, _| true,
+        );
+    }
+
+    /// Takes the surfaces of a tree off the output, which would otherwise remember them until
+    /// it changes.
+    fn leave_output(&self, surface: &WlSurface) {
+        with_surface_tree_upward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, _, _| self.output.leave(surface),
             |_, _, _| true,
         );
     }
@@ -657,6 +679,27 @@ impl State {
         }
     }
 
+    /// The size to show the image of a surface in, in logical pixels. A client that draws for
+    /// a fractional scale rounds its buffer to whole pixels. Those are shown one to one then,
+    /// as fitting them into the logical size would resample and blur all of them.
+    fn shown_size(&self, surface: &RendererSurfaceState, view: &SurfaceView, image: &slint::Image) -> (f32, f32) {
+        let logical = (view.dst.w as f32, view.dst.h as f32);
+        let pixels = image.size();
+        // The client may show only a part of the buffer with a viewport.
+        let whole = surface.buffer_size().is_some_and(|size| view.src == Rectangle::from_size(size.to_f64()));
+        // The scale can come from an f32 and be a little less than what the client was told:
+        // half a pixel is still to be rounded up.
+        let drawn = |length: i32| (length as f64 * self.scale + 0.001).round();
+        if surface.buffer_scale() != 1
+            || !whole
+            || (pixels.width as f32, pixels.height as f32) == logical
+            || (pixels.width as f64, pixels.height as f64) != (drawn(view.dst.w), drawn(view.dst.h))
+        {
+            return logical;
+        }
+        ((pixels.width as f64 / self.scale) as f32, (pixels.height as f64 / self.scale) as f32)
+    }
+
     /// Hands out the surfaces of a surface tree, bottom most first.
     fn collect_views(
         &self,
@@ -680,14 +723,13 @@ impl State {
                     return;
                 };
                 let location = *location + view.offset;
-                let view = View {
-                    x: location.x as f32,
-                    y: location.y as f32,
-                    width: view.dst.w as f32,
-                    height: view.dst.h as f32,
-                    image: image.clone(),
-                    popup,
-                };
+                let (width, height) = states
+                    .data_map
+                    .get::<RendererSurfaceStateUserData>()
+                    .map(|data| self.shown_size(&data.lock().unwrap(), &view, image))
+                    .unwrap_or_default();
+                let view =
+                    View { x: location.x as f32, y: location.y as f32, width, height, image: image.clone(), popup };
                 add(surface, view);
             },
             |_, _, _| true,
@@ -1642,6 +1684,7 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.output.leave(surface);
         self.images.remove(&surface.id());
         self.committed.1.remove(&surface.id());
         self.shm_freed |= self.shm_memory.remove(surface);
@@ -1739,8 +1782,7 @@ impl XdgShellHandler for State {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let Some(index) = self.toplevels.iter().position(|t| *t.toplevel() == surface) else { return };
         let entry = self.toplevels.remove(index);
-        // Or the output would remember the surface until it changes.
-        self.output.leave(surface.wl_surface());
+        self.leave_output(surface.wl_surface());
         self.item_positions.remove(&entry.id);
         self.item_stacking.remove(&entry.id);
         self.activation_order.retain(|other| *other != entry.id);
@@ -1768,7 +1810,8 @@ impl XdgShellHandler for State {
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
-    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.leave_output(surface.wl_surface());
         self.mark_all_dirty();
     }
 
@@ -1985,11 +2028,11 @@ impl DataDeviceHandler for State {
 impl ClientDndGrabHandler for State {
     fn started(&mut self, _source: Option<WlDataSource>, icon: Option<WlSurface>, _seat: Seat<Self>) {
         self.dragging = true;
+        // The icon starts at the pointer, whatever was committed to the surface before.
+        self.drag_icon = icon.clone().map(|icon| (icon, Point::default()));
         if let Some(icon) = &icon {
             self.send_scale(icon);
         }
-        // The icon starts at the pointer, whatever was committed to the surface before.
-        self.drag_icon = icon.map(|icon| (icon, Point::default()));
         self.drag_changed = true;
         // The pointer may not move for a while.
         self.tell_drag_position();
@@ -1997,7 +2040,9 @@ impl ClientDndGrabHandler for State {
 
     fn dropped(&mut self, _target: Option<WlSurface>, _validated: bool, _seat: Seat<Self>) {
         self.dragging = false;
-        self.drag_icon = None;
+        if let Some((icon, _)) = self.drag_icon.take() {
+            self.leave_output(&icon);
+        }
         self.drag_changed = true;
     }
 }

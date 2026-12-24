@@ -13,6 +13,7 @@ mod hostile_popups;
 mod hostile_requests;
 mod hostile_selection;
 mod menu_focus;
+mod scale;
 
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
@@ -3321,6 +3322,12 @@ const TESTS: &[(&str, fn())] = &[
     ("client_asks_to_be_maximized", client_asks_to_be_maximized),
     ("client_sets_the_cursor", client_sets_the_cursor),
     ("clients_draw_for_the_scale_of_the_output", clients_draw_for_the_scale_of_the_output),
+    ("scale_rounded_buffer_is_shown_one_to_one", scale::rounded_buffer_is_shown_one_to_one),
+    ("scale_leaves_other_buffers_at_their_logical_size", scale::other_buffers_keep_their_logical_size),
+    ("scale_change_is_followed_without_a_commit", scale::change_is_followed_without_a_commit),
+    ("scale_popup_and_subsurface_enter_the_output", scale::popup_and_subsurface_enter_the_output),
+    ("scale_popup_without_its_role_leaves_the_output", scale::popup_without_its_role_leaves_the_output),
+    ("scale_drag_icon_leaves_the_output", scale::drag_icon_leaves_the_output),
     ("clipboard_goes_from_client_to_client", clipboard_goes_from_client_to_client),
     ("primary_selection_goes_from_client_to_client", primary_selection_goes_from_client_to_client),
     (
