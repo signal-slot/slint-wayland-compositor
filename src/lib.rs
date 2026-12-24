@@ -159,8 +159,11 @@ pub struct Toplevel {
     /// right for left. This stays set after [`Toplevel::resizing`] ended, until the client
     /// has drawn in the last size it was asked for, or for half a second.
     pub resize_edges: u32,
-    /// Left edge of the area in which pointer events are of interest (the window and its
-    /// popups), relative to the toplevel, in logical pixels.
+    /// Left edge of the area in which pointer events are of interest, relative to the
+    /// toplevel, in logical pixels. It is one rectangle around the window, its popups and,
+    /// if the client set an input region, what that takes in of the surface outside of the
+    /// window, like the edges to resize it by in a shadow. It takes the pointer in all of
+    /// it, also where the client does not, so a window behind does not get it there.
     pub input_x: f32,
     /// Top edge of that area, relative to the toplevel, in logical pixels.
     pub input_y: f32,
