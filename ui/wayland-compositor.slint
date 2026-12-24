@@ -29,18 +29,25 @@ export struct WaylandToplevel {
     width: length,
     height: length,
     // The toplevel is the one that got activated last.
+    // This also happens without a click on its item, from a task bar or by a client handing
+    // over the focus. The keyboard goes to it, after an open menu has closed. A UI whose
+    // windows overlap is to raise it then (`changed` on a property bound to this).
     activated: bool,
     // The toplevel is that of a client that was started or added as an input method, like an
     // on-screen keyboard, whether or not it is the one in use. Input methods type into the
     // others and leave the keyboard focus to them, so it is never activated.
     input-method: bool,
     // The client agreed to not draw a title bar and borders itself.
+    // The compositor asks this of clients by itself, but not all of them can agree, and one
+    // that asks to draw its own may. Draw yours only if this is true.
     server-decorated: bool,
     // The user is dragging the window around at the request of the client, until the button
     // is released.
     moving: bool,
     // The client or the UI want the toplevel to fill what the screen has to offer. It is
     // up to the UI to place it and to ask for that size with WaylandCompositor.resize().
+    // When this ends, ask for the size the toplevel had before, which the UI has to
+    // remember: a client that is left to choose may well keep the large one.
     maximized: bool,
     // The same for filling the screen without decoration.
     fullscreen: bool,
@@ -68,6 +75,8 @@ export global WaylandCompositor {
     // The value of WAYLAND_DISPLAY with which clients reach the compositor.
     in property <string> socket-name;
     // The windows of all clients that have something to show, in the order they showed up.
+    // When one goes, those after it move up: a position bound to the index in a `for` moves
+    // their windows then. Set it once, in `init`.
     in property <[WaylandToplevel]> toplevels;
     // What clients want the pointer to look like while it is over a toplevel: the CSS
     // name of a pointer ("none" for no pointer), or nothing when it is cursor-image.
@@ -199,6 +208,10 @@ global HeldPress {
 // follows the pointer when the client asks for the window to be moved, and keeps the
 // edges in place that are not dragged when the client asks for the window to be resized.
 // Maximized, fullscreen and minimized toplevels are for the user of the item to deal with.
+//
+// While the pointer is over it, the item shows the cursor the client asks for, so a UI that
+// uses it has nothing to do with WaylandCompositor.cursor-*. A picture of the client's own
+// is drawn as part of the item: what is above the item covers it.
 export component ShellSurfaceItem {
     // What to show, an element of WaylandCompositor.toplevels.
     in property <WaylandToplevel> toplevel;
@@ -214,6 +227,8 @@ export component ShellSurfaceItem {
     // highest one. A negative value, the default, tells nothing: the toplevel is then below
     // those that told, and among such ones the one activated last is taken to be on top.
     // Going back to a negative value does not take back what was told before.
+    // This does not change what is drawn above what. To raise a window, give the item, or what
+    // it is part of, a `z` that grows with every raise, and tell the same number here.
     in property <int> stacking: -1;
     // The item has the keyboard focus: keys go to the client.
     out property <bool> has-focus: scope.has-focus;
@@ -593,6 +608,8 @@ export component ShellSurfaceItem {
 // One of these goes on top of everything else in the window: what is dragged out of a
 // toplevel is to be seen above the others as well. It takes no space and no input, and it
 // does not matter where in the window it is.
+// Where its siblings have a `z`, as windows that are raised do, give it a higher one than
+// theirs: being declared last is not enough.
 export component DragIcon {
     x: 0;
     y: 0;
