@@ -391,6 +391,11 @@ struct Inner {
     accept_pause: slint::Timer,
     /// Runs while a client is waiting for something that `State::send_frames()` does.
     frame_timer: slint::Timer,
+    /// The window the compositor is bound to, only to tell it from those it was bound to
+    /// before, which go on to render. Never dereferenced.
+    bound_window: std::cell::Cell<*const slint::Window>,
+    /// The toplevels in the UI the compositor is bound to.
+    bound_toplevels: RefCell<Weak<VecModel<ui::WaylandToplevel>>>,
     /// Keeps the output in sync with the window the compositor is bound to.
     window_timer: slint::Timer,
     /// Keeps the tasks from being dropped on the thread of async-io, which wakes them, while
@@ -512,7 +517,12 @@ async fn pause_accepting(weak: &Weak<Inner>) {
 /// It serves clients from the Slint event loop of the thread it was created on. Cloning gives
 /// another handle to the same compositor, which shuts down when the last handle is dropped.
 /// [`Compositor::bind`] gives the component a handle of its own, so a bound compositor lives
-/// as long as the component.
+/// as long as the component. Slint keeps a component while its window is shown, also after
+/// `slint::quit_event_loop()`: for the compositor to end, call `hide()` before the last handle
+/// to the component is dropped. `run()` of a component hides the window when it returns.
+///
+/// Shutting down disconnects the clients. No event tells about the toplevels that go with the
+/// compositor: an application that shows them without `bind()` removes them itself.
 ///
 /// Methods that take the id of a toplevel do nothing if there is no toplevel with that id,
 /// for example because it was closed meanwhile.
@@ -576,6 +586,8 @@ impl Compositor {
             socket_ready,
             accept_pause: slint::Timer::default(),
             frame_timer: slint::Timer::default(),
+            bound_window: std::cell::Cell::new(std::ptr::null()),
+            bound_toplevels: RefCell::new(Weak::new()),
             window_timer: slint::Timer::default(),
             tasks: RefCell::new(Vec::new()),
         });
@@ -773,6 +785,10 @@ impl Compositor {
     /// replaces the one set before. [`Compositor::bind`] sets one too, so calling this after
     /// `bind()` stops the updates of the UI. The handler may call back into the compositor.
     /// It should not own a [`Compositor`], which would then never be dropped.
+    ///
+    /// A handler set after `bind()` is also called while Slint renders the window. It must not
+    /// show or hide a window then, which can make Slint panic. Do that from a
+    /// [`slint::Timer::single_shot`] with a duration of zero.
     pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static) {
         self.inner.handler.replace(Some(Box::new(handler)));
         self.inner.deliver_events();
@@ -1176,7 +1192,12 @@ impl Compositor {
     ///   it by the application are replaced.
     /// - The size and scale of the output, which follow the window.
     ///
-    /// The callbacks hold a [`Compositor`], so the compositor lives as long as the component.
+    /// This can be called again, for the same component or for another one, which then shows
+    /// all toplevels there are. The component bound before shows none from then on, and the
+    /// other properties of its global stay what they were.
+    ///
+    /// The callbacks hold a [`Compositor`], so the compositor lives as long as the component,
+    /// and as long as those that were bound before.
     /// Buffers that are not shown ([`Event::BufferRefused`]) and programs that the UI
     /// launches and that cannot be started are reported on standard error.
     pub fn bind<C>(&self, component: &C)
@@ -1186,6 +1207,8 @@ impl Compositor {
     {
         let global = component.global::<ui::WaylandCompositor>();
         global.set_socket_name(self.socket_name().into());
+        let window: *const slint::Window = component.window();
+        self.inner.bound_window.set(window);
 
         let weak = component.as_weak();
         self.inner.redraw.replace(Some(Box::new(move || {
@@ -1220,6 +1243,12 @@ impl Compositor {
         // Skia's software surface takes it and never calls it, which comes to the same.
         let _ = component.window().set_rendering_notifier(move |rendering, api| {
             let Some(inner) = weak.upgrade() else { return };
+            // A window that was bound before still renders, but shows no client anymore. What
+            // was made for its OpenGL context has to go with that all the same.
+            let bound = inner.bound_window.get() == window;
+            if !bound && !matches!(rendering, slint::RenderingState::RenderingTeardown) {
+                return;
+            }
             match rendering {
                 slint::RenderingState::RenderingSetup => {
                     if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
@@ -1342,7 +1371,13 @@ impl Compositor {
             }
         })));
 
+        let toplevels = Rc::downgrade(&model.toplevels);
         self.set_event_handler(move |event| model.handle(event));
+        // Nothing updates the UI bound before from now on: it would show its windows for good.
+        if let Some(previous) = self.inner.bound_toplevels.replace(toplevels).upgrade() {
+            previous.clear();
+        }
+        self.inner.with(|_, state| state.tell_everything());
 
         let c = self.clone();
         global.on_activate(move |id| c.activate(id as u32));

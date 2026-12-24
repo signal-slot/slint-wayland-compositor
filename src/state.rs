@@ -400,6 +400,23 @@ impl State {
         self.dirty.extend(self.toplevels.iter().map(|t| t.id));
     }
 
+    /// Queues events that tell how everything is, for a UI that was just bound: it would not
+    /// learn about what does not change. Refused buffers are left out, as they are only
+    /// reported, which was done when it happened.
+    pub fn tell_everything(&mut self) {
+        self.mark_all_dirty();
+        self.cursor_changed = true;
+        self.drag_changed = true;
+        self.refresh();
+        if self.dragging {
+            self.tell_drag_position();
+        }
+        // `refresh()` tells these only when they change.
+        self.events.push(Event::IdleInhibitedChanged(self.idle.inhibited()));
+        self.events.push(Event::TextInputChanged(self.text_inputs.told()));
+        self.events.push(Event::InputMethodConnectedChanged(self.text_inputs.input_method.connected()));
+    }
+
     /// Sizes the output clients see, which they use to size maximized or fullscreen content.
     pub fn set_output_size(&mut self, width: i32, height: i32) {
         // The one place every way to set the size comes through.

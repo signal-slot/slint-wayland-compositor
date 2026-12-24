@@ -75,6 +75,8 @@ pub struct Log {
     pub presentation: Vec<(u32, bool)>,
     /// The scale the output was last said to have.
     pub output_scale: i32,
+    /// Every size of the screen the client was told, in pixels.
+    pub output_sizes: Vec<(i32, i32)>,
     /// How often a surface was told that it entered an output (`true`) or left it.
     pub output_presence: Vec<bool>,
     /// Every selection another client offered and that was read.
@@ -1367,8 +1369,12 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Scale { factor } = event {
-            state.log.lock().unwrap().output_scale = factor;
+        match event {
+            wl_output::Event::Scale { factor } => state.log.lock().unwrap().output_scale = factor,
+            wl_output::Event::Mode { width, height, .. } => {
+                state.log.lock().unwrap().output_sizes.push((width, height));
+            }
+            _ => {}
         }
     }
 }
