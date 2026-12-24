@@ -3557,10 +3557,6 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_focus_is_with_the_last_of_three_menus", menu_focus::is_with_the_last_of_three_menus),
     ("menu_focus_is_with_a_submenu_while_the_button_is_down", menu_focus::is_with_a_submenu_while_the_button_is_down),
     (
-        "menu_focus_is_with_a_submenu_although_another_window_is_active",
-        menu_focus::is_with_a_submenu_although_another_window_is_active,
-    ),
-    (
         "menu_focus_is_with_menus_opened_while_another_window_is_active",
         menu_focus::is_with_menus_opened_while_another_window_is_active,
     ),
@@ -3582,6 +3578,14 @@ const TESTS: &[(&str, fn())] = &[
         "submenu_closed_before_a_press_elsewhere_closes_its_menu",
         submenu::closed_before_a_press_elsewhere_closes_its_menu,
     ),
+    ("menu_focus_is_not_taken_by_a_submenu_of_a_closed_menu", menu_focus::is_not_taken_by_a_submenu_of_a_closed_menu),
+    (
+        "menu_focus_is_not_taken_by_way_of_a_popup_without_a_grab",
+        menu_focus::is_not_taken_by_way_of_a_popup_without_a_grab,
+    ),
+    ("menu_focus_follows_while_a_submenu_is_on_its_way", menu_focus::follows_while_a_submenu_is_on_its_way),
+    ("menu_focus_is_with_a_menu_opened_again_right_away", menu_focus::is_with_a_menu_opened_again_right_away),
+    ("menu_focus_leaves_the_submenu_of_an_input_method_open", menu_focus::leaves_the_submenu_of_an_input_method_open),
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
     ("menu_focus_is_not_held_by_a_menu_that_was_refused", menu_focus::is_not_held_by_a_menu_that_was_refused),

@@ -3,12 +3,12 @@
 use std::sync::{Arc, Mutex};
 
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::Proxy as _;
+use wayland_client::{Proxy as _, QueueHandle};
 use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 
-use crate::client::{Client, PointerEvent};
-use crate::{wait_for_text_input, Fixture, Toplevel, BLUE, BTN_LEFT, KEY_A, RED};
+use crate::client::{Client, PointerEvent, State};
+use crate::{input_method_client, wait_for_text_input, Fixture, Toplevel, BLUE, BTN_LEFT, KEY_A, RED};
 
 const BTN_RIGHT: u32 = 0x111;
 
@@ -325,6 +325,10 @@ enum Reason {
     NewPress,
     /// The serial the menu with this number was opened with.
     SameAs(usize),
+    /// The serial with which the pointer came to the client last.
+    LastEnter,
+    /// Any other one.
+    Serial(u32),
 }
 use Reason::*;
 
@@ -351,10 +355,22 @@ impl Submenus {
         if let Some(NewPress) = reason {
             self.menu.click(&self.menu.one);
         }
+        self.menu.first.run(self.opening(reason));
+        self.menu.fixture.settle();
+        self.note_opened();
+    }
+
+    /// What the client does to open a menu in the last one that is open.
+    fn opening(&self, reason: Option<Reason>) -> impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static {
         let (open, serials) = (self.open.clone(), self.serials.clone());
-        self.menu.first.run(move |state, qh| {
+        move |state, qh| {
             let (mut open, mut serials) = (open.lock().unwrap(), serials.lock().unwrap());
-            let serial = if let Some(SameAs(menu)) = reason { serials[menu] } else { state.button_serial() };
+            let serial = match reason {
+                Some(SameAs(menu)) => serials[menu],
+                Some(LastEnter) => state.pointer_serial,
+                Some(Serial(serial)) => serial,
+                Some(NewPress) | None => state.button_serial(),
+            };
             let (surface, xdg_surface) = state.new_xdg_surface(qh);
             let parent = open.iter().flatten().last().map(|(_, parent, _)| parent);
             let popup = state.make_popup(qh, &xdg_surface, parent);
@@ -362,8 +378,10 @@ impl Submenus {
             surface.commit();
             open.push(Some((surface, xdg_surface, popup)));
             serials.push(serial);
-        });
-        self.menu.fixture.settle();
+        }
+    }
+
+    fn note_opened(&mut self) {
         let id = self.open.lock().unwrap().last().unwrap().as_ref().unwrap().0.id().protocol_id();
         self.surfaces.push(id);
     }
@@ -494,20 +512,8 @@ pub fn is_with_a_submenu_while_the_button_is_down() {
     assert_eq!(submenus.keys_go_to(), "window");
 }
 
-/// The keys of a menu must not end up in a window of somebody else.
-pub fn is_with_a_submenu_although_another_window_is_active() {
-    for reason in [NewPress, SameAs(0)] {
-        let mut submenus = Submenus::new(&[]);
-        submenus.menu.activate_second();
-        submenus.open(Some(reason));
-        assert_eq!(submenus.keys_go_to(), "submenu", "{reason:?}");
-        submenus.close(&[1, 0]);
-        assert_eq!(submenus.keys_go_to(), "second window", "{reason:?}");
-    }
-}
-
-/// The same with menus that open after the other window was activated, which the client can do as
-/// long as it has the pointer.
+/// Menus that open after the other window was activated, which the client can do as long as it has
+/// the pointer. The keys of a menu must not end up in a window of somebody else.
 pub fn is_with_menus_opened_while_another_window_is_active() {
     let mut submenus = Submenus::new(&[]);
     submenus.close(&[0]);
@@ -518,4 +524,148 @@ pub fn is_with_menus_opened_while_another_window_is_active() {
     assert_eq!(submenus.keys_go_to(), "third menu");
     submenus.close(&[2, 1]);
     assert_eq!(submenus.keys_go_to(), "second window");
+}
+
+impl Submenus {
+    /// One menu in the first window, closed as the second one is activated. The client is told, but
+    /// keeps it. The pointer is over the first window, which was pressed.
+    fn with_a_closed_menu() -> Self {
+        let submenus = Self::new(&[]);
+        submenus.menu.activate_second();
+        submenus.press_first();
+        assert_eq!(submenus.keys_go_to(), "second window");
+        assert_eq!(submenus.popups_done(), 1);
+        submenus
+    }
+
+    /// Which is enough for a client to be allowed a menu, while the other window stays active.
+    fn press_first(&self) {
+        let compositor = &self.menu.fixture.compositor;
+        compositor.pointer_motion(self.menu.one.id, 10.0, 10.0);
+        compositor.pointer_button(BTN_LEFT, true);
+        compositor.pointer_button(BTN_LEFT, false);
+        self.menu.fixture.settle();
+    }
+
+    fn popups_done(&self) -> u32 {
+        self.menu.first.log(|log| log.popups_done)
+    }
+}
+
+pub fn is_not_taken_by_a_submenu_of_a_closed_menu() {
+    for reason in [SameAs(0), LastEnter, Serial(1)] {
+        let mut submenus = Submenus::with_a_closed_menu();
+        submenus.open(Some(reason));
+        assert_eq!(submenus.keys_go_to(), "second window", "{reason:?}");
+        assert_eq!(submenus.popups_done(), 2, "{reason:?}");
+        // Nor by one in that one.
+        submenus.open(Some(reason));
+        assert_eq!(submenus.keys_go_to(), "second window", "{reason:?}");
+        assert_eq!(submenus.popups_done(), 3, "{reason:?}");
+        submenus.close(&[2, 1, 0]);
+        assert_eq!(submenus.keys_go_to(), "second window", "{reason:?}");
+    }
+}
+
+pub fn is_not_taken_by_way_of_a_popup_without_a_grab() {
+    let mut submenus = Submenus::with_a_closed_menu();
+    let open = submenus.open.clone();
+    submenus.menu.first.run(move |state, qh| {
+        let mut open = open.lock().unwrap();
+        let (surface, xdg_surface) = state.new_xdg_surface(qh);
+        let popup = state.make_popup(qh, &xdg_surface, open[0].as_ref().map(|(_, parent, _)| parent));
+        surface.commit();
+        open.push(Some((surface, xdg_surface, popup)));
+    });
+    submenus.menu.fixture.settle();
+    submenus.open(Some(SameAs(0)));
+    assert_eq!(submenus.keys_go_to(), "second window");
+    assert_eq!(submenus.popups_done(), 2);
+}
+
+/// The client does nothing wrong: it has asked for the submenu before it could know that the menu
+/// is closed.
+pub fn follows_while_a_submenu_is_on_its_way() {
+    let mut submenus = Submenus::new(&[]);
+    submenus.menu.fixture.run_at_once(&submenus.menu.first, submenus.opening(Some(SameAs(0))));
+    let compositor = submenus.menu.fixture.compositor.clone();
+    compositor.activate(submenus.menu.two.id);
+    compositor.pointer_motion(submenus.menu.two.id, 10.0, 10.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    compositor.pointer_button(BTN_LEFT, false);
+    submenus.press_first();
+    submenus.note_opened();
+    assert_eq!(submenus.keys_go_to(), "second window");
+    assert_eq!(submenus.popups_done(), 2);
+    submenus.close(&[1, 0]);
+    assert_eq!(submenus.keys_go_to(), "second window");
+    // It can go on as before.
+    compositor.activate(submenus.menu.one.id);
+    submenus.open(Some(NewPress));
+    assert_eq!(submenus.keys_go_to(), "third menu");
+    assert_eq!(submenus.popups_done(), 2);
+}
+
+/// Like the menus of a menu bar, and one that is opened again on the same surface.
+pub fn is_with_a_menu_opened_again_right_away() {
+    for (was_closed, same_surface) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut submenus = Submenus::new(&[]);
+        if was_closed {
+            submenus.menu.click(&submenus.menu.two);
+            assert_eq!(submenus.popups_done(), 1);
+            submenus.menu.click(&submenus.menu.one);
+        }
+        let open = submenus.open.clone();
+        submenus.menu.fixture.run_at_once(&submenus.menu.first, move |state, qh| {
+            let mut open = open.lock().unwrap();
+            let (surface, xdg_surface, popup) = open[0].take().expect("the menu");
+            popup.destroy();
+            xdg_surface.destroy();
+            let (surface, xdg_surface) = if same_surface {
+                surface.attach(None, 0, 0);
+                surface.commit();
+                let xdg_surface = state.xdg_surface_of(qh, &surface);
+                (surface, xdg_surface)
+            } else {
+                surface.destroy();
+                state.new_xdg_surface(qh)
+            };
+            let popup = state.make_popup(qh, &xdg_surface, None);
+            state.grab_for(&popup);
+            surface.commit();
+            open.push(Some((surface, xdg_surface, popup)));
+        });
+        submenus.menu.fixture.settle();
+        submenus.note_opened();
+        let case = format!("was closed: {was_closed}, same surface: {same_surface}");
+        assert_eq!(submenus.keys_go_to(), "submenu", "{case}");
+        submenus.open(Some(SameAs(0)));
+        assert_eq!(submenus.keys_go_to(), "third menu", "{case}");
+        assert_eq!(submenus.popups_done(), u32::from(was_closed), "{case}");
+        submenus.close(&[2, 1]);
+        assert_eq!(submenus.keys_go_to(), "window", "{case}");
+    }
+}
+
+pub fn leaves_the_submenu_of_an_input_method_open() {
+    let fixture = Fixture::new();
+    let (client, window) = fixture.client_with_window("one", 200, 100, RED);
+    let typist = input_method_client(&fixture);
+    typist.run(|state, qh| state.show(qh, "keys", 300, 80, BLUE));
+    let keys = fixture.wait_for_toplevel("keys", |t| !t.views.is_empty());
+    let compositor = &fixture.compositor;
+    compositor.activate(window.id);
+    compositor.pointer_motion(keys.id, 10.0, 10.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.settle();
+    let menus = Menus::default();
+    for _ in 0..2 {
+        open_nested(&typist, &menus);
+        fixture.settle();
+    }
+    assert_eq!(typist.log(|log| log.popups_done), 0);
+    compositor.key("a", true);
+    compositor.key("a", false);
+    fixture.wait("the keys", || client.log(|log| log.keys == TYPED));
 }

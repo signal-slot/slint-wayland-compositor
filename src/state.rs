@@ -2373,6 +2373,11 @@ impl XdgShellHandler for State {
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
+        // Nothing can be opened in a menu that is closed, or its client could go on with it, and
+        // take the keyboard from the window that the user has turned to.
+        if crate::popups::is_in_closed(&self.popups, surface.wl_surface()) {
+            return surface.send_popup_done();
+        }
         // Which window is active counts below.
         self.follow_destroyed();
         let for_typing = surface.wl_surface().client().is_some_and(|client| ClientState::is_input_method(&client));

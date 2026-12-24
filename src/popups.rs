@@ -1,6 +1,7 @@
 //! What a client has to fulfil for its popups: who may take the keyboard and the pointer with
 //! one, and what can be the parent of one.
 
+use smithay::desktop::PopupManager;
 use smithay::input::pointer::PointerHandle;
 use smithay::input::Seat;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::{Error, XdgWmBase};
@@ -104,15 +105,29 @@ pub fn check_new(display: &DisplayHandle, popup: &PopupSurface, all: &[PopupSurf
 fn is_within_levels(popup: &WlSurface) -> bool {
     let mut current = popup.clone();
     for _ in 0..MAX_LEVELS {
-        let parent = with_states(&current, |states| {
-            states.data_map.get::<XdgPopupSurfaceData>().and_then(|data| data.lock().unwrap().parent.clone())
-        });
-        match parent {
-            Some(parent) if get_role(&parent) == Some(XDG_POPUP_ROLE) => current = parent,
-            _ => return true,
+        match popup_around(&current) {
+            Some(parent) => current = parent,
+            None => return true,
         }
     }
     false
+}
+
+/// The popup another one is in, if it is not one of a toplevel.
+fn popup_around(popup: &WlSurface) -> Option<WlSurface> {
+    let parent = with_states(popup, |states| {
+        states.data_map.get::<XdgPopupSurfaceData>().and_then(|data| data.lock().unwrap().parent.clone())
+    });
+    parent.filter(|parent| get_role(parent) == Some(XDG_POPUP_ROLE))
+}
+
+/// Whether a popup is in one that was closed, on whatever level. Its client was told, but may
+/// not know yet, or not care.
+///
+/// Smithay itself only looks for that while another popup has a grab. `PopupManager` forgets a
+/// popup when it is closed, and knows all others.
+pub fn is_in_closed(popups: &PopupManager, popup: &WlSurface) -> bool {
+    std::iter::successors(popup_around(popup), popup_around).any(|parent| popups.find_popup(&parent).is_none())
 }
 
 /// Ends the client of a surface with an error of `xdg_wm_base`. Smithay does not give away the

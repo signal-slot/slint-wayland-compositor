@@ -128,7 +128,7 @@ pub struct State {
     pub buffer_scale: i32,
     pointer: Option<wl_pointer::WlPointer>,
     /// Serial of the last time the pointer entered.
-    pointer_serial: u32,
+    pub pointer_serial: u32,
     cursor: Option<wl_surface::WlSurface>,
     /// Serial of the last time the keyboard came to the window.
     pub keyboard_serial: u32,
