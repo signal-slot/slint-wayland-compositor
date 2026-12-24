@@ -42,7 +42,7 @@ It has its own runner (`harness = false`) because the testing backend can be set
 
 - It waits, for 30 s at the most, until `#ff00ff` fills exactly 48,76 to 367,315 (every pixel of it, and none anywhere else on the screen) and the compositor has printed its `Clients …` line. It then watches for 2 s for a panic in the output and for the compositor or the client to end, and looks at the pixels once more.
 - It needs `Xvfb` with GLX on Mesa's software rasterizer, the libraries winit loads at run time, a font, `python3` and `setsid`; the `apt-get` line of `ci.yml` has the packages. After a failure, `target/smoke-test` keeps a capture of the screen and what Xvfb and the programs printed (only what there is by then).
-- `TMPDIR` has to be short: the Wayland socket is below it, and with a path of about 70 characters or more its name is too long for a socket.
+- `TMPDIR` can have 87 bytes at the most: the Wayland socket is below it, the path of a Unix socket is limited, and with a longer one the script says so and exits before it builds anything. The protocol tests stop with such a message, too, but only for a `TMPDIR` of more than 84 to 90 bytes, depending on their process ID.
 - Slint renders through GLX there and the client uses shared memory: it says nothing about buffers on the GPU.
 - It depends on `examples/minimal`: the position of the first window (48,48), its 28 px title bar, the window of 1280x800 and the output line starting with `Clients `. The size and color of the client's window are written in both `solid-window.rs` and the script.
 
