@@ -53,6 +53,7 @@ mod hostile_xdg;
 mod popup_edges;
 mod program_start;
 mod rebind;
+mod several_windows;
 mod shell_answers;
 
 /// A compositor without UI, and what it would have told one.
@@ -3298,6 +3299,17 @@ const TESTS: &[(&str, fn())] = &[
     ("presentation_is_not_claimed_without_rendering", presentation_is_not_claimed_without_rendering),
     ("presentation_does_not_pile_up_while_minimized", presentation_does_not_pile_up_while_minimized),
     ("window_goes_away", window_goes_away),
+    ("several_windows_all_go_with_their_client", several_windows::all_go_with_their_client),
+    (
+        "several_windows_closing_the_active_one_leaves_one_active",
+        several_windows::closing_the_active_one_leaves_one_active,
+    ),
+    ("several_windows_keys_follow_the_activation", several_windows::keys_follow_the_activation),
+    (
+        "several_windows_typing_reaches_a_popup_and_then_its_window",
+        several_windows::typing_reaches_a_popup_and_then_its_window,
+    ),
+    ("several_windows_a_popup_stays_with_its_window", several_windows::a_popup_stays_with_its_window),
     ("idle_inhibitor_of_a_visible_toplevel_is_told", idle_inhibitor_of_a_visible_toplevel_is_told),
     ("idle_inhibitor_counts_once_its_window_shows", idle_inhibitor_counts_once_its_window_shows),
     ("idle_is_not_inhibited_by_a_minimized_toplevel", idle_is_not_inhibited_by_a_minimized_toplevel),
