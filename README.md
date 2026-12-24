@@ -91,6 +91,10 @@ system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`
 `libseat-dev`, the last one not in the `noseat` variant. For `bind-wayland-display` install
 `libwayland-dev`.
 
+With Skia (`renderer-skia`) and an existing lock file, the build may stop in `bindgen` because
+`syn::file::File` does not implement `syn::parse_quote::ParseQuote`.
+`cargo update prettyplease --precise 0.3.0` helps.
+
 At run time a compositor needs the libraries it is linked to, `libfontconfig1` and `libxkbcommon0`,
 and others that it only loads while it runs, so that neither the build nor `ldd` asks for them.
 Buffers of clients on the GPU need libEGL (`libegl1`, with a driver like Mesa's `libegl-mesa0`). A
@@ -106,6 +110,9 @@ theme, such as `adwaita-icon-theme` of Debian and Ubuntu: without one, the point
 invisible after it was over a client that draws or hides its own cursor, because winit then loads
 cursors from an XCursor theme (a Slint program without this crate does the same after hiding its
 cursor).
+
+Programs the compositor starts run with its user and groups. Where it runs as root, or in the groups
+`video`, `render` and `input` for the linuxkms backend, so do they, and they can open those devices.
 
 ## Slint versions
 
@@ -239,11 +246,21 @@ display then.
   input methods that compose text from the keys of a keyboard do not work, on-screen keyboards do.
 - While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
-- A menu of a client stays open when the user interface is clicked outside of the windows of
-  clients, like on an empty desktop.
+- A menu of a client stays open, and keeps the keyboard, when the user interface is clicked outside
+  of the windows of clients, like on an empty desktop or a task bar; a click on a window of another
+  client closes it. Until there is a call for this, a user interface can do it on such a press with
+  `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
+  a click of the left button (272) on nothing.
 - A menu that is open keeps the keyboard when the application activates another window without a
   click on it, or minimizes the only window: what is typed goes to the menu until it closes.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
+  The keymap clients get is xkbcommon's default, a US layout unless `XKB_DEFAULT_LAYOUT` and its
+  neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor, and only its first layout is
+  searched. A character it has no key for is dropped. With the US layout that is every accented
+  letter and every letter of scripts like Cyrillic, and so also the Ctrl and Alt shortcuts typed on
+  a Cyrillic layout: set `XKB_DEFAULT_LAYOUT` to the layout of your keyboard. What is composed with
+  dead keys, too, arrives only if the keymap has a key for that character, and with Slint's winit
+  backend a dead key followed by space types a space.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
   property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
   `Compositor::set_stacking_order()`. A UI that says nothing leaves it to a guess: the window that
@@ -281,4 +298,4 @@ which requires attribution and does not permit use in embedded systems, and a
 
 `examples/launcher` is derived from `demos/launcher` of Slint (MIT) and contains the Inter font
 (OFL-1.1) and two background images that are brand material of Slint (CC-BY-ND-4.0, unmodified);
-see its README.
+see its README. These files are not in the published package of the library.
