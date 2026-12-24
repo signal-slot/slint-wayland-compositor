@@ -218,7 +218,7 @@ smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces re
 
 What was measured on the boards below is from before frame callbacks followed rendering, and there was no presentation-time then: neither has been tried on a board.
 
-`cross/cargo.sh` runs cargo for `aarch64-unknown-linux-gnu` in a container (`cross/Dockerfile`: Debian bookworm with the cross toolchain and the arm64 libraries Slint's linuxkms backend links to; needs Docker, the image is built on first use). Results are in `target/cross/aarch64-unknown-linux-gnu/release`.
+`cross/cargo.sh` runs cargo for `aarch64-unknown-linux-gnu` in a container (`cross/Dockerfile`: Debian bookworm with the cross toolchain and the arm64 libraries Slint's linuxkms backend links to; needs Docker; the image is built on first use, and again when the minimum Rust version (`rust-version` in `Cargo.toml`) or the Dockerfile changes, and old images stay on disk). Results are in `target/cross/aarch64-unknown-linux-gnu/release`.
 
 ```sh
 cross/cargo.sh build --release -p launcher --features backend-linuxkms-noseat,bind-wayland-display,renderer-skia
