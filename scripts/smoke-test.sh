@@ -4,8 +4,10 @@
 #   scripts/smoke-test.sh
 #
 # The client is examples/minimal/examples/solid-window.rs: one window of one color, in shared
-# memory. The test passes when that color fills the place where ui/main.slint puts the first
-# window, and nothing around it, while the compositor keeps running and has not panicked.
+# memory. The test waits, for 30 s at the most, until that color fills exactly the place where
+# ui/main.slint puts the first window: no pixel less, and none anywhere else on the screen. It
+# then watches for 2 s more, for a panic in the output and for the compositor or the client to
+# end, looks at the pixels once more, and only then passes.
 # Slint renders with FemtoVG through GLX on a software rasterizer: this says nothing about
 # buffers on the GPU.
 #
@@ -87,6 +89,11 @@ xvfb=$!
 tries=0
 while [ "$(wc -l <"$work/display")" -eq 0 ]; do
     tries=$((tries + 1))
+    # The shell has reaped it by now if it is gone, as it does while it waits for sleep.
+    if ! kill -0 "$xvfb" 2>/dev/null; then
+        xvfb=
+        fail "Xvfb exited before it was ready"
+    fi
     if [ "$tries" -gt 100 ]; then
         fail "Xvfb did not start within 10 s"
     fi
@@ -97,12 +104,12 @@ display=:$(cat "$work/display")
 # The compositor gets the command line as it is, so that the path needs no quoting for its
 # shell. The renderer is named for Slint not to fall back to another one, and
 # SLINT_DEBUG_PERFORMANCE makes it print what it renders with. The client gets all of this
-# as well, and WAYLAND_DISPLAY from the compositor.
+# as well, and WAYLAND_DISPLAY from the compositor. Its end is told in the output.
 env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SLINT_FULLSCREEN \
     DISPLAY="$display" XDG_RUNTIME_DIR="$work/runtime" LIBGL_ALWAYS_SOFTWARE=1 \
     SLINT_BACKEND=winit-femtovg SLINT_SCALE_FACTOR=1 SLINT_DEBUG_PERFORMANCE=refresh_lazy,console \
     SMOKE_TEST_CLIENT="$target/debug/examples/solid-window" \
-    setsid "$target/debug/minimal" 'exec "$SMOKE_TEST_CLIENT"' >"$work/minimal.log" 2>&1 &
+    setsid "$target/debug/minimal" '"$SMOKE_TEST_CLIENT"; echo "client exited with status $?"' >"$work/minimal.log" 2>&1 &
 minimal=$!
 
 # In the background, as a shell handles signals during `wait` but not during a command.
@@ -115,6 +122,8 @@ import zlib
 screen_path, pid, log_path, png_path = sys.argv[1:]
 
 TIMEOUT = 30
+# How long things have to stay as they are after the window was first seen.
+WATCH = 2
 SCREEN = (1280, 800)
 # What solid-window draws: its size and color.
 WIDTH, HEIGHT = 320, 240
@@ -195,7 +204,21 @@ def wrong_pixels(screen):
     for x, y in OUTSIDE:
         if screen.pixel(x, y) == COLOR:
             wrong.append(f"{x},{y} outside of the window: expected another color than {name(COLOR)}")
+    # The samples are 2 px from the edges. Looking at every pixel takes a second, so only now.
+    if not wrong:
+        count, bounds = colored(screen)
+        if count != WIDTH * HEIGHT or bounds != (LEFT, TOP, RIGHT, BOTTOM):
+            wrong.append(f"expected exactly the {WIDTH * HEIGHT} pixels of the window in {name(COLOR)}")
     return wrong
+
+
+def colored(screen):
+    """How many pixels of the screen have the color, and the left, top, right and bottom of them."""
+    places = [(x, y) for y in range(screen.height) for x in range(screen.width) if screen.pixel(x, y) == COLOR]
+    if not places:
+        return 0, None
+    columns, rows = zip(*places)
+    return len(places), (min(columns), min(rows), max(columns), max(rows))
 
 
 def running():
@@ -207,50 +230,68 @@ def running():
         return False
 
 
-def problems():
-    """What is not as it should be, and whether waiting can change that."""
+def ended():
+    """What has gone wrong that waiting cannot change."""
     # Before looking at the output, for that to be complete when it is not running.
     alive = running()
-    with open(log_path, errors="replace") as log:
-        lines = log.read().splitlines()
+    lines = output()
     if any("panicked at" in line for line in lines):
-        return ["there is a panic in the output"], False
+        return ["there is a panic in the output"]
     if not alive:
-        return ["the compositor is not running anymore"], False
-    wrong = wrong_pixels(capture())
-    # minimal prints this from a timer after a second: its event loop is still running then.
-    if not any(line.startswith("Clients ") for line in lines):
-        wrong.append("the compositor has not told yet which buffers clients can use")
-    return wrong, True
+        return ["the compositor is not running anymore"]
+    return [line for line in lines if line.startswith("client exited")]
+
+
+def output():
+    with open(log_path, errors="replace") as log:
+        return log.read().splitlines()
 
 
 def fail(found):
     print(f"expected {name(COLOR)} from {LEFT},{TOP} to {RIGHT},{BOTTOM}", file=sys.stderr)
     for problem in found:
         print(f"  {problem}", file=sys.stderr)
+    # A compositor that panics is about to end.
+    if any("panicked at" in line for line in output()):
+        end = time.monotonic() + 2
+        while running() and time.monotonic() < end:
+            time.sleep(0.1)
     screen = capture()
-    places = [(x, y) for y in range(screen.height) for x in range(screen.width) if screen.pixel(x, y) == COLOR]
-    if places:
-        columns, rows = zip(*places)
-        found = f"{len(places)} pixels, from {min(columns)},{min(rows)} to {max(columns)},{max(rows)}"
-    else:
-        found = "nowhere"
-    print(f"found {name(COLOR)} on the screen: {found}", file=sys.stderr)
+    # Without the compositor, its window is gone from the screen as well.
+    if running():
+        count, bounds = colored(screen)
+        where = "nowhere"
+        if bounds:
+            where = "{} pixels, from {},{} to {},{}".format(count, *bounds)
+        print(f"found {name(COLOR)} on the screen: {where}", file=sys.stderr)
     screen.write_png(png_path)
     sys.exit(1)
 
 
 deadline = time.monotonic() + TIMEOUT
 while True:
-    found, waiting_helps = problems()
+    if found := ended():
+        fail(found)
+    found = wrong_pixels(capture())
+    # minimal prints this from a timer after a second: its event loop is still running then.
+    if not any(line.startswith("Clients ") for line in output()):
+        found.append("the compositor has not told yet which buffers clients can use")
     if not found:
         break
-    if not waiting_helps:
-        fail(found)
     if time.monotonic() > deadline:
         fail(found + [f"gave up after {TIMEOUT} s"])
     time.sleep(0.1)
-print(f"{name(COLOR)} fills {LEFT},{TOP} to {RIGHT},{BOTTOM} and nothing around it")
+
+end = time.monotonic() + WATCH
+while time.monotonic() < end:
+    if found := ended():
+        fail(found)
+    time.sleep(0.1)
+found = wrong_pixels(capture())
+# Asked after the pixels, as what has ended is the better explanation for them.
+if found := ended() or found:
+    fail(found)
+print(f"{name(COLOR)} fills {LEFT},{TOP} to {RIGHT},{BOTTOM} and nothing else, and still did {WATCH} s later")
 PYTHON
 check=$!
 if ! wait "$check"; then
