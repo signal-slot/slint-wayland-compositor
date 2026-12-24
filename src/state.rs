@@ -642,6 +642,7 @@ impl State {
         self.events.extend(self.text_inputs.changes(place).map(Event::TextInputChanged));
         let input_method = self.text_inputs.input_method.connection_change();
         self.events.extend(input_method.map(Event::InputMethodConnectedChanged));
+        self.note_gone_driver_buffers();
     }
 
     /// Keys must not go on into what cannot be seen, because its buffer is refused: a window
@@ -1111,6 +1112,8 @@ impl State {
         // What clients have drawn just now belongs into the frame, and finds out about the
         // textures of buffers that are gone already before these are deleted.
         self.convert_committed();
+        // Including those the clients destroyed just now, which make room for new ones.
+        self.note_gone_driver_buffers();
         let Some(importer) = &mut self.importer else { return };
         for buffer in self.dead_buffers.drain(..) {
             importer.forget(&buffer);
@@ -1125,6 +1128,15 @@ impl State {
             }
         }
         self.rendering = false;
+    }
+
+    /// Does for buffers of the driver's own protocol what `buffer_destroyed()` does for
+    /// dmabufs: nobody calls that for them, so they have to be looked at.
+    fn note_gone_driver_buffers(&mut self) {
+        let Some(importer) = &mut self.importer else { return };
+        let gone = importer.take_gone_driver_buffers();
+        self.needs_redraw |= !gone.is_empty();
+        self.dead_buffers.extend(gone);
     }
 
     /// Stops to take buffers on the GPU, because the OpenGL context is about to go away.

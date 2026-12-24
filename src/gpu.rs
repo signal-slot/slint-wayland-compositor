@@ -74,6 +74,28 @@ pub struct GpuImporter {
     pixel_limit: usize,
     #[cfg(feature = "bind-wayland-display")]
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
+    #[cfg(feature = "bind-wayland-display")]
+    driver_buffers: DriverBuffers,
+}
+
+/// The buffers of the driver's protocol that something is kept for.
+///
+/// The driver creates and destroys them without smithay, which therefore does not tell when
+/// they are gone. wayland-backend knows: it has libwayland tell it when a `wl_resource` that
+/// is not its own is destroyed, by its client or together with it, from the moment it first
+/// gets to see it. The ids are good as keys because they are of that one object: another
+/// buffer that gets the same number in the protocol, or the same address, has another id.
+#[cfg(feature = "bind-wayland-display")]
+#[derive(Default)]
+struct DriverBuffers(Vec<ObjectId>);
+
+#[cfg(feature = "bind-wayland-display")]
+impl DriverBuffers {
+    /// Takes out those that are gone. This is asked all the time, and reads one flag for
+    /// each buffer: `Resource::is_alive()` would take a lock for each.
+    fn take_gone(&mut self) -> Vec<ObjectId> {
+        self.0.extract_if(.., |buffer| buffer.as_ptr().is_null()).collect()
+    }
 }
 
 impl GpuImporter {
@@ -132,6 +154,8 @@ impl GpuImporter {
             pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4,
             #[cfg(feature = "bind-wayland-display")]
             reader: None,
+            #[cfg(feature = "bind-wayland-display")]
+            driver_buffers: DriverBuffers::default(),
         })
     }
 
@@ -255,6 +279,7 @@ impl GpuImporter {
             // Only now that nothing can fail anymore: `knows()` does not see a buffer without
             // a texture, so nothing would ever take it out of the count again.
             self.pixels.insert(id.clone(), width * height);
+            self.driver_buffers.0.push(id.clone());
             self.textures.insert(id, Texture { id: texture, image: image.clone(), _contents: Some(contents) });
             Some(image)
         }
@@ -313,6 +338,18 @@ impl GpuImporter {
         Some((id, image))
     }
 
+    /// The buffers of the driver's protocol that are gone since this was last asked, for
+    /// [`Self::forget`]. Does not need the OpenGL context.
+    #[cfg(feature = "bind-wayland-display")]
+    pub fn take_gone_driver_buffers(&mut self) -> Vec<ObjectId> {
+        self.driver_buffers.take_gone()
+    }
+
+    #[cfg(not(feature = "bind-wayland-display"))]
+    pub fn take_gone_driver_buffers(&mut self) -> Vec<ObjectId> {
+        Vec::new()
+    }
+
     /// Frees what belongs to a buffer. The OpenGL context has to be current.
     pub fn forget(&mut self, buffer: &ObjectId) {
         if let Some(texture) = self.textures.remove(buffer) {
@@ -337,5 +374,139 @@ impl Drop for GpuImporter {
         for buffer in buffers {
             self.forget(&buffer);
         }
+    }
+}
+
+/// Buffers made the way a driver makes them: with libwayland-server, behind the back of
+/// wayland-server and smithay. `cargo test --lib --features bind-wayland-display` runs these.
+#[cfg(all(test, feature = "bind-wayland-display"))]
+mod tests {
+    use std::ffi::c_int;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use smithay::reexports::wayland_server::Display;
+
+    use super::*;
+
+    // The dependencies may have been built to open the library when they run.
+    #[link(name = "wayland-server")]
+    extern "C" {
+        static wl_buffer_interface: c_void;
+        fn wl_display_get_client_list(display: *mut c_void) -> *mut c_void;
+        fn wl_client_from_link(link: *mut c_void) -> *mut c_void;
+        fn wl_resource_create(client: *mut c_void, interface: *const c_void, version: c_int, id: u32) -> *mut c_void;
+        fn wl_resource_set_implementation(
+            resource: *mut c_void,
+            requests: *const c_void,
+            data: *mut c_void,
+            destroyed: Option<extern "C" fn(*mut c_void)>,
+        );
+        fn wl_resource_destroy(resource: *mut c_void);
+    }
+
+    /// The handlers for the requests of `wl_buffer`, of which there is one.
+    static REQUESTS: extern "C" fn(*mut c_void, *mut c_void) = destroy;
+
+    extern "C" fn destroy(_client: *mut c_void, buffer: *mut c_void) {
+        // SAFETY: libwayland calls this with the object the request is for.
+        unsafe { wl_resource_destroy(buffer) };
+    }
+
+    /// The number a client gives to the first object it creates: 1 is its `wl_display`.
+    const FIRST: u32 = 2;
+
+    /// A server with one client, which is nothing but its end of the connection.
+    struct Fixture {
+        display: Display<()>,
+        client: UnixStream,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let display = Display::new().unwrap();
+            let (client, server) = UnixStream::pair().unwrap();
+            display.handle().insert_client(server, Arc::new(())).unwrap();
+            Self { display, client }
+        }
+
+        /// What `WlBuffer::id()` is for a new buffer when a client attaches it.
+        fn create_buffer(&self, number: u32) -> ObjectId {
+            // SAFETY: the display has one client, so the first link is that of a client. The
+            // object is a `wl_buffer`, and its handlers are there for good.
+            unsafe {
+                let list = wl_display_get_client_list(self.display.handle().backend_handle().display_ptr().cast());
+                // `struct wl_list` is the pointers to the previous and the next link.
+                let [_, first] = *list.cast::<[*mut c_void; 2]>();
+                let client = wl_client_from_link(first);
+                let buffer = wl_resource_create(client, &raw const wl_buffer_interface, 1, number);
+                assert!(!buffer.is_null());
+                wl_resource_set_implementation(buffer, (&raw const REQUESTS).cast(), std::ptr::null_mut(), None);
+                let id = ObjectId::from_ptr(WlBuffer::interface(), buffer.cast()).unwrap();
+                assert_eq!(id, ObjectId::from_ptr(WlBuffer::interface(), buffer.cast()).unwrap());
+                id
+            }
+        }
+
+        /// Has the client send `wl_buffer.destroy`.
+        fn destroy_buffer(&mut self, number: u32) {
+            let size_and_opcode: u32 = 8 << 16;
+            self.client.write_all(&[number.to_ne_bytes(), size_and_opcode.to_ne_bytes()].concat()).unwrap();
+            self.dispatch();
+        }
+
+        fn dispatch(&mut self) {
+            self.display.dispatch_clients(&mut ()).unwrap();
+        }
+    }
+
+    #[test]
+    fn driver_buffer_is_gone_when_its_client_destroys_it() {
+        let mut server = Fixture::new();
+        let (first, second) = (server.create_buffer(FIRST), server.create_buffer(FIRST + 1));
+        let mut buffers = DriverBuffers(vec![first.clone(), second]);
+        server.dispatch();
+        assert_eq!(buffers.take_gone(), []);
+
+        server.destroy_buffer(FIRST);
+        assert_eq!(buffers.take_gone(), [first]);
+        assert_eq!(buffers.take_gone(), [], "told once");
+        assert_eq!(buffers.0.len(), 1, "the other one is still there");
+    }
+
+    #[test]
+    fn driver_buffers_are_gone_when_their_client_is() {
+        let mut server = Fixture::new();
+        let ids = [server.create_buffer(FIRST), server.create_buffer(FIRST + 1)];
+        let mut buffers = DriverBuffers(ids.to_vec());
+        assert_eq!(buffers.take_gone(), []);
+
+        server.client.shutdown(std::net::Shutdown::Both).unwrap();
+        server.dispatch();
+        assert_eq!(buffers.take_gone(), ids);
+    }
+
+    #[test]
+    #[allow(clippy::mutable_key_type)] // neither the hash nor `==` read what can change
+    fn driver_buffer_is_not_taken_for_one_that_had_its_number() {
+        let mut server = Fixture::new();
+        let old = server.create_buffer(FIRST);
+        let mut kept = HashMap::from([(old.clone(), "old")]);
+        let mut buffers = DriverBuffers(vec![old.clone()]);
+        server.destroy_buffer(FIRST);
+
+        // Before anybody has looked: what is kept for the old one is still there.
+        let new = server.create_buffer(FIRST);
+        assert_eq!(new.protocol_id(), old.protocol_id());
+        assert_ne!(new, old);
+        assert_eq!(kept.get(&new), None);
+
+        kept.insert(new.clone(), "new");
+        buffers.0.push(new.clone());
+        assert_eq!(buffers.take_gone(), std::slice::from_ref(&old));
+        kept.remove(&old);
+        assert_eq!(kept.get(&new), Some(&"new"));
+        assert_eq!(buffers.0, [new]);
     }
 }
