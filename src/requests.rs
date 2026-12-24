@@ -227,6 +227,9 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
 
     fn destroyed(state: &mut Self, client: ClientId, subsurface: &WlSubsurface, data: &SubsurfaceUserData) {
         <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, subsurface, data);
+        // The surface is gone from its parent at once, without a commit, and cannot be traced back
+        // to its toplevel anymore.
+        state.mark_all_dirty();
     }
 }
 

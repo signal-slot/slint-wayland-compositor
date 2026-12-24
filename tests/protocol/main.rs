@@ -20,6 +20,7 @@ mod input_region;
 mod menu_focus;
 mod refusals;
 mod scale;
+mod subsurface_moves;
 
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
@@ -3457,6 +3458,23 @@ const TESTS: &[(&str, fn())] = &[
         hostile_requests::hostile_damage_limit_leaves_everything_damaged,
     ),
     ("subsurface_is_a_view_of_its_window", subsurface_is_a_view_of_its_window),
+    (
+        "subsurface_moves_desynchronized_with_a_commit_of_the_parent",
+        subsurface_moves::desynchronized_with_a_commit_of_the_parent,
+    ),
+    (
+        "subsurface_moves_desynchronized_with_a_commit_of_an_outer_subsurface",
+        subsurface_moves::desynchronized_with_a_commit_of_an_outer_subsurface,
+    ),
+    (
+        "subsurface_moves_synchronized_only_with_a_commit_of_the_parent",
+        subsurface_moves::synchronized_only_with_a_commit_of_the_parent,
+    ),
+    (
+        "subsurface_moves_nested_in_a_synchronized_one_only_with_the_window",
+        subsurface_moves::nested_in_a_synchronized_one_only_with_the_window,
+    ),
+    ("subsurface_moves_destroyed_leaves_at_once", subsurface_moves::destroyed_leaves_at_once),
     ("single_pixel_window_has_the_size_of_its_viewport", single_pixel_window_has_the_size_of_its_viewport),
     ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),
     ("single_pixel_buffer_frees_shared_memory", single_pixel_buffer_frees_shared_memory),
