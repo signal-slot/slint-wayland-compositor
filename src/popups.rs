@@ -84,7 +84,7 @@ fn is_within_levels(popup: &WlSurface) -> bool {
 
 /// Ends the client of a surface with an error of `xdg_wm_base`. Smithay does not give away the
 /// object the popup was made with, so it is one the client has.
-fn post_error(display: &DisplayHandle, surface: &WlSurface, error: Error, message: &str) {
+pub fn post_error(display: &DisplayHandle, surface: &WlSurface, error: Error, message: &str) {
     let Some(client) = surface.client() else { return };
     let mut shell = None;
     let _ = display.backend_handle().with_all_objects_for(client.id(), |id| {

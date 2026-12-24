@@ -6,15 +6,18 @@
 //! The interfaces that is about are dispatched by hand below: what the protocol forbids is a
 //! protocol error, what is only extreme is cut down, and everything else is forwarded. The rest
 //! of the file is what `delegate_xdg_shell!` stands for, without these interfaces.
+//!
+//! Clients that ask for one configure after the other and answer none are ended here, too.
 
 use smithay::reexports::wayland_protocols::xdg::shell::server::{
     xdg_popup::XdgPopup,
     xdg_positioner::{self, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
-    xdg_wm_base::XdgWmBase,
+    xdg_wm_base::{self, XdgWmBase},
 };
 use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
     delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource as _,
 };
@@ -22,8 +25,20 @@ use smithay::wayland::shell::xdg::{
     XdgPositionerUserData, XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData,
 };
 
+use crate::limits::count_configures;
+use crate::popups::post_error;
 use crate::state::State;
 use crate::MAX_SIZE;
+
+/// Ends the client of a toplevel or a popup if too many configures wait for its answer.
+///
+/// This is only for requests of the client itself. Nobody looks when the UI is the reason for a
+/// configure: a client that hangs must not be disconnected because its window is resized.
+pub fn limit_configures(display: &DisplayHandle, surface: &WlSurface) {
+    if let Err(message) = count_configures(surface) {
+        post_error(display, surface, xdg_wm_base::Error::Unresponsive, message);
+    }
+}
 
 /// Cuts a stretch that is not empty down to the part between `-MAX_SIZE` and `MAX_SIZE`, of
 /// which at least one pixel is left. An empty or negative one stays what it is.
@@ -125,7 +140,20 @@ impl Dispatch<XdgToplevel, XdgShellSurfaceUserData> for State {
                 return;
             }
         }
+        // Most of these configures are sent later, with the answer of the UI or the next frame.
+        // Those the requests before led to are what is counted then.
+        let leads_to_configure = matches!(
+            request,
+            Request::SetMaximized
+                | Request::UnsetMaximized
+                | Request::SetFullscreen { .. }
+                | Request::UnsetFullscreen
+                | Request::SetMinimized
+        );
         <XdgShellState as Dispatch<_, _, Self>>::request(state, client, toplevel, request, data, display, data_init);
+        if leads_to_configure {
+            state.limit_configures_of_client(&toplevel.id());
+        }
     }
 
     fn destroyed(state: &mut Self, client: ClientId, toplevel: &XdgToplevel, data: &XdgShellSurfaceUserData) {

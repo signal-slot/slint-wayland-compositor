@@ -68,6 +68,7 @@ use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
 use crate::text_input::TextInputs;
+use crate::xdg_requests::limit_configures;
 use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, View};
 
 /// Per client data required by smithay.
@@ -385,6 +386,18 @@ impl State {
 
     fn entry(&self, id: u32) -> Option<&ToplevelEntry> {
         self.toplevels.iter().find(|t| t.id == id)
+    }
+
+    /// Checks all toplevels of the client that has this object, see [`limit_configures`]. What a
+    /// client asks for one of them can lead to a configure of another: when a toplevel is
+    /// minimized, activated or closed, another one becomes or was the active one.
+    ///
+    /// This is for request handlers. With libwayland-server, a client that is ended elsewhere
+    /// only goes with its next request.
+    pub fn limit_configures_of_client(&self, object: &ObjectId) {
+        for entry in self.toplevels.iter().filter(|t| t.surface().id().same_client_as(object)) {
+            limit_configures(&self.display_handle, entry.surface());
+        }
     }
 
     /// The toplevel a surface belongs to, be it as subsurface or through a popup.
@@ -1725,11 +1738,14 @@ impl CompositorHandler for State {
             entry.window.on_commit();
             if !entry.toplevel().is_initial_configure_sent() {
                 entry.toplevel().send_configure();
+                // A client can have this again and again by taking the content away.
+                limit_configures(&self.display_handle, surface);
             }
         } else if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
             if !popup.is_initial_configure_sent() {
                 // Fails only if the popup is gone already.
                 let _ = popup.send_configure();
+                limit_configures(&self.display_handle, surface);
             }
         }
 
@@ -1862,6 +1878,7 @@ impl XdgShellHandler for State {
             return;
         }
         self.activate_next(entry.id);
+        self.limit_configures_of_client(&surface.wl_surface().id());
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1885,6 +1902,7 @@ impl XdgShellHandler for State {
             state.positioner = positioner;
         });
         surface.send_repositioned(token);
+        limit_configures(&self.display_handle, surface.wl_surface());
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
@@ -2031,6 +2049,7 @@ impl State {
         toplevel.with_pending_state(|state| state.decoration_mode = Some(mode));
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
+            limit_configures(&self.display_handle, toplevel.wl_surface());
         }
     }
 }

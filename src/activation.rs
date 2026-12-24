@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use smithay::input::Seat;
 use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::{DisplayHandle, Resource as _};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
@@ -101,6 +101,8 @@ impl XdgActivationHandler for State {
     /// Called for tokens that are kept only.
     fn request_activation(&mut self, token: XdgActivationToken, data: XdgActivationTokenData, surface: WlSurface) {
         self.activation.tokens.remove_token(&token);
+        // follow_activation() configures the toplevel and the one that was active until then.
+        self.limit_configures_of_client(&surface.id());
         if data.timestamp.elapsed() >= LIFETIME {
             return;
         }
