@@ -12,7 +12,8 @@
 # buffers on the GPU.
 #
 # Needs Xvfb with GLX (Mesa's software rasterizer), a font, and python3. After a failure,
-# target/smoke-test has a capture of the screen and what the programs printed.
+# target/smoke-test has a capture of the screen and what the programs printed. The output ends
+# with the reason, below those logs.
 set -e
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
@@ -26,10 +27,21 @@ for program in Xvfb python3 setsid; do
     fi
 done
 
+# The compositor's socket is in the directory the test makes below TMPDIR, and the path of a
+# Unix socket can have 107 bytes at the most. XXXXXX is as long as what mktemp puts there.
+template=${TMPDIR:-/tmp}/st.XXXXXX
+socket=$template/wayland-0
+length=$(printf %s "$socket" | wc -c)
+if [ "$length" -gt 107 ]; then
+    echo "smoke test: TMPDIR is too long: the path of the Wayland socket would have $length bytes," \
+        "107 is the most; set TMPDIR to a shorter directory than ${TMPDIR:-/tmp}" >&2
+    exit 1
+fi
+
 cargo build --target-dir "$target" -p minimal --bin minimal --example solid-window
 
 rm -rf "$results"
-work=$(mktemp -d "${TMPDIR:-/tmp}/smoke-test.XXXXXX")
+work=$(mktemp -d "$template")
 xvfb=
 minimal=
 check=
@@ -57,9 +69,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 fail() { # <message>
-    echo "smoke test FAILED: $1" >&2
     mkdir -p "$results"
-    for output in xvfb.log minimal.log screen.png; do
+    for output in xvfb.log minimal.log check.log screen.png; do
         if [ -f "$work/$output" ]; then
             cp "$work/$output" "$results/"
         fi
@@ -72,13 +83,17 @@ fail() { # <message>
         fi
     done
     echo "--- kept in $results" >&2
+    # The reason comes last, for the logs not to push it out of sight.
+    if [ -f "$work/check.log" ]; then
+        cat "$work/check.log" >&2
+    fi
+    echo "smoke test FAILED: $1" >&2
     exit 1
 }
 
 # Xvfb picks a free display and writes its number once it accepts clients. With -fbdir the
 # screen is a file in the format of xwd.
 mkdir "$work/screen"
-mkdir -m 700 "$work/runtime"
 # The redirections of a command in the background are made by its own process: what is read
 # while it starts has to be there before.
 : >"$work/display"
@@ -106,14 +121,14 @@ display=:$(cat "$work/display")
 # SLINT_DEBUG_PERFORMANCE makes it print what it renders with. The client gets all of this
 # as well, and WAYLAND_DISPLAY from the compositor. Its end is told in the output.
 env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET -u SLINT_FULLSCREEN \
-    DISPLAY="$display" XDG_RUNTIME_DIR="$work/runtime" LIBGL_ALWAYS_SOFTWARE=1 \
+    DISPLAY="$display" XDG_RUNTIME_DIR="$work" LIBGL_ALWAYS_SOFTWARE=1 \
     SLINT_BACKEND=winit-femtovg SLINT_SCALE_FACTOR=1 SLINT_DEBUG_PERFORMANCE=refresh_lazy,console \
     SMOKE_TEST_CLIENT="$target/debug/examples/solid-window" \
     setsid "$target/debug/minimal" '"$SMOKE_TEST_CLIENT"; echo "client exited with status $?"' >"$work/minimal.log" 2>&1 &
 minimal=$!
 
 # In the background, as a shell handles signals during `wait` but not during a command.
-python3 -I - "$work/screen/Xvfb_screen0" "$minimal" "$work/minimal.log" "$work/screen.png" <<'PYTHON' &
+python3 -I - "$work/screen/Xvfb_screen0" "$minimal" "$work/minimal.log" "$work/screen.png" 2>"$work/check.log" <<'PYTHON' &
 import struct
 import sys
 import time
@@ -260,10 +275,10 @@ def fail(found):
     # Without the compositor, its window is gone from the screen as well.
     if running():
         count, bounds = colored(screen)
-        where = "nowhere"
+        where = f"the color {name(COLOR)} was not found on the screen"
         if bounds:
-            where = "{} pixels, from {},{} to {},{}".format(count, *bounds)
-        print(f"found {name(COLOR)} on the screen: {where}", file=sys.stderr)
+            where = "found {} on the screen: {} pixels, from {},{} to {},{}".format(name(COLOR), count, *bounds)
+        print(where, file=sys.stderr)
     screen.write_png(png_path)
     sys.exit(1)
 
