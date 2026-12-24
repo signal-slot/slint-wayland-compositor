@@ -56,7 +56,7 @@ use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
 use crate::buffer::{
-    image_from_buffer, image_from_single_pixel, shm_bytes, shm_layout, Previous, ShmLayout, ShmMemory,
+    image_from_buffer, image_from_single_pixel, is_showable, shm_bytes, shm_layout, Previous, ShmLayout, ShmMemory,
     DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::frames::{has_callbacks, FrameWait, Occasion};
@@ -529,7 +529,11 @@ impl State {
             CursorImageStatus::Hidden => Cursor::Hidden,
             CursorImageStatus::Named(icon) => Cursor::Named(icon.name()),
             CursorImageStatus::Surface(surface) => {
-                let Some((_, image)) = self.images.get(&surface.id()) else { return Cursor::Hidden };
+                let Some((_, image)) = self.images.get(&surface.id()) else {
+                    // A picture that is not shown must not take the pointer away.
+                    let refused = self.refused.contains_key(&surface.id());
+                    return if refused { Cursor::Named("default") } else { Cursor::Hidden };
+                };
                 with_states(surface, |states| {
                     let hotspot = states
                         .data_map
@@ -608,6 +612,7 @@ impl State {
         if std::mem::take(&mut self.drag_changed) {
             self.events.push(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
         }
+        self.leave_what_is_refused();
         let mut dirty: Vec<u32> = self.dirty.drain().collect();
         dirty.sort_unstable();
         for id in dirty {
@@ -631,6 +636,49 @@ impl State {
         self.events.extend(self.text_inputs.changes(place).map(Event::TextInputChanged));
         let input_method = self.text_inputs.input_method.connection_change();
         self.events.extend(input_method.map(Event::InputMethodConnectedChanged));
+    }
+
+    /// Keys must not go on into what cannot be seen, because its buffer is refused: a window
+    /// hands the focus on, like one that is minimized, and a menu is closed.
+    fn leave_what_is_refused(&mut self) {
+        let gone: Vec<u32> = self
+            .toplevels
+            .iter()
+            .filter(|entry| entry.announced && self.refused.contains_key(&entry.surface().id()))
+            .map(|entry| entry.id)
+            .collect();
+        for id in gone {
+            self.deactivate(id);
+        }
+        self.close_refused_menu();
+    }
+
+    /// Closes the menu that has a grab if it cannot be seen, or what it is a menu of.
+    fn close_refused_menu(&mut self) {
+        if self.refused.is_empty() {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        let popup = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>()?.open_menu()).flatten();
+        let Some(mut popup) = popup else { return };
+        // From the menu that has the keyboard down to the window, until something is refused.
+        let Some(mut part) = popup.current_grab() else { return };
+        while !self.refused.contains_key(&part.id()) {
+            let parent = match self.popups.find_popup(&part) {
+                Some(PopupKind::Xdg(menu)) => menu.get_parent_surface(),
+                _ => None,
+            };
+            let Some(parent) = parent else { return };
+            part = parent;
+        }
+        // Before the menu is closed, so that keys that are down are released in there.
+        self.end_keyboard_grab(&popup);
+        popup.ungrab(PopupUngrabStrategy::All);
+        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
+        pointer.unset_grab(self, serial, time);
+        pointer.frame(self);
+        // Its views go with it.
+        self.mark_all_dirty();
     }
 
     /// Whether a surface is on display: it has content, as has every surface it is a part
@@ -804,6 +852,7 @@ impl State {
     pub fn set_shm_memory_limit(&mut self, bytes: usize) {
         let more = bytes > self.shm_memory_limit;
         self.shm_memory_limit = bytes;
+        let used = self.shm_memory.total();
         for surface in self.shm_memory.largest_first() {
             if self.shm_memory.total() <= bytes {
                 break;
@@ -812,9 +861,11 @@ impl State {
             self.shm_memory.remove(&surface);
             self.refuse(&surface, RefusalReason::MemoryLimit);
             self.drag_changed |= self.is_drag_icon(&surface);
+            self.cursor_changed |= self.is_cursor(&surface);
         }
         self.mark_all_dirty();
-        self.shm_freed |= more;
+        // Dropping a large buffer can make room for a smaller one that was refused before.
+        self.shm_freed |= more || self.shm_memory.total() < used;
     }
 
     /// Sets how much the buffers on the GPU may take. Buffers that exist stay.
@@ -998,7 +1049,9 @@ impl State {
                     None => {
                         *shm_freed |= shm_memory.remove(surface);
                         images.remove(&id);
-                        Some(Err(if fits { RefusalReason::TooLarge } else { RefusalReason::MemoryLimit }))
+                        // More room would not help one that is too large or cannot be read.
+                        let lacks_room = !fits && is_showable(buffer);
+                        Some(Err(if lacks_room { RefusalReason::MemoryLimit } else { RefusalReason::TooLarge }))
                     }
                 }
             } else {
@@ -1644,7 +1697,10 @@ impl State {
 
     /// Activates the toplevel that was used before the one with this id, if there is one.
     fn activate_next(&mut self, id: u32) {
-        let can_be_active = |t: &&ToplevelEntry| t.id != id && t.announced && !t.minimized && !t.input_method;
+        let can_be_active = |t: &&ToplevelEntry| {
+            let refused = self.refused.contains_key(&t.surface().id());
+            t.id != id && t.announced && !t.minimized && !t.input_method && !refused
+        };
         // `None`, one that was never activated, orders below every `Some`, and of those the
         // newest is taken.
         let last_used = |t: &&ToplevelEntry| self.activation_order.iter().position(|other| *other == t.id);

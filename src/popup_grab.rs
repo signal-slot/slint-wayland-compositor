@@ -49,6 +49,11 @@ impl PointerGrabOfPopup {
         (self.popup.has_ended() || self.popup.current_grab() == *root).then(|| self.popup.clone())
     }
 
+    /// The grab, to close its popups with, as long as there are any.
+    pub fn open_menu(&self) -> Option<PopupGrab<State>> {
+        (!self.popup.has_ended()).then(|| self.popup.clone())
+    }
+
     /// Whether what happens at this focus is none of the grab's business.
     fn spares(&self, focus: &PointerFocus) -> bool {
         // A grab that has ended still has to be cleaned up, which smithay does.
