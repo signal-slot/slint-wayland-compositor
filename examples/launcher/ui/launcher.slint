@@ -7,7 +7,7 @@
 
 import { Palette } from "std-widgets.slint";
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
-import { Keyboard } from "keyboard.slint";
+import { KeyCap, Keyboard } from "keyboard.slint";
 import "assets/Inter-VariableFont.ttf";
 
 export { WaylandCompositor }
@@ -203,6 +203,8 @@ component ClientWindow inherits Rectangle {
     // The z of this window, for the compositor to know which one is on top.
     in property <int> stacking;
     callback raise();
+    // The user pressed something in the client's part of the window.
+    callback pressed();
 
     // This one fills the area, be it because of the mode or because its client asked.
     property <bool> fill: root.fill-mode || toplevel.maximized || toplevel.fullscreen;
@@ -479,6 +481,7 @@ component ClientWindow inherits Rectangle {
         }
         pressed => {
             root.raise();
+            root.pressed();
         }
     }
 }
@@ -862,6 +865,11 @@ export component LauncherWindow inherits Window {
             color: Style.secondary-text;
             wrap: word-wrap;
         }
+
+        // The place of the control that brings the keyboard back.
+        if keyboard.put-away: Rectangle {
+            height: 48px;
+        }
     }
 
     // What the windows fill in full screen mode, with a tab for each of them on top.
@@ -947,6 +955,9 @@ export component LauncherWindow inherits Window {
                 root.top += 1;
                 self.order = root.top;
             }
+            pressed => {
+                keyboard.window-pressed(toplevel.id);
+            }
             init => {
                 root.top += 1;
                 self.order = root.top;
@@ -959,6 +970,19 @@ export component LauncherWindow inherits Window {
         x: root.width - self.width;
         y: root.height - self.height;
         width: max(560px, root.width - root.area-x);
+    }
+
+    // Brings the keyboard back that was put away. Below the list it covers nothing, except for a
+    // window that was dragged there, which must not cover it.
+    if keyboard.put-away: KeyCap {
+        x: 24px;
+        y: root.height - self.height - 24px;
+        width: 120px;
+        text: "Keyboard";
+        on-release: true;
+        tapped => {
+            keyboard.bring-back();
+        }
     }
 
     // Above the keyboard and the windows, which have their z among themselves.
