@@ -1873,6 +1873,11 @@ impl State {
             self.offers.drag_ended();
             // What is under the pointer gets it once the button is up.
             self.look_under_pointer = true;
+            // The press became the drag. If its window went along, follow_destroyed() must not take
+            // that for a press that is left, and release the button.
+            if self.pressed_toplevel.is_some_and(|id| self.entry(id).is_none()) {
+                self.pressed_toplevel = None;
+            }
         }
         if self.offers.take_lost_selection(SelectionTarget::Clipboard) {
             clear_data_device_selection(&self.display_handle, &self.seat);
