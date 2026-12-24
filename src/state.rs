@@ -52,8 +52,8 @@ use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
 use crate::buffer::{
-    image_from_buffer, image_from_single_pixel, shm_bytes, shm_layout, Previous, ShmLayout, DEFAULT_SHM_MEMORY_LIMIT,
-    SHM_FORMATS,
+    image_from_buffer, image_from_single_pixel, shm_bytes, shm_layout, Previous, ShmLayout, ShmMemory,
+    DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
@@ -93,9 +93,10 @@ impl ClientData for ClientState {
 /// What the image of a surface was made of.
 #[derive(Clone, Copy, PartialEq)]
 struct Source {
-    commit: CommitCounter,
-    /// If that was a wl_shm buffer, and nothing else was committed since: the next image can
-    /// then be made of this one and the damage.
+    /// `None` if the damage since then does not tell what is different now, see
+    /// [`State::note_commit`].
+    commit: Option<CommitCounter>,
+    /// If that was a wl_shm buffer.
     shm: Option<ShmLayout>,
 }
 
@@ -182,6 +183,8 @@ pub struct State {
     scale: f64,
     /// What clients want the pointer to look like.
     cursor: CursorImageStatus,
+    /// The UI has to be told about the cursor.
+    cursor_changed: bool,
     cursor_frame: FrameWait,
     /// Slint tells when it has rendered a frame, which is known once it did.
     follows_rendering: bool,
@@ -241,8 +244,11 @@ pub struct State {
     next_id: u32,
     /// Contents of every surface that has a buffer.
     images: HashMap<ObjectId, (Source, Image)>,
-    /// The memory the copy of the shm buffer of each surface takes.
-    shm_memory: HashMap<ObjectId, (usize, WlSurface)>,
+    /// Surfaces that were committed and whose images are still those from before, in the
+    /// order of their first commit, and which of them still exist.
+    committed: (Vec<WlSurface>, HashSet<ObjectId>),
+    /// The memory the copies of shm buffers take.
+    shm_memory: ShmMemory,
     /// How much all of them together may take.
     shm_memory_limit: usize,
     /// Surfaces whose buffer is not shown, and why. Those that did not fit into the limit
@@ -303,6 +309,7 @@ impl State {
             output_size: (1920, 1080),
             scale: 1.0,
             cursor: CursorImageStatus::default_named(),
+            cursor_changed: false,
             cursor_frame: FrameWait::default(),
             follows_rendering: false,
             resize: None,
@@ -332,7 +339,8 @@ impl State {
             toplevels: Vec::new(),
             next_id: 1,
             images: HashMap::new(),
-            shm_memory: HashMap::new(),
+            committed: Default::default(),
+            shm_memory: ShmMemory::default(),
             shm_memory_limit: DEFAULT_SHM_MEMORY_LIMIT,
             refused: HashMap::new(),
             shm_freed: false,
@@ -511,9 +519,14 @@ impl State {
     /// Turns everything that changed since the last call into events for the UI.
     pub fn refresh(&mut self) {
         self.popups.cleanup();
+        // First of all, as the rest goes by what has an image.
+        self.convert_committed();
         self.follow_activation();
         if std::mem::take(&mut self.shm_freed) {
             self.retry_refused();
+        }
+        if std::mem::take(&mut self.cursor_changed) {
+            self.events.push(Event::CursorChanged(self.describe_cursor()));
         }
         if std::mem::take(&mut self.drag_changed) {
             self.events.push(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
@@ -673,16 +686,12 @@ impl State {
     pub fn set_shm_memory_limit(&mut self, bytes: usize) {
         let more = bytes > self.shm_memory_limit;
         self.shm_memory_limit = bytes;
-        let mut held: Vec<(usize, WlSurface)> = self.shm_memory.values().cloned().collect();
-        held.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
-        let mut total: usize = held.iter().map(|(size, _)| *size).sum();
-        for (size, surface) in held {
-            if total <= bytes {
+        for surface in self.shm_memory.largest_first() {
+            if self.shm_memory.total() <= bytes {
                 break;
             }
-            total -= size;
             self.images.remove(&surface.id());
-            self.shm_memory.remove(&surface.id());
+            self.shm_memory.remove(&surface);
             self.refuse(&surface, RefusalReason::MemoryLimit);
             self.drag_changed |= self.is_drag_icon(&surface);
         }
@@ -718,17 +727,69 @@ impl State {
             .collect();
         for surface in waiting {
             if surface.is_alive() {
-                self.update_images(&surface);
+                self.update_image(&surface);
                 self.dirty.extend(self.toplevel_of(&surface));
                 self.drag_changed |= self.is_drag_icon(&surface);
+                self.cursor_changed |= self.is_cursor(&surface);
             }
         }
     }
 
-    /// Converts the buffers that were committed in a surface tree into images.
-    fn update_images(&mut self, surface: &WlSurface) {
-        // What the traversal finds out about buffers that are not shown.
-        let mut refusals: Vec<(WlSurface, Option<RefusalReason>)> = Vec::new();
+    /// Remembers the surfaces of a tree that was committed for [`State::convert_committed`].
+    /// A client can commit any number of times until then, and only the last one is shown.
+    fn note_commit(&mut self, surface: &WlSurface) {
+        let Self { images, committed: (surfaces, known), .. } = self;
+        with_surface_tree_upward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, states, _| {
+                let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+                let data = data.lock().unwrap();
+                let id = surface.id();
+                if let Some((seen, _)) = images.get_mut(&id) {
+                    // Damage says what differs from the image as long as all buffers since have
+                    // had the same layout. This has to be looked at with every commit: the last
+                    // one can have the layout of the image again, and smithay does not advance
+                    // its counter for a buffer without damage, whatever its size or format.
+                    // With a transform damage is not used: smithay 0.7.0 gets damage in surface
+                    // coordinates wrong for some of them.
+                    let other_layout = seen.shm != data.buffer().and_then(|buffer| shm_layout(buffer));
+                    let damaged = seen.commit != Some(data.current_commit());
+                    if other_layout || (damaged && data.buffer_transform() != Transform::Normal) {
+                        seen.commit = None;
+                    }
+                }
+                if known.insert(id) {
+                    surfaces.push(surface.clone());
+                }
+            },
+            |_, _, _| true,
+        );
+    }
+
+    /// Converts the buffers of the surfaces that were committed into images. smithay releases
+    /// a buffer when a commit replaces it, so those that are converted are still held.
+    fn convert_committed(&mut self) {
+        let (surfaces, known) = &mut self.committed;
+        let mut surfaces = std::mem::take(surfaces);
+        surfaces.retain(|surface| known.remove(&surface.id()));
+        // Buffers that take less memory than before make room for those that take more. If
+        // there is room for what is shown in the end, nothing is refused on the way there.
+        surfaces.sort_by_cached_key(|surface| {
+            let size = with_states(surface, |states| {
+                let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
+                shm_bytes(data.lock().unwrap().buffer()?)
+            });
+            size.unwrap_or(0) > self.shm_memory.of(surface)
+        });
+        for surface in surfaces {
+            self.update_image(&surface);
+        }
+    }
+
+    /// Converts the buffer of a surface into its image, unless that is what it shows.
+    fn update_image(&mut self, surface: &WlSurface) {
         let Self {
             images,
             importer,
@@ -740,114 +801,98 @@ impl State {
             shm_freed,
             ..
         } = self;
-        with_surface_tree_upward(
-            surface,
-            (),
-            |_, _, _| TraversalAction::DoChildren(()),
-            |surface, states, _| {
-                let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
-                let data = data.lock().unwrap();
-                let id = surface.id();
-                let Some(buffer) = data.buffer() else {
-                    images.remove(&id);
-                    *shm_freed |= shm_memory.remove(&id).is_some();
-                    refusals.push((surface.clone(), None));
-                    return;
-                };
+        // Whether the buffer is refused. `None` if that is as it was.
+        let shown = with_states(surface, |states| {
+            let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
+            let id = surface.id();
+            let Some(buffer) = data.buffer() else {
+                images.remove(&id);
+                *shm_freed |= shm_memory.remove(surface);
+                return Some(Ok(()));
+            };
 
-                // The counter alone does not tell: smithay does not advance it for a buffer
-                // that comes without damage, also if that is of another size or format.
-                let source = Source { commit: data.current_commit(), shm: shm_layout(buffer) };
-                let kind = buffer_type(buffer);
-                if matches!(kind, Some(BufferType::SinglePixel)) {
-                    // One pixel that says it all: nothing to import, and too small to
-                    // count towards what the copies of shm buffers take.
-                    let was_shm = shm_memory.remove(&id).is_some();
-                    *shm_freed |= was_shm;
-                    if was_shm || !images.get(&id).is_some_and(|(seen, _)| *seen == source) {
-                        match image_from_single_pixel(buffer) {
-                            Some(image) => images.insert(id, (source, image)),
-                            None => images.remove(&id),
-                        };
-                    }
-                    refusals.push((surface.clone(), None));
-                } else if !matches!(kind, Some(BufferType::Shm)) {
-                    // A buffer on the GPU. Its texture shows what the client draws without
-                    // further ado. A buffer that comes back is the same image to Slint
-                    // though, so it has to be told.
-                    let image = match importer {
-                        Some(importer) if *rendering => importer.import(buffer),
-                        Some(importer) => {
-                            *needs_redraw = true;
-                            let image = importer.image(&buffer.id());
-                            if image.is_none() {
-                                // Textures can only be created while Slint renders. Until
-                                // then the surface keeps showing what it showed. It is the
-                                // surface that waits, not this buffer: what gets imported
-                                // is what the surface shows when Slint renders, and commits
-                                // that were replaced before that are never shown.
-                                if !pending_imports.contains(surface) {
-                                    pending_imports.push(surface.clone());
-                                }
-                                // Damage of a later shm buffer is relative to this one.
-                                if let Some((seen, _)) = images.get_mut(&id) {
-                                    seen.shm = None;
-                                }
-                                return;
-                            }
-                            image
-                        }
-                        None => None,
-                    };
-                    *shm_freed |= shm_memory.remove(&id).is_some();
-                    refusals.push((surface.clone(), None));
-                    match image {
+            let source = Source { commit: Some(data.current_commit()), shm: shm_layout(buffer) };
+            let kind = buffer_type(buffer);
+            if matches!(kind, Some(BufferType::SinglePixel)) {
+                // One pixel that says it all: nothing to import, and too small to
+                // count towards what the copies of shm buffers take.
+                let was_shm = shm_memory.remove(surface);
+                *shm_freed |= was_shm;
+                if was_shm || !images.get(&id).is_some_and(|(seen, _)| *seen == source) {
+                    match image_from_single_pixel(buffer) {
                         Some(image) => images.insert(id, (source, image)),
                         None => images.remove(&id),
                     };
-                } else if !images.get(&id).is_some_and(|(seen, _)| *seen == source) {
-                    // Every surface of every client counts towards what the copies may
-                    // take in total. A buffer that does not fit anymore is not shown.
-                    let others: usize =
-                        shm_memory.iter().filter(|(other, _)| **other != id).map(|(_, (size, _))| *size).sum();
-                    let before = shm_memory.get(&id).map_or(0, |(size, _)| *size);
-                    let size = shm_bytes(buffer);
-                    let fits = size.is_some_and(|size| others.saturating_add(size) <= *shm_memory_limit);
-                    // Damage says what differs from a previous image of the same layout. With
-                    // a transform it is not used: smithay 0.7.0 gets damage in surface
-                    // coordinates wrong for some of them.
-                    let previous = images
-                        .get(&id)
-                        .filter(|(seen, _)| seen.shm == source.shm && data.buffer_transform() == Transform::Normal);
-                    let damage = previous.map(|(seen, _)| data.damage_since(Some(seen.commit)));
-                    let previous =
-                        previous.zip(damage.as_deref()).map(|((_, image), damage)| Previous { image, damage });
-                    let image = if fits { image_from_buffer(buffer, previous) } else { None };
-                    match size.zip(image) {
-                        Some((size, image)) => {
-                            *shm_freed |= size < before;
-                            shm_memory.insert(id.clone(), (size, surface.clone()));
-                            images.insert(id, (source, image));
-                            refusals.push((surface.clone(), None));
+                }
+                Some(Ok(()))
+            } else if !matches!(kind, Some(BufferType::Shm)) {
+                // A buffer on the GPU. Its texture shows what the client draws without
+                // further ado. A buffer that comes back is the same image to Slint
+                // though, so it has to be told.
+                let image = match importer {
+                    Some(importer) if *rendering => importer.import(buffer),
+                    Some(importer) => {
+                        *needs_redraw = true;
+                        let image = importer.image(&buffer.id());
+                        if image.is_none() {
+                            // Textures can only be created while Slint renders. Until
+                            // then the surface keeps showing what it showed. It is the
+                            // surface that waits, not this buffer: what gets imported
+                            // is what the surface shows when Slint renders, and commits
+                            // that were replaced before that are never shown.
+                            if !pending_imports.contains(surface) {
+                                pending_imports.push(surface.clone());
+                            }
+                            // Damage of a later shm buffer is relative to this one.
+                            if let Some((seen, _)) = images.get_mut(&id) {
+                                seen.shm = None;
+                            }
+                            return None;
                         }
-                        None => {
-                            *shm_freed |= shm_memory.remove(&id).is_some();
-                            images.remove(&id);
-                            let reason = if fits { RefusalReason::TooLarge } else { RefusalReason::MemoryLimit };
-                            refusals.push((surface.clone(), Some(reason)));
-                        }
+                        image
+                    }
+                    None => None,
+                };
+                *shm_freed |= shm_memory.remove(surface);
+                match image {
+                    Some(image) => images.insert(id, (source, image)),
+                    None => images.remove(&id),
+                };
+                Some(Ok(()))
+            } else if !images.get(&id).is_some_and(|(seen, _)| *seen == source) {
+                // Every surface of every client counts towards what the copies may
+                // take in total. A buffer that does not fit anymore is not shown.
+                let before = shm_memory.of(surface);
+                let size = shm_bytes(buffer);
+                let fits =
+                    size.is_some_and(|size| shm_memory.of_others(surface).saturating_add(size) <= *shm_memory_limit);
+                let previous = images.get(&id).and_then(|(seen, image)| Some((seen.commit?, image)));
+                let damage = previous.map(|(commit, _)| data.damage_since(Some(commit)));
+                let previous = previous.zip(damage.as_deref()).map(|((_, image), damage)| Previous { image, damage });
+                let image = if fits { image_from_buffer(buffer, previous) } else { None };
+                match size.zip(image) {
+                    Some((size, image)) => {
+                        *shm_freed |= size < before;
+                        shm_memory.set(surface, size);
+                        images.insert(id, (source, image));
+                        Some(Ok(()))
+                    }
+                    None => {
+                        *shm_freed |= shm_memory.remove(surface);
+                        images.remove(&id);
+                        Some(Err(if fits { RefusalReason::TooLarge } else { RefusalReason::MemoryLimit }))
                     }
                 }
-            },
-            |_, _, _| true,
-        );
-        for (surface, reason) in refusals {
-            match reason {
-                Some(reason) => self.refuse(&surface, reason),
-                None => {
-                    self.refused.remove(&surface.id());
-                }
+            } else {
+                None
             }
+        });
+        match shown {
+            Some(Err(reason)) => self.refuse(surface, reason),
+            Some(Ok(())) => {
+                self.refused.remove(&surface.id());
+            }
+            None => {}
         }
     }
 
@@ -886,6 +931,9 @@ impl State {
 
     /// Does what had to wait for the OpenGL context of Slint to be current.
     pub fn before_rendering(&mut self) {
+        // What clients have drawn just now belongs into the frame, and finds out about the
+        // textures of buffers that are gone already before these are deleted.
+        self.convert_committed();
         let Some(importer) = &mut self.importer else { return };
         for buffer in self.dead_buffers.drain(..) {
             importer.forget(&buffer);
@@ -893,12 +941,10 @@ impl State {
         self.rendering = true;
         for surface in std::mem::take(&mut self.pending_imports) {
             if surface.is_alive() {
-                self.update_images(&surface);
+                self.update_image(&surface);
                 self.dirty.extend(self.toplevel_of(&surface));
                 self.drag_changed |= self.is_drag_icon(&surface);
-                if self.is_cursor(&surface) {
-                    self.events.push(Event::CursorChanged(self.describe_cursor()));
-                }
+                self.cursor_changed |= self.is_cursor(&surface);
             }
         }
         self.rendering = false;
@@ -1512,13 +1558,11 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         // The state of a synchronized subsurface is applied when its parent commits.
         if !is_sync_subsurface(surface) {
-            self.update_images(surface);
+            self.note_commit(surface);
         }
         self.popups.commit(surface);
         self.send_scale(surface);
-        if self.is_cursor(surface) {
-            self.events.push(Event::CursorChanged(self.describe_cursor()));
-        }
+        self.cursor_changed |= self.is_cursor(surface);
         self.commit_drag_icon(surface);
 
         if let Some(entry) = self.toplevels.iter().find(|t| t.surface() == surface) {
@@ -1540,7 +1584,8 @@ impl CompositorHandler for State {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.images.remove(&surface.id());
-        self.shm_freed |= self.shm_memory.remove(&surface.id()).is_some();
+        self.committed.1.remove(&surface.id());
+        self.shm_freed |= self.shm_memory.remove(surface);
         self.refused.remove(&surface.id());
         self.idle.forget(surface);
         self.presentation.forget(surface);
@@ -1548,7 +1593,7 @@ impl CompositorHandler for State {
         self.pending_imports.retain(|pending| pending != surface);
         if self.is_cursor(surface) {
             self.cursor = CursorImageStatus::default_named();
-            self.events.push(Event::CursorChanged(self.describe_cursor()));
+            self.cursor_changed = true;
         }
         if self.is_drag_icon(surface) {
             self.drag_icon = None;
@@ -1828,7 +1873,7 @@ impl SeatHandler for State {
             let surface = surface.clone();
             self.send_scale(&surface);
         }
-        self.events.push(Event::CursorChanged(self.describe_cursor()));
+        self.cursor_changed = true;
     }
 }
 
