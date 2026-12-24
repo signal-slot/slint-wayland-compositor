@@ -1614,7 +1614,7 @@ impl State {
             // What a client asked for and the UI did not answer with a size of its own, and the
             // last size for one that was behind.
             if entry.toplevel().is_initial_configure_sent() && !is_behind(entry.surface()) {
-                entry.toplevel().send_pending_configure();
+                send_pending_configure(entry.toplevel(), self.output_size);
             }
             // Not after rendering: the size may have been told just before it, and no callback of
             // the item has run since.
@@ -2054,7 +2054,7 @@ impl State {
         });
         // For a client that is behind, the last size is sent with `send_frames()`.
         if !is_behind(entry.surface()) {
-            toplevel.send_pending_configure();
+            send_pending_configure(toplevel, self.output_size);
         }
     }
 
@@ -2066,7 +2066,7 @@ impl State {
             state.states.unset(xdg_toplevel::State::Resizing);
             state.size
         });
-        toplevel.send_pending_configure();
+        send_pending_configure(toplevel, self.output_size);
         // The item showing the toplevel keeps the opposite edges in place until the client has
         // drawn in the last size and the item has moved by it. It may not have, even if the
         // client has the size already.
@@ -2276,7 +2276,7 @@ impl State {
                 self.dirty.insert(entry.id);
             }
             if changed && entry.toplevel().is_initial_configure_sent() {
-                entry.toplevel().send_pending_configure();
+                send_pending_configure(entry.toplevel(), self.output_size);
             }
             if active {
                 focus = Some(entry.surface().clone());
@@ -2328,7 +2328,7 @@ impl State {
         let toplevel = entry.toplevel();
         // For a client that is behind, the last size is sent with `send_frames()`.
         if toplevel.is_initial_configure_sent() && !is_behind(entry.surface()) {
-            toplevel.send_pending_configure();
+            send_pending_configure(toplevel, self.output_size);
         }
     }
 
@@ -2366,7 +2366,7 @@ impl State {
             return;
         }
         if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+            send_pending_configure(toplevel, self.output_size);
         }
         self.dirty.insert(id);
         self.activate_next(id);
@@ -2543,7 +2543,7 @@ impl State {
         let toplevel = entry.toplevel();
         let due = if toplevel.has_pending_changes() { send } else { waiting || !send };
         if due && toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
+            send_configure(toplevel, self.output_size);
         }
         self.dirty.insert(id);
     }
@@ -2637,6 +2637,27 @@ fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input:
     );
 }
 
+/// Sends a configure and tells with it how large the output is, which is the most the client
+/// should choose for itself (`xdg_toplevel.configure_bounds`, for clients of version 4; smithay
+/// leaves it out for older ones and when it has not changed). A UI may leave less room than that,
+/// which the compositor does not know.
+///
+/// Every configure of a toplevel goes through here or [`send_pending_configure`]. A change of the
+/// bounds alone is not sent: some clients take any configure to change their size, so it waits for
+/// the next one.
+fn send_configure(toplevel: &ToplevelSurface, output_size: (i32, i32)) {
+    // `set_output_size()` keeps both above zero, which would mean that the bounds are unknown.
+    toplevel.with_pending_state(|state| state.bounds = Some(output_size.into()));
+    toplevel.send_configure();
+}
+
+/// [`send_configure`], if there is anything else to tell.
+fn send_pending_configure(toplevel: &ToplevelSurface, output_size: (i32, i32)) {
+    if toplevel.has_pending_changes() {
+        send_configure(toplevel, output_size);
+    }
+}
+
 fn root_surface(surface: &WlSurface) -> WlSurface {
     let mut root = surface.clone();
     while let Some(parent) = get_parent(&root) {
@@ -2699,7 +2720,7 @@ impl CompositorHandler for State {
             entry.window.on_commit();
             // The commit that hides a toplevel is not the one that asks to be configured again.
             if !unmapped && !entry.toplevel().is_initial_configure_sent() {
-                entry.toplevel().send_configure();
+                send_configure(entry.toplevel(), self.output_size);
                 // A client can have this again and again by taking the content away.
                 limit_configures(&self.display_handle, surface);
             } else {
@@ -3043,7 +3064,7 @@ impl State {
         let changed = toplevel.with_pending_state(|state| std::mem::replace(&mut state.decoration_mode, mode) != mode);
         if toplevel.is_initial_configure_sent() {
             if changed || !waiting {
-                toplevel.send_configure();
+                send_configure(&toplevel, self.output_size);
             }
             limit_configures(&self.display_handle, toplevel.wl_surface());
         }

@@ -8,6 +8,7 @@ mod activated_state;
 mod activation_order;
 mod border_subsurfaces;
 mod bound_ui;
+mod bounds;
 mod brackets;
 mod client;
 mod client_size;
@@ -3306,6 +3307,8 @@ const TESTS: &[(&str, fn())] = &[
     ("frame_callbacks_go_with_a_client", frame_callbacks::go_with_a_client),
     ("configure_nobody_answered_is_sent_without_a_frame", configure_nobody_answered_is_sent_without_a_frame),
     ("presentation_clock_is_told", presentation_clock_is_told),
+    ("bounds_are_told_with_the_first_configure", bounds::are_told_with_the_first_configure),
+    ("bounds_follow_the_output_with_the_next_configure", bounds::follow_the_output_with_the_next_configure),
     ("presentation_of_a_replaced_commit_is_discarded", presentation_of_a_replaced_commit_is_discarded),
     (
         "presentation_of_a_commit_replaced_without_asking_is_discarded",

@@ -50,6 +50,9 @@ pub struct Log {
     pub globals: Vec<String>,
     /// Size and states of every configure of the toplevel.
     pub configures: Vec<(i32, i32, Vec<u32>)>,
+    /// Every `configure_bounds` of the toplevel: how many configures had arrived before it,
+    /// and the bounds.
+    pub bounds: Vec<(usize, i32, i32)>,
     pub close_requested: bool,
     /// How many single pixel buffers the compositor gave back.
     pub single_pixel_releases: u32,
@@ -1257,7 +1260,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
             "wp_single_pixel_buffer_manager_v1" => state.single_pixel_manager = Some(registry.bind(name, 1, qh, ())),
             "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
-            "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(3), qh, ())),
+            "xdg_wm_base" => state.wm_base = Some(registry.bind(name, version.min(4), qh, ())),
             "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
             "wl_seat" => state.seat = Some(registry.bind(name, version.min(5), qh, ())),
             "zwp_primary_selection_device_manager_v1" => state.primary_manager = Some(registry.bind(name, 1, qh, ())),
@@ -1333,6 +1336,10 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
             xdg_toplevel::Event::Configure { width, height, states } => {
                 let states = states.as_chunks::<4>().0.iter().map(|s| u32::from_ne_bytes(*s)).collect();
                 log.configures.push((width, height, states));
+            }
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                let before = log.configures.len();
+                log.bounds.push((before, width, height));
             }
             xdg_toplevel::Event::Close => log.close_requested = true,
             _ => {}
