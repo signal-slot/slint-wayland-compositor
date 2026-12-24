@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wayland_client::QueueHandle;
+use wayland_client::backend::WaylandError;
+use wayland_client::{Connection, QueueHandle};
 
 use super::client::{Client, State};
 use super::{run_event_loop_for, Fixture, BLUE, BTN_LEFT, RED};
@@ -17,6 +18,24 @@ const MAX_BYTES: usize = 16 * 1024;
 /// More than a connection can hold.
 fn thousands_of_long_types() -> Vec<String> {
     (0..4000).map(|i| format!("application/x-{i}-{}", "x".repeat(1000))).collect()
+}
+
+/// A roundtrip of a client that has just sent more than its connection holds, which can find
+/// it still full.
+fn roundtrip(connection: &Connection) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut result = connection.roundtrip().map(drop);
+    while let Err(WaylandError::Io(error)) = &result {
+        if error.kind() != std::io::ErrorKind::WouldBlock {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for the compositor to read what was sent");
+        std::thread::sleep(Duration::from_millis(1));
+        // Not another roundtrip before all of the last one is sent: each adds a request to the
+        // buffer of libwayland, which gives up on the connection when that is full as well.
+        result = connection.flush().and_then(|()| connection.roundtrip().map(drop));
+    }
+    result.expect("an answer of the compositor");
 }
 
 /// Has a client offer these types in addition to that of the text with what it does, and
@@ -32,7 +51,7 @@ fn offer_types(
     client.run(move |state, qh| {
         state.more_types = types;
         offer(state, qh);
-        connection.roundtrip().expect("an answer of the compositor");
+        roundtrip(&connection);
         done.store(true, Ordering::Relaxed);
     });
     let deadline = Instant::now() + Duration::from_secs(20);
