@@ -33,7 +33,11 @@ use crate::state::{ClientState, State};
 const MAX_EXTENT: i32 = 1 << 24;
 
 /// Cuts a rectangle down to the part a surface can have: from its origin to [`MAX_EXTENT`].
-/// Returns `false` for a negative size, which is no rectangle.
+/// Returns `false` if nothing is left of it, or if its size is negative.
+///
+/// Damage without a size must not get to smithay: with a viewport that leaves the surface
+/// without one, it computes a negative size for such damage and asserts against that. In a region
+/// a rectangle without a size contains no point, so nothing is lost there.
 ///
 /// With both edges of a rectangle in that range, the transforms of smithay cannot overflow:
 /// they subtract the position and the size from the size of the surface, one after the other.
@@ -41,12 +45,12 @@ fn clip(x: &mut i32, y: &mut i32, width: &mut i32, height: &mut i32) -> bool {
     if *width < 0 || *height < 0 {
         return false;
     }
-    for (position, length) in [(x, width), (y, height)] {
+    for (position, length) in [(x, &mut *width), (y, &mut *height)] {
         let end = position.saturating_add(*length).clamp(0, MAX_EXTENT);
         *position = (*position).clamp(0, MAX_EXTENT);
         *length = end - *position;
     }
-    true
+    *width > 0 && *height > 0
 }
 
 impl Dispatch<WlSurface, SurfaceUserData> for State {

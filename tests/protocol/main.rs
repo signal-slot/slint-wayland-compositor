@@ -3383,6 +3383,10 @@ const TESTS: &[(&str, fn())] = &[
         hostile_requests::hostile_stacking_on_itself_ends_only_the_client,
     ),
     ("hostile_negative_damage_is_ignored", hostile_requests::hostile_negative_damage_is_ignored),
+    (
+        "hostile_empty_damage_with_a_viewport_does_no_harm",
+        hostile_requests::hostile_empty_damage_with_a_viewport_does_no_harm,
+    ),
     ("hostile_regions_are_ignored_or_clipped", hostile_requests::hostile_regions_are_ignored_or_clipped),
     ("hostile_damage_with_a_transform_does_no_harm", hostile_requests::hostile_damage_with_a_transform_does_no_harm),
     (
