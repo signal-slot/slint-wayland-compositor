@@ -241,8 +241,6 @@ display then.
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
 - A menu of a client stays open when the user interface is clicked outside of the windows of
   clients, like on an empty desktop.
-- A menu that is open keeps the keyboard when the application activates another window without a
-  click on it, or minimizes the only window: what is typed goes to the menu until it closes.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
   property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
