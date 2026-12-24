@@ -148,7 +148,10 @@ cargo build --manifest-path "$consumer/Cargo.toml" --target-dir "$target"
 
 echo "check-package: starting the consumer"
 mkdir -m 700 "$work/runtime"
-# Xvfb picks a free display and writes its number once it accepts clients.
+# Xvfb picks a free display and writes its number once it accepts clients. The redirections of
+# a command in the background are made by its own process: what is read while it starts has to
+# be there before.
+: >"$work/display"
 Xvfb -displayfd 3 -screen 0 800x600x24 -nolisten tcp 3>"$work/display" >"$work/xvfb.log" 2>&1 &
 xvfb=$!
 tries=0
