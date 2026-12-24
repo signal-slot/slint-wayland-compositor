@@ -18,7 +18,11 @@
 slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 struct CatalogEntry {
     binary: &'static str,
@@ -122,6 +126,205 @@ fn find_binary(binary: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
         .find(|candidate| candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
+/// When the process with this id was started, in ticks since boot. `None` once it is gone or
+/// waits to be reaped.
+fn started_at(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The fields after the name, which may hold spaces and parentheses, from the third on.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if matches!(fields.next()?, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
+/// A process the launcher started. The system gives the id of one that is gone to another
+/// sooner or later, which the start time tells apart.
+#[derive(Clone, Copy)]
+struct Process {
+    pid: u32,
+    started_at: Option<u64>,
+}
+
+impl Process {
+    fn new(pid: u32) -> Self {
+        Self { pid, started_at: started_at(pid) }
+    }
+
+    fn is_running(self) -> bool {
+        self.started_at.is_some() && started_at(self.pid) == self.started_at
+    }
+}
+
+/// What the status line begins with while a demo has yet to show its window.
+const STARTING: &str = "Starting ";
+
+/// The demos that were started and have no window yet, the one asked for last at the end.
+#[derive(Default)]
+struct Starting {
+    demos: RefCell<Vec<(&'static str, Process)>>,
+    // Runs only while there is something to wait for.
+    timer: slint::Timer,
+}
+
+impl Starting {
+    fn add(self: &Rc<Self>, ui: &LauncherWindow, title: &'static str, process: Process) {
+        {
+            let mut demos = self.demos.borrow_mut();
+            demos.retain(|(_, other)| other.pid != process.pid);
+            demos.push((title, process));
+        }
+        ui.global::<Launcher>().set_status(format!("{STARTING}{title} …").into());
+        if self.timer.running() {
+            return;
+        }
+        let starting = Rc::downgrade(self);
+        let ui = ui.as_weak();
+        self.timer.start(slint::TimerMode::Repeated, Duration::from_millis(200), move || {
+            if let (Some(starting), Some(ui)) = (starting.upgrade(), ui.upgrade()) {
+                starting.look(&ui);
+            }
+        });
+    }
+
+    /// Forgets those that have a window by now, or ended without one.
+    fn look(&self, ui: &LauncherWindow) {
+        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+        let mut demos = self.demos.borrow_mut();
+        let before = demos.len();
+        demos.retain(|(_, process)| {
+            process.is_running() && !toplevels.iter().any(|toplevel| toplevel.pid == process.pid as i32)
+        });
+        if demos.is_empty() {
+            self.timer.stop();
+        }
+        let launcher = ui.global::<Launcher>();
+        // An error that was reported meanwhile stays.
+        if demos.len() != before && launcher.get_status().starts_with(STARTING) {
+            let status = demos.last().map(|(title, _)| format!("{STARTING}{title} …"));
+            launcher.set_status(status.unwrap_or_default().into());
+        }
+    }
+}
+
+/// Brings the windows of a demo to the front, and remembers in which order windows were used
+/// to do that: the one used last ends up on top.
+///
+/// The UI raises a window when it sees it become the active one. Activated all at once, only
+/// the last would be seen to, so they are activated one after the other.
+struct Windows {
+    compositor: slint_wayland_compositor::Compositor,
+    /// The ids of the toplevels, the one used last at the end.
+    used: RefCell<Vec<i32>>,
+    /// Those that are still to be raised.
+    queue: RefCell<VecDeque<i32>>,
+    /// The one being raised: its id, for how many ticks, and whether the UI has seen it.
+    raising: std::cell::Cell<Option<(i32, u32, bool)>>,
+    // Runs only while windows are being raised.
+    timer: slint::Timer,
+}
+
+impl Windows {
+    /// How often to look whether the UI has seen a window become active.
+    const TICK: Duration = Duration::from_millis(20);
+    /// How long a client gets to answer, in ticks, before the next window is raised.
+    const PATIENCE: u32 = 25;
+
+    fn new(compositor: slint_wayland_compositor::Compositor) -> Self {
+        Self {
+            compositor,
+            used: Default::default(),
+            queue: Default::default(),
+            raising: Default::default(),
+            timer: Default::default(),
+        }
+    }
+
+    fn record(&self, id: i32) {
+        let mut used = self.used.borrow_mut();
+        used.retain(|other| *other != id);
+        used.push(id);
+    }
+
+    /// The UI activated a toplevel, on a press or for a new window.
+    fn activated_by_ui(&self, id: i32) {
+        // Somebody wants another window: leave it at that.
+        if self.raising.get().is_some_and(|(raising, ..)| raising != id) {
+            self.queue.borrow_mut().clear();
+            self.raising.set(None);
+            self.timer.stop();
+        }
+        self.record(id);
+        self.compositor.activate(id as u32);
+    }
+
+    /// Raises all toplevels of a process, and brings back those that are minimized. Returns
+    /// false if it has none.
+    fn raise(self: &Rc<Self>, ui: &LauncherWindow, pid: u32) -> bool {
+        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+        // The compositor activates windows by itself, too: after one is closed, or when a
+        // client asks for it.
+        let mut active = toplevels.iter().filter(|toplevel| toplevel.activated);
+        if let (Some(toplevel), None) = (active.next(), active.next()) {
+            self.record(toplevel.id);
+        }
+        self.used.borrow_mut().retain(|id| toplevels.iter().any(|toplevel| toplevel.id == *id));
+
+        let mut ids: Vec<i32> =
+            toplevels.iter().filter(|toplevel| toplevel.pid == pid as i32).map(|toplevel| toplevel.id).collect();
+        if ids.is_empty() {
+            return false;
+        }
+        // Those that were never used go to the bottom.
+        ids.sort_by_key(|id| self.used.borrow().iter().position(|other| other == id));
+        *self.queue.borrow_mut() = ids.into();
+        self.raise_next(ui);
+
+        let windows = Rc::downgrade(self);
+        let ui = ui.as_weak();
+        self.timer.start(slint::TimerMode::Repeated, Self::TICK, move || {
+            if let (Some(windows), Some(ui)) = (windows.upgrade(), ui.upgrade()) {
+                windows.tick(&ui);
+            }
+        });
+        true
+    }
+
+    fn raise_next(&self, ui: &LauncherWindow) {
+        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+        loop {
+            let Some(id) = self.queue.borrow_mut().pop_front() else {
+                self.raising.set(None);
+                self.timer.stop();
+                return;
+            };
+            // It may have been closed meanwhile.
+            if toplevels.iter().any(|toplevel| toplevel.id == id) {
+                self.raising.set(Some((id, 0, false)));
+                self.record(id);
+                self.compositor.activate(id as u32);
+                return;
+            }
+        }
+    }
+
+    fn tick(&self, ui: &LauncherWindow) {
+        let Some((id, ticks, seen)) = self.raising.get() else { return self.timer.stop() };
+        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+        let Some(pid) = toplevels.iter().find(|toplevel| toplevel.id == id).map(|toplevel| toplevel.pid) else {
+            return self.raise_next(ui);
+        };
+        // It is the only active one of its client: what follows is a change the UI notices.
+        let active = toplevels.iter().filter(|t| t.pid == pid).all(|t| t.activated == (t.id == id));
+        // One more tick for the UI to act on it.
+        if (active && seen) || ticks >= Self::PATIENCE {
+            self.raise_next(ui);
+        } else {
+            self.raising.set(Some((id, ticks + 1, active)));
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut search_dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -154,35 +357,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let client_backend = std::env::var("SLINT_CLIENT_BACKEND").unwrap_or_else(|_| "winit".into());
+    // The callback `bind()` set does no more than to activate: this also notes the order in
+    // which windows are used.
+    let windows = Rc::new(Windows::new(compositor.clone()));
+    let used = windows.clone();
+    ui.global::<WaylandCompositor>().on_activate(move |id| used.activated_by_ui(id));
+
     // The process each entry was started as, to switch to it instead of starting another.
-    let running = std::rc::Rc::new(std::cell::RefCell::new(std::collections::HashMap::<&str, u32>::new()));
+    let running = RefCell::new(HashMap::<&str, Process>::new());
+    let starting = Rc::new(Starting::default());
     let launch = {
         let ui = ui.as_weak();
         move |entry: &CatalogEntry, path: &std::path::Path| {
             let ui = ui.unwrap();
-            if let Some(pid) = running.borrow().get(entry.binary).copied() {
-                let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
-                if let Some(toplevel) = toplevels.iter().find(|toplevel| toplevel.pid == pid as i32) {
-                    compositor.activate(toplevel.id as u32);
-                    return;
+            let started = running.borrow().get(entry.binary).copied();
+            if let Some(process) = started.filter(|process| process.is_running()) {
+                // Without a window it is still on its way to the first one.
+                if !windows.raise(&ui, process.pid) {
+                    starting.add(&ui, entry.title, process);
                 }
-                // Started, and still on its way to its first window.
-                if std::path::Path::new(&format!("/proc/{pid}")).exists() {
-                    return;
-                }
+                return;
             }
             // `env` sets the backend of the client, without a shell in between.
             let mut arguments = vec![std::ffi::OsString::from(format!("SLINT_BACKEND={client_backend}"))];
             arguments.push(path.into());
             arguments.extend(entry.args.iter().map(std::ffi::OsString::from));
-            let status = match compositor.spawn_program("env", arguments) {
+            match compositor.spawn_program("env", arguments) {
                 Ok(pid) => {
-                    running.borrow_mut().insert(entry.binary, pid);
-                    String::new()
+                    let process = Process::new(pid);
+                    running.borrow_mut().insert(entry.binary, process);
+                    starting.add(&ui, entry.title, process);
                 }
-                Err(error) => format!("Failed to start {}: {error}", entry.binary),
-            };
-            ui.global::<Launcher>().set_status(status.into());
+                Err(error) => {
+                    let status = format!("Failed to start {}: {error}", entry.binary);
+                    ui.global::<Launcher>().set_status(status.into());
+                }
+            }
         }
     };
 
