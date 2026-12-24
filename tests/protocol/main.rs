@@ -51,6 +51,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 mod frame_callbacks;
 mod gaps_text;
 mod hostile_xdg;
+mod hover_menu;
 mod popup_edges;
 mod program_start;
 mod rebind;
@@ -3687,6 +3688,21 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_popups_are_nested_too_deep", hostile_popups::are_nested_too_deep),
     ("hostile_popups_are_moved_below_others", hostile_popups::are_moved_below_others),
     ("hostile_popup_is_made_twice", hostile_popups::is_made_twice),
+    ("hover_menu_gets_no_keys", hover_menu::gets_no_keys),
+    ("hover_menu_leaves_the_keys_when_the_client_closes_it", hover_menu::leaves_the_keys_when_the_client_closes_it),
+    ("hover_menu_leaves_the_keys_after_a_press_elsewhere", hover_menu::leaves_the_keys_after_a_press_elsewhere),
+    ("hover_menu_leaves_the_keys_when_the_client_leaves", hover_menu::leaves_the_keys_when_the_client_leaves),
+    ("hover_menu_opens_on_a_press", hover_menu::opens_on_a_press),
+    ("hover_menu_opens_after_the_release", hover_menu::opens_after_the_release),
+    ("hover_menu_needs_a_press_since_the_pointer_came", hover_menu::needs_a_press_since_the_pointer_came),
+    ("hover_menu_opens_after_a_tap", hover_menu::opens_after_a_tap),
+    ("hover_menu_opens_submenus_without_a_press", hover_menu::opens_submenus_without_a_press),
+    ("hover_menu_opens_the_next_menu_without_a_press", hover_menu::opens_the_next_menu_without_a_press),
+    ("hover_menu_opens_with_a_key", hover_menu::opens_with_a_key),
+    ("hover_menu_opens_in_an_input_method", hover_menu::opens_in_an_input_method),
+    ("hover_menu_opens_in_windows_of_the_same_client", hover_menu::opens_in_windows_of_the_same_client),
+    ("hover_menu_opens_after_a_drop", hover_menu::opens_after_a_drop),
+    ("hover_menu_is_no_matter_without_a_grab", hover_menu::is_no_matter_without_a_grab),
     ("decoration_follows_what_was_agreed", decoration_follows_what_was_agreed),
     ("hostile_configures_decoration_modes_without_an_answer", hostile_configures::decoration_modes_without_an_answer),
     (

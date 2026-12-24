@@ -1,22 +1,55 @@
 //! What a client has to fulfil for its popups: who may take the keyboard and the pointer with
 //! one, and what can be the parent of one.
 
+use smithay::input::pointer::PointerHandle;
 use smithay::input::Seat;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::{Error, XdgWmBase};
+use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource as _};
 use smithay::wayland::compositor::{get_role, with_states};
 use smithay::wayland::shell::xdg::{PopupSurface, XdgPopupSurfaceData, XDG_POPUP_ROLE};
 
 use crate::activation::Activation;
+use crate::popup_grab::PointerGrabOfPopup;
 use crate::state::State;
 
 /// How many popups can be nested in each other. Smithay follows the parents of a popup again
 /// and again, and takes its time for many of them.
 const MAX_LEVELS: usize = 32;
 
-/// Whether the client of a surface has the keyboard or the pointer, and so a reason to open a
-/// menu, which takes the keyboard from whoever has it.
+/// The client that has the pointer and was used with it since it came: something was pressed or
+/// dropped there. One the pointer only passes over has no reason to open a menu.
+#[derive(Default)]
+pub struct UsedWithPointer(Option<ClientId>);
+
+impl UsedWithPointer {
+    /// A button went down on this surface, or something was dropped on it.
+    pub fn used(&mut self, surface: Option<&WlSurface>) {
+        self.0 = surface.and_then(|surface| surface.client()).map(|client| client.id());
+    }
+
+    /// The pointer was moved, maybe away from the client. All its surfaces are the same here, and
+    /// so is everything as long as a menu of it is open: on the way from one menu to the next the
+    /// pointer can be outside of both. Not to be called by a grab of the pointer.
+    pub fn moved(&mut self, pointer: &PointerHandle<State>) {
+        let client = |surface: WlSurface| surface.client().map(|client| client.id());
+        if self.0.is_none() || pointer.current_focus().and_then(client) == self.0 {
+            return;
+        }
+        let menu = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>()?.open_menu()).flatten();
+        if menu.and_then(|menu| menu.current_grab()).and_then(client) != self.0 {
+            self.0 = None;
+        }
+    }
+
+    fn is_client_of(&self, surface: &WlSurface) -> bool {
+        self.0.is_some() && self.0 == surface.client().map(|client| client.id())
+    }
+}
+
+/// Whether the client of a surface has the keyboard, or the pointer and was used with it, and so
+/// a reason to open a menu, which takes the keyboard from whoever has it.
 ///
 /// Neither is there after a tap on a touch screen if the press did not bring the keyboard, as the
 /// pointer leaves with the finger. `State::grab()` therefore does not ask this about the client
@@ -26,17 +59,17 @@ const MAX_LEVELS: usize = 32;
 /// The serial the client names is no part of this. Smithay does not tell which presses and
 /// keys a client got, and one that is not the last can be right: a submenu names what opened
 /// its menu, and the user can be faster than the client.
-pub fn has_input(seat: &Seat<State>, activation: &Activation, surface: &WlSurface) -> bool {
+pub fn has_input(seat: &Seat<State>, activation: &Activation, used: &UsedWithPointer, surface: &WlSurface) -> bool {
     let Some(client) = surface.client() else { return false };
     // The surface with the keyboard can be a popup that is gone already, whose client cannot
     // be looked up. That nobody has the keyboard is only known to smithay.
     let has_keyboard = activation.is_focused_client(&client.id())
         && seat.get_keyboard().is_some_and(|keyboard| keyboard.current_focus().is_some());
-    has_keyboard
-        || seat
-            .get_pointer()
-            .and_then(|pointer| pointer.current_focus())
-            .is_some_and(|focus| focus.id().same_client_as(&surface.id()))
+    let has_pointer = || {
+        let focus = seat.get_pointer().and_then(|pointer| pointer.current_focus());
+        focus.is_some_and(|focus| focus.id().same_client_as(&surface.id()))
+    };
+    has_keyboard || (used.is_client_of(surface) && has_pointer())
 }
 
 /// Checks a popup that was just made against all there are, itself included. If there is
