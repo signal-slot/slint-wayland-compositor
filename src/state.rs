@@ -57,7 +57,7 @@ use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
 use crate::buffer::{
-    image_from_buffer, image_from_single_pixel, is_showable, shm_bytes, shm_layout, Previous, ShmLayout, ShmMemory,
+    image_from_buffer, image_from_single_pixel, is_showable, shm_layout, shows_source, Previous, ShmLayout, ShmMemory,
     DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::frames::{has_callbacks, FrameWait, Occasion};
@@ -853,13 +853,12 @@ impl State {
     fn shown_size(&self, surface: &RendererSurfaceState, view: &SurfaceView, image: &slint::Image) -> (f32, f32) {
         let logical = (view.dst.w as f32, view.dst.h as f32);
         let pixels = image.size();
-        // The client may show only a part of the buffer with a viewport.
-        let whole = surface.buffer_size().is_some_and(|size| view.src == Rectangle::from_size(size.to_f64()));
         // The scale can come from an f32 and be a little less than what the client was told:
         // half a pixel is still to be rounded up.
         let drawn = |length: i32| (length as f64 * self.scale + 0.001).round();
         if surface.buffer_scale() != 1
-            || !whole
+            // The size is that of a part the client shows with a viewport, which the image is not.
+            || !shows_source(surface)
             || (pixels.width as f32, pixels.height as f32) == logical
             || (pixels.width as f64, pixels.height as f64) != (drawn(view.dst.w), drawn(view.dst.h))
         {
@@ -980,7 +979,7 @@ impl State {
                     // its counter for a buffer without damage, whatever its size or format.
                     // With a transform damage is not used: smithay 0.7.0 gets damage in surface
                     // coordinates wrong for some of them.
-                    let other_layout = seen.shm != data.buffer().and_then(|buffer| shm_layout(buffer));
+                    let other_layout = seen.shm != shm_layout(&data);
                     let damaged = seen.commit != Some(data.current_commit());
                     if other_layout || (damaged && data.buffer_transform() != Transform::Normal) {
                         seen.commit = None;
@@ -1005,7 +1004,7 @@ impl State {
         surfaces.sort_by_cached_key(|surface| {
             let size = with_states(surface, |states| {
                 let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
-                shm_bytes(data.lock().unwrap().buffer()?)
+                shm_layout(&data.lock().unwrap())?.bytes()
             });
             size.unwrap_or(0) > self.shm_memory.of(surface)
         });
@@ -1042,7 +1041,7 @@ impl State {
                 return Some(Ok(()));
             };
 
-            let source = Source { commit: Some(data.current_commit()), shm: shm_layout(buffer) };
+            let source = Source { commit: Some(data.current_commit()), shm: shm_layout(&data) };
             let kind = buffer_type(buffer);
             if matches!(kind, Some(BufferType::SinglePixel)) {
                 // One pixel that says it all: nothing to import, and too small to
@@ -1101,13 +1100,14 @@ impl State {
                 // Every surface of every client counts towards what the copies may
                 // take in total. A buffer that does not fit anymore is not shown.
                 let before = shm_memory.of(surface);
-                let size = shm_bytes(buffer);
+                let size = source.shm.and_then(|layout| layout.bytes());
                 let fits =
                     size.is_some_and(|size| shm_memory.of_others(surface).saturating_add(size) <= *shm_memory_limit);
                 let previous = images.get(&id).and_then(|(seen, image)| Some((seen.commit?, image)));
                 let damage = previous.map(|(commit, _)| data.damage_since(Some(commit)));
                 let previous = previous.zip(damage.as_deref()).map(|((_, image), damage)| Previous { image, damage });
-                let image = if fits { image_from_buffer(buffer, previous) } else { None };
+                let layout = source.shm.filter(|_| fits);
+                let image = layout.and_then(|layout| image_from_buffer(buffer, &layout, previous));
                 match size.zip(image) {
                     Some((size, image)) => {
                         *shm_freed |= size < before;

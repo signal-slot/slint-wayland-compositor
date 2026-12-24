@@ -179,6 +179,12 @@ pub struct State {
     outer_subsurface: Option<wl_surface::WlSurface>,
 }
 
+/// The surfaces besides the window that [`State::paint_part`] draws.
+pub enum Extra {
+    Cursor,
+    Subsurface,
+}
+
 /// Where a client says that its window has changed: x, y, width and height.
 #[derive(Clone, Copy, Debug)]
 pub enum Damage {
@@ -748,6 +754,30 @@ impl State {
             self.viewport = Some(self.viewport(qh, self.surface()));
         }
         self.viewport.as_ref().unwrap()
+    }
+
+    /// Shows a part of a new buffer, given as position and size, in the cursor or subsurface made
+    /// last. Can be done only once for each of them.
+    pub fn paint_part(
+        &self,
+        qh: &QueueHandle<Self>,
+        extra: Extra,
+        (width, height): (i32, i32),
+        color: impl Fn(i32, i32) -> u32,
+        source: (f64, f64, f64, f64),
+        destination: (i32, i32),
+    ) {
+        let surface = match extra {
+            Extra::Cursor => self.cursor.as_ref().expect("a cursor"),
+            Extra::Subsurface => self.subsurface.as_ref().expect("a subsurface"),
+        };
+        let viewport = self.viewport(qh, surface);
+        viewport.set_source(source.0, source.1, source.2, source.3);
+        viewport.set_destination(destination.0, destination.1);
+        let pixels = (0..width * height).flat_map(|i| color(i % width, i / width).to_le_bytes()).collect();
+        surface.attach(Some(&self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels)), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
     }
 
     /// Shows a new buffer in the window, with a color (0xAARRGGBB) for every pixel of it, and
