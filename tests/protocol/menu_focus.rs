@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::Proxy as _;
 use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 
@@ -275,4 +277,219 @@ pub fn is_not_held_by_a_menu_that_was_refused() {
     compositor.pointer_button(BTN_RIGHT, false);
     menu.activate_second();
     menu.expect_second_has_the_keyboard();
+}
+
+/// Menus by their number, `None` for those that were closed.
+type NumberedMenus = Arc<Mutex<Vec<Option<(WlSurface, XdgSurface, XdgPopup)>>>>;
+
+/// The menus of the first window, with the keys followed from surface to surface.
+struct Submenus {
+    menu: Menu,
+    /// The ids of the surfaces of the window and of all menus, in the order they were opened.
+    surfaces: Vec<u32>,
+    open: NumberedMenus,
+    /// The serials the menus were opened with.
+    serials: Arc<Mutex<Vec<u32>>>,
+}
+
+/// What a menu names as the reason why it opens.
+#[derive(Clone, Copy, Debug)]
+enum Reason {
+    /// A press that was made just for it.
+    NewPress,
+    /// The serial the menu with this number was opened with.
+    SameAs(usize),
+}
+use Reason::*;
+
+const NAMES: [&str; 4] = ["window", "menu", "submenu", "third menu"];
+
+impl Submenus {
+    /// Opens a menu for a click on the window, and others in it.
+    fn new(reasons: &[Reason]) -> Self {
+        let menu = Menu::new();
+        menu.first.run(|state, _| state.close_popup());
+        menu.fixture.settle();
+        menu.first.log.lock().unwrap().popups_done = 0;
+        let window = menu.first.log(|log| log.keyboard_entered[0]);
+        menu.click(&menu.one);
+        let mut this = Self { menu, surfaces: vec![window], open: Default::default(), serials: Default::default() };
+        this.open(None);
+        for reason in reasons {
+            this.open(Some(*reason));
+        }
+        this
+    }
+
+    fn open(&mut self, reason: Option<Reason>) {
+        if let Some(NewPress) = reason {
+            self.menu.click(&self.menu.one);
+        }
+        let (open, serials) = (self.open.clone(), self.serials.clone());
+        self.menu.first.run(move |state, qh| {
+            let (mut open, mut serials) = (open.lock().unwrap(), serials.lock().unwrap());
+            let serial = if let Some(SameAs(menu)) = reason { serials[menu] } else { state.button_serial() };
+            let (surface, xdg_surface) = state.new_xdg_surface(qh);
+            let parent = open.iter().flatten().last().map(|(_, parent, _)| parent);
+            let popup = state.make_popup(qh, &xdg_surface, parent);
+            state.grab_with(&popup, serial);
+            surface.commit();
+            open.push(Some((surface, xdg_surface, popup)));
+            serials.push(serial);
+        });
+        self.menu.fixture.settle();
+        let id = self.open.lock().unwrap().last().unwrap().as_ref().unwrap().0.id().protocol_id();
+        self.surfaces.push(id);
+    }
+
+    /// Has the client destroy menus, all in one go.
+    fn close(&self, menus: &[usize]) {
+        let (open, menus) = (self.open.clone(), menus.to_vec());
+        self.menu.first.run(move |_, _| {
+            for menu in menus {
+                let (surface, xdg_surface, popup) = open.lock().unwrap()[menu].take().expect("an open menu");
+                popup.destroy();
+                xdg_surface.destroy();
+                surface.destroy();
+            }
+        });
+        self.menu.fixture.settle();
+    }
+
+    fn name(&self, surface: u32) -> &'static str {
+        // The id of a surface that is gone can be that of a new one.
+        self.surfaces.iter().rposition(|other| *other == surface).map_or("another surface", |index| NAMES[index])
+    }
+
+    /// Types a letter, and tells where it went.
+    fn keys_go_to(&self) -> &'static str {
+        match self.menu.type_a() {
+            (first, second) if first == TYPED && second.is_empty() => {
+                self.name(self.menu.first.log(|log| *log.keyboard_entered.last().unwrap()))
+            }
+            (first, second) if first.is_empty() && second == TYPED => "second window",
+            (first, second) if first.is_empty() && second.is_empty() => "nobody",
+            keys => panic!("{keys:?}"),
+        }
+    }
+
+    /// The surfaces of the client the keyboard came to since the menus were opened.
+    fn way_of_the_keyboard(&self) -> Vec<&'static str> {
+        let entered = self.menu.first.log(|log| log.keyboard_entered.clone());
+        // To the window, to the menu of `Menu::new()`, and back when that was closed.
+        entered[3..].iter().map(|surface| self.name(*surface)).collect()
+    }
+}
+
+fn check_submenu(reason: Reason) {
+    let open = || {
+        let submenus = Submenus::new(&[reason]);
+        assert_eq!(submenus.keys_go_to(), "submenu");
+        assert_eq!(submenus.way_of_the_keyboard(), ["menu", "submenu"]);
+        submenus
+    };
+    // One after the other.
+    let submenus = open();
+    submenus.close(&[1]);
+    assert_eq!(submenus.keys_go_to(), "menu");
+    submenus.close(&[0]);
+    assert_eq!(submenus.keys_go_to(), "window");
+    assert_eq!(submenus.way_of_the_keyboard(), ["menu", "submenu", "menu", "window"]);
+    // Both at once.
+    let submenus = open();
+    submenus.close(&[1, 0]);
+    assert_eq!(submenus.keys_go_to(), "window");
+    // The wrong way round, which the protocol forbids and smithay lets pass.
+    let submenus = open();
+    submenus.close(&[0]);
+    assert_eq!(submenus.keys_go_to(), "submenu");
+    submenus.close(&[1]);
+    assert_eq!(submenus.keys_go_to(), "window");
+    let submenus = open();
+    submenus.close(&[0, 1]);
+    assert_eq!(submenus.keys_go_to(), "window");
+    // A click into another window closes both.
+    let submenus = open();
+    submenus.menu.activate_second();
+    submenus.menu.click(&submenus.menu.two);
+    assert_eq!(submenus.keys_go_to(), "second window");
+    assert_eq!(submenus.menu.first.log(|log| log.popups_done), 2);
+}
+
+pub fn is_with_a_submenu_of_a_new_press() {
+    check_submenu(NewPress);
+}
+
+/// What opens a submenu when the pointer is moved to its item: there is no press for it, so
+/// the client names the one that opened the menu.
+pub fn is_with_a_submenu_of_the_same_press() {
+    check_submenu(SameAs(0));
+}
+
+pub fn is_with_the_next_submenu() {
+    for reason in [NewPress, SameAs(0)] {
+        let mut submenus = Submenus::new(&[reason]);
+        submenus.close(&[1]);
+        submenus.open(Some(reason));
+        assert_eq!(submenus.keys_go_to(), "third menu", "{reason:?}");
+        submenus.close(&[2]);
+        assert_eq!(submenus.keys_go_to(), "menu", "{reason:?}");
+        submenus.close(&[0]);
+        assert_eq!(submenus.keys_go_to(), "window", "{reason:?}");
+    }
+}
+
+pub fn is_with_the_last_of_three_menus() {
+    for reasons in [[NewPress, NewPress], [SameAs(0), SameAs(0)], [NewPress, SameAs(1)], [NewPress, SameAs(0)]] {
+        let submenus = Submenus::new(&reasons);
+        assert_eq!(submenus.keys_go_to(), "third menu", "{reasons:?}");
+        for (menu, next) in [(2, "submenu"), (1, "menu"), (0, "window")] {
+            submenus.close(&[menu]);
+            assert_eq!(submenus.keys_go_to(), next, "{reasons:?}");
+        }
+    }
+}
+
+/// The user presses, moves to the item of the submenu and lets go there.
+pub fn is_with_a_submenu_while_the_button_is_down() {
+    let mut submenus = Submenus::new(&[]);
+    submenus.close(&[0]);
+    let compositor = submenus.menu.fixture.compositor.clone();
+    compositor.pointer_motion(submenus.menu.one.id, 10.0, 10.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    submenus.menu.fixture.settle();
+    submenus.open(None);
+    submenus.open(Some(SameAs(1)));
+    assert_eq!(submenus.keys_go_to(), "third menu");
+    compositor.pointer_button(BTN_LEFT, false);
+    submenus.menu.fixture.settle();
+    assert_eq!(submenus.keys_go_to(), "third menu");
+    submenus.close(&[2, 1]);
+    assert_eq!(submenus.keys_go_to(), "window");
+}
+
+/// The keys of a menu must not end up in a window of somebody else.
+pub fn is_with_a_submenu_although_another_window_is_active() {
+    for reason in [NewPress, SameAs(0)] {
+        let mut submenus = Submenus::new(&[]);
+        submenus.menu.activate_second();
+        submenus.open(Some(reason));
+        assert_eq!(submenus.keys_go_to(), "submenu", "{reason:?}");
+        submenus.close(&[1, 0]);
+        assert_eq!(submenus.keys_go_to(), "second window", "{reason:?}");
+    }
+}
+
+/// The same with menus that open after the other window was activated, which the client can do as
+/// long as it has the pointer.
+pub fn is_with_menus_opened_while_another_window_is_active() {
+    let mut submenus = Submenus::new(&[]);
+    submenus.close(&[0]);
+    submenus.menu.activate_second();
+    submenus.open(Some(SameAs(0)));
+    assert_eq!(submenus.keys_go_to(), "submenu");
+    submenus.open(Some(SameAs(0)));
+    assert_eq!(submenus.keys_go_to(), "third menu");
+    submenus.close(&[2, 1]);
+    assert_eq!(submenus.keys_go_to(), "second window");
 }

@@ -61,6 +61,8 @@ pub struct Log {
     /// Key code and whether it was pressed.
     pub keys: Vec<(u32, bool)>,
     pub keyboard_focus: bool,
+    /// Every surface the keyboard came to, by the id of its object.
+    pub keyboard_entered: Vec<u32>,
     /// What the text inputs were told, in words, and which of them it was.
     pub text_input: Vec<(usize, String)>,
     /// The same for the input methods, and "repeat rate delay" from a keyboard grab.
@@ -601,7 +603,12 @@ impl State {
 
     /// Asks for the keyboard and the pointer for a popup, with the serial of the last press.
     pub fn grab_for(&self, popup: &xdg_popup::XdgPopup) {
-        popup.grab(self.seat.as_ref().expect("wl_seat"), self.button_serial);
+        self.grab_with(popup, self.button_serial);
+    }
+
+    /// The same with any serial.
+    pub fn grab_with(&self, popup: &xdg_popup::XdgPopup, serial: u32) {
+        popup.grab(self.seat.as_ref().expect("wl_seat"), serial);
     }
 
     pub fn close_popup(&mut self) {
@@ -1175,8 +1182,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         let mut log = state.log.lock().unwrap();
         match event {
-            wl_keyboard::Event::Enter { serial, .. } => {
+            wl_keyboard::Event::Enter { serial, surface, .. } => {
                 state.keyboard_serial = serial;
+                log.keyboard_entered.push(surface.id().protocol_id());
                 log.keyboard_focus = true;
             }
             wl_keyboard::Event::Leave { .. } => log.keyboard_focus = false,
