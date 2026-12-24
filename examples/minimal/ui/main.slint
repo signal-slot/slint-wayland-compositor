@@ -213,7 +213,10 @@ export component MainWindow inherits Window {
 
         place: index;
         asked-for: toplevel.id == root.asked-id ? root.asked-count : 0;
-        stacking: toplevel.fullscreen ? 2000000 : self.order;
+        // A full screen window covers the task bar, which is at 1000000, while it is the
+        // active one, and so the one on top: what is opened or raised is activated. Otherwise
+        // it goes by age like all windows, or its dialogs would be behind it.
+        stacking: toplevel.fullscreen && toplevel.activated ? 2000000 + self.order : self.order;
         z: self.stacking;
         toplevel: toplevel;
         desk-width: root.width;
@@ -227,57 +230,68 @@ export component MainWindow inherits Window {
 
     Rectangle {
         y: parent.height - self.height;
-        z: 1000000;
+        // Over a full screen window while the pointer called it.
+        z: edge.has-hover || task-bar.has-hover ? 2400000 : 1000000;
         height: 44px;
         background: #000000a0;
 
-        HorizontalLayout {
-            padding: 6px;
-            spacing: 6px;
-            alignment: start;
+        task-bar := TouchArea {
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 6px;
+                alignment: start;
 
-            for command in ["weston-terminal", "konsole"]: Rectangle {
-                width: label.preferred-width + 24px;
-                border-radius: 4px;
-                background: launch.has-hover ? #ffffff40 : #ffffff20;
+                for command in ["weston-terminal", "konsole"]: Rectangle {
+                    width: label.preferred-width + 24px;
+                    border-radius: 4px;
+                    background: launch.has-hover ? #ffffff40 : #ffffff20;
 
-                label := Text {
-                    text: command;
-                    color: white;
-                }
+                    label := Text {
+                        text: command;
+                        color: white;
+                    }
 
-                launch := TouchArea {
-                    clicked => {
-                        WaylandCompositor.launch-program(command, []);
+                    launch := TouchArea {
+                        clicked => {
+                            WaylandCompositor.launch-program(command, []);
+                        }
                     }
                 }
-            }
 
-            // The task bar, which is where minimized windows come back from.
-            for toplevel in WaylandCompositor.toplevels: Rectangle {
-                width: min(160px, task.preferred-width + 24px);
-                border-radius: 4px;
-                border-width: toplevel.activated && !toplevel.minimized ? 1px : 0px;
-                border-color: #98c1d9;
-                background: activate.has-hover ? #ffffff40 : #ffffff20;
-                opacity: toplevel.minimized ? 0.6 : 1;
+                // The task bar, which is where minimized windows come back from.
+                for toplevel in WaylandCompositor.toplevels: Rectangle {
+                    width: min(160px, task.preferred-width + 24px);
+                    border-radius: 4px;
+                    border-width: toplevel.activated && !toplevel.minimized ? 1px : 0px;
+                    border-color: #98c1d9;
+                    background: activate.has-hover ? #ffffff40 : #ffffff20;
+                    opacity: toplevel.minimized ? 0.6 : 1;
 
-                task := Text {
-                    width: parent.width - 16px;
-                    overflow: elide;
-                    text: toplevel.title != "" ? toplevel.title : toplevel.app-id;
-                    color: white;
-                }
+                    task := Text {
+                        width: parent.width - 16px;
+                        overflow: elide;
+                        text: toplevel.title != "" ? toplevel.title : toplevel.app-id;
+                        color: white;
+                    }
 
-                activate := TouchArea {
-                    clicked => {
-                        WaylandCompositor.activate(toplevel.id);
-                        root.asked-id = toplevel.id;
-                        root.asked-count += 1;
+                    activate := TouchArea {
+                        clicked => {
+                            WaylandCompositor.activate(toplevel.id);
+                            root.asked-id = toplevel.id;
+                            root.asked-count += 1;
+                        }
                     }
                 }
             }
         }
+    }
+
+    // The bottom edge of the screen calls the task bar. It is the way to a dialog that a
+    // click has put behind its full screen window, if the window ignores keys meanwhile.
+    edge := TouchArea {
+        y: parent.height - self.height;
+        z: 2400001;
+        height: 2px;
     }
 
     // Above fullscreen windows as well. An input method client brings its own keyboard.
