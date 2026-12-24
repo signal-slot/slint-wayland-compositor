@@ -130,9 +130,8 @@ pub fn follows_to_another_window_of_the_client() {
     menu.fixture.compositor.activate(three.id);
     menu.click(&three);
     menu.first.run(|state, _| state.close_popup());
-    // "enter" is the window made last. That the keyboard left a surface it has destroyed is
-    // nothing the client is told.
-    wait_for_text_input(&menu.fixture, &menu.first, &["enter", "leave", "enter another surface", "enter"]);
+    // "enter" is the window made last. The activation has closed the menu, which the keyboard left.
+    wait_for_text_input(&menu.fixture, &menu.first, &["enter", "leave", "enter another surface", "leave", "enter"]);
     assert_eq!(menu.type_a(), (TYPED.to_vec(), vec![]));
 }
 
@@ -221,6 +220,8 @@ pub fn follows_after_nested_menus() {
     let menu = Menu::new();
     menu.first.run(|state, _| state.close_popup());
     menu.fixture.settle();
+    // Before the menus are opened, as it would close them.
+    menu.activate_second();
     // Each one with a press of its own.
     let menus = Menus::default();
     for _ in 0..3 {
@@ -228,7 +229,6 @@ pub fn follows_after_nested_menus() {
         open_nested(&menu.first, &menus);
         menu.fixture.settle();
     }
-    menu.activate_second();
     let close_last = || {
         let menus = menus.clone();
         menu.first.run(move |_, _| {
@@ -242,6 +242,8 @@ pub fn follows_after_nested_menus() {
         close_last();
         assert_eq!(menu.type_a(), (TYPED.to_vec(), vec![]));
     }
+    // It had the keyboard before the menus were opened.
+    menu.second.log.lock().unwrap().text_input.clear();
     close_last();
     menu.expect_second_has_the_keyboard();
     assert_eq!(menu.first.log(|log| log.popups_done), 0);
