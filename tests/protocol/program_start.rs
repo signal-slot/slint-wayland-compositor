@@ -1,0 +1,98 @@
+//! What programs started by the compositor are started with, and when starting them fails.
+//!
+//! What is about the whole process (its environment, its limits, its signals) is tried in a
+//! process of its own: this test program, run again with [`AS_STARTER`].
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use slint_wayland_compositor::Compositor;
+
+use super::Fixture;
+
+/// The argument that makes this program a compositor in a process of its own. What follows
+/// says which case.
+pub const AS_STARTER: &str = "--as-starter";
+
+/// Runs `starter()` in a new process, with what `prepare` changes about it.
+fn run_starter(case: &str, prepare: impl FnOnce(&mut Command)) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    // The case with the limit counts on threads having stacks of the usual size.
+    command.args([AS_STARTER, case]).env_remove("RUST_MIN_STACK");
+    prepare(&mut command);
+    let status = command.status().unwrap();
+    assert!(status.success(), "{case}: {status}");
+}
+
+/// A file for a program to create, in the runtime directory of the tests, which goes with them.
+fn marker(name: &str) -> PathBuf {
+    Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap()).join(format!("{name}-{}", std::process::id()))
+}
+
+/// Waits for a program to have created a file, and removes it.
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::remove_file(path).is_err() {
+        assert!(Instant::now() < deadline, "{} was not created", path.display());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What the process does that `run_starter()` starts.
+pub fn starter(case: &str) {
+    i_slint_backend_testing::init_integration_test_with_system_time();
+    let compositor = Compositor::new().expect("a compositor");
+    let file = marker(case);
+    let name = file.to_str().unwrap();
+    match case {
+        "wayland-socket" => {
+            let script = r#"test -z "${WAYLAND_SOCKET+set}" && test -n "$WAYLAND_DISPLAY" && : > "$0""#;
+            compositor.spawn_program("sh", ["-c", script, name]).unwrap();
+            wait_for_file(&file);
+        }
+        "thread-limit" => {
+            // No room for the stack of another thread, room enough to start a program.
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let size = status.lines().find_map(|line| line.strip_prefix("VmSize:")).unwrap();
+            let kib: libc::rlim_t = size.trim().trim_end_matches(" kB").parse().unwrap();
+            let limit = libc::rlimit { rlim_cur: (kib + 1024) * 1024, rlim_max: libc::RLIM_INFINITY };
+            // SAFETY: the limit is a valid one.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+            assert!(compositor.spawn_program("touch", [name]).is_err());
+            // Time for a program that was started all the same to show.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!file.exists(), "the program was started all the same");
+        }
+        "sigchld-ignored" => {
+            // SAFETY: ignoring a signal installs no handler.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+            assert!(compositor.spawn_program("/nonexistent/program", [""; 0]).is_err());
+            // This prints the message of a panic of the standard library.
+            assert!(compositor.spawn_input_method("/nonexistent/program", [""; 0]).is_err());
+        }
+        _ => panic!("no such case"),
+    }
+}
+
+pub fn program_does_not_get_the_wayland_socket_of_the_application() {
+    run_starter("wayland-socket", |command| {
+        command.env("WAYLAND_SOCKET", "0");
+    });
+}
+
+pub fn program_is_not_started_without_a_thread_to_wait_for_it() {
+    run_starter("thread-limit", |_| {});
+}
+
+pub fn program_that_cannot_be_executed_is_an_error_with_sigchld_ignored() {
+    run_starter("sigchld-ignored", |_| {});
+}
+
+pub fn shell_command_is_not_read_as_options() {
+    let fixture = Fixture::new();
+    let file = marker("dash");
+    let command = format!("-no-such-command 2>/dev/null; : > '{}'", file.display());
+    fixture.compositor.spawn_shell_command(&command).unwrap();
+    wait_for_file(&file);
+}
