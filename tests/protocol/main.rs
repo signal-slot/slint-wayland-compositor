@@ -22,6 +22,7 @@ mod menu_focus;
 mod menu_switch;
 mod refusals;
 mod scale;
+mod submenu;
 mod subsurface_moves;
 
 use std::cell::RefCell;
@@ -3465,6 +3466,24 @@ const TESTS: &[(&str, fn())] = &[
     (
         "menu_focus_is_with_menus_opened_while_another_window_is_active",
         menu_focus::is_with_menus_opened_while_another_window_is_active,
+    ),
+    ("submenu_gets_the_keys", submenu::gets_the_keys),
+    (
+        "submenu_closed_by_its_client_leaves_the_keys_to_the_menu",
+        submenu::closed_by_its_client_leaves_the_keys_to_the_menu,
+    ),
+    (
+        "submenu_closed_with_its_menu_leaves_the_keys_to_the_active_window",
+        submenu::closed_with_its_menu_leaves_the_keys_to_the_active_window,
+    ),
+    (
+        "submenu_closed_for_a_press_in_its_window_leaves_the_keys_to_the_menu",
+        submenu::closed_for_a_press_in_its_window_leaves_the_keys_to_the_menu,
+    ),
+    ("submenu_closed_with_its_menu_by_a_press_elsewhere", submenu::closed_with_its_menu_by_a_press_elsewhere),
+    (
+        "submenu_closed_before_a_press_elsewhere_closes_its_menu",
+        submenu::closed_before_a_press_elsewhere_closes_its_menu,
     ),
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
