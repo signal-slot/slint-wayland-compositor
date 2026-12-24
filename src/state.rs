@@ -109,13 +109,15 @@ impl ClientData for ClientState {
 }
 
 /// What the image of a surface was made of.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Source {
     /// `None` if the damage since then does not tell what is different now, see
     /// [`State::note_commit`].
     commit: Option<CommitCounter>,
     /// If that was a wl_shm buffer.
     shm: Option<ShmLayout>,
+    /// The buffer if that was one on the GPU, whose texture the image borrows.
+    gpu: Option<ObjectId>,
 }
 
 struct ToplevelEntry {
@@ -308,7 +310,9 @@ pub struct State {
     pending_imports: Vec<WlSurface>,
     /// The buffer on the GPU that each surface shows, or will once it has a texture.
     gpu_buffers: HashMap<ObjectId, ObjectId>,
-    /// Destroyed buffers whose textures are to be deleted when no surface shows them anymore.
+    /// Destroyed buffers whose textures are to be deleted after a frame, once no surface shows
+    /// them anymore. What a surface shows is in `gpu_buffers` and, while it waits for the
+    /// texture of that, in `images`, which has the image from before.
     dead_buffers: Vec<ObjectId>,
     /// Something changed that Slint does not see as a change of an image.
     pub needs_redraw: bool,
@@ -1232,8 +1236,13 @@ impl State {
                 return Some(Ok(()));
             };
 
-            let source = Source { commit: Some(data.current_commit()), shm: shm_layout(&data) };
             let kind = buffer_type(buffer);
+            let on_gpu = !matches!(kind, Some(BufferType::Shm | BufferType::SinglePixel));
+            let source = Source {
+                commit: Some(data.current_commit()),
+                shm: shm_layout(&data),
+                gpu: on_gpu.then(|| buffer.id()),
+            };
             if matches!(kind, Some(BufferType::SinglePixel)) {
                 // One pixel that says it all: nothing to import, and too small to
                 // count towards what the copies of shm buffers take.
@@ -1246,7 +1255,7 @@ impl State {
                     };
                 }
                 Some(Ok(()))
-            } else if !matches!(kind, Some(BufferType::Shm)) {
+            } else if on_gpu {
                 // A buffer on the GPU. Its texture shows what the client draws without
                 // further ado. A buffer that comes back is the same image to Slint
                 // though, so it has to be told.
@@ -1332,8 +1341,7 @@ impl State {
     ///
     /// # Safety
     ///
-    /// See [`GpuImporter::new`]. The context has to be current in `before_rendering()`
-    /// and `rendering_teardown()` as well.
+    /// See [`GpuImporter::new`]. The context has to be current in `before_rendering()` as well.
     pub unsafe fn rendering_setup(&mut self, get_proc_address: &dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void) {
         self.rendering_teardown();
         let mut importer = match GpuImporter::new(get_proc_address) {
@@ -1365,10 +1373,12 @@ impl State {
         // What clients have drawn just now belongs into the frame, and decides which textures
         // of buffers that are gone are still needed.
         self.convert_committed();
-        // Including those the clients destroyed just now, which make room for new ones.
+        // Including those the clients destroyed just now, which make room for new ones. Their
+        // textures only go after the frame: the images that are replaced below still borrow
+        // them, and OpenGL would give their names to the new ones.
         self.note_gone_driver_buffers();
         let Some(importer) = &mut self.importer else { return };
-        importer.forget_unshown(&mut self.dead_buffers, &self.gpu_buffers);
+        importer.make_room(&self.dead_buffers, &self.gpu_buffers);
         self.rendering = true;
         for surface in std::mem::take(&mut self.pending_imports) {
             if surface.is_alive() {
@@ -1381,6 +1391,14 @@ impl State {
         self.rendering = false;
     }
 
+    /// Frees the destroyed buffers that no surface shows anymore. This is for when Slint has
+    /// rendered a frame: the UI was told before it what the surfaces show instead.
+    pub fn free_dead_buffers(&mut self) {
+        let Some(importer) = &mut self.importer else { return };
+        let borrowed = self.images.values().filter_map(|(source, _)| source.gpu.as_ref());
+        importer.forget_unshown(&mut self.dead_buffers, &self.gpu_buffers, borrowed);
+    }
+
     /// Does for buffers of the driver's own protocol what `buffer_destroyed()` does for
     /// dmabufs: nobody calls that for them, so they have to be looked at.
     fn note_gone_driver_buffers(&mut self) {
@@ -1390,17 +1408,35 @@ impl State {
         self.dead_buffers.extend(gone);
     }
 
-    /// Stops to take buffers on the GPU, because the OpenGL context is about to go away.
+    /// The OpenGL context that is current is about to go away, which can be that of a window
+    /// the compositor was bound to before.
+    pub fn context_ends(&mut self) {
+        if self.importer.as_ref().is_none_or(GpuImporter::is_current) {
+            self.rendering_teardown();
+        }
+    }
+
+    /// Lets go of what is kept for buffers on the GPU, for when everything ends. The
+    /// `wl_display` must still exist: the EGL of the driver may have a protocol of its own on
+    /// it, which it takes back.
+    pub fn drop_importer(&mut self) {
+        self.images.retain(|_, (source, _)| source.gpu.is_none());
+        self.importer = None;
+    }
+
+    /// Stops to take buffers on the GPU, because the OpenGL context is about to go away or the
+    /// window it belongs to does not show the clients anymore. It need not be current.
     pub fn rendering_teardown(&mut self) {
         // Until the next frame, if there is one.
         self.follows_rendering = false;
         if let Some(global) = self.dmabuf_global.take() {
             self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
         }
-        if self.importer.take().is_some() {
-            // The textures are gone, and with them what the images refer to.
-            self.images.retain(|_, (_, image)| image.to_rgba8_premultiplied().is_some());
+        if self.importer.is_some() {
+            // The textures go, and with them what the images refer to.
+            self.drop_importer();
             self.mark_all_dirty();
+            self.cursor_changed = true;
             self.drag_changed |= self.drag_icon.is_some();
             self.gpu_unavailable = Some("Slint has stopped to render".into());
         }
