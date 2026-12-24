@@ -35,6 +35,8 @@ mod subsurface_moves;
 mod transforms;
 mod viewport;
 
+mod busy_client;
+
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -3917,6 +3919,27 @@ const TESTS: &[(&str, fn())] = &[
         client_without_the_memory_of_its_buffer_is_disconnected,
     ),
     ("sizes_that_are_no_sizes_do_no_harm", sizes_that_are_no_sizes_do_no_harm),
+    ("busy_client_catches_up_with_everything", busy_client::catches_up_with_everything),
+    ("busy_client_is_told_the_last_of_all_by_itself", busy_client::is_told_the_last_of_all_by_itself),
+    ("busy_client_gets_the_position_before_a_press_and_a_key", busy_client::gets_the_position_before_a_press_and_a_key),
+    (
+        "busy_client_gets_what_was_scrolled_with_a_modifier_before_it_is_released",
+        busy_client::gets_what_was_scrolled_with_a_modifier_before_it_is_released,
+    ),
+    ("busy_client_survives_keys_that_repeat_or_go_elsewhere", busy_client::survives_keys_that_repeat_or_go_elsewhere),
+    (
+        "busy_client_gets_what_was_scrolled_before_the_pointer_moves_on",
+        busy_client::gets_what_was_scrolled_before_the_pointer_moves_on,
+    ),
+    ("busy_client_keeps_the_pointer_while_a_button_is_down", busy_client::keeps_the_pointer_while_a_button_is_down),
+    ("busy_client_catches_up_with_a_drag", busy_client::catches_up_with_a_drag),
+    ("busy_client_has_a_menu_open", busy_client::has_a_menu_open),
+    (
+        "busy_client_starts_a_drag_from_a_menu_of_a_minimized_window",
+        busy_client::starts_a_drag_from_a_menu_of_a_minimized_window,
+    ),
+    ("busy_client_is_resized_by_its_edge", busy_client::is_resized_by_its_edge),
+    ("busy_client_window_goes_with_a_client_that_is_ended", busy_client::window_goes_with_a_client_that_is_ended),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),
     (
         "program_does_not_get_the_wayland_socket_of_the_application",

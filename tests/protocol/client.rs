@@ -60,6 +60,8 @@ pub struct Log {
     pub pointer: Vec<PointerEvent>,
     /// Key code and whether it was pressed.
     pub keys: Vec<(u32, bool)>,
+    /// How many events of the pointer were there before each of them.
+    pub pointer_before_keys: Vec<usize>,
     pub keyboard_focus: bool,
     /// Every surface the keyboard came to, by the id of its object.
     pub keyboard_entered: Vec<u32>,
@@ -1341,6 +1343,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             wl_keyboard::Event::Leave { .. } => log.keyboard_focus = false,
             wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
                 log.keys.push((key, key_state == wl_keyboard::KeyState::Pressed));
+                let before = log.pointer.len();
+                log.pointer_before_keys.push(before);
             }
             _ => {}
         }

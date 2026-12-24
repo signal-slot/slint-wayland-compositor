@@ -48,6 +48,7 @@
 mod xdg_requests;
 
 mod activation;
+mod backlog;
 mod buffer;
 mod frames;
 mod gpu;
@@ -664,7 +665,8 @@ impl Compositor {
                 let error = inner.with(|_, state| loop {
                     match inner.socket.accept() {
                         Ok(Some(stream)) => {
-                            let _ = state.add_client(stream, ClientState::default());
+                            let data = ClientState::new(&stream);
+                            let _ = state.add_client(stream, data);
                         }
                         Ok(None) => {
                             reported = false;
@@ -864,7 +866,8 @@ impl Compositor {
     }
 
     fn insert_input_method(&self, stream: UnixStream, pid: Option<u32>) -> std::io::Result<()> {
-        self.inner.with(|_, state| state.add_client(stream, ClientState::for_input_method(pid)))
+        let data = ClientState::for_input_method(&stream, pid);
+        self.inner.with(|_, state| state.add_client(stream, data))
     }
 
     /// Whether a client is the input method: one that was added with

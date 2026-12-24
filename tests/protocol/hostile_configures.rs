@@ -250,8 +250,8 @@ pub fn of_the_ui_are_not_limited() {
     let id = scene.fixture.toplevel("hostile").expect("the hostile window").id;
     for i in 0..MAX_CONFIGURES + 100 {
         scene.fixture.compositor.resize(id, 100.0 + (i % 2) as f32, 100.0);
-        // So that the client can read, or its connection would be full.
-        if i % 256 == 0 {
+        // So that the client can read, or it would get the last of the sizes only.
+        if i % 32 == 0 {
             scene.expect_connected();
         }
     }
