@@ -6,6 +6,7 @@
 mod accept;
 mod activated_state;
 mod activation_order;
+mod brackets;
 mod client;
 mod hostile_configures;
 mod hostile_limits;
@@ -3301,6 +3302,10 @@ const TESTS: &[(&str, fn())] = &[
     ("input_region_is_cut_down_to_the_surface", input_region::area_is_cut_down_to_the_surface),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
     ("shift_is_added_for_text_that_needs_it", shift_is_added_for_text_that_needs_it),
+    ("brackets_go_up_when_shift_is_released_first", brackets::go_up_when_shift_is_released_first),
+    ("brackets_go_up_on_another_layout_of_the_host", brackets::go_up_on_another_layout_of_the_host),
+    ("brackets_lift_alt_gr_the_keymap_does_not_want", brackets::lift_alt_gr_the_keymap_does_not_want),
+    ("brackets_add_alt_gr_for_text_that_needs_it", brackets::add_alt_gr_for_text_that_needs_it),
     ("text_input_follows_the_keyboard_focus", text_input_follows_the_keyboard_focus),
     ("text_input_tells_about_the_text_field", text_input_tells_about_the_text_field),
     ("text_input_in_a_popup_is_placed_in_its_window", text_input_in_a_popup_is_placed_in_its_window),

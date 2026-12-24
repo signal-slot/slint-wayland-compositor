@@ -7,11 +7,15 @@ use std::collections::HashMap;
 
 use smithay::input::keyboard::{xkb, Keycode};
 
+/// The key names of the keys that only some keyboards have among those for characters: the one
+/// left of Z of ISO keyboards and the two more of Japanese ones.
+const EXTRA_KEYS: [&str; 3] = ["LSGT", "AB11", "AE13"];
+
 /// Where a keysym lives in the keymap.
 #[derive(Clone, Copy, Debug)]
 pub struct KeyLocation {
     pub keycode: Keycode,
-    /// Shift level: 0 is the plain key, 1 is the key with Shift.
+    /// Shift level: 0 is the plain key, 1 is the key with Shift, 2 and 3 are those with AltGr.
     pub level: u32,
 }
 
@@ -30,22 +34,45 @@ pub struct ResolvedKey {
 impl Keymap {
     /// Compiles the same default keymap smithay sends to clients for `XkbConfig::default()`.
     pub fn new() -> Option<Self> {
-        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        let keymap = xkb::Keymap::new_from_names(&context, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)?;
+        Self::for_layout("", "")
+    }
 
-        let mut by_keysym = HashMap::new();
+    /// An empty layout and variant are xkbcommon's default, which `XKB_DEFAULT_LAYOUT` and its
+    /// neighbours set.
+    fn for_layout(layout: &str, variant: &str) -> Option<Self> {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap =
+            xkb::Keymap::new_from_names(&context, "", "", layout, variant, None, xkb::KEYMAP_COMPILE_NO_FLAGS)?;
+
+        let mut found = Vec::new();
         let (min, max) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
-        // Lower levels first, so that a keysym reachable without Shift wins.
-        for level in 0..4 {
-            for raw in min..=max {
-                let keycode = Keycode::new(raw);
-                if level >= keymap.num_levels_for_key(keycode, 0) {
-                    continue;
-                }
+        for raw in min..=max {
+            let keycode = Keycode::new(raw);
+            let name = keymap.key_get_name(keycode).unwrap_or_default();
+            let extra = EXTRA_KEYS.contains(&name);
+            // The keys for characters that every keyboard has, and the extra ones.
+            let typing = extra
+                || matches!(name, "TLDE" | "BKSL" | "SPCE")
+                || (name.len() == 4 && ["AE", "AD", "AC", "AB"].iter().any(|row| name.starts_with(row)));
+            for level in 0..keymap.num_levels_for_key(keycode, 0).min(4) {
                 for sym in keymap.key_get_syms_by_level(keycode, 0, level) {
-                    by_keysym.entry(sym.raw()).or_insert(KeyLocation { keycode, level });
+                    // A keymap has keys for some characters that keyboards lack, like the
+                    // parentheses of a keypad or a dollar key. Those only count for what no other
+                    // key has. Slint may tell the release of a key as another of its characters,
+                    // which has to lead to the same key.
+                    //
+                    // Not so for keys like Menu or Delete, and Space: State::key() adds no Shift
+                    // or AltGr for them, so their lowest level wins, whatever key that is on.
+                    let character = !matches!(xkb::keysym_to_utf32(*sym), 0..=0x20 | 0x7f);
+                    let rank = (character && !typing, character && level >= 2, character && extra, level, raw);
+                    found.push((rank, sym.raw(), KeyLocation { keycode, level }));
                 }
             }
+        }
+        found.sort_by_key(|(rank, ..)| *rank);
+        let mut by_keysym = HashMap::new();
+        for (_, keysym, location) in found {
+            by_keysym.entry(keysym).or_insert(location);
         }
         Some(Self { by_keysym })
     }
@@ -58,6 +85,11 @@ impl Keymap {
 
     pub fn shift(&self) -> Option<Keycode> {
         self.by_keysym.get(&xkb::keysyms::KEY_Shift_L).map(|l| l.keycode)
+    }
+
+    /// AltGr.
+    pub fn level3(&self) -> Option<Keycode> {
+        self.by_keysym.get(&xkb::keysyms::KEY_ISO_Level3_Shift).map(|l| l.keycode)
     }
 
     /// Resolves the `text` of a Slint `KeyEvent`.
@@ -81,6 +113,15 @@ impl Keymap {
         let location = *self.by_keysym.get(&keysym)?;
         Some(ResolvedKey { location, printable })
     }
+}
+
+/// Whether the `text` of a Slint key event is a character, not the name of a special key.
+/// Unlike [`Keymap::resolve()`], this does not ask whether the keymap has a key for it.
+pub fn is_character(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else { return false };
+    // Slint names special keys with control characters and the private use area.
+    chars.next().is_none() && special_keysym(ch).is_none() && ch >= ' ' && !matches!(ch, '\u{e000}'..='\u{f8ff}')
 }
 
 /// Keysyms of the keys Slint reports as special characters (see `slint::platform::Key`).
@@ -138,6 +179,64 @@ mod tests {
 
     fn letter_keys() -> impl Iterator<Item = (char, u32)> {
         LETTER_ROWS.into_iter().flat_map(|(row, first)| row.chars().zip(first..))
+    }
+
+    /// The evdev code (that of `linux/input-event-codes.h`) and the level of a character.
+    fn key_of(layout: &str, ch: char) -> Option<(u32, u32)> {
+        let keymap = Keymap::for_layout(layout, "").expect("the keymap compiles");
+        let key = keymap.resolve(&ch.to_string())?.location;
+        Some((key.keycode.raw() - 8, key.level))
+    }
+
+    #[test]
+    fn parentheses_and_dollar_are_on_the_keys_of_their_digits() {
+        // Not on the keys of their own that the keymap has, evdev 179, 180 and 434.
+        assert_eq!(key_of("us", '('), Some((10, 1)));
+        assert_eq!(key_of("us", ')'), Some((11, 1)));
+        assert_eq!(key_of("us", '$'), Some((5, 1)));
+        assert_eq!(key_of("de", '('), Some((9, 1)));
+        assert_eq!(key_of("de", ')'), Some((10, 1)));
+        assert_eq!(key_of("gb", '('), Some((10, 1)));
+    }
+
+    #[test]
+    fn the_extra_key_of_iso_keyboards_counts_where_no_other_key_does_without_alt_gr() {
+        // A keyboard for the us layout does not have it.
+        assert_eq!(key_of("us", '<'), Some((51, 1)));
+        assert_eq!(key_of("us", '>'), Some((52, 1)));
+        assert_eq!(key_of("us", '|'), Some((43, 1)));
+        assert_eq!(key_of("de", '<'), Some((86, 0)));
+        assert_eq!(key_of("de", '>'), Some((86, 1)));
+        assert_eq!(key_of("de", '|'), Some((86, 2)));
+        assert_eq!(key_of("gb", '\\'), Some((86, 0)));
+    }
+
+    #[test]
+    fn brackets_that_need_alt_gr() {
+        for (ch, code) in [('{', 8), ('[', 9), (']', 10), ('}', 11)] {
+            assert_eq!(key_of("de", ch), Some((code, 2)), "{ch:?}");
+        }
+        let de = Keymap::for_layout("de", "").unwrap();
+        assert!(de.level3().is_some());
+    }
+
+    #[test]
+    fn special_keys_stay_on_their_lowest_level() {
+        // German with the US variant has Menu on AltGr of the M key as well, which would type "m"
+        // as no AltGr is added for Menu.
+        let keymap = Keymap::for_layout("de", "us").expect("the keymap compiles");
+        let menu = keymap.resolve("\u{F735}").expect("a key for Menu").location;
+        assert_eq!((menu.keycode.raw() - 8, menu.level), (127, 0));
+    }
+
+    #[test]
+    fn characters_and_the_names_of_special_keys() {
+        for text in ["a", "(", "ß", "€"] {
+            assert!(is_character(text), "{text:?}");
+        }
+        for text in ["", "\0", " ", "\n", "\u{1}", "\u{10}", "\u{13}", "\u{7f}", "\u{F700}", "ab"] {
+            assert!(!is_character(text), "{text:?}");
+        }
     }
 
     #[test]

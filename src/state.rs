@@ -62,7 +62,7 @@ use crate::buffer::{
 use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
-use crate::keymap::Keymap;
+use crate::keymap::{is_character, Keymap};
 use crate::limits::{Regions, ShmPools};
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
@@ -1530,6 +1530,16 @@ impl State {
             });
             if let Some(keycode) = keycode {
                 self.send_key(keycode, false);
+            } else if is_character(text) {
+                // Shift or AltGr changed while a key was down, and the key is now named after what
+                // it types on a layout the keymap of the clients does not have. Which one it is
+                // cannot be told, so every key that typed a character goes up.
+                let typed: Vec<String> = self.pressed_keys.keys().filter(|name| is_character(name)).cloned().collect();
+                for name in typed {
+                    if let Some(keycode) = self.pressed_keys.remove(&name) {
+                        self.send_key(keycode, false);
+                    }
+                }
             }
             return;
         }
@@ -1541,31 +1551,34 @@ impl State {
         }
 
         // The window showing the compositor may use another keyboard layout than the keymap
-        // the clients got. Then the character needs a different shift state than the user
-        // is holding, which gets faked around the key press.
+        // the clients got. Then the character needs a different state of Shift or AltGr than
+        // the user is holding, which gets faked around the key press.
         let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
-        let wants_shift = resolved.location.level == 1;
+        let wants_shift = resolved.location.level % 2 == 1;
+        let wants_level3 = resolved.location.level >= 2;
         let is_letter = text.chars().all(char::is_alphabetic);
         let fake_shift = (resolved.printable && wants_shift && shift_keys.is_empty()).then(|| keymap.shift()).flatten();
-        let lift_shift = resolved.printable && !is_letter && resolved.location.level == 0;
+        let lift_shift = resolved.printable && !is_letter && !wants_shift;
+        let level3 = keymap.level3();
+        let level3_key = self.pressed_keys.values().copied().find(|k| Some(*k) == level3);
+        let fake_level3 = level3.filter(|_| resolved.printable && wants_level3 && level3_key.is_none());
+        let lift_level3 = level3_key.filter(|_| resolved.printable && !is_letter && !wants_level3);
 
-        if lift_shift {
-            for key in &shift_keys {
-                self.send_key(*key, false);
-            }
+        let lifted: Vec<Keycode> = shift_keys.into_iter().filter(|_| lift_shift).chain(lift_level3).collect();
+        let faked: Vec<Keycode> = fake_shift.into_iter().chain(fake_level3).collect();
+        for key in &lifted {
+            self.send_key(*key, false);
         }
-        if let Some(shift) = fake_shift {
-            self.send_key(shift, true);
+        for key in &faked {
+            self.send_key(*key, true);
         }
         self.pressed_keys.insert(text.to_lowercase(), keycode);
         self.send_key(keycode, true);
-        if let Some(shift) = fake_shift {
-            self.send_key(shift, false);
+        for key in &faked {
+            self.send_key(*key, false);
         }
-        if lift_shift {
-            for key in &shift_keys {
-                self.send_key(*key, true);
-            }
+        for key in &lifted {
+            self.send_key(*key, true);
         }
     }
 
