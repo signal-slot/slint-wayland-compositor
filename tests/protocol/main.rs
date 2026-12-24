@@ -10,6 +10,7 @@ mod hostile_moves;
 mod hostile_popups;
 mod hostile_requests;
 mod hostile_selection;
+mod menu_focus;
 
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
@@ -3358,6 +3359,20 @@ const TESTS: &[(&str, fn())] = &[
     ("activation_token_does_not_end_the_grab_of_a_popup", activation_token_does_not_end_the_grab_of_a_popup),
     ("activation_token_does_not_end_a_move_or_resize", activation_token_does_not_end_a_move_or_resize),
     ("activation_token_does_not_end_a_drag", activation_token_does_not_end_a_drag),
+    ("menu_focus_follows_a_click_on_another_window", menu_focus::follows_a_click_on_another_window),
+    ("menu_focus_follows_when_the_client_closes_the_menu", menu_focus::follows_when_the_client_closes_the_menu),
+    ("menu_focus_follows_when_the_client_disconnects", menu_focus::follows_when_the_client_disconnects),
+    ("menu_focus_follows_to_another_window_of_the_client", menu_focus::follows_to_another_window_of_the_client),
+    ("menu_focus_follows_when_a_move_ends_the_grab", menu_focus::follows_when_a_move_ends_the_grab),
+    ("menu_focus_stays_without_another_activation", menu_focus::stays_without_another_activation),
+    (
+        "menu_focus_is_with_nobody_after_minimizing_the_only_window",
+        menu_focus::is_with_nobody_after_minimizing_the_only_window,
+    ),
+    ("menu_focus_releases_keys_where_they_were_pressed", menu_focus::releases_keys_where_they_were_pressed),
+    ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
+    ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
+    ("menu_focus_is_not_held_by_a_menu_that_was_refused", menu_focus::is_not_held_by_a_menu_that_was_refused),
     ("last_window_takes_the_keyboard_with_it", last_window_takes_the_keyboard_with_it),
     ("button_reported_twice_is_down_once", button_reported_twice_is_down_once),
     ("client_with_an_impossible_buffer_is_disconnected", client_with_an_impossible_buffer_is_disconnected),
