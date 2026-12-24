@@ -1,35 +1,35 @@
 # Publishing 0.1.0
 
-A checklist for the owner. What it says about the tree was checked at commit `4c719f0` on
-2026-12-24. There `cargo fmt`, clippy, the protocol tests (231), the unit tests (13), rustdoc,
-`cargo package`, `scripts/check-package.sh` and `scripts/smoke-test.sh` passed, on Rust 1.100.1.
-
-Decide before publishing about the menu that keeps the keyboard, the first of the
-[open points](#5-open-points).
+A checklist for the owner. What it says about the tree was checked at commit `1b5af10` on
+2026-12-24. There `cargo fmt`, clippy, the protocol tests (320), the unit tests (23), the item
+tests (19), rustdoc, `cargo package`, `scripts/check-package.sh` and `scripts/smoke-test.sh`
+passed, on Rust 1.100.1.
 
 ## 1. Before publishing
 
 - [ ] Decide on [the API review](api-review.md). After publishing, a breaking change means 0.2.0.
 - [ ] The repository is public and `main` is pushed: the links in `README.md`, which is also the
       page on crates.io, point there.
-- [ ] The newest run of the workflow "CI" on `main` (Actions tab) is green. Agents have not seen
-      a run of the workflows on GitHub.
+- [ ] The newest run of the workflow "CI" on `main` (Actions tab) is green. On 2026-12-24 it was
+      for `aa05e03` (run 351); later runs had not finished. "Newest Slint" has never run.
 - [ ] Start the weekly job once by hand (Actions tab, "Newest Slint", "Run workflow", or
       `gh workflow run slint-latest.yml --ref main`) and see it pass.
+- [ ] `README.md`, under "What does not", is out of date in two places: buffers of a driver's own
+      protocol are freed since `b9ff751` (not tried on a board), and an open menu no longer keeps
+      the keyboard when the application activates another window or minimizes its window
+      (`eed9382`).
 - [ ] Run locally, once the lock file update of section 2 is committed. Rust 1.96 or newer
       (`rust-version` in `Cargo.toml`). Debian packages: those of the "System libraries" step in
       [`ci.yml`](../.github/workflows/ci.yml), a C compiler and `pkg-config`, plus what the
-      scripts name at their top. The protocol tests need more open files than the usual limit of
-      1024, with which 5 of them fail.
+      scripts name at their top.
 
 ```sh
-ulimit -n 8192
 cargo build --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --lib
 cargo test --test protocol
-cargo test --lib
+cargo test -p minimal                          # the item tests, which CI does not run
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
 cargo package -p slint-wayland-compositor      # no "warning:" lines
 scripts/check-package.sh
@@ -99,13 +99,28 @@ git push origin main
   bindgen to `syn` 2, which does not compile with `prettyplease` 0.3.
 - Do not update `owned_ttf_parser` alone: `ab_glyph` 0.2.32 stays and does not compile with it.
 
-Tried on 2026-12-24 on a scratch clone, both blocks: `prettyplease` stayed at 0.3.0, clippy with
-all features and the protocol tests (231) passed, and `cargo package` printed no warning.
+Tried on 2026-12-24 at `1b5af10` on a scratch clone, both blocks: `prettyplease` stayed at 0.3.0,
+clippy with all features, the protocol and the unit tests passed, and `cargo package --no-verify`
+printed no warning.
 
 ## 3. Publish and tag
 
-Needs a crates.io account with a verified email address and an API token that may publish new
-crates (<https://crates.io/settings/tokens>).
+Needs a crates.io account with a verified email address and an API token with the `publish-new`
+scope (<https://crates.io/settings/tokens>). Trusted Publishing cannot publish the first version.
+
+Just before publishing, look at two things again:
+
+- The name: <https://index.crates.io/sl/in/slint-wayland-compositor> answered 404, that is free,
+  on 2026-12-24.
+- A fresh build on the minimum Rust version, as a new release of any dependency can raise it. It
+  passed on 1.96 on 2026-12-24 (Slint 1.19.1, smithay 0.7.1). In a clone that is thrown away:
+
+```sh
+git clone https://github.com/signal-slot/slint-wayland-compositor fresh && cd fresh
+rm Cargo.lock
+rustup toolchain install 1.96
+cargo +1.96 build -p slint-wayland-compositor -p minimal
+```
 
 **A published version cannot be replaced or deleted.** It can be yanked, which keeps new
 projects from picking it; the code stays downloadable and the number stays used.
@@ -143,20 +158,18 @@ Yours to decide, faults first. Publishing this list decides none of them.
 
 ### Faults
 
-- **Decide before publishing: an open menu of a client can keep the keyboard.** When the
-  application activates another window without a click there (a task bar, a new window that takes
-  the focus) or minimizes the only window, what is typed, which can be a password, still goes to
-  the menu, where it may be lost, until the menu closes (a click on another client's window does
-  that).
-  - A click on another window is right since `d3936b3`. The other cases were reproduced at
-    `4c719f0`.
-  - A fix without API change is connected's commit `8cbe775` (plan #745, item `fix-menu-switch`),
-    which was in review and not in this tree. If your tree has `tests/protocol/menu_switch.rs`, it
-    is in. With it, a window that opens and takes the focus closes an open menu.
-  - The earlier patch of about 26 lines, made for `a83d9f8`, predates `d3936b3`: do not use it.
-- A menu stays open when the empty desktop is clicked; closing it may need new API
+- A menu stays open when the empty desktop, a title bar or the task bar entry of its own window
+  is clicked. A UI can close it by faking a press that hits nothing; a call for it would be an
+  addition, which can also come in 0.1.x
   ([Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)).
-- The cursor can change one pointer event late, as Slint applies it on pointer events only.
+- A window that only has the pointer over it, not the keyboard, can take the keyboard by opening
+  a menu (seen at `674011a`; the check that allows it is unchanged).
+- The cursor can change one pointer event late, as Slint applies it on pointer events only. The
+  arrow also stays after a menu item is picked until the pointer moves, which is this crate's
+  fault: the window does not get the pointer back when the menu closes. A fix is connected's plan
+  #745, item `fix-menu-pointer`, not in this tree.
+- With Slint's software renderers, `gpu_buffers_unavailable_reason()` stays "Slint has not started
+  to render". Its documentation says so.
 - `pointer-button` passes a negative button on as a large number
   ([Q14](api-review.md#q14-raw-input-in-the-global)); this can be fixed without an API change.
 
@@ -173,24 +186,28 @@ Yours to decide, faults first. Publishing this list decides none of them.
 - The lowest versions that five direct requirements allow do not resolve together; optional
   bounds: `libc` 0.2.183, `async-io` 2.3.2, `wayland-client` 0.31.10, `wayland-protocols` 0.32.8,
   `wayland-protocols-misc` 0.3.8.
+- A new user gets smithay 0.7.1, `Cargo.lock` has 0.7.0. Neither file has to change: what this
+  crate compiles of smithay is the same in both. Optional:
+  `cargo update -p smithay --precise 0.7.1`.
 - `scripts/check-package.sh` uses the repository's lock file, so nothing notices when a fresh
-  resolution breaks; there is no recurring check for advisories or yanked versions, and no CI job
-  for the minimum Rust version (1.96 is what resolution gave on 2026-12-24).
+  resolution breaks (the weekly job updates Slint only, not smithay); there is no recurring check
+  for advisories or yanked versions, and no CI job for the minimum Rust version (1.96 is what
+  resolution gave on 2026-12-24).
 
 ### API and package
 
 - The decisions of [the API review](api-review.md#decisions-worth-making-before-publishing). After
   publishing, a breaking change means 0.2.0.
 - `categories` is `["gui"]`; `"os::linux-apis"` and `"rendering"` are other valid slugs.
+- Licence: Slint's royalty-free licence does not permit distributing an application that exposes
+  Slint's APIs. `README.md` does not mention this, although it matters to who builds a compositor
+  whose users can extend it with `.slint` code.
 
 ### Scripts, CI and tests
 
-- `scripts/slint-demos.sh` splits extra cargo arguments at spaces, and `cross/cargo.sh` breaks on
-  repository or `CROSS_WORKDIR` paths with spaces.
-- `scripts/slint-demos.sh --cross` fails with a relative `SLINT_DIR`, and a `SLINT_REF` that names
-  a branch fails on the second run, one that names a commit on the first.
 - `ci.yml`, unlike `slint-latest.yml`, restricts neither `permissions` nor `persist-credentials`;
   `slint-latest.yml` installs `clippy` and `rustfmt` without using them.
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
-- The examples in the crate's documentation are marked `ignore`, so the doc tests check nothing,
-  and CI does not run `cargo test --lib`.
+- The examples in the crate's documentation are marked `ignore`, so the doc tests check nothing
+  (they built and ran when copied into a crate of their own, at `2e90b95`).
+- CI does not run the item tests (`cargo test -p minimal`).
