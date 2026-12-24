@@ -335,6 +335,8 @@ struct Inner {
     /// Not owned by the tasks that wait, which Slint may keep for longer than the compositor.
     display_ready: Async<std::os::fd::OwnedFd>,
     socket_ready: Async<std::os::fd::OwnedFd>,
+    /// Runs while no clients are accepted after that failed.
+    accept_pause: slint::Timer,
     /// Runs while a client is waiting for something that `State::send_frames()` does.
     frame_timer: slint::Timer,
     /// Keeps the output in sync with the window the compositor is bound to.
@@ -418,6 +420,41 @@ async fn readable(weak: &Weak<Inner>, source: fn(&Inner) -> &Async<std::os::fd::
     .await
 }
 
+/// How long no client is accepted after accepting one failed.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+
+/// Whether an error of `accept()` is about the connection that was next, so that the one
+/// after it can be tried right away. Others, like being out of file descriptors, last.
+fn is_of_one_connection(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted};
+    matches!(error.kind(), ConnectionAborted | ConnectionReset | Interrupted)
+        || error.raw_os_error() == Some(libc::EPROTO)
+}
+
+/// Waits for [`ACCEPT_PAUSE`], for the task that accepts clients. Like [`readable`], it does
+/// not keep the compositor alive: the timer belongs to it, and when it is dropped, nothing
+/// wakes the task anymore.
+async fn pause_accepting(weak: &Weak<Inner>) {
+    let over = Rc::new(std::cell::Cell::new(false));
+    let mut started = false;
+    std::future::poll_fn(|cx| {
+        let Some(inner) = weak.upgrade() else { return Poll::Ready(()) };
+        if over.get() {
+            return Poll::Ready(());
+        }
+        if !started {
+            started = true;
+            let (over, waker) = (over.clone(), cx.waker().clone());
+            inner.accept_pause.start(slint::TimerMode::SingleShot, ACCEPT_PAUSE, move || {
+                over.set(true);
+                waker.wake_by_ref();
+            });
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// A Wayland server whose clients are shown by a Slint UI.
 ///
 /// It serves clients from the Slint event loop of the thread it was created on. Cloning gives
@@ -426,8 +463,10 @@ async fn readable(weak: &Weak<Inner>, source: fn(&Inner) -> &Async<std::os::fd::
 /// as long as the component.
 ///
 /// Methods that take the id of a toplevel do nothing if there is no toplevel with that id,
-/// for example because it was closed meanwhile. [`Compositor::set_item_position`] is the
-/// exception: it keeps the position all the same.
+/// for example because it was closed meanwhile.
+///
+/// When a client cannot be accepted, for example because the process is out of file
+/// descriptors, that is reported on standard error once, and it is tried again every 100 ms.
 #[derive(Clone)]
 pub struct Compositor {
     inner: Rc<Inner>,
@@ -469,6 +508,7 @@ impl Compositor {
             socket,
             display_ready,
             socket_ready,
+            accept_pause: slint::Timer::default(),
             frame_timer: slint::Timer::default(),
             window_timer: slint::Timer::default(),
             tasks: RefCell::new(Vec::new()),
@@ -487,12 +527,30 @@ impl Compositor {
 
         let weak = Rc::downgrade(&inner);
         let connections = slint::spawn_local(async move {
+            // Whether the failure that keeps clients waiting was reported already.
+            let mut reported = false;
             while let Some(inner) = readable(&weak, |inner| &inner.socket_ready).await {
-                inner.with(|display, _| {
-                    while let Ok(Some(stream)) = inner.socket.accept() {
-                        let _ = display.handle().insert_client(stream, Arc::new(ClientState::default()));
+                let error = inner.with(|display, _| loop {
+                    match inner.socket.accept() {
+                        Ok(Some(stream)) => {
+                            let _ = display.handle().insert_client(stream, Arc::new(ClientState::default()));
+                        }
+                        Ok(None) => {
+                            reported = false;
+                            break None;
+                        }
+                        Err(error) if is_of_one_connection(&error) => {}
+                        Err(error) => break Some(error),
                     }
                 });
+                if let Some(error) = error {
+                    if !std::mem::replace(&mut reported, true) {
+                        eprintln!("slint-wayland-compositor: cannot accept clients, trying again: {error}");
+                    }
+                    // The socket stays readable, so waiting for it would not wait at all.
+                    drop(inner);
+                    pause_accepting(&weak).await;
+                }
             }
         })
         .map_err(Error::EventLoop)?;
@@ -762,7 +820,8 @@ impl Compositor {
     }
 
     /// Tells where the item that shows a toplevel is, relative to the window of the UI, in
-    /// logical pixels. A position that is not finite is ignored.
+    /// logical pixels. A position that is not finite is ignored, and so is an id that is not
+    /// that of a toplevel.
     ///
     /// While a button is down, a UI keeps reporting the pointer to the toplevel the button
     /// went down in. With the positions of the items, something a client drags reaches the
@@ -770,9 +829,6 @@ impl Compositor {
     /// told with [`Compositor::set_item_stacking`] or [`Compositor::set_stacking_order`],
     /// and without that the one that was activated last. `ShellSurfaceItem` tells its
     /// position by itself.
-    ///
-    /// The position is kept even if there is no toplevel with this id: one that gets the id
-    /// later starts with it.
     pub fn set_item_position(&self, id: u32, x: f32, y: f32) {
         if x.is_finite() && y.is_finite() {
             self.inner.with(|_, state| state.set_item_position(id, x, y));

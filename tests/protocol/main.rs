@@ -3,6 +3,7 @@
 //! `cargo test --test protocol` runs all of them, `cargo test --test protocol -- <part of a name>`
 //! only those whose name contains the argument.
 
+mod accept;
 mod client;
 mod hostile_moves;
 
@@ -3108,6 +3109,9 @@ const TESTS: &[(&str, fn())] = &[
         socket_goes_away_when_an_event_handler_drops_the_compositor,
     ),
     ("socket_and_other_file_descriptors_are_closed", socket_and_other_file_descriptors_are_closed),
+    ("accept_pauses_while_descriptors_are_out", accept::accept_pauses_while_descriptors_are_out),
+    ("accept_paused_compositor_goes_away_at_once", accept::accept_paused_compositor_goes_away_at_once),
+    ("accept_output_is_left_when_a_toplevel_goes_away", accept::output_is_left_when_a_toplevel_goes_away),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
