@@ -417,6 +417,8 @@ pub struct State {
     pointer_taken_from: Option<u32>,
     /// What the client that has the pointer is told once it reads again.
     held_pointer: Option<HeldPointer>,
+    /// The last flush may have left something behind for a client whose socket was full.
+    unflushed: bool,
     /// The surface that was last told about the drag that is going on.
     drag_over: Option<WlSurface>,
 
@@ -554,6 +556,7 @@ impl State {
             used_with_pointer: Default::default(),
             pointer_taken_from: None,
             held_pointer: None,
+            unflushed: false,
             drag_over: None,
             toplevels: Vec::new(),
             next_id: 1,
@@ -1550,23 +1553,41 @@ impl State {
         self.presentation.set_frame_content(&shown, &not_yet);
     }
 
-    /// Whether there is anything for `send_frames()` to do, now or later. This is also what
-    /// notes since when callbacks are waiting.
-    pub fn frames_waiting(&mut self) -> bool {
+    /// Has to be called before the clients are flushed. The backend does not tell when a socket
+    /// takes no more, and does not try again by itself. The timer does, see `frames_waiting()`.
+    pub fn note_full_sockets(&mut self) {
+        let handle = self.display_handle.backend_handle();
+        self.unflushed = self.clients.iter().any(|client| {
+            let data = handle.get_client_data(client.clone()).ok();
+            data.is_some_and(|data| data.downcast_ref::<ClientState>().is_some_and(|data| data.backlog.is_full()))
+        });
+    }
+
+    /// How long until there is something for the timer to do, if there is anything: flushing the
+    /// clients again, or what `send_frames()` does. Zero is for what has to be looked at again and
+    /// again. This is also what notes since when callbacks are waiting.
+    pub fn frames_waiting(&mut self) -> Option<Duration> {
         let now = self.start.elapsed();
-        let mut waiting = self.presentation.is_waiting() || self.held_pointer.is_some();
+        let follows = self.follows_rendering;
+        let again = self.unflushed || self.presentation.is_waiting() || self.held_pointer.is_some();
+        let mut next = again.then_some(Duration::ZERO);
+        let mut add = |due: Option<Duration>| next = next.into_iter().chain(due).min();
         for entry in &mut self.toplevels {
             let callbacks = has_callbacks(entry.surface())
                 || PopupManager::popups_for_surface(entry.surface())
                     .any(|(popup, _)| has_callbacks(popup.wl_surface()));
-            waiting |= entry.frame.note(callbacks, now);
-            waiting |= entry.resize_settling.is_some();
-            waiting |= entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
+            entry.frame.note(callbacks, now);
+            add(entry.frame.due_in(now, follows, entry.minimized));
+            let pending = entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
+            add((entry.resize_settling.is_some() || pending).then_some(Duration::ZERO));
         }
         let callbacks = matches!(&self.cursor, CursorImageStatus::Surface(surface) if has_callbacks(surface));
-        waiting |= self.cursor_frame.note(callbacks, now);
+        self.cursor_frame.note(callbacks, now);
+        add(self.cursor_frame.due_in(now, follows, false));
         let callbacks = self.drag_icon.as_ref().is_some_and(|(surface, _)| has_callbacks(surface));
-        waiting | self.drag_icon_frame.note(callbacks, now)
+        self.drag_icon_frame.note(callbacks, now);
+        add(self.drag_icon_frame.due_in(now, follows, false));
+        next
     }
 
     /// Tells the clients whose turn it is that it is a good time to draw the next frame.

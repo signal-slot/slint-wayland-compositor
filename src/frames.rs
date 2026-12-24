@@ -19,6 +19,20 @@ const WITHOUT_FRAME: Duration = Duration::from_millis(100);
 /// other things from their callbacks must not get stuck.
 const WHILE_MINIMIZED: Duration = Duration::from_secs(1);
 
+/// How often the timer looks when something is to be done as soon as it can be, at about the rate
+/// a display refreshes.
+pub const TICK: Duration = Duration::from_millis(16);
+
+/// How long the timer sleeps when the next thing to do is due in some time. In whole
+/// milliseconds, as those are what Slint's timers count in, and not too early because of that.
+pub fn tick_after(due: Duration) -> Duration {
+    if due.is_zero() {
+        TICK
+    } else {
+        Duration::from_millis(due.as_nanos().div_ceil(1_000_000) as u64)
+    }
+}
+
 /// Why it may be time for callbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occasion {
@@ -38,10 +52,9 @@ pub struct FrameWait {
 }
 
 impl FrameWait {
-    /// Notes whether callbacks are waiting at a time, and returns it.
-    pub fn note(&mut self, waiting: bool, now: Duration) -> bool {
+    /// Notes whether callbacks are waiting at a time.
+    pub fn note(&mut self, waiting: bool, now: Duration) {
         self.since = waiting.then(|| self.since.unwrap_or(now));
-        waiting
     }
 
     /// The one place that decides whether the callbacks are to be sent.
@@ -49,13 +62,22 @@ impl FrameWait {
     /// `follows_rendering` says that Slint tells when it has rendered. If it does not, there
     /// is nothing to wait for, and every tick of the timer is taken for a frame.
     pub fn is_due(&self, now: Duration, occasion: Occasion, follows_rendering: bool, minimized: bool) -> bool {
-        let patience = match occasion {
-            Occasion::Rendered => return self.in_frame && !minimized,
-            Occasion::Timer if minimized => WHILE_MINIMIZED,
-            Occasion::Timer if follows_rendering => WITHOUT_FRAME,
-            Occasion::Timer => Duration::ZERO,
+        match occasion {
+            Occasion::Rendered => self.in_frame && !minimized,
+            Occasion::Timer => self.due_in(now, follows_rendering, minimized) == Some(Duration::ZERO),
+        }
+    }
+
+    /// How long until the timer has to send the callbacks, if any are waiting.
+    pub fn due_in(&self, now: Duration, follows_rendering: bool, minimized: bool) -> Option<Duration> {
+        let patience = if minimized {
+            WHILE_MINIMIZED
+        } else if follows_rendering {
+            WITHOUT_FRAME
+        } else {
+            Duration::ZERO
         };
-        self.since.is_some_and(|since| now.saturating_sub(since) >= patience)
+        self.since.map(|since| patience.saturating_sub(now.saturating_sub(since)))
     }
 }
 
@@ -81,7 +103,7 @@ mod tests {
     /// When the client of these tests began to wait.
     const ASKED: Duration = Duration::from_secs(10);
     /// The smallest step in time there is.
-    const TICK: Duration = Duration::from_nanos(1);
+    const STEP: Duration = Duration::from_nanos(1);
 
     fn waiting(in_frame: bool) -> FrameWait {
         let mut wait = FrameWait { in_frame, ..FrameWait::default() };
@@ -114,7 +136,7 @@ mod tests {
             let wait = waiting(in_frame);
             let due = ASKED + WITHOUT_FRAME;
             assert!(!wait.is_due(ASKED, Occasion::Timer, true, false));
-            assert!(!wait.is_due(due - TICK, Occasion::Timer, true, false));
+            assert!(!wait.is_due(due - STEP, Occasion::Timer, true, false));
             assert!(wait.is_due(due, Occasion::Timer, true, false));
         }
     }
@@ -126,7 +148,7 @@ mod tests {
         // Whether Slint tells about its frames makes no difference.
         for follows_rendering in [false, true] {
             assert!(!wait.is_due(ASKED + WITHOUT_FRAME, Occasion::Timer, follows_rendering, true));
-            assert!(!wait.is_due(due - TICK, Occasion::Timer, follows_rendering, true));
+            assert!(!wait.is_due(due - STEP, Occasion::Timer, follows_rendering, true));
             assert!(wait.is_due(due, Occasion::Timer, follows_rendering, true));
         }
     }
@@ -153,7 +175,45 @@ mod tests {
     fn waiting_counts_from_when_it_began() {
         let mut wait = waiting(false);
         // Noted again by a later tick of the timer.
-        wait.note(true, ASKED + WITHOUT_FRAME - TICK);
+        wait.note(true, ASKED + WITHOUT_FRAME - STEP);
         assert!(wait.is_due(ASKED + WITHOUT_FRAME, Occasion::Timer, true, false));
+    }
+
+    #[test]
+    fn next_callback_is_due_when_the_patience_ends() {
+        let wait = waiting(false);
+        let elapsed = Duration::from_millis(30);
+        for (follows_rendering, minimized, patience) in [
+            (true, false, WITHOUT_FRAME),
+            (true, true, WHILE_MINIMIZED),
+            (false, true, WHILE_MINIMIZED),
+            (false, false, Duration::ZERO),
+        ] {
+            let due_in = |now| wait.due_in(now, follows_rendering, minimized);
+            assert_eq!(due_in(ASKED), Some(patience));
+            assert_eq!(due_in(ASKED + elapsed), Some(patience.saturating_sub(elapsed)));
+            // Neither in the past, nor before anything that is served then.
+            assert_eq!(due_in(ASKED + patience), Some(Duration::ZERO));
+            assert_eq!(due_in(ASKED + patience + elapsed), Some(Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn nothing_is_due_when_nobody_waits() {
+        let mut served = waiting(true);
+        served.note(false, ASKED);
+        for wait in [FrameWait::default(), served] {
+            assert_eq!(wait.due_in(ASKED + WHILE_MINIMIZED, true, false), None);
+            assert_eq!(wait.due_in(ASKED + WHILE_MINIMIZED, false, true), None);
+        }
+    }
+
+    #[test]
+    fn timer_sleeps_until_something_is_due_and_not_shorter() {
+        assert_eq!(tick_after(WHILE_MINIMIZED), WHILE_MINIMIZED);
+        assert_eq!(tick_after(WITHOUT_FRAME - STEP), WITHOUT_FRAME);
+        assert_eq!(tick_after(STEP), Duration::from_millis(1));
+        // What is overdue does not make the timer spin.
+        assert_eq!(tick_after(Duration::ZERO), TICK);
     }
 }
