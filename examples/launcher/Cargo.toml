@@ -23,3 +23,14 @@ slint-wayland-compositor = { path = "../.." }
 
 [build-dependencies]
 slint-build = { workspace = true }
+
+[dev-dependencies]
+# For tests/windows.rs, which looks through the items of the window for what is to be seen.
+# i-slint-core comes with slint anyway, which requires exactly its own version of it.
+i-slint-backend-testing = "1.19"
+i-slint-core = { version = "1.19", default-features = false }
+
+# One process can set up the Slint testing backend only once, so the tests bring their own runner.
+[[test]]
+name = "windows"
+harness = false

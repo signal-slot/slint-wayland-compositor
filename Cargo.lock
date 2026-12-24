@@ -2492,6 +2492,8 @@ dependencies = [
 name = "launcher"
 version = "0.1.0"
 dependencies = [
+ "i-slint-backend-testing",
+ "i-slint-core",
  "slint",
  "slint-build",
  "slint-wayland-compositor",

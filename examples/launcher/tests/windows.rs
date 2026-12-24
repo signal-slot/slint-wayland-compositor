@@ -1,0 +1,570 @@
+// Copyright © SixtyFPS GmbH <info@slint.dev>
+// SPDX-License-Identifier: MIT
+
+//! Tests of how the launcher handles windows, without a screen, a compositor or a client: the
+//! toplevels are made up, window events are sent to the launcher's window on Slint's testing
+//! backend, and what it calls in `WaylandCompositor` is compared with what it should.
+//!
+//! `cargo test -p launcher --test windows` runs all of them, with `-- <part of a name>` only
+//! those whose name contains the argument.
+//!
+//! Nothing answers what the launcher asks for by itself: a test says when a toplevel becomes
+//! active, minimized or full screen. Time is that of the testing backend and stands still unless
+//! a test lets it go on.
+//!
+//! Controls are found by what is written on them, and windows by where the launcher tells the
+//! compositor they are, so that the layout can change.
+
+slint::include_modules!();
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+use i_slint_backend_testing::mock_elapsed_time;
+use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::item_tree::ItemRc;
+use i_slint_core::items::ImageItem;
+use i_slint_core::window::WindowInner;
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{
+    ComponentHandle, Image, LogicalPosition, LogicalSize, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel,
+};
+use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
+
+use Call::*;
+
+/// What the launcher asked for. Positions, stacking and the pointer leaving are not among it.
+#[derive(Clone, Debug, PartialEq)]
+enum Call {
+    Activate(i32),
+    Close(i32),
+    Resize(i32, f32, f32),
+    SetFullscreen(i32, bool),
+    SetMaximized(i32, bool),
+    SetMinimized(i32, bool),
+    PointerMoved(i32),
+    PointerButton(bool),
+    Key(String, bool),
+    /// An entry of the list of demos, by its index.
+    Launch(i32),
+}
+
+/// The size of the launcher's window.
+const SCREEN: (f32, f32) = (1280.0, 800.0);
+/// That of the clients' windows. Each covers a part of the one before it.
+const SIZE: (f32, f32) = (500.0, 400.0);
+
+fn title(id: i32) -> SharedString {
+    format!("Client {id}").into()
+}
+
+/// A toplevel that draws its own title bar.
+fn toplevel(id: i32) -> WaylandToplevel {
+    let view = WaylandView {
+        width: SIZE.0,
+        height: SIZE.1,
+        // Its width tells whose image it is.
+        image: Image::from_rgba8(SharedPixelBuffer::new(id as u32, 1)),
+        ..Default::default()
+    };
+    WaylandToplevel {
+        id,
+        title: title(id),
+        width: SIZE.0,
+        height: SIZE.1,
+        input_width: SIZE.0,
+        input_height: SIZE.1,
+        views: ModelRc::new(VecModel::from(vec![view])),
+        ..Default::default()
+    }
+}
+
+struct Fixture {
+    ui: LauncherWindow,
+    toplevels: Rc<VecModel<WaylandToplevel>>,
+    calls: Rc<RefCell<Vec<Call>>>,
+    /// Where the content of each toplevel is in the window, as told last.
+    positions: Rc<RefCell<HashMap<i32, (f32, f32)>>>,
+    /// Higher is nearer to the user.
+    stacking: Rc<RefCell<HashMap<i32, i32>>>,
+}
+
+impl Fixture {
+    /// The launcher with two demos in its list and windows that were opened one after the other,
+    /// so that the last one is active.
+    fn new(ids: &[i32]) -> Self {
+        let ui = LauncherWindow::new().unwrap();
+        let toplevels = Rc::new(VecModel::<WaylandToplevel>::default());
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let record = || {
+            let calls = calls.clone();
+            move |call| calls.borrow_mut().push(call)
+        };
+
+        let global = ui.global::<WaylandCompositor>();
+        let push = record();
+        global.on_activate(move |id| push(Activate(id)));
+        let push = record();
+        global.on_close(move |id| push(Close(id)));
+        let push = record();
+        global.on_resize(move |id, width, height| push(Resize(id, width, height)));
+        let push = record();
+        global.on_set_fullscreen(move |id, fullscreen| push(SetFullscreen(id, fullscreen)));
+        let push = record();
+        global.on_set_maximized(move |id, maximized| push(SetMaximized(id, maximized)));
+        let push = record();
+        global.on_set_minimized(move |id, minimized| push(SetMinimized(id, minimized)));
+        let push = record();
+        global.on_pointer_moved(move |id, _, _| push(PointerMoved(id)));
+        let push = record();
+        global.on_pointer_button(move |_, pressed| push(PointerButton(pressed)));
+        let push = record();
+        global.on_key(move |text, pressed| push(Key(text.into(), pressed)));
+        let push = record();
+        ui.global::<Launcher>().on_launch(move |index| push(Launch(index)));
+
+        let positions = Rc::new(RefCell::new(HashMap::new()));
+        let told = positions.clone();
+        global.on_item_moved(move |id, x, y| {
+            told.borrow_mut().insert(id, (x, y));
+        });
+        let stacking = Rc::new(RefCell::new(HashMap::new()));
+        let told = stacking.clone();
+        global.on_item_stacked(move |id, z| {
+            told.borrow_mut().insert(id, z);
+        });
+
+        let entry = |title: &str| LauncherEntry { title: title.into(), description: "A demo".into() };
+        ui.global::<Launcher>().set_entries(ModelRc::new(VecModel::from(vec![entry("First"), entry("Second")])));
+        global.set_toplevels(ModelRc::from(toplevels.clone()));
+        ui.window().set_size(LogicalSize::new(SCREEN.0, SCREEN.1));
+        ui.show().unwrap();
+        // Focus is only taken by, and keys only go to, a window that is active.
+        ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+
+        let fixture = Self { ui, toplevels, calls, positions, stacking };
+        fixture.settle();
+        for id in ids {
+            fixture.open(toplevel(*id));
+            fixture.activate(*id);
+        }
+        fixture.take();
+        fixture
+    }
+
+    /// Has Slint create items, run `changed` callbacks and end its animations.
+    fn settle(&self) {
+        // One callback can change what another one waits for.
+        for _ in 0..3 {
+            mock_elapsed_time(Duration::ZERO);
+        }
+        // Longer than a window takes to change between floating and filling.
+        for _ in 0..4 {
+            mock_elapsed_time(Duration::from_millis(500));
+        }
+    }
+
+    /// What was called since the last time.
+    fn take(&self) -> Vec<Call> {
+        self.settle();
+        self.calls.take()
+    }
+
+    fn open(&self, toplevel: WaylandToplevel) {
+        self.toplevels.push(toplevel);
+        self.settle();
+    }
+
+    fn row(&self, id: i32) -> usize {
+        self.toplevels.iter().position(|toplevel| toplevel.id == id).unwrap()
+    }
+
+    /// The client is gone.
+    fn remove(&self, id: i32) {
+        self.toplevels.remove(self.row(id));
+        self.settle();
+    }
+
+    /// Changes a toplevel the way the compositor does: its row is replaced, the item stays.
+    fn change(&self, id: i32, change: impl FnOnce(&mut WaylandToplevel)) {
+        let row = self.row(id);
+        let mut toplevel = self.toplevels.row_data(row).unwrap();
+        change(&mut toplevel);
+        self.toplevels.set_row_data(row, toplevel);
+        self.settle();
+    }
+
+    /// The compositor activates a toplevel, which ends its being minimized.
+    fn activate(&self, id: i32) {
+        for toplevel in self.toplevels.iter().filter(|toplevel| toplevel.id != id && toplevel.activated) {
+            self.change(toplevel.id, |toplevel| toplevel.activated = false);
+        }
+        self.change(id, |toplevel| (toplevel.activated, toplevel.minimized) = (true, false));
+    }
+
+    /// The compositor minimizes a toplevel, without activating another one.
+    fn minimize(&self, id: i32) {
+        self.change(id, |toplevel| (toplevel.activated, toplevel.minimized) = (false, true));
+    }
+
+    /// The items that are not hidden, clipped away or out of the window. That something else is
+    /// drawn above them is not looked at.
+    fn visible_items(&self) -> Vec<ItemRc> {
+        fn collect(item: ItemRc, items: &mut Vec<ItemRc>) {
+            let mut child = item.first_child();
+            while let Some(item) = child {
+                child = item.next_sibling();
+                collect(item, items);
+            }
+            if item.is_visible() {
+                items.push(item);
+            }
+        }
+        let mut items = Vec::new();
+        collect(ItemRc::new_root(WindowInner::from_pub(self.ui.window()).component()), &mut items);
+        items
+    }
+
+    /// Whether the content of a toplevel is to be seen.
+    fn shows(&self, id: i32) -> bool {
+        self.visible_items().iter().filter_map(|item| item.downcast::<ImageItem>()).any(|image| {
+            let size = image.as_pin_ref().source().size();
+            (size.width, size.height) == (id as u32, 1)
+        })
+    }
+
+    /// The middle of what is labelled like this and to be seen, if there is such a thing.
+    fn find(&self, label: &str) -> Option<LogicalPosition> {
+        let items = self.visible_items();
+        let item = items
+            .iter()
+            .find(|item| item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label))?;
+        let geometry = item.geometry();
+        let middle = item.map_to_window(geometry.center());
+        Some(LogicalPosition::new(middle.x, middle.y))
+    }
+
+    fn send(&self, event: WindowEvent) {
+        self.ui.window().dispatch_event(event);
+    }
+
+    fn click_at(&self, position: LogicalPosition) {
+        let button = PointerEventButton::Left;
+        self.send(WindowEvent::PointerMoved { position });
+        self.send(WindowEvent::PointerPressed { position, button });
+        self.send(WindowEvent::PointerReleased { position, button });
+    }
+
+    /// Clicks on what is labelled like this, and returns what that made the launcher call.
+    fn click(&self, label: &str) -> Vec<Call> {
+        let position = self.find(label).unwrap_or_else(|| panic!("no \"{label}\" is to be seen"));
+        self.take();
+        self.click_at(position);
+        self.take()
+    }
+
+    /// A position relative to the content of a toplevel, where the launcher told it is.
+    fn at(&self, id: i32, x: f32, y: f32) -> LogicalPosition {
+        let (left, top) = self.positions.borrow()[&id];
+        LogicalPosition::new(left + x, top + y)
+    }
+
+    /// Presses and releases a key, and returns what that made the launcher call.
+    fn type_key(&self, key: impl Into<SharedString>) -> Vec<Call> {
+        let text = key.into();
+        self.take();
+        self.send(WindowEvent::KeyPressed { text: text.clone() });
+        self.send(WindowEvent::KeyReleased { text });
+        self.take()
+    }
+
+    /// Return starts the first demo, and goes to no client.
+    fn assert_keys_go_to_the_list(&self) {
+        assert_eq!(self.type_key(Key::Return), [Launch(0)]);
+    }
+
+    fn assert_keys_go_to_a_window(&self) {
+        let text = SharedString::from(Key::Return).to_string();
+        assert_eq!(self.type_key(Key::Return), [Key(text.clone(), true), Key(text, false)]);
+    }
+
+    /// Nothing of a toplevel is to be seen or reached at a position it had before.
+    fn assert_out_of_reach(&self, id: i32, position: LogicalPosition) {
+        assert!(!self.shows(id), "toplevel {id} is shown");
+        self.take();
+        self.click_at(position);
+        let calls = self.take();
+        assert!(!calls.contains(&PointerMoved(id)) && !calls.contains(&Activate(id)), "{calls:?}");
+        assert!(!calls.contains(&PointerButton(true)), "{calls:?}");
+    }
+
+    fn assert_on_top(&self, id: i32) {
+        let stacking = self.stacking.borrow();
+        assert!(stacking.iter().all(|(other, z)| *other == id || *z < stacking[&id]), "{id} in {stacking:?}");
+    }
+}
+
+/// The calls that are neither about the pointer nor about keys.
+fn requests(calls: Vec<Call>) -> Vec<Call> {
+    calls.into_iter().filter(|call| !matches!(call, PointerMoved(_) | PointerButton(_) | Key(..))).collect()
+}
+
+fn new_window_is_activated() {
+    let fixture = Fixture::new(&[]);
+    for id in [1, 2] {
+        fixture.open(toplevel(id));
+        assert_eq!(fixture.take(), [Activate(id)]);
+        fixture.activate(id);
+        assert!(fixture.shows(id));
+        fixture.assert_on_top(id);
+        fixture.assert_keys_go_to_a_window();
+    }
+}
+
+/// Activating it would bring it back.
+fn new_minimized_window_is_not_activated() {
+    let fixture = Fixture::new(&[]);
+    fixture.open(WaylandToplevel { minimized: true, ..toplevel(1) });
+    assert_eq!(fixture.take(), []);
+    assert!(!fixture.shows(1));
+    fixture.assert_keys_go_to_the_list();
+}
+
+fn press_activates_and_raises() {
+    let fixture = Fixture::new(&[1, 2]);
+    // The second window covers the middle of the first, but not its corner.
+    let (corner, middle) = (fixture.at(1, 5.0, 5.0), fixture.at(1, SIZE.0 / 2.0, SIZE.1 / 2.0));
+    fixture.assert_on_top(2);
+    fixture.send(WindowEvent::PointerMoved { position: middle });
+    assert_eq!(fixture.take(), [PointerMoved(2)]);
+
+    fixture.send(WindowEvent::PointerMoved { position: corner });
+    fixture.take();
+    fixture.send(WindowEvent::PointerPressed { position: corner, button: PointerEventButton::Left });
+    assert_eq!(fixture.take(), [Activate(1), PointerMoved(1), PointerButton(true)]);
+    fixture.send(WindowEvent::PointerReleased { position: corner, button: PointerEventButton::Left });
+    fixture.take();
+    // This is before the compositor has answered.
+    fixture.assert_on_top(1);
+    fixture.send(WindowEvent::PointerMoved { position: middle });
+    assert_eq!(fixture.take(), [PointerMoved(1)]);
+}
+
+/// The compositor activates windows by itself, too.
+fn activated_window_is_raised() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.activate(1);
+    fixture.assert_on_top(1);
+    fixture.send(WindowEvent::PointerMoved { position: fixture.at(1, SIZE.0 / 2.0, SIZE.1 / 2.0) });
+    assert_eq!(fixture.take(), [PointerMoved(1)]);
+}
+
+fn title_bar() {
+    let fixture = Fixture::new(&[]);
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+    fixture.take();
+    assert_eq!(fixture.click(&title(1)), [Activate(1)]);
+    assert_eq!(fixture.click("Minimize"), [SetMinimized(1, true)]);
+    assert_eq!(fixture.click("Close"), [Close(1)]);
+}
+
+fn minimized_window_is_hidden() {
+    let fixture = Fixture::new(&[1]);
+    let middle = fixture.at(1, SIZE.0 / 2.0, SIZE.1 / 2.0);
+    assert!(fixture.shows(1));
+    assert_eq!(fixture.find(&title(1)), None, "an entry for a window that is not minimized");
+    fixture.minimize(1);
+    fixture.assert_out_of_reach(1, middle);
+}
+
+fn minimized_window_comes_back() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.minimize(1);
+    // set-minimized is not called: activating a toplevel ends its being minimized.
+    assert_eq!(fixture.click(&title(1)), [Activate(1)]);
+    fixture.activate(1);
+    assert!(fixture.shows(1));
+    fixture.assert_on_top(1);
+    assert_eq!(fixture.find(&title(1)), None, "the entry is still there");
+    fixture.assert_keys_go_to_a_window();
+}
+
+fn minimized_window_is_hidden_in_full_screen_mode() {
+    let fixture = Fixture::new(&[1]);
+    fixture.click("Full screen");
+    let middle = fixture.at(1, SIZE.0 / 2.0, SIZE.1 / 2.0);
+    assert!(fixture.shows(1));
+    fixture.minimize(1);
+    fixture.assert_out_of_reach(1, middle);
+}
+
+fn minimized_window_comes_back_by_its_tab() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.click("Full screen");
+    fixture.minimize(1);
+    assert!(fixture.shows(2));
+    assert_eq!(fixture.click(&title(1)), [Activate(1)]);
+    fixture.activate(1);
+    assert!(fixture.shows(1) && !fixture.shows(2));
+    fixture.assert_keys_go_to_a_window();
+}
+
+/// One window at a time is to be seen, and the tabs switch between them.
+fn tabs() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.click("Full screen");
+    assert!(fixture.shows(2) && !fixture.shows(1));
+    assert_eq!(fixture.click(&title(1)), [Activate(1)]);
+    fixture.activate(1);
+    assert!(fixture.shows(1) && !fixture.shows(2));
+}
+
+/// The size the launcher asked a toplevel to have.
+fn size_asked_for(calls: &[Call], id: i32) -> (f32, f32) {
+    let mut sizes = calls.iter().filter_map(|call| match call {
+        Resize(other, width, height) if *other == id => Some((*width, *height)),
+        _ => None,
+    });
+    sizes.next_back().unwrap_or_else(|| panic!("no size for {id} in {calls:?}"))
+}
+
+/// Asserts that a toplevel is to be full screen, in a size that fills what is right of the list
+/// and below the tabs.
+fn assert_fills(fixture: &Fixture, calls: &[Call], id: i32) {
+    assert!(calls.contains(&SetFullscreen(id, true)), "{calls:?}");
+    let (width, height) = size_asked_for(calls, id);
+    let corner = fixture.at(id, width, height);
+    assert_eq!((corner.x, corner.y), SCREEN, "the bottom right corner of {id}");
+    let (left, top) = (corner.x - width, corner.y - height);
+    let list = fixture.find("First").unwrap();
+    let tab = fixture.find(&title(id)).unwrap();
+    assert!(left > list.x && top > tab.y, "{id} is at {left},{top}, the list at {list:?}, its tab at {tab:?}");
+}
+
+fn full_screen_mode_and_back() {
+    let fixture = Fixture::new(&[1, 2]);
+    let floating = fixture.positions.borrow().clone();
+    let calls = fixture.click("Full screen");
+    assert!(!calls.iter().any(|call| matches!(call, SetFullscreen(_, false))), "{calls:?}");
+    for id in [1, 2] {
+        assert_fills(&fixture, &calls, id);
+        // The client does what it is asked.
+        let (width, height) = size_asked_for(&calls, id);
+        fixture.change(id, |toplevel| {
+            (toplevel.width, toplevel.height, toplevel.fullscreen) = (width, height, true);
+            (toplevel.input_width, toplevel.input_height) = (width, height);
+        });
+    }
+    assert_eq!(requests(fixture.take()), [], "asked again");
+
+    let mut calls = fixture.click("Windows");
+    assert!(!calls.iter().any(|call| matches!(call, SetFullscreen(_, true))), "{calls:?}");
+    for id in [1, 2] {
+        assert!(calls.contains(&SetFullscreen(id, false)), "{calls:?}");
+        fixture.change(id, |toplevel| toplevel.fullscreen = false);
+    }
+    // The window floats, and is asked for the size it had, once the client is not full screen.
+    calls.extend(fixture.take());
+    for id in [1, 2] {
+        assert_eq!(size_asked_for(&calls, id), SIZE);
+    }
+    assert_eq!(*fixture.positions.borrow(), floating);
+}
+
+/// A window that appears in full screen mode fills the area as well.
+fn new_window_in_full_screen_mode() {
+    let fixture = Fixture::new(&[1]);
+    fixture.click("Full screen");
+    fixture.open(toplevel(2));
+    let calls = fixture.take();
+    assert!(calls.contains(&Activate(2)), "{calls:?}");
+    fixture.activate(2);
+    assert_fills(&fixture, &calls, 2);
+    assert!(fixture.shows(2) && !fixture.shows(1));
+}
+
+fn keys_go_to_the_list_after_the_last_window() {
+    let fixture = Fixture::new(&[]);
+    fixture.assert_keys_go_to_the_list();
+    fixture.open(toplevel(1));
+    fixture.activate(1);
+    fixture.assert_keys_go_to_a_window();
+    fixture.remove(1);
+    fixture.assert_keys_go_to_the_list();
+
+    // The same when it is minimized.
+    fixture.open(toplevel(2));
+    fixture.activate(2);
+    fixture.assert_keys_go_to_a_window();
+    fixture.minimize(2);
+    fixture.assert_keys_go_to_the_list();
+}
+
+/// While another window can have the keys they start no demo, also before it is activated.
+fn keys_stay_with_the_windows_that_are_left() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.remove(2);
+    assert_eq!(fixture.type_key(Key::Return), []);
+    fixture.activate(1);
+    fixture.assert_keys_go_to_a_window();
+}
+
+/// What is left cannot have the keys: a minimized window, and that of an input method.
+fn keys_go_to_the_list_beside_windows_without_keys() {
+    let fixture = Fixture::new(&[1]);
+    fixture.minimize(1);
+    fixture.open(WaylandToplevel { input_method: true, ..toplevel(2) });
+    fixture.open(toplevel(3));
+    fixture.activate(3);
+    fixture.assert_keys_go_to_a_window();
+    fixture.remove(3);
+    fixture.assert_keys_go_to_the_list();
+}
+
+const TESTS: &[(&str, fn())] = &[
+    ("new_window_is_activated", new_window_is_activated),
+    ("new_minimized_window_is_not_activated", new_minimized_window_is_not_activated),
+    ("press_activates_and_raises", press_activates_and_raises),
+    ("activated_window_is_raised", activated_window_is_raised),
+    ("title_bar", title_bar),
+    ("minimized_window_is_hidden", minimized_window_is_hidden),
+    ("minimized_window_comes_back", minimized_window_comes_back),
+    ("minimized_window_is_hidden_in_full_screen_mode", minimized_window_is_hidden_in_full_screen_mode),
+    ("minimized_window_comes_back_by_its_tab", minimized_window_comes_back_by_its_tab),
+    ("tabs", tabs),
+    ("full_screen_mode_and_back", full_screen_mode_and_back),
+    ("new_window_in_full_screen_mode", new_window_in_full_screen_mode),
+    ("keys_go_to_the_list_after_the_last_window", keys_go_to_the_list_after_the_last_window),
+    ("keys_stay_with_the_windows_that_are_left", keys_stay_with_the_windows_that_are_left),
+    ("keys_go_to_the_list_beside_windows_without_keys", keys_go_to_the_list_beside_windows_without_keys),
+];
+
+fn main() {
+    // Nothing here needs the event loop: the time and what depends on it go on when a test says so.
+    i_slint_backend_testing::init_no_event_loop();
+
+    let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
+    let mut failed = Vec::new();
+    let mut count = 0;
+    for (name, test) in TESTS {
+        if !filter.is_empty() && !filter.iter().any(|part| name.contains(part.as_str())) {
+            continue;
+        }
+        count += 1;
+        match std::panic::catch_unwind(test) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(_) => {
+                println!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+
+    println!("\n{} passed, {} failed", count - failed.len(), failed.len());
+    if !failed.is_empty() {
+        println!("failed: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+}
