@@ -946,6 +946,50 @@ impl State {
     }
 }
 
+/// What the tests of viewports on popups, cursors and drag icons are made of.
+impl State {
+    /// Puts a surface without content into another one, as its subsurface.
+    pub fn subsurface_in(
+        &self,
+        qh: &QueueHandle<Self>,
+        parent: &wl_surface::WlSurface,
+        (x, y): (i32, i32),
+    ) -> (wl_surface::WlSurface, wl_subsurface::WlSubsurface) {
+        let surface = self.compositor().create_surface(qh, ());
+        let subcompositor = self.subcompositor.as_ref().expect("wl_subcompositor");
+        let subsurface = subcompositor.get_subsurface(&surface, parent, qh, ());
+        subsurface.set_position(x, y);
+        (surface, subsurface)
+    }
+
+    /// The viewport of a surface that has none yet.
+    pub fn new_viewport(&self, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface) -> wp_viewport::WpViewport {
+        self.viewport(qh, surface)
+    }
+
+    /// Attaches a new buffer with a color for every pixel, moved by an offset, and damages all
+    /// of it. The commit is up to the caller.
+    pub fn attach_pixels(
+        &self,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        (width, height): (i32, i32),
+        color: impl Fn(i32, i32) -> u32,
+        offset: (i32, i32),
+    ) {
+        let pixels = (0..width * height).flat_map(|i| color(i % width, i / width).to_le_bytes()).collect();
+        let buffer = self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels);
+        surface.attach(Some(&buffer), offset.0, offset.1);
+        surface.damage_buffer(0, 0, width, height);
+    }
+
+    /// Says again which point of the cursor is where the pointer is.
+    pub fn set_hotspot(&self, x: i32, y: i32) {
+        let pointer = self.pointer.as_ref().expect("wl_pointer");
+        pointer.set_cursor(self.pointer_serial, self.cursor.as_ref(), x, y);
+    }
+}
+
 /// For cursors and icons that are drawn for a fractional scale.
 impl State {
     /// The surface of the subsurface made last.
