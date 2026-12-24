@@ -237,9 +237,6 @@ invisible shadow.
   second ends without a click, and so does a tap when the second finger is on something that is not
   the window of a client. If the first finger is still down when the second lifts after that half
   second, it counts as a new press. This was checked with simulated touches only, not on a touch screen.
-- Slint changes the shape of the pointer only on a pointer event, so over the window of a client it
-  can change one movement late: until the pointer moves again the old one stays, also next to the one
-  a client draws itself.
 - Popups of input methods (`zwp_input_popup_surface_v2`), like lists of candidates, are not shown,
   and an input method that grabs the keyboard gets no keys: they go on to the focused client. So
   input methods that compose text from the keys of a keyboard do not work, on-screen keyboards do.
@@ -250,8 +247,6 @@ invisible shadow.
   client closes it. Until there is a call for this, a user interface can do it on such a press with
   `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
   a click of the left button (272) on nothing.
-- A menu that is open keeps the keyboard when the application activates another window without a
-  click on it, or minimizes the only window: what is typed goes to the menu until it closes.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
   The keymap clients get is xkbcommon's default, a US layout unless `XKB_DEFAULT_LAYOUT` and its
   neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor, and only its first layout is
