@@ -8,6 +8,7 @@ mod activated_state;
 mod activation_order;
 mod brackets;
 mod client;
+mod client_size;
 mod cursor_scale;
 mod hostile_configures;
 mod hostile_devices;
@@ -3411,6 +3412,24 @@ const TESTS: &[(&str, fn())] = &[
     ("compositor_sizes_and_closes_windows", compositor_sizes_and_closes_windows),
     ("client_asks_to_be_moved", client_asks_to_be_moved),
     ("client_asks_to_be_resized", client_asks_to_be_resized),
+    ("client_size_of_a_grown_client_stays", client_size::of_a_grown_client_stays),
+    ("client_size_is_that_of_the_window_geometry", client_size::is_that_of_the_window_geometry),
+    (
+        "client_size_that_was_never_asked_for_is_left_to_the_client",
+        client_size::that_was_never_asked_for_is_left_to_the_client,
+    ),
+    ("client_size_that_is_not_answered_is_still_sent", client_size::that_is_not_answered_is_still_sent),
+    ("client_size_of_a_maximized_or_fullscreen_window_stays", client_size::of_a_maximized_or_fullscreen_window_stays),
+    ("client_size_follows_a_resize_by_the_pointer", client_size::follows_a_resize_by_the_pointer),
+    ("client_size_can_be_asked_for_again", client_size::can_be_asked_for_again),
+    ("client_size_that_the_client_rounds_is_asked_for_once", client_size::that_the_client_rounds_is_asked_for_once),
+    ("client_size_that_the_client_rounds_is_not_corrected", client_size::that_the_client_rounds_is_not_corrected),
+    ("client_size_drawn_in_during_a_resize_needs_no_answer", client_size::drawn_in_during_a_resize_needs_no_answer),
+    (
+        "client_size_drawn_in_before_it_is_asked_for_needs_no_answer",
+        client_size::drawn_in_before_it_is_asked_for_needs_no_answer,
+    ),
+    ("client_size_drawn_in_while_maximized_needs_no_answer", client_size::drawn_in_while_maximized_needs_no_answer),
     ("hostile_client_cannot_move_its_window", hostile_moves::hostile_client_cannot_move_its_window),
     ("hostile_client_cannot_resize_its_window", hostile_moves::hostile_client_cannot_resize_its_window),
     ("hostile_move_of_a_window_without_the_press", hostile_moves::hostile_move_of_a_window_without_the_press),
