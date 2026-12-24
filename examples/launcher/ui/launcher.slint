@@ -28,6 +28,12 @@ global Style {
     out property <color> card: Palette.background.mix(Palette.foreground, 0.88);
 }
 
+// Whether the keys of the list are in use, for the selected entry to be marked. A finger has no
+// use for the mark: an arrow key brings it, and a tap takes it away.
+global ListKeys {
+    in-out property <bool> in-use;
+}
+
 component EntryButton inherits Rectangle {
     in property <string> title;
     in property <string> description;
@@ -47,6 +53,7 @@ component EntryButton inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
+            ListKeys.in-use = false;
             root.activated();
         }
     }
@@ -93,8 +100,10 @@ component EntryButton inherits Rectangle {
 // large enough for a finger.
 component TitleButton inherits Rectangle {
     in property <color> highlight: #ffffff60;
+    // Stands out from every background a button is on, and lets the white sign be seen.
+    in property <color> pressed-color: #808080;
     in property <string> label;
-    callback clicked <=> touch.clicked;
+    callback clicked;
 
     width: 48px;
     height: 48px;
@@ -102,23 +111,30 @@ component TitleButton inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => {
-        touch.clicked();
+        root.clicked();
     }
 
     Rectangle {
-        width: 20px;
-        height: 20px;
-        border-radius: 10px;
-        background: touch.has-hover ? root.highlight : #ffffff30;
+        // While it is pressed it is large enough to be seen around a finger.
+        width: touch.pressed ? 44px : 20px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: touch.pressed ? root.pressed-color : touch.has-hover ? root.highlight : #ffffff30;
 
         @children
     }
 
-    touch := TouchArea { }
+    touch := TouchArea {
+        clicked => {
+            ListKeys.in-use = false;
+            root.clicked();
+        }
+    }
 }
 
 component CloseButton inherits TitleButton {
     highlight: #ee6c4d;
+    pressed-color: #ee6c4d;
     label: "Close";
 
     Text {
@@ -168,11 +184,6 @@ component ClientWindow inherits Rectangle {
     changed active => {
         if root.active {
             root.raise();
-        } else if toplevel.minimized {
-            // It had the keyboard until now: minimizing a window ends its being the active one
-            // in the same update. Slint has taken the keyboard from the hidden item by now
-            // without giving it to anything, so `surface.has-focus` does not tell.
-            root.release-focus();
         }
     }
     in property <length> area-x;
@@ -192,8 +203,6 @@ component ClientWindow inherits Rectangle {
     // The z of this window, for the compositor to know which one is on top.
     in property <int> stacking;
     callback raise();
-    // The window is gone from sight and must not keep the keyboard.
-    callback release-focus();
 
     // This one fills the area, be it because of the mode or because its client asked.
     property <bool> fill: root.fill-mode || toplevel.maximized || toplevel.fullscreen;
@@ -469,6 +478,9 @@ component ModeSwitch inherits Rectangle {
 
     HorizontalLayout {
         for label[index] in ["Windows", "Full screen"]: Rectangle {
+            border-radius: 24px;
+            background: touch.pressed ? Palette.foreground.transparentize(0.7) : transparent;
+
             Text {
                 text: label;
                 font-size: 0.82rem;
@@ -476,9 +488,10 @@ component ModeSwitch inherits Rectangle {
                 color: (index == 1) == root.fill ? Palette.accent-foreground : Palette.foreground;
             }
 
-            TouchArea {
+            touch := TouchArea {
                 mouse-cursor: pointer;
                 clicked => {
+                    ListKeys.in-use = false;
                     root.fill = index == 1;
                 }
             }
@@ -520,7 +533,8 @@ component WindowTab inherits Rectangle {
     border-radius: 8px;
     border-width: toplevel.minimized ? 1px : 0px;
     border-color: Style.card;
-    background: root.active ? Palette.accent-background : touch.has-hover ? Style.card : transparent;
+    background: touch.pressed ? (root.active ? Palette.accent-background.darker(40%) : Palette.background.mix(Palette.foreground, 0.75))
+        : root.active ? Palette.accent-background : touch.has-hover ? Style.card : transparent;
     animate background { duration: 150ms; }
 
     // Ends where the close button begins.
@@ -528,6 +542,7 @@ component WindowTab inherits Rectangle {
         x: 0;
         width: parent.width - 48px;
         clicked => {
+            ListKeys.in-use = false;
             WaylandCompositor.activate(toplevel.id);
         }
     }
@@ -567,11 +582,14 @@ component MinimizedEntry inherits Rectangle {
         y: parent.height - self.height;
         height: 40px;
         border-radius: 8px;
-        background: (touch.has-hover ? Palette.background.mix(Palette.foreground, 0.82) : Style.card).with-alpha(0.9);
+        background: (touch.pressed ? Palette.background.mix(Palette.foreground, 0.75)
+            : touch.has-hover ? Palette.background.mix(Palette.foreground, 0.82)
+            : Style.card).with-alpha(0.9);
 
         touch := TouchArea {
             mouse-cursor: pointer;
             clicked => {
+                ListKeys.in-use = false;
                 WaylandCompositor.activate(root.toplevel.id);
             }
         }
@@ -647,12 +665,20 @@ export component LauncherWindow inherits Window {
     forward-focus: key-handler;
 
     key-handler := FocusScope {
+        // The keys went into a window.
+        changed has-focus => {
+            if !self.has-focus {
+                ListKeys.in-use = false;
+            }
+        }
         key-pressed(event) => {
             if event.text == Key.DownArrow {
+                ListKeys.in-use = true;
                 root.select(root.current-item + 1);
                 return accept;
             }
             if event.text == Key.UpArrow {
+                ListKeys.in-use = true;
                 root.select(root.current-item - 1);
                 return accept;
             }
@@ -663,6 +689,14 @@ export component LauncherWindow inherits Window {
                 return accept;
             }
             reject
+        }
+
+        // A tap beside everything else: the keys go to the list as before, unmarked.
+        TouchArea {
+            clicked => {
+                ListKeys.in-use = false;
+                key-handler.focus();
+            }
         }
     }
 
@@ -686,19 +720,6 @@ export component LauncherWindow inherits Window {
     changed no-keyboard-window => {
         if root.no-keyboard-window {
             key-handler.focus();
-        }
-    }
-
-    // As high as there are active windows, which is one or none: `.slint` cannot search a model,
-    // but a layout adds up what is in it. With a position of its own it does not limit the size
-    // of the launcher's window.
-    active-windows := VerticalLayout {
-        x: 0;
-        y: 0;
-        visible: false;
-
-        for toplevel in WaylandCompositor.toplevels: Rectangle {
-            height: toplevel.activated ? 1px : 0px;
         }
     }
 
@@ -797,7 +818,7 @@ export component LauncherWindow inherits Window {
                     height: root.item-height;
                     title: entry.title;
                     description: entry.description;
-                    selected: key-handler.has-focus && index == root.current-item;
+                    selected: ListKeys.in-use && key-handler.has-focus && index == root.current-item;
                     activated => {
                         root.select(index);
                         Launcher.launch(index);
@@ -900,13 +921,6 @@ export component LauncherWindow inherits Window {
             raise => {
                 root.top += 1;
                 self.order = root.top;
-            }
-            release-focus => {
-                // A window that was activated instead takes the keyboard by itself, and may
-                // have done so already.
-                if active-windows.preferred-height == 0 {
-                    key-handler.focus();
-                }
             }
             init => {
                 root.top += 1;
