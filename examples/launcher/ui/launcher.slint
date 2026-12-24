@@ -168,6 +168,11 @@ component ClientWindow inherits Rectangle {
     changed active => {
         if root.active {
             root.raise();
+        } else if toplevel.minimized {
+            // It had the keyboard until now: minimizing a window ends its being the active one
+            // in the same update. Slint has taken the keyboard from the hidden item by now
+            // without giving it to anything, so `surface.has-focus` does not tell.
+            root.release-focus();
         }
     }
     in property <length> area-x;
@@ -189,24 +194,6 @@ component ClientWindow inherits Rectangle {
     callback raise();
     // The window is gone from sight and must not keep the keyboard.
     callback release-focus();
-
-    property <bool> minimized: toplevel.minimized;
-    changed minimized => {
-        if root.minimized {
-            // Only the active window had it. `activated` still says which that was: the client
-            // has yet to hear that it no longer is, and so has the one activated in its place,
-            // which takes the keyboard after this. Slint has taken it from the hidden item by
-            // now without giving it to anything, so `surface.has-focus` does not tell.
-            if toplevel.activated {
-                root.release-focus();
-            }
-        } else {
-            // It is back because it was activated: `activated` does not tell if the client
-            // has not committed since it was minimized.
-            surface.activate();
-            root.raise();
-        }
-    }
 
     // This one fills the area, be it because of the mode or because its client asked.
     property <bool> fill: root.fill-mode || toplevel.maximized || toplevel.fullscreen;
@@ -503,8 +490,7 @@ component ModeSwitch inherits Rectangle {
 component WindowTab inherits Rectangle {
     in property <WaylandToplevel> toplevel;
 
-    // A minimized window is not the active one, whatever its client last drew.
-    property <bool> active: toplevel.activated && !toplevel.minimized;
+    property <bool> active: toplevel.activated;
     property <length> mark-width: toplevel.minimized ? 16px : 0px;
 
     // Left of the close button there is at least as much to hit as the button is.
@@ -683,7 +669,7 @@ export component LauncherWindow inherits Window {
     // The keys go back to the list when no window is left that can have them: all are closed or
     // minimized. Slint takes the focus from an item that goes away and gives it to nothing.
     // While such a window is left, the compositor activates one, and its item takes the
-    // keyboard. `activated` is not asked, as it can lag behind.
+    // keyboard.
     //
     // A pixel for every such window, as Slint cannot count the elements of a model. Without an
     // alignment the layout would limit the height of the launcher's window to these pixels.
@@ -700,6 +686,19 @@ export component LauncherWindow inherits Window {
     changed no-keyboard-window => {
         if root.no-keyboard-window {
             key-handler.focus();
+        }
+    }
+
+    // As high as there are active windows, which is one or none: `.slint` cannot search a model,
+    // but a layout adds up what is in it. With a position of its own it does not limit the size
+    // of the launcher's window.
+    active-windows := VerticalLayout {
+        x: 0;
+        y: 0;
+        visible: false;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.activated ? 1px : 0px;
         }
     }
 
@@ -903,7 +902,11 @@ export component LauncherWindow inherits Window {
                 self.order = root.top;
             }
             release-focus => {
-                key-handler.focus();
+                // A window that was activated instead takes the keyboard by itself, and may
+                // have done so already.
+                if active-windows.preferred-height == 0 {
+                    key-handler.focus();
+                }
             }
             init => {
                 root.top += 1;

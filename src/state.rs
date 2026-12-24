@@ -162,6 +162,12 @@ impl ToplevelEntry {
     fn surface(&self) -> &WlSurface {
         self.toplevel().wl_surface()
     }
+
+    /// Whether this is the active toplevel. This is what the compositor decided last: a client
+    /// may answer that late, or never if it draws nothing new for it.
+    fn is_active(&self) -> bool {
+        self.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated))
+    }
 }
 
 pub struct State {
@@ -773,7 +779,7 @@ impl State {
             app_id,
             width: geometry.size.w as f32,
             height: geometry.size.h as f32,
-            activated: current.states.contains(xdg_toplevel::State::Activated),
+            activated: entry.is_active(),
             input_method: entry.input_method,
             server_decorated: current.decoration_mode == Some(DecorationMode::ServerSide),
             moving: entry.moving,
@@ -1345,10 +1351,7 @@ impl State {
 
     /// The surface of the toplevel that was activated last, if it still is the active one.
     fn active_surface(&self) -> Option<&WlSurface> {
-        let is_active = |entry: &&ToplevelEntry| {
-            entry.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated))
-        };
-        self.toplevels.iter().find(is_active).map(ToplevelEntry::surface)
+        self.toplevels.iter().find(|entry| entry.is_active()).map(ToplevelEntry::surface)
     }
 
     /// Whether the active toplevel is of the client of this surface. The keyboard can be
@@ -1610,6 +1613,9 @@ impl State {
                     state.states.unset(xdg_toplevel::State::Activated)
                 }
             });
+            if changed {
+                self.dirty.insert(entry.id);
+            }
             if changed && entry.toplevel().is_initial_configure_sent() {
                 entry.toplevel().send_pending_configure();
             }
@@ -1692,6 +1698,7 @@ impl State {
         if toplevel.is_initial_configure_sent() {
             toplevel.send_pending_configure();
         }
+        self.dirty.insert(id);
         self.activate_next(id);
     }
 

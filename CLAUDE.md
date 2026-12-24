@@ -216,6 +216,7 @@ smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces re
 
 - What comes from the UI or the application is validated where it enters, in `src/lib.rs`: lengths go through `pixels()` (not finite counts as zero, clamped to `MAX_SIZE`), positions that are not finite are dropped. What comes from clients is checked with checked arithmetic.
 - `server-decorated` is read from the state the client has acknowledged and committed, so it follows a change of the decoration mode with the commit that answers it. Marking the toplevel dirty when the mode is requested would not change what is read.
+- `activated` does not wait for the client: `ToplevelEntry::is_active()` reads the state the compositor set last (`with_pending_state()`). A client that acknowledges a configure and draws nothing new never commits, so what it committed can stay wrong forever. No commit marks the toplevel dirty for this either: whatever sets or unsets the state has to (`activate()`, `deactivate()`). A window that is minimized stops being `activated` in the same update of the model, and the one that takes its place becomes it in there, too.
 - `Compositor::spawn_program()` and `WaylandCompositor.launch-program()` start a program with arguments. `spawn_shell_command()` and `launch-shell-command()` run a shell command line and are named for it: they are for text the application made up itself.
 
 - `.slint` has no hexadecimal number literals, and a component must be declared before the component that uses it.
