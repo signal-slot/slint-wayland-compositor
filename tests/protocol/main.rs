@@ -9,6 +9,7 @@ mod activation_order;
 mod brackets;
 mod client;
 mod cursor_scale;
+mod dropping;
 mod hostile_configures;
 mod hostile_devices;
 mod hostile_limits;
@@ -3331,6 +3332,13 @@ const TESTS: &[(&str, fn())] = &[
     ("rebind_new_component_after_the_first_is_gone", rebind::new_component_after_the_first_is_gone),
     ("rebind_component_learns_about_everything_that_goes_on", rebind::component_learns_about_everything_that_goes_on),
     ("socket_and_other_file_descriptors_are_closed", socket_and_other_file_descriptors_are_closed),
+    ("dropping_lets_go_of_client_memory", dropping::lets_go_of_client_memory),
+    ("dropping_lets_go_of_the_memory_of_every_client", dropping::lets_go_of_the_memory_of_every_client),
+    ("dropping_lets_go_from_the_event_handler", dropping::lets_go_from_the_event_handler),
+    ("dropping_lets_go_during_a_drag", dropping::lets_go_during_a_drag),
+    ("dropping_lets_go_of_requests_nobody_read", dropping::lets_go_of_requests_nobody_read),
+    ("dropping_lets_go_before_the_event_loop_ran_again", dropping::lets_go_before_the_event_loop_ran_again),
+    ("dropping_tells_the_event_handler_nothing", dropping::tells_the_event_handler_nothing),
     ("accept_pauses_while_descriptors_are_out", accept::accept_pauses_while_descriptors_are_out),
     ("accept_paused_compositor_goes_away_at_once", accept::accept_paused_compositor_goes_away_at_once),
     ("accept_output_is_left_when_a_toplevel_goes_away", accept::output_is_left_when_a_toplevel_goes_away),
