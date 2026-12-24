@@ -146,6 +146,8 @@ pub struct State {
     /// Draw in the size the compositor asks for, like a real client. Tests that ask for
     /// sizes nobody could draw turn this off.
     pub follow_size: bool,
+    /// Do not answer when the compositor configures a window or a popup, nor draw for it.
+    pub ignore_configures: bool,
     /// Ask for the next frame callback in each one, without drawing anything new.
     pub keep_asking: bool,
     /// A popup and the size and color it draws once it is configured.
@@ -892,6 +894,7 @@ impl Client {
             decoration_manager: None,
             decoration: None,
             follow_size: true,
+            ignore_configures: false,
             keep_asking: false,
             popup: None,
             idle_manager: None,
@@ -1009,6 +1012,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            if state.ignore_configures {
+                return;
+            }
             xdg_surface.ack_configure(serial);
             // Like a real client, follow the size the compositor asks for.
             let asked = state.log.lock().unwrap().configures.last().map(|(w, h, _)| (*w, *h));
@@ -1426,6 +1432,9 @@ impl Dispatch<xdg_surface::XdgSurface, Popup> for State {
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            if state.ignore_configures {
+                return;
+            }
             xdg_surface.ack_configure(serial);
             if let Some((surface, width, height, color)) = &state.popup {
                 let buffer = state.buffer(qh, *width, *height, *color);

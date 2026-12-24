@@ -18,6 +18,7 @@ use smithay::reexports::wayland_server::{DataInit, DisplayHandle, New, Resource}
 use smithay::wayland::compositor::{
     get_parent, with_states, with_surface_tree_upward, Cacheable, SurfaceAttributes, TraversalAction,
 };
+use smithay::wayland::shell::xdg::{XdgPopupSurfaceData, XdgToplevelSurfaceData};
 
 use crate::state::State;
 
@@ -60,6 +61,12 @@ const MAX_SHM_POOLS: usize = 512;
 /// the others. This is four times [`MAX_TREE_SURFACES`], so several windows have room for far more
 /// subsurfaces than any is known to use. To remove as many takes about as long as a frame.
 pub const MAX_LISTED_OBJECTS: usize = 4096;
+
+/// How many configures of a toplevel or a popup can be without an answer when its client asks
+/// for something that leads to another one. smithay keeps all of them until they are answered.
+/// Clients answer within a frame or two, and one that is busy while the user resizes its window
+/// has some hundreds of them.
+const MAX_CONFIGURES: usize = 4096;
 
 /// `wl_display.error.no_memory`. There is no Rust type for the interface on the server side.
 const NO_MEMORY: u32 = 2;
@@ -230,6 +237,21 @@ pub fn count_feedback(surface: &WlSurface) -> Result<(), &'static str> {
         }
         Ok(())
     })
+}
+
+/// Looks at the configures of a toplevel or a popup that its client has not answered.
+pub fn count_configures(surface: &WlSurface) -> Result<(), &'static str> {
+    let waiting = with_states(surface, |states| {
+        // A surface is only ever one of them.
+        let toplevel = states.data_map.get::<XdgToplevelSurfaceData>();
+        let popup = states.data_map.get::<XdgPopupSurfaceData>();
+        toplevel.map_or(0, |data| data.lock().unwrap().pending_configures().len())
+            + popup.map_or(0, |data| data.lock().unwrap().pending_configures().len())
+    });
+    if waiting > MAX_CONFIGURES {
+        return Err("too many configures without an answer");
+    }
+    Ok(())
 }
 
 /// The number of rectangles the regions that exist are made of. smithay only hands out copies of

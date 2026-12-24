@@ -6,6 +6,7 @@
 mod accept;
 mod activation_order;
 mod client;
+mod hostile_configures;
 mod hostile_limits;
 mod hostile_moves;
 mod hostile_objects;
@@ -3408,6 +3409,25 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_popups_are_moved_below_others", hostile_popups::are_moved_below_others),
     ("hostile_popup_is_made_twice", hostile_popups::is_made_twice),
     ("decoration_follows_what_was_agreed", decoration_follows_what_was_agreed),
+    ("hostile_configures_decoration_modes_without_an_answer", hostile_configures::decoration_modes_without_an_answer),
+    (
+        "hostile_configures_positions_of_a_popup_without_an_answer",
+        hostile_configures::positions_of_a_popup_without_an_answer,
+    ),
+    (
+        "hostile_configures_windows_that_come_and_go_without_an_answer",
+        hostile_configures::windows_that_come_and_go_without_an_answer,
+    ),
+    (
+        "hostile_configures_popups_that_come_and_go_without_an_answer",
+        hostile_configures::popups_that_come_and_go_without_an_answer,
+    ),
+    ("hostile_configures_states_without_an_answer", hostile_configures::states_without_an_answer),
+    ("hostile_configures_another_window_is_minimized", hostile_configures::another_window_is_minimized),
+    ("hostile_configures_another_window_is_closed", hostile_configures::another_window_is_closed),
+    ("hostile_configures_another_window_is_activated", hostile_configures::another_window_is_activated),
+    ("hostile_configures_answers_leave_the_client_connected", hostile_configures::answers_leave_the_client_connected),
+    ("hostile_configures_of_the_ui_are_not_limited", hostile_configures::of_the_ui_are_not_limited),
     ("buffer_that_is_too_large_is_not_shown", buffer_that_is_too_large_is_not_shown),
     ("shared_memory_of_all_clients_is_limited", shared_memory_of_all_clients_is_limited),
     ("limit_of_shared_memory_can_be_changed", limit_of_shared_memory_can_be_changed),
