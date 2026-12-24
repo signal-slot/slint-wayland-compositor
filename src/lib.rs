@@ -901,6 +901,10 @@ impl Compositor {
     /// buffers stop being shown until the rest fits. Which of several that wait comes back
     /// first is not defined. The pictures of cursors and drag icons are such buffers as well.
     ///
+    /// An open menu (a popup with a grab) is closed if it, or what it is a menu of, is not
+    /// shown. An active toplevel that is not shown hands on the focus, which closes menus
+    /// as [`Compositor::activate`] does.
+    ///
     /// A window that comes back is new to the UI: a `ShellSurfaceItem` for it takes the
     /// keyboard unless its `focus-on-create` is false.
     pub fn set_shm_memory_limit(&self, bytes: usize) {
@@ -938,6 +942,10 @@ impl Compositor {
 
     /// Sets [`Toplevel::minimized`], which a client asks for as well. Activating the
     /// toplevel clears it.
+    ///
+    /// Minimizing a toplevel closes its open menu (a popup with a grab). Minimizing the active
+    /// one also closes a menu of any other toplevel than the one activated in its place.
+    /// Menus of input methods are left open.
     pub fn set_minimized(&self, id: u32, minimized: bool) {
         self.inner.with(|_, state| state.set_minimized(id, minimized));
     }
@@ -962,8 +970,14 @@ impl Compositor {
     /// When the client destroys the active toplevel, or that is minimized, the compositor
     /// activates the one that was in use before, if there is one.
     ///
+    /// Activating a toplevel, here or in those two cases, closes an open menu (a popup with a
+    /// grab), so that keys do not go on to it, unless it is a menu of the toplevel that is
+    /// activated. It is closed, too, if there is none to activate in those cases. Menus of
+    /// input methods are left open.
+    ///
     /// The toplevels of an input method are an exception ([`Toplevel::input_method`]): they
     /// stop being minimized, and the one that is active and has the keyboard stays that.
+    /// Activating one closes no menu.
     pub fn activate(&self, id: u32) {
         self.inner.with(|_, state| state.activate(id));
     }
