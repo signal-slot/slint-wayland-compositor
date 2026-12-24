@@ -392,6 +392,42 @@ impl Windows {
     }
 }
 
+/// Calls `start` once the window has a size, which clients are then told is that of their
+/// screen. A program that connects earlier would choose its size for a screen of 1920x1080.
+///
+/// The window gets its size when it is created, soon after the event loop starts, whether or
+/// not it is ever drawn. Should it have none after two seconds, `start` is called all the same.
+/// Waiting ends when the returned timer is dropped.
+fn when_window_is_sized<C: slint::ComponentHandle + 'static>(
+    ui: &C,
+    compositor: &slint_wayland_compositor::Compositor,
+    start: impl FnOnce() + 'static,
+) -> std::rc::Rc<slint::Timer> {
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let (ui, compositor) = (ui.as_weak(), compositor.clone());
+    let (weak, mut start) = (std::rc::Rc::downgrade(&timer), Some(start));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(10), move || {
+        let Some(ui) = ui.upgrade() else { return };
+        let (size, scale) = (ui.window().size(), ui.window().scale_factor());
+        if size.width > 0 && size.height > 0 {
+            // `bind()` gets to this with the next frame or a little later only.
+            let logical = size.to_logical(scale);
+            compositor.set_output_size(logical.width.round() as u32, logical.height.round() as u32);
+            compositor.set_output_scale(scale);
+        } else if std::time::Instant::now() < deadline {
+            return;
+        }
+        if let Some(timer) = weak.upgrade() {
+            timer.stop();
+        }
+        if let Some(start) = start.take() {
+            start();
+        }
+    });
+    timer
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut search_dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -423,6 +459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect::<VecModel<_>>(),
     ));
 
+    let output = compositor.clone();
     let client_backend = std::env::var("SLINT_CLIENT_BACKEND").unwrap_or_else(|_| "winit".into());
     // The callback `bind()` set does no more than to activate: this also notes the order in
     // which windows are used.
@@ -465,11 +502,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // The demos the command line names, by their place in the list.
+    let mut first = Vec::new();
     for argument in std::env::args().skip(1) {
         if argument == "--fill" {
             ui.set_fill_mode(true);
-        } else if let Some((entry, path)) = installed.iter().find(|(entry, _)| entry.binary == argument) {
-            launch(entry, path);
+        } else if let Some(index) = installed.iter().position(|(entry, _)| entry.binary == argument) {
+            first.push(index as i32);
         } else {
             eprintln!("{argument} is not a demo that is installed");
         }
@@ -478,6 +517,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     launcher.on_launch(move |index| {
         if let Some((entry, path)) = installed.get(index as usize) {
             launch(entry, path);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let _starting = when_window_is_sized(&ui, &output, move || {
+        let Some(ui) = weak.upgrade() else { return };
+        for index in first {
+            ui.global::<Launcher>().invoke_launch(index);
         }
     });
 
