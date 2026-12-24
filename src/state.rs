@@ -2668,3 +2668,98 @@ smithay::delegate_cursor_shape!(State);
 smithay::delegate_fractional_scale!(State);
 smithay::delegate_viewporter!(State);
 smithay::delegate_single_pixel_buffer!(State);
+
+/// What only shows in here: no client and no UI can tell that the image of a surface that is gone
+/// is kept, as it does not count towards the memory limit anymore.
+#[cfg(test)]
+mod tests {
+    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    use smithay::reexports::wayland_server::Display;
+    use wayland_client::globals::{registry_queue_init, GlobalListContents};
+    use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+    use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+
+    use super::*;
+
+    /// The client of the test below, which has nothing to do with what it is told.
+    struct Picture;
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Picture {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    delegate_noop!(Picture: ignore wl_compositor::WlCompositor);
+    delegate_noop!(Picture: ignore wl_surface::WlSurface);
+    delegate_noop!(Picture: ignore wl_shm::WlShm);
+    delegate_noop!(Picture: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(Picture: ignore wl_buffer::WlBuffer);
+
+    /// Makes a surface that shows a buffer in shared memory.
+    fn show(stream: UnixStream) -> (EventQueue<Picture>, wl_surface::WlSurface) {
+        let connection = Connection::from_socket(stream).unwrap();
+        let (globals, mut queue) = registry_queue_init::<Picture>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        // SAFETY: plain libc calls on a file descriptor that is owned right away.
+        let fd = unsafe {
+            let fd = libc::memfd_create(c"test-picture".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "memfd_create failed");
+            assert_eq!(libc::ftruncate(fd, 64), 0, "ftruncate failed");
+            OwnedFd::from_raw_fd(fd)
+        };
+        let pool = shm.create_pool(fd.as_fd(), 64, &qh, ());
+        let surface = compositor.create_surface(&qh, ());
+        surface.attach(Some(&pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &qh, ())), 0, 0);
+        surface.commit();
+        queue.roundtrip(&mut Picture).unwrap();
+        (queue, surface)
+    }
+
+    /// Answers a client until its thread is done.
+    fn serve<T>(display: &mut Display<State>, state: &mut State, client: JoinHandle<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "the client is not done");
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        client.join().unwrap()
+    }
+
+    #[test]
+    fn the_image_of_a_destroyed_surface_is_dropped() {
+        let mut display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+
+        let client = std::thread::spawn(move || show(theirs));
+        let (mut queue, surface) = serve(&mut display, &mut state, client);
+        state.refresh();
+        assert_eq!(state.images.len(), 1);
+
+        // The connection stays, so that nothing but the surface goes.
+        let client = std::thread::spawn(move || {
+            surface.destroy();
+            queue.roundtrip(&mut Picture).unwrap();
+            queue
+        });
+        let _queue = serve(&mut display, &mut state, client);
+        assert!(state.images.is_empty());
+    }
+}
