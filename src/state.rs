@@ -61,6 +61,7 @@ use crate::buffer::{
     image_from_buffer, image_from_single_pixel, is_showable, shm_layout, shows_source, Previous, ShmLayout, ShmMemory,
     DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
+use crate::drag_targets::can_take_drags;
 use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
@@ -265,6 +266,9 @@ pub struct State {
     /// relative to the pointer.
     drag_icon: Option<(WlSurface, Point<i32, Logical>)>,
     drag_icon_frame: FrameWait,
+    /// The toplevel the pointer is over, and where on it, while a drag takes no notice of that
+    /// because its client cannot be told, see `crate::drag_targets`.
+    kept_from_drag: Option<(u32, f32, f32)>,
     /// Commits whose clients want to know when they are shown.
     pub presentation: Presentation,
     /// The UI has to be told about the drag or its icon.
@@ -409,6 +413,7 @@ impl State {
             offers: Default::default(),
             drag_icon: None,
             drag_icon_frame: FrameWait::default(),
+            kept_from_drag: None,
             presentation: Presentation::new(dh),
             drag_changed: false,
             pointer_position: None,
@@ -1486,6 +1491,7 @@ impl State {
     }
 
     pub fn pointer_motion(&mut self, mut id: u32, mut x: f32, mut y: f32) {
+        self.kept_from_drag = None;
         self.pointer_position = self.item_positions.get(&id).map(|(left, top)| (left + x, top + y));
         if self.dragging {
             self.tell_drag_position();
@@ -1502,6 +1508,12 @@ impl State {
         }
         let Some(entry) = self.entry(id) else { return };
         if entry.moving || self.resize.is_some() {
+            return;
+        }
+        // Popups and subsurfaces are of the same client.
+        if self.is_kept_from_drag(entry.surface()) {
+            self.pointer_leave();
+            self.kept_from_drag = Some((id, x, y));
             return;
         }
         // The UI works relative to the window geometry, smithay relative to the surface.
@@ -1540,6 +1552,24 @@ impl State {
         let Some(pointer) = self.seat.get_pointer() else { return };
         let location = pointer.current_location();
         self.move_pointer(None, location);
+        self.kept_from_drag = None;
+    }
+
+    /// Whether a client drags something around. Not `dragging`, which goes by the last drag that
+    /// ended or began.
+    fn has_drag_grab(&self) -> bool {
+        let Some(pointer) = self.seat.get_pointer() else { return false };
+        pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<Self>>().is_some()) == Some(true)
+    }
+
+    /// Whether something is dragged that the client of this surface must not be told about. A
+    /// drag without a source is only told to the client it is from, without any offer.
+    fn is_kept_from_drag(&self, surface: &WlSurface) -> bool {
+        if !self.has_drag_grab() || !self.offers.drag_has_source() {
+            return false;
+        }
+        let Some(client) = surface.client() else { return true };
+        !can_take_drags(&self.display_handle.backend_handle(), client.id())
     }
 
     fn move_pointer(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
@@ -1659,6 +1689,13 @@ impl State {
                 self.dirty.insert(entry.id);
             }
             self.end_resize();
+        }
+        // After a drag, smithay gives the pointer to what the drag was over. It knows nothing of
+        // a window that was left out.
+        if !self.has_drag_grab() {
+            if let Some((id, x, y)) = self.kept_from_drag.take() {
+                self.pointer_motion(id, x, y);
+            }
         }
     }
 

@@ -25,6 +25,7 @@ mod late_handler;
 mod menu_focus;
 mod menu_pointer;
 mod menu_switch;
+mod old_drags;
 mod refusals;
 mod scale;
 mod submenu;
@@ -3470,6 +3471,22 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_devices_beyond_the_limit", hostile_devices::beyond_the_limit),
     ("hostile_devices_that_were_released_do_not_count", hostile_devices::that_were_released_do_not_count),
     ("text_is_dragged_from_window_to_window", text_is_dragged_from_window_to_window),
+    ("old_drags_old_client_is_told_nothing_of_a_drag", old_drags::old_client_is_told_nothing_of_a_drag),
+    ("old_drags_old_device_next_to_a_new_one_is_enough", old_drags::old_device_next_to_a_new_one_is_enough),
+    ("old_drags_old_device_made_during_a_drag", old_drags::old_device_made_during_a_drag),
+    (
+        "old_drags_client_without_a_device_can_make_one_during_a_drag",
+        old_drags::client_without_a_device_can_make_one_during_a_drag,
+    ),
+    ("old_drags_old_client_drags_to_others_but_not_to_itself", old_drags::old_client_drags_to_others_but_not_to_itself),
+    (
+        "old_drags_drag_without_a_source_is_told_to_its_old_client",
+        old_drags::drag_without_a_source_is_told_to_its_old_client,
+    ),
+    (
+        "old_drags_pointer_that_left_does_not_come_back_after_a_drag",
+        old_drags::pointer_that_left_does_not_come_back_after_a_drag,
+    ),
     ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
     ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),
     ("stacking_of_unknown_toplevels_does_no_harm", stacking_of_unknown_toplevels_does_no_harm),
