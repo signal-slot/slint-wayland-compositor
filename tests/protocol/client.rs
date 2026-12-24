@@ -77,6 +77,8 @@ pub struct Log {
     /// What became of the commits feedback was asked for: their labels, and whether they
     /// were presented.
     pub presentation: Vec<(u32, bool)>,
+    /// The token of every `xdg_popup.repositioned`.
+    pub repositioned: Vec<u32>,
     /// The scale the output was last said to have.
     pub output_scale: i32,
     /// Every size of the screen the client was told, in pixels.
@@ -173,6 +175,8 @@ pub struct State {
     /// Popups take the keyboard, like menus do.
     pub grab_popups: bool,
     presentation: Option<wp_presentation::WpPresentation>,
+    /// What makes the surface added last by `add_subsurface()` a subsurface.
+    subsurface_role: Option<wl_subsurface::WlSubsurface>,
     /// The subsurface made last.
     subsurface: Option<wl_surface::WlSurface>,
     /// The subsurface that one is in, if it is not in the window itself.
@@ -524,6 +528,28 @@ impl State {
         // Position and stacking of a subsurface are state of its parent.
         parent.commit();
         self.subsurface = Some(surface);
+        self.subsurface_role = Some(subsurface);
+    }
+
+    /// Destroys the wl_subsurface of the one `add_subsurface()` added last, and keeps its surface.
+    pub fn destroy_subsurface_role(&mut self) {
+        self.subsurface_role.take().expect("a subsurface").destroy();
+        self.commit();
+    }
+
+    /// Asks for a frame callback for the subsurface alone.
+    pub fn ask_for_frame_of_subsurface(&self, qh: &QueueHandle<Self>) {
+        let surface = self.subsurface.as_ref().expect("a subsurface");
+        surface.frame(qh, ());
+        surface.commit();
+        self.commit();
+    }
+
+    /// Asks for a frame callback for the cursor alone.
+    pub fn ask_for_frame_of_cursor(&self, qh: &QueueHandle<Self>) {
+        let surface = self.cursor.as_ref().expect("a cursor");
+        surface.frame(qh, ());
+        surface.commit();
     }
 
     /// Asks when the next commit of the window is shown. The label is for the log.
@@ -1035,6 +1061,7 @@ impl Client {
             inhibitors: Vec::new(),
             grab_popups: false,
             presentation: None,
+            subsurface_role: None,
             subsurface: None,
             outer_subsurface: None,
         };
@@ -1602,6 +1629,7 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for State {
         match event {
             xdg_popup::Event::Configure { x, y, width, height } => log.popup_places.push((x, y, width, height)),
             xdg_popup::Event::PopupDone => log.popups_done += 1,
+            xdg_popup::Event::Repositioned { token } => log.repositioned.push(token),
             _ => {}
         }
     }
