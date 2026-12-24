@@ -9,7 +9,8 @@ use slint::Image;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::backend::renderer::utils::{
-    on_commit_buffer_handler, CommitCounter, RendererSurfaceState, RendererSurfaceStateUserData, SurfaceView,
+    on_commit_buffer_handler, with_renderer_surface_state, CommitCounter, RendererSurfaceState,
+    RendererSurfaceStateUserData, SurfaceView,
 };
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
@@ -141,6 +142,9 @@ struct ToplevelEntry {
     /// The client may be an input method. Its toplevels are used while typing into others,
     /// so they never get the keyboard focus and never are the active one.
     input_method: bool,
+    /// The surface has a buffer, as of its last commit. Without one there is nothing to use, be
+    /// it that the client has not drawn yet or that it has hidden the toplevel.
+    mapped: bool,
     /// The UI has been told about this toplevel, which happens once it has content.
     announced: bool,
     /// The client asked for an interactive move that lasts until the button is released.
@@ -1707,6 +1711,9 @@ impl State {
         if entry.moving || self.resize.is_some() {
             return;
         }
+        if !entry.mapped {
+            return self.pointer_leave();
+        }
         // Popups and subsurfaces are of the same client.
         if self.is_kept_from_drag(entry.surface()) {
             self.pointer_leave();
@@ -2228,8 +2235,8 @@ impl State {
     /// input method only comes back from being minimized: the focus stays in the text field
     /// it types into.
     pub fn activate(&mut self, id: u32) {
-        // An id of a toplevel that is gone must not take the focus from the one that has it.
-        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
+        // An id of a toplevel that is gone or hidden must not take the focus from the one that has it.
+        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id && t.mapped) else { return };
         let for_typing = entry.input_method;
         if for_typing && std::mem::take(&mut entry.minimized) {
             self.dirty.insert(id);
@@ -2356,7 +2363,7 @@ impl State {
     fn activate_next(&mut self, id: u32) {
         let can_be_active = |t: &&ToplevelEntry| {
             let refused = self.refused.contains_key(&t.surface().id());
-            t.id != id && t.announced && !t.minimized && !t.input_method && !refused
+            t.id != id && t.announced && t.mapped && !t.minimized && !t.input_method && !refused
         };
         // `None`, one that was never activated, orders below every `Some`, and of those the
         // newest is taken.
@@ -2368,7 +2375,7 @@ impl State {
     }
 
     /// Makes up for toplevels that were destroyed: the one that was used before becomes the
-    /// active one again, and a menu does not outlive its window.
+    /// active one again, a menu does not outlive its window, and neither does a press.
     ///
     /// Not to be called while the objects of a client are destroyed. The focus leaves a surface of
     /// that client, or comes to its next window, and telling it so panics with libwayland-server
@@ -2381,6 +2388,102 @@ impl State {
         }
         let windows: Vec<WlSurface> = self.toplevels.iter().map(|entry| entry.surface().clone()).collect();
         self.close_menu_if(|toplevel| !windows.contains(toplevel));
+        let with_pointer = [self.pressed_toplevel, self.pointer_over.map(|(id, ..)| id), self.pointer_taken_from];
+        for id in with_pointer.into_iter().flatten() {
+            if self.entry(id).is_none() {
+                self.end_pointer_use(id);
+            }
+        }
+    }
+
+    /// Notes whether a toplevel has content after a commit of its surface. Tells whether this
+    /// commit has taken it away, which hides the toplevel until it is drawn again.
+    fn follow_mapping(&mut self, surface: &WlSurface) -> bool {
+        let Some(entry) = self.toplevels.iter_mut().find(|t| t.surface() == surface) else { return false };
+        let mapped = with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false);
+        let unmapped = std::mem::replace(&mut entry.mapped, mapped) && !mapped;
+        if unmapped {
+            let id = entry.id;
+            self.unmap(id);
+            // Another toplevel of the client may have become the active one.
+            self.limit_configures_of_client(&surface.id());
+        }
+        unmapped
+    }
+
+    /// Ends everything that goes on with a toplevel whose client has hidden it, and returns it to
+    /// the state of a new one, as xdg_shell has it. Kept are title, app id and size limits, which
+    /// clients may not send again, where its item was, and a drag that began in it.
+    fn unmap(&mut self, id: u32) {
+        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
+        let surface = entry.surface().clone();
+        (entry.moving, entry.maximized, entry.fullscreen, entry.minimized) = (false, false, false, false);
+        (entry.resize_edges, entry.resize_settling) = (0, None);
+        // It is configured again when the client asks for that with its next commit, and not
+        // before. smithay notices only then that the content is gone.
+        entry.toplevel().reset_initial_configure_sent();
+        entry.toplevel().with_pending_state(|state| {
+            state.size = None;
+            for which in
+                [xdg_toplevel::State::Maximized, xdg_toplevel::State::Fullscreen, xdg_toplevel::State::Resizing]
+            {
+                state.states.unset(which);
+            }
+        });
+        if self.resize.as_ref().is_some_and(|grab| grab.id == id) {
+            self.resize = None;
+        }
+
+        self.deactivate(id);
+        self.activation_order.retain(|other| *other != id);
+        // One that was not active can have a menu, too, and so can one of an input method, whose
+        // menus do not have the keyboard.
+        let menu = self.open_menu().filter(|menu| menu.keyboard_grab_start_data().focus.as_ref() == Some(&surface));
+        if let Some(menu) = menu {
+            self.close_menu(menu);
+        }
+        let popups: Vec<PopupKind> = PopupManager::popups_for_surface(&surface).map(|(popup, _)| popup).collect();
+        for popup in &popups {
+            // Fails only if the surface is gone.
+            let _ = PopupManager::dismiss_popup(&surface, popup);
+        }
+        self.end_pointer_use(id);
+    }
+
+    /// Takes the pointer from a toplevel that is hidden or gone, and ends the press that was given
+    /// to it: the item that got it is gone as well, so the UI may never tell that the button is up,
+    /// and the next press would be taken for this one. If it does tell, that changes nothing.
+    ///
+    /// A drag that began with the press goes on, and needs its release.
+    fn end_pointer_use(&mut self, id: u32) {
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        // First, so that the grab of the press does not give the pointer back when it ends.
+        if self.pointer_over.is_some_and(|(over, ..)| over == id) {
+            self.pointer_leave();
+        }
+        if self.pointer_taken_from == Some(id) {
+            self.pointer_taken_from = None;
+        }
+        if self.pressed_toplevel != Some(id) {
+            return;
+        }
+        self.pressed_toplevel = None;
+        let (is_press, is_drag) = pointer
+            .with_grab(|_, grab| {
+                (grab.downcast_ref::<ClickGrab<Self>>().is_some(), grab.downcast_ref::<DnDGrab<Self>>().is_some())
+            })
+            .unwrap_or_default();
+        if is_press {
+            // The client must not see the release, which would make a click of this.
+            let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
+            pointer.unset_grab(self, serial, time);
+            pointer.frame(self);
+        }
+        if !is_drag {
+            for button in self.buttons_down.clone() {
+                self.pointer_button(button, false);
+            }
+        }
     }
 
     /// Nobody gets keys anymore, and none is down. A menu that is open is closed.
@@ -2572,13 +2675,15 @@ impl CompositorHandler for State {
             self.note_commit(surface);
         }
         self.popups.commit(surface);
+        let unmapped = self.follow_mapping(surface);
         self.send_scale(surface);
         self.cursor_changed |= self.is_cursor(surface);
         self.commit_drag_icon(surface);
 
         if let Some(entry) = self.toplevels.iter_mut().find(|t| t.surface() == surface) {
             entry.window.on_commit();
-            if !entry.toplevel().is_initial_configure_sent() {
+            // The commit that hides a toplevel is not the one that asks to be configured again.
+            if !unmapped && !entry.toplevel().is_initial_configure_sent() {
                 entry.toplevel().send_configure();
                 // A client can have this again and again by taking the content away.
                 limit_configures(&self.display_handle, surface);
@@ -2692,6 +2797,7 @@ impl XdgShellHandler for State {
             pid,
             window: Window::new_wayland_window(surface),
             input_method,
+            mapped: false,
             announced: false,
             moving: false,
             maximized: false,
@@ -2782,8 +2888,12 @@ impl XdgShellHandler for State {
         if self.popup_of_another_client_grabs(surface.wl_surface()) {
             return surface.send_popup_done();
         }
-        let popup = PopupKind::Xdg(surface);
+        let popup = PopupKind::Xdg(surface.clone());
         let Ok(root) = find_popup_root_surface(&popup) else { return };
+        // A menu of a window without content is not shown, and must not take the keys.
+        if self.toplevels.iter().any(|entry| *entry.surface() == root && !entry.mapped) {
+            return surface.send_popup_done();
+        }
         let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else { return };
 
         let previous = grab.previous_serial().unwrap_or(serial);
