@@ -56,7 +56,7 @@ Where to show the example depends on where the session runs:
 - On a board or real GPU, capture its output from outside (HDMI capture or camera), as on the board below.
 - On the developer's own machine, do not open windows on the desktop. Use a private display and capture that:
 
-  - `Xvfb :97 -screen 0 1280x800x24` with `DISPLAY=:97` and `WAYLAND_DISPLAY` unset. Input can be driven with `xdotool`, the screen recorded with `ffmpeg -f x11grab`. Slint renders through GLX there, so clients fall back to shared memory: this does not exercise the GPU buffer path.
+  - `Xvfb :97 -screen 0 1280x800x24` with `DISPLAY=:97` and `WAYLAND_DISPLAY` unset. Input can be driven with `xdotool` (without a window manager, run `xdotool windowfocus --sync <window>` before typing), the screen recorded with `ffmpeg -f x11grab`. Slint renders through GLX there, so clients fall back to shared memory: this does not exercise the GPU buffer path.
   - Do not start a second compositor (`kwin_wayland --virtual`, a nested Weston) on that machine either. What needs a real GPU, like buffers on the GPU and clients that draw with wgpu, is verified on a board.
 
 The on-screen keyboard of `examples/minimal` (`ui/keyboard.slint`) was verified under Xvfb with `xdotool` and two throwaway clients that are not in the repository:
@@ -75,7 +75,8 @@ The on-screen keyboard of `examples/minimal` (`ui/keyboard.slint`) was verified 
 This relies on the `experimental-module-builds` feature of slint-build, in the library and in the build script of whoever imports it. Consequences:
 
 - The library name must be a Rust identifier, hence the underscore in `@wayland_compositor`.
-- A component that uses the compositor has to re-export the global (`export { WaylandCompositor }`). `Compositor::bind()` is generic over the component and requires `ui::WaylandCompositor: slint::Global<Component>`, an impl that Slint generates in the user's crate only for exported globals.
+- `Compositor::bind()` is generic over the component and requires `ui::WaylandCompositor: slint::Global<Component>`. Slint 1.19 generates that impl in the user's crate if the component uses the global (itself, in a child or through `ShellSurfaceItem`) or exports it (`export { WaylandCompositor }`); exporting it is still good advice.
+- A `.slint` file can have only one `import` from `@wayland_compositor`: with two, the Rust code Slint 1.19 generates does not compile. Several files can have one each.
 
 ### Rust side
 
