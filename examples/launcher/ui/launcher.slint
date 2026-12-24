@@ -223,10 +223,18 @@ component ClientWindow inherits Rectangle {
     property <length> float-width: 800px;
     property <length> float-height: 480px;
 
-    // How far a floating window is moved up for its text cursor to be above the keyboard, which
-    // begins where the area ends.
+    // How far a window is moved up for its text cursor to be above the keyboard, which begins
+    // where the area ends.
     property <length> lift;
-    property <bool> liftable: root.typed-into && !root.fill;
+    property <bool> liftable: root.typed-into;
+    // The height of the area without the keyboard. A window that fills it is not made lower
+    // than `fill-limit` for the keyboard: for the rest, its content is moved up within the
+    // window, which keeps the tabs and the title bar in sight. A client does not tell the UI
+    // its minimum size.
+    in property <length> full-height;
+    property <length> fill-limit: 440px;
+    property <length> fill-height: max(root.area-height, min(root.full-height, root.fill-limit));
+    property <length> fill-lift: root.fill ? max(0px, min(root.lift, surface.height + root.bar-height - root.area-height)) : 0px;
     property <length> cursor-x: WaylandCompositor.text-input-x;
     property <length> cursor-y: WaylandCompositor.text-input-y;
     property <length> cursor-height: WaylandCompositor.text-input-height;
@@ -238,7 +246,8 @@ component ClientWindow inherits Rectangle {
             root.lift = 0;
         } else if WaylandCompositor.text-input-toplevel == toplevel.id && root.cursor-height > 0 {
             // What a client says about a place outside of its window and popups is not followed.
-            reveal(root.float-y + root.bar-height + clamp(root.cursor-y, toplevel.input-y, toplevel.input-y + toplevel.input-height), root.float-y + root.bar-height + clamp(root.cursor-y + root.cursor-height, toplevel.input-y, toplevel.input-y + toplevel.input-height));
+            // A window that fills the area is cut off at its top: the cursor stays below that.
+            reveal((root.fill ? 0px : root.float-y + root.bar-height) + clamp(root.cursor-y, toplevel.input-y, toplevel.input-y + toplevel.input-height), (root.fill ? root.area-y : root.float-y) + root.bar-height + clamp(root.cursor-y + root.cursor-height, toplevel.input-y, toplevel.input-y + toplevel.input-height));
         }
     }
     function reveal(top: length, bottom: length) {
@@ -273,7 +282,7 @@ component ClientWindow inherits Rectangle {
 
     function apply-mode() {
         if root.fill {
-            WaylandCompositor.resize(toplevel.id, root.area-width, root.area-height - root.bar-height);
+            WaylandCompositor.resize(toplevel.id, root.area-width, root.fill-height - root.bar-height);
         } else {
             WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
         }
@@ -375,6 +384,8 @@ component ClientWindow inherits Rectangle {
         WaylandCompositor.set-fullscreen(toplevel.id, root.fill-mode);
     }
     changed fill => {
+        root.lift = 0;
+        root.reveal-cursor();
         root.settled-fill = root.fill;
         // Right after the last switch the client may not have drawn in the size it was asked
         // for, so what it shows is not the size to go back to.
@@ -399,12 +410,14 @@ component ClientWindow inherits Rectangle {
     changed area-height => {
         if root.fill {
             root.apply-mode();
-        } else {
-            root.reveal-cursor();
         }
+        root.reveal-cursor();
     }
 
     if root.bar-height > 0: Rectangle {
+        // Above the content of the client while that is moved up. Otherwise below it, where the
+        // client's popups may reach.
+        z: root.fill-lift > 0px ? 1 : 0;
         y: 0;
         height: root.bar-height;
         background: toplevel.activated ? Palette.accent-background : Style.card;
@@ -464,7 +477,7 @@ component ClientWindow inherits Rectangle {
 
     surface := ShellSurfaceItem {
         x: 0;
-        y: root.bar-height;
+        y: root.bar-height - root.fill-lift;
         toplevel: root.toplevel;
         stacking: root.stacking;
         // Activating would bring back a window that starts out minimized.
@@ -956,6 +969,7 @@ export component LauncherWindow inherits Window {
             area-y: root.fill-mode ? root.tab-height : 0;
             area-width: root.width - self.area-x;
             area-height: root.area-bottom - self.area-y;
+            full-height: root.height - self.area-y;
             typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
             screen-width: root.width;
             screen-height: root.height;
