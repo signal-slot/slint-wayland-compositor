@@ -56,6 +56,11 @@ With Slint 1.19 a `.slint` file can have only one `import` statement from `@wayl
 in the same file fail to build, with the errors E0124 and E0062 in the generated code. Several files
 can have one each.
 
+In a Wayland session, `run()` returns an error when the display server goes away, with the window
+still shown, and Slint then keeps the window and with it the compositor: call `hide()` on your
+component after `run()`, also when it failed, before you leave `main()`, or the socket files stay in
+`XDG_RUNTIME_DIR`.
+
 ### Project layouts
 
 A package whose build script compiles `.slint` code that imports `@wayland_compositor` has to depend
@@ -95,6 +100,12 @@ libEGL themselves, and a compositor does not start without it. On X11 it also ne
 `libx11-xcb1`, `libxcursor1`, `libxi6` and `libxkbcommon-x11-0`, in a Wayland session
 `libwayland-client0` and `libwayland-egl1`, and with `bind-wayland-display` `libwayland-server0`.
 These are what Slint's winit backend was seen to load; the linuxkms backend was not looked at.
+
+In a Wayland session whose compositor does not offer the cursor-shape protocol, install a cursor
+theme, such as `adwaita-icon-theme` of Debian and Ubuntu: without one, the pointer can stay
+invisible after it was over a client that draws or hides its own cursor, because winit then loads
+cursors from an XCursor theme (a Slint program without this crate does the same after hiding its
+cursor).
 
 ## Slint versions
 
