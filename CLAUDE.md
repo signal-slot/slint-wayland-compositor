@@ -202,6 +202,7 @@ smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces re
 - Textures can only be created while Slint's context is current. A commit with a buffer that has no texture yet is queued in `pending_imports` and imported in `before_rendering()`. A buffer that comes back is the same image to Slint, so `needs_redraw` forces a redraw.
 - FemtoVG and Skia take borrowed textures for not premultiplied, while Wayland buffers are: translucent parts of buffers on the GPU come out too dark with both (compared by pixel values on the reTerminal, Slint 1.19.0). Slint has no way to say otherwise; shared memory buffers are fine.
 - The importer needs Slint on EGL with OpenGL ES (winit on Wayland, linuxkms; FemtoVG or Skia OpenGL). Otherwise nothing is advertised and clients use shared memory. `Compositor::gpu_buffers_unavailable_reason()` tells which, except with a renderer that never calls the notifier: the reason then stays what it was before the first frame and does not name the renderer.
+- libEGL.so.1 may be missing where Slint renders with GLX. smithay loads it on first use and panics if that fails, `egl_ffi::make_sure_egl_is_loaded()` included, so `load_egl()` in `src/gpu.rs` loads it first: nothing may reach smithay's EGL before that.
 
 ## Things that are easy to get wrong
 

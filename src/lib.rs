@@ -797,7 +797,9 @@ impl Compositor {
     /// Why clients cannot hand over buffers on the GPU and have to use shared memory instead.
     ///
     /// `None` means that they can, which requires [`Compositor::bind`] and Slint to render
-    /// with OpenGL ES on EGL. Slint starts to render when the window is shown.
+    /// with OpenGL ES on EGL. Slint starts to render when the window is shown. On a system
+    /// without `libEGL.so.1`, where Slint may render with GLX, the reason says that EGL cannot
+    /// be loaded.
     ///
     /// With a renderer that never calls the rendering notifier (Slint's software renderer,
     /// Skia drawing in software), the reason stays what it was before the first frame.

@@ -40,6 +40,21 @@ const MAX_GPU_BUFFERS: usize = 4096;
 /// memory is the clients', but nothing else keeps them from asking for all there is.
 pub const DEFAULT_GPU_MEMORY_LIMIT: usize = 2 << 30;
 
+/// Loads libEGL, which a system that renders with GLX need not have. smithay loads it when it
+/// first uses it, `make_sure_egl_is_loaded()` included, and panics if that fails.
+fn load_egl() -> Result<(), String> {
+    // SAFETY: the name ends with a NUL byte. The library is never closed, and what `dlerror()`
+    // returns is read before another call on this thread can change it.
+    unsafe {
+        if !libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL).is_null() {
+            return Ok(());
+        }
+        let error = libc::dlerror();
+        let error = if error.is_null() { "libEGL.so.1".into() } else { CStr::from_ptr(error).to_string_lossy() };
+        Err(format!("EGL cannot be loaded: {error}"))
+    }
+}
+
 struct Texture {
     id: NonZeroU32,
     image: Image,
@@ -71,6 +86,7 @@ impl GpuImporter {
     pub unsafe fn new(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> Result<Self, String> {
         use egl_ffi::egl;
 
+        load_egl()?;
         egl_ffi::make_sure_egl_is_loaded().map_err(|e| e.to_string())?;
         let display = egl::GetCurrentDisplay();
         let context = egl::GetCurrentContext();
