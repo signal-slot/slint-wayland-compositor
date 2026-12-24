@@ -81,13 +81,13 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::rc::{Rc, Weak};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::Async;
 use slint::{Model, VecModel};
 use smithay::reexports::wayland_server::{BindError, Display, ListeningSocket};
 
-use frames::Occasion;
+use frames::{tick_after, Occasion, TICK};
 use state::{ClientState, State};
 pub use text_input::{TextCursor, TextInput, TextInputHints, TextInputPurpose};
 
@@ -424,12 +424,15 @@ struct Inner {
     accept_pause: slint::Timer,
     /// Runs while a client is waiting for something that `State::send_frames()` does.
     frame_timer: slint::Timer,
+    /// When that timer ticks next, unless it is stopped or ticking right now.
+    next_tick: std::cell::Cell<Option<Instant>>,
     /// The window the compositor is bound to, only to tell it from those it was bound to
     /// before, which go on to render. Never dereferenced.
     bound_window: std::cell::Cell<*const slint::Window>,
     /// The toplevels in the UI the compositor is bound to.
     bound_toplevels: RefCell<Weak<VecModel<ui::WaylandToplevel>>>,
-    /// Keeps the output in sync with the window the compositor is bound to.
+    /// Keeps the output in sync with the window the compositor is bound to, until that is known
+    /// to tell about its frames.
     window_timer: slint::Timer,
     /// Keeps the tasks from being dropped on the thread of async-io, which wakes them, while
     /// the compositor exists: their weak references to it are not made for other threads.
@@ -464,12 +467,13 @@ impl Inner {
             let Core { display, state } = &mut *core;
             let result = f(display, state);
             state.refresh();
+            state.note_full_sockets();
             // Fails for clients that are gone, which the next dispatch cleans up.
             let _ = display.flush_clients();
             (result, std::mem::take(&mut state.needs_redraw), state.frames_waiting())
         };
-        if waiting && !self.frame_timer.running() {
-            self.frame_timer.restart();
+        if let Some(due) = waiting {
+            self.plan_tick(due);
         }
         self.deliver_events();
         if redraw {
@@ -478,6 +482,42 @@ impl Inner {
             }
         }
         result
+    }
+
+    /// Has the frame timer tick when something is due. It is only ever made to tick sooner, or a
+    /// compositor that is busy with other things would put it off again and again.
+    fn plan_tick(&self, due: Duration) {
+        let interval = tick_after(due);
+        let at = Instant::now() + interval;
+        let running = self.frame_timer.running();
+        if !running || self.next_tick.get().is_none_or(|next| at < next) {
+            // Counts from now on if the timer is running.
+            self.frame_timer.set_interval(interval);
+            if !running {
+                self.frame_timer.restart();
+            }
+            self.next_tick.set(Some(at));
+        }
+    }
+
+    /// The frame timer ticks.
+    fn tick(&self) {
+        let waiting = self.core.borrow_mut().state.frames_waiting().is_some();
+        if !waiting {
+            self.frame_timer.stop();
+            return;
+        }
+        self.next_tick.set(None);
+        self.with(|_, state| state.send_frames(Occasion::Timer));
+        if self.next_tick.get().is_none() {
+            // Nobody waits anymore. At the rate of a display there is one more tick, for the
+            // clients that ask for the next frame when they get their callback.
+            if self.frame_timer.interval() > TICK {
+                self.frame_timer.stop();
+            } else {
+                self.next_tick.set(Some(Instant::now() + TICK));
+            }
+        }
     }
 
     /// Like `with()`, for when Slint is busy with its window and must not be told anything:
@@ -644,6 +684,7 @@ impl Compositor {
             socket_ready,
             accept_pause: slint::Timer::default(),
             frame_timer: slint::Timer::default(),
+            next_tick: std::cell::Cell::new(None),
             bound_window: std::cell::Cell::new(std::ptr::null()),
             bound_toplevels: RefCell::new(Weak::new()),
             window_timer: slint::Timer::default(),
@@ -695,15 +736,12 @@ impl Compositor {
 
         // Clients draw when they are told to. Where Slint does not tell when it has rendered,
         // this does it at about the rate a display refreshes. Where it does, this is for the
-        // surfaces that no frame shows. It sleeps when nobody waits, until `Inner::with()`
-        // finds that somebody does.
+        // surfaces that no frame shows. It sleeps until something is due, and when nobody waits,
+        // until `Inner::with()` finds that somebody does.
         let weak = Rc::downgrade(&inner);
-        inner.frame_timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
-            let Some(inner) = Weak::upgrade(&weak) else { return };
-            if inner.core.borrow_mut().state.frames_waiting() {
-                inner.with(|_, state| state.send_frames(Occasion::Timer));
-            } else {
-                inner.frame_timer.stop();
+        inner.frame_timer.start(slint::TimerMode::Repeated, TICK, move || {
+            if let Some(inner) = Weak::upgrade(&weak) {
+                inner.tick();
             }
         });
 
@@ -1472,8 +1510,10 @@ impl Compositor {
                 component.window().request_redraw();
             }
         })));
-        // Clients see a screen that is what the window is. There is no way to be told when
-        // the window changes, so this is looked after before every frame and now and then.
+        // Clients see a screen that is what the window is. There is no way to be told when the
+        // window changes, but Slint renders it then, so this is looked after before every frame.
+        // Some renderers never tell about their frames, whether or not they take the notifier.
+        // Until there was a frame, a timer therefore looks now and then.
         let weak = component.as_weak();
         let follow_window: Rc<dyn Fn(&mut State)> = Rc::new(move |state| {
             let Some(component) = weak.upgrade() else { return };
@@ -1493,6 +1533,8 @@ impl Compositor {
                 inner.with(|_, state| follow(state));
             }
         });
+        // Nothing may have to be drawn again otherwise when this window was bound before.
+        component.window().request_redraw();
 
         let weak = Rc::downgrade(&self.inner);
         // Fails with renderers that have no notifier, with which there are no dmabufs then.
@@ -1513,6 +1555,7 @@ impl Compositor {
                     }
                 }
                 slint::RenderingState::BeforeRendering => {
+                    inner.window_timer.stop();
                     inner.delivered.set(false);
                     inner.with(|display, state| {
                         state.begin_frame();

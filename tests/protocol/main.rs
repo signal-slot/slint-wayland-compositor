@@ -68,6 +68,7 @@ mod gaps_windows;
 mod globals_order;
 mod hostile_xdg;
 mod hover_menu;
+mod idle_timers;
 mod images_gone;
 mod popup_edges;
 mod popup_order;
@@ -3294,6 +3295,10 @@ const TESTS: &[(&str, fn())] = &[
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
+    ("idle_timers_slow_client_gets_the_rest", idle_timers::slow_client_gets_the_rest),
+    ("idle_timers_sleep_ends_early_for_another_client", idle_timers::sleep_ends_early_for_another_client),
+    ("idle_timers_sleep_is_not_put_off_by_other_things", idle_timers::sleep_is_not_put_off_by_other_things),
+    ("idle_timers_window_is_followed_after_binding_twice", idle_timers::window_is_followed_after_binding_twice),
     ("frame_callbacks_go_with_a_surface", frame_callbacks::go_with_a_surface),
     ("frame_callbacks_go_with_a_synchronized_subsurface", frame_callbacks::go_with_a_synchronized_subsurface),
     ("frame_callbacks_go_with_a_client", frame_callbacks::go_with_a_client),

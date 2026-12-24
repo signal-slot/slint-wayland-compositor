@@ -22,7 +22,11 @@ use crate::state::ClientState;
 /// what cannot be left out, like buttons and keys.
 const SHARE: libc::c_int = 4;
 
-/// Our end of the connection to a client, to ask how much of it is taken, and how much may be.
+/// The part of its socket that is free when all that the backend keeps for a client is sure to fit.
+/// That is 4096 bytes, which the kernel takes as a whole while anything is free.
+const FREE: libc::c_int = 8;
+
+/// Our end of the connection to a client, to ask how much of it is taken, and how much there is.
 ///
 /// The file descriptor belongs to the backend, which closes it only after it told that the client
 /// is disconnected. A duplicate would take another descriptor per client.
@@ -38,7 +42,7 @@ impl Backlog {
         let result = unsafe {
             libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut size).cast(), &mut length)
         };
-        Self(Mutex::new((result == 0).then(|| (stream.as_raw_fd(), size / SHARE))))
+        Self(Mutex::new((result == 0).then(|| (stream.as_raw_fd(), size))))
     }
 
     /// The client is gone, or ended because what it was told did not fit anymore.
@@ -56,11 +60,23 @@ impl Backlog {
     }
 
     fn is_behind(&self) -> bool {
-        let Some((connection, limit)) = *self.0.lock().unwrap() else { return false };
+        self.has_unread(|size| size / SHARE)
+    }
+
+    /// Whether flushing the connection now may leave something behind, which has to be tried again
+    /// then. To be asked before that: the client may read at any time, so a socket that has room
+    /// afterwards may have had none for the flush.
+    pub fn is_full(&self) -> bool {
+        self.has_unread(|size| size - size / FREE)
+    }
+
+    /// Whether more than a part of the size of the socket is taken.
+    fn has_unread(&self, part: impl Fn(libc::c_int) -> libc::c_int) -> bool {
+        let Some((connection, size)) = *self.0.lock().unwrap() else { return false };
         let mut unread: libc::c_int = 0;
         // SAFETY: SIOCOUTQ, which is the same number as TIOCOUTQ, writes an int.
         let result = unsafe { libc::ioctl(connection, libc::TIOCOUTQ, &mut unread) };
-        result == 0 && unread > limit
+        result == 0 && unread > part(size)
     }
 }
 
