@@ -42,6 +42,24 @@ The crate and the build script of its user need the `experimental-module-builds`
 `slint-build`, which is what makes `@wayland_compositor` importable. It is experimental in Slint,
 and so is this crate.
 
+### Project layouts
+
+A package whose build script compiles `.slint` code that imports `@wayland_compositor` has to depend
+on `slint-wayland-compositor` itself, under that name:
+
+- A dependency through another crate of yours is not enough for the import. A package that only
+  uses what that crate compiled needs no dependency of its own: the crate can
+  `pub use slint_wayland_compositor;` for it.
+- Do not rename the dependency. The code Slint generates refers to `slint_wayland_compositor`, so it
+  does not compile. If you have to rename it, say to `compositor`, add
+  `extern crate compositor as slint_wayland_compositor;` to your crate root.
+- The `slint!` macro cannot import `@wayland_compositor`. Put the code in a `.slint` file and compile
+  it in `build.rs`, as above.
+
+Without the direct dependency, and with the macro, the build fails with
+`Cannot find requested import "@wayland_compositor" in the library search path`, which does not say
+why.
+
 ## Requirements
 
 The crate is for Linux and needs Rust 1.96 or newer: Slint 1.19 declares less, but some of the
@@ -176,6 +194,9 @@ These figures are from before clients were paced by the frames of Slint, and wer
   second ends without a click, and so does a tap when the second finger is on something that is not
   the window of a client. If the first finger is still down when the second lifts after that half
   second, it counts as a new press. This was checked with simulated touches only, not on a touch screen.
+- Slint changes the shape of the pointer only on a pointer event, so over the window of a client it
+  can change one movement late: until the pointer moves again the old one stays, also next to the one
+  a client draws itself.
 - Popups of input methods (`zwp_input_popup_surface_v2`), like lists of candidates, are not shown,
   and an input method that grabs the keyboard gets no keys: they go on to the focused client. So
   input methods that compose text from the keys of a keyboard do not work, on-screen keyboards do.
