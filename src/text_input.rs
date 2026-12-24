@@ -409,6 +409,11 @@ impl TextInputs {
         Some((self.focus.as_ref()?, self.active.as_ref()?))
     }
 
+    /// What the UI was told last.
+    pub fn told(&self) -> TextInput {
+        self.told
+    }
+
     /// What the UI has to be told, if that changed since the last call. `place` is the
     /// toplevel the active text input is in and the position of its surface relative to it.
     pub fn changes(&mut self, place: Option<(u32, Point<i32, Logical>)>) -> Option<TextInput> {

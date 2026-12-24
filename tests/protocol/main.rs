@@ -31,6 +31,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCa
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod hostile_xdg;
+mod rebind;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -3274,6 +3275,10 @@ const TESTS: &[(&str, fn())] = &[
         "socket_goes_away_when_an_event_handler_drops_the_compositor",
         socket_goes_away_when_an_event_handler_drops_the_compositor,
     ),
+    ("rebind_same_component_keeps_quiet_windows", rebind::same_component_keeps_quiet_windows),
+    ("rebind_other_component_takes_over", rebind::other_component_takes_over),
+    ("rebind_new_component_after_the_first_is_gone", rebind::new_component_after_the_first_is_gone),
+    ("rebind_component_learns_about_everything_that_goes_on", rebind::component_learns_about_everything_that_goes_on),
     ("socket_and_other_file_descriptors_are_closed", socket_and_other_file_descriptors_are_closed),
     ("accept_pauses_while_descriptors_are_out", accept::accept_pauses_while_descriptors_are_out),
     ("accept_paused_compositor_goes_away_at_once", accept::accept_paused_compositor_goes_away_at_once),
