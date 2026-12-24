@@ -210,6 +210,18 @@ global HeldPress {
     in-out property <int> finger;
 }
 
+// The modifiers a client was told are down when it got the keyboard by a click with them held.
+//
+// Slint tells with the click which modifiers are held, but not whether with the left key or the
+// right one: the client is told about the left one. That goes up when Slint says that the modifier
+// is not held anymore, whichever key that was.
+global StandIn {
+    in-out property <bool> control;
+    in-out property <bool> shift;
+    in-out property <bool> alt;
+    in-out property <bool> meta;
+}
+
 // Shows a toplevel and lets the user interact with it.
 //
 // The item has the size of the toplevel. It takes the keyboard focus when it is clicked
@@ -404,6 +416,52 @@ export component ShellSurfaceItem {
         WaylandCompositor.activate(root.toplevel.id);
     }
 
+    // Presses the modifiers that are held for the client that just got the keyboard.
+    function press-modifiers(held: KeyboardModifiers) {
+        if held.control {
+            StandIn.control = true;
+            WaylandCompositor.key(Key.Control, true);
+        }
+        if held.shift {
+            StandIn.shift = true;
+            WaylandCompositor.key(Key.Shift, true);
+        }
+        if held.alt {
+            StandIn.alt = true;
+            WaylandCompositor.key(Key.Alt, true);
+        }
+        if held.meta {
+            StandIn.meta = true;
+            WaylandCompositor.key(Key.Meta, true);
+        }
+    }
+
+    // Releases those that are not held anymore. Every event tells which are: the release of the
+    // key does not always arrive under its name, or at all.
+    function release-modifiers(held: KeyboardModifiers) {
+        if StandIn.control && !held.control {
+            StandIn.control = false;
+            WaylandCompositor.key(Key.Control, false);
+        }
+        if StandIn.shift && !held.shift {
+            StandIn.shift = false;
+            WaylandCompositor.key(Key.Shift, false);
+        }
+        if StandIn.alt && !held.alt {
+            StandIn.alt = false;
+            WaylandCompositor.key(Key.Alt, false);
+        }
+        if StandIn.meta && !held.meta {
+            StandIn.meta = false;
+            WaylandCompositor.key(Key.Meta, false);
+        }
+    }
+
+    // Whether release-modifiers() takes care of this key.
+    function stands-in(key: string) -> bool {
+        return (key == Key.Control && StandIn.control) || (key == Key.Shift && StandIn.shift) || (key == Key.Alt && StandIn.alt) || (key == Key.Meta && StandIn.meta);
+    }
+
     // Linux input event codes: BTN_LEFT and friends.
     function button-code(button: PointerEventButton) -> int {
         if button == PointerEventButton.left {
@@ -562,6 +620,7 @@ export component ShellSurfaceItem {
 
     scope := FocusScope {
         key-pressed(event) => {
+            root.release-modifiers(event.modifiers);
             // Clients repeat keys on their own.
             if !event.repeat {
                 WaylandCompositor.key(event.text, true);
@@ -569,14 +628,21 @@ export component ShellSurfaceItem {
             return accept;
         }
         key-released(event) => {
-            WaylandCompositor.key(event.text, false);
+            if !root.stands-in(event.text) {
+                WaylandCompositor.key(event.text, false);
+            }
+            root.release-modifiers(event.modifiers);
             return accept;
         }
-        // Nobody tells when the keys that are down are released from here on.
-        changed has-focus => {
-            if !self.has-focus {
-                WaylandCompositor.keys-released();
-            }
+        // Nobody tells when the keys that are down are released from here on. A `changed` callback
+        // would run too late: after the press that moves the focus to another item, which presses
+        // the modifiers for its client.
+        focus-lost => {
+            StandIn.control = false;
+            StandIn.shift = false;
+            StandIn.alt = false;
+            StandIn.meta = false;
+            WaylandCompositor.keys-released();
         }
     }
 
@@ -597,6 +663,7 @@ export component ShellSurfaceItem {
         mouse-cursor: root.cursor(WaylandCompositor.cursor-name);
 
         pointer-event(event) => {
+            root.release-modifiers(event.modifiers);
             // Before anything that can open or close a menu. There is no position when the
             // events are cancelled.
             if event.kind != PointerEventKind.cancel {
@@ -633,7 +700,12 @@ export component ShellSurfaceItem {
                 root.press-y = root.pointer-y;
                 root.press-window-x = root.pointer-window-x + root.pointer-x;
                 root.press-window-y = root.pointer-window-y + root.pointer-y;
+                let had-focus = scope.has-focus;
                 root.activate();
+                // Before the button: clients look at the modifiers when it goes down.
+                if scope.has-focus && !had-focus {
+                    root.press-modifiers(event.modifiers);
+                }
                 root.pressed();
                 WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
                 if root.button-code(event.button) != 0 {
@@ -651,6 +723,7 @@ export component ShellSurfaceItem {
         }
 
         scroll-event(event) => {
+            root.release-modifiers(event.modifiers);
             WaylandCompositor.pointer-scrolled(event.delta-x, event.delta-y);
             return accept;
         }
