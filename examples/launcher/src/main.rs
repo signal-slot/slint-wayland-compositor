@@ -122,7 +122,6 @@ fn find_binary(binary: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
         .find(|candidate| candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-/// Quotes a word for the shell.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut search_dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {

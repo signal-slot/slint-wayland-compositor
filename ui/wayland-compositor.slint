@@ -63,8 +63,7 @@ export struct WaylandToplevel {
 
 // The compositor. Its Rust counterpart is connected with Compositor::bind(), which sets the
 // properties and handles the callbacks: the application only reads the former and calls the
-// latter. A callback with the id of a toplevel does nothing if there is no such toplevel,
-// except for item-moved, which keeps the position for a toplevel that gets the id later.
+// latter. A callback with the id of a toplevel does nothing if there is no such toplevel.
 export global WaylandCompositor {
     // The value of WAYLAND_DISPLAY with which clients reach the compositor.
     in property <string> socket-name;
