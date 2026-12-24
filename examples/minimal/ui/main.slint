@@ -96,8 +96,11 @@ component Frame inherits Rectangle {
 
         TouchArea {
             moved => {
-                root.x += self.mouse-x - self.pressed-x;
-                root.y += self.mouse-y - self.pressed-y;
+                // A window that fills the screen stays where it is.
+                if !root.filling {
+                    root.x += self.mouse-x - self.pressed-x;
+                    root.y += self.mouse-y - self.pressed-y;
+                }
             }
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
@@ -167,9 +170,12 @@ component Frame inherits Rectangle {
         stacking: root.stacking;
         // Move the frame instead of the item within the frame.
         move-enabled: false;
+        // Clients with a title bar of their own ask to be moved even when they are maximized.
         dragged(delta-x, delta-y) => {
-            root.x += delta-x;
-            root.y += delta-y;
+            if !root.filling {
+                root.x += delta-x;
+                root.y += delta-y;
+            }
         }
         pressed => {
             root.raise();
