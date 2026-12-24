@@ -62,6 +62,7 @@ mod presentation;
 mod receive;
 mod state;
 mod text_input;
+mod waiting_buffers;
 
 // Stands in for two of the delegate macros of smithay.
 mod selection;
