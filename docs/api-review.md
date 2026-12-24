@@ -4,9 +4,10 @@ For the owner, to decide from before publishing. The review changed no sources. 
 proposes, only the fix of `set_item_position()` ([Q13](#q13-ids-of-toplevels-that-are-gone)) has
 been applied since.
 
-It describes commit `e5a787f` with Slint 1.19.0; line numbers are those of that commit. "Tests" are
-`tests/protocol/main.rs`. *Tried* means that the change was compiled or run in a copy outside of
-the repository, see [What was tried](#what-was-tried).
+It describes commit `e5a787f` with Slint 1.19.0; line numbers are those of that commit, except
+where another commit is named. The tests and `launcher.slint` have moved since: search them by
+content. "Tests" are `tests/protocol/main.rs` unless another file is named. *Tried* means that the
+change was compiled or run in a copy outside of the repository, see [What was tried](#what-was-tried).
 
 The tables of names and [the documentation faults](#documentation-that-is-wrong-or-missing) were
 compared again with commit `3b2ebd5`. Names added since `e5a787f` are in the tables, and what has
@@ -36,6 +37,16 @@ Most important first. The numbers lead to the details below.
    `.slint` callbacks costs the examples nothing, or one line if `launch-program` is included.
 
 The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible answer to each.
+[Q16](#q16-closing-a-menu-from-outside-of-the-toplevels) is an addition that can also come later.
+
+What Q1 to Q15 cost, each tried alone:
+
+- `examples/`: no proposal needs more than about 8 changed lines there, and most need none.
+- The library: Q3 (about 60 lines) and Q2 (about 55) are the largest changes, the others take about
+  35 or fewer.
+- Two depend on others. The event of Q8 reaches an application that uses `bind()` only with Q2. With
+  Q1 done first, Q8 needs no change in the tests.
+- Q2 needs a decision on what happens to windows that already exist.
 
 ## All items
 
@@ -212,7 +223,7 @@ still have `Default`. A `.slint` struct cannot have the attribute: with
 - `examples/`: nothing (tried).
 - Tests: the `match` at 59 needs a wildcard, the literals at 518, 529, 545, 751 and 2393 have to
   become comparisons of fields (tried). With `TextCursor` marked as well, also 531, 537 and 583
-  (tried). With the variants marked, the patterns at 66, 70 and 1501 need `..` (not tried).
+  (tried). With the variants marked, the patterns at 66, 70 and 1501 need `..` (tried).
 
 ### Q2: `bind()` and `set_event_handler()`
 
@@ -239,9 +250,21 @@ pub fn bind<C>(&self, component: &C) -> Result<(), BindError>;
 #[non_exhaustive]
 pub enum BindError { AlreadyBound, RenderingNotifierTaken }
 
-/// Told in addition to the UI that bind() keeps up to date.
+/// Told in addition to the UI that bind() keeps up to date. Of what happened before, see below.
 pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static);
 ```
+
+**To decide: windows that exist already.** As sketched, the handler is told "in addition" only of
+what happens from then on. Events are delivered once: under Xvfb with FemtoVG, a `bind()` after a
+handler had been told of a window showed no toplevel 2 s later, and a handler set after `bind()`
+was not told of the window that the UI had (tried). Either what exists is repeated, to
+`bind()` and to a later handler, or the order is documented.
+
+**What the error cannot do.** `bind()` can return both errors (tried). With FemtoVG, finding out that
+the window has a notifier replaces it: after the failed `bind()`, that of the application was not
+called once (tried). `Err` reports the damage and does not prevent it. A notifier that is set after
+`bind()` cannot be reported by `bind()` at all, and with FemtoVG it replaces that of the compositor
+(read in the sources of the renderer).
 
 Taking the notifier is acceptable: Slint has only one, and buffers on the GPU need it. A way to
 pass it on to the application can be added without breaking. So can `toplevels() -> Vec<Toplevel>`.
@@ -271,12 +294,17 @@ impl From<i32> for ToplevelId { … }  // an id that does not exist is fine, see
 ```
 
 in `Toplevel::id`, `Event::ToplevelRemoved`, `BufferRefusal::toplevel`, `TextInput::toplevel` and
-all methods that take an id; `set_stacking_order(&self, ids: &[ToplevelId])`.
+all methods that take an id; `set_stacking_order(&self, ids: &[ToplevelId])`. As sketched,
+`ToplevelId` has no `Display`: an application can only log it with `{:?}`, and the library's own
+message about a refused buffer (`bind()`) has to print the number inside.
 
 **Breaks.**
 - `examples/launcher/src/main.rs:167`: `toplevel.id as u32` becomes `toplevel.id.into()` (tried, the
   only place).
-- Tests: 1715, 1716, 1724 and 1917, which make up ids (tried).
+- Tests: 1715, 1716, 1724 and 1917, which make up ids (tried). Also one signature in each of three
+  files that are newer than the review and name `u32`, where the compiler reports the error at the
+  uses: `activation_order.rs:14`, `hostile_popups.rs:145` and `hostile_selection.rs:53`, all in
+  `tests/protocol/` (lines of `a3c5167`, tried).
 
 ### Q4: `From` for protocol types
 
@@ -313,6 +341,9 @@ anyway.
 > methods, and reading `WaylandToplevel` and `WaylandView`. Fields may be added to these two: build
 > them with `..Default::default()`. Everything else is there for generated code only.
 
+With Q6, `WaylandResizeEdges` belongs into that paragraph as well, and with Q15,
+`WaylandTextInputPurpose`.
+
 Optionally rename the Rust struct to `DragImage`, which leaves `DragIcon` to the component.
 
 **Breaks.** The documentation breaks nothing. The rename breaks no example, and lines 16 and 38 of
@@ -337,7 +368,7 @@ export struct WaylandResizeEdges { top: bool, bottom: bool, left: bool, right: b
 ```
 
 **Breaks.** Nothing in `examples/`, which leave this to `ShellSurfaceItem`. Tests: 1423, 1433, 1443,
-1447 and 1448.
+1447 and 1448, and `tests/protocol/hostile_moves.rs:23` (line of `a3c5167`, newer than the review).
 
 ### Q7: names that differ between Rust and `.slint`
 
@@ -383,8 +414,18 @@ pub enum GpuBuffers { NotKnownYet, Available, Unavailable(String) }
 
 With Q1 decided, this can also be added later next to the old method.
 
+The event alone does not end the guessing in the examples: they use `bind()`, which takes the only
+handler, so they need Q2 as well.
+
+`NotKnownYet` needs a way to end with every renderer. With Slint's software renderer and with Skia's,
+Slint never calls a rendering notifier, so that nothing would ever end it. For the former,
+`set_rendering_notifier()` returns an error, which `bind()` ignores today. For Skia's it returns
+`Ok`, so another signal is needed, such as no call of the notifier by the time some frames should
+have been drawn.
+
 **Breaks.** If the old method is removed: `examples/minimal/src/main.rs:21` and
-`examples/launcher/src/main.rs:143`. `examples/launcher/README.md` mentions it. Tests: nothing.
+`examples/launcher/src/main.rs:143`. `examples/launcher/README.md` mentions it. Tests: the new event
+needs an arm in the `match` at 59 (tried), unless Q1 has put a wildcard there.
 
 ### Q9: stacking that cannot be taken back
 
@@ -393,7 +434,9 @@ not take back what was told. In Rust, a negative `z` is a valid one: the tests u
 lowest. For a single toplevel there is no way back at all, only `set_stacking_order()` for all.
 
 **Proposal.** `pub fn set_item_stacking(&self, id: ToplevelId, z: Option<i32>)`. The item always
-tells, and `bind()` turns a negative value into `None`. In `.slint` only the behaviour changes.
+tells, and `bind()` turns a negative value into `None`. In `.slint` only the behaviour changes, also
+that of `item-stacked` for whoever calls it: its comment says that a negative `z` counts as told,
+which would no longer be true.
 
 **Breaks.** Nothing in `examples/`: their values are never negative. Tests: 1674, 1676, 1678, 1681,
 1683, 1705, 1716, 1725 and 1729.
@@ -407,7 +450,10 @@ but nobody needs it, as both methods clamp.
 **Proposal.** `pub fn set_output_size(&self, width: f32, height: f32)`, and `pub(crate)` for
 `MAX_SIZE` with the number in the documentation.
 
-**Breaks.** Nothing: neither is used in `examples/` or the tests.
+**Breaks.** Nothing in `examples/`. `tests/protocol/hostile_xdg.rs`, newer than the review, imports
+`MAX_SIZE` in line 4 and uses it in line 164 (lines of `a3c5167`, tried). The documentation of
+`set_output_size()` and `resize()` links to `MAX_SIZE`: rustdoc as CI runs it fails until the number
+stands there instead (tried).
 
 ### Q11: what `Error` tells
 
@@ -497,24 +543,44 @@ export enum WaylandTextInputPurpose { normal, alpha, digits, number, phone, url,
 in property <WaylandTextInputPurpose> text-input-purpose;
 ```
 
-Breaks `examples/minimal/ui/keyboard.slint:23` and `24`. Tests: nothing.
+Breaks `examples/minimal/ui/keyboard.slint:23` and `24`, and the import in line 1 has to name the
+enum too, in the same statement (tried). Tests: nothing.
 
 **`ShellSurfaceItem.pressed()` is a callback.** In `TouchArea`, `pressed` is a property that says
 whether a button is down. The item cannot get such a property later, and users cannot declare one
 (tried). Proposal: `callback pointer-pressed();`. Breaks `examples/minimal/ui/main.slint:168` and
 `examples/launcher/ui/launcher.slint:274`. Tests: nothing.
 
+### Q16: closing a menu from outside of the toplevels
+
+**Problem.** A menu of a client closes when a window of another client is pressed. The compositor
+does not learn of a press on the desktop, a task bar or a title bar that the UI draws, so the menu
+stays open and keeps the keyboard. The only way found to close it is to fake a press that hits
+nothing: `pointer-left()`, `pointer-button(272, true)`, `pointer-button(272, false)` (tried).
+`activate()` and `set_minimized()` do not close it (tried).
+
+**Proposal.** `Compositor::dismiss_popups()` and `callback dismiss-popups();` in
+`WaylandCompositor`. The application calls it, as only it knows which presses count: one on an
+on-screen keyboard must not close the popup with the text field. An invisible area in
+`ShellSurfaceItem` instead misses whatever is above the window, like the task bar (tried).
+
+**Breaks.** Nothing, neither now nor after 0.1.0: it adds a method and a callback of the global
+(the launcher compiles unchanged, tried). It does not belong on `ShellSurfaceItem`, where an
+addition can break users.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
-  connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel.
+  connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
+  `dismiss_popups()` (Q16).
 - Another constructor with options: the name of the socket, the keyboard layout.
 - `.slint`: fields of the structs, properties and callbacks of the global, return values.
 - Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
 
 ## Documentation that is wrong or missing
 
-Found on the way, with the state at `3b2ebd5`. The line numbers are still those of `e5a787f`.
+Found on the way, with the state at `3b2ebd5`, and of the last two entries at `a3c5167`. The line
+numbers are still those of `e5a787f`.
 
 - **Corrected** (by the code, `17fb880`). `src/lib.rs:404`: methods with an unknown id "do nothing".
   `set_item_position()` did (Q13).
@@ -528,11 +594,12 @@ Found on the way, with the state at `3b2ebd5`. The line numbers are still those 
   declared", tried). The documentation of `bind()` now says so.
 - **Corrected.** `ui/wayland-compositor.slint:115`: `resize()` leaves the size to the client also for
   negative values, not only for zero.
-- **Open.** `examples/launcher/src/main.rs:125`: "Quotes a word for the shell." is above `main()`.
-- **Open** (new since, from `17fb880`). The comment of the global `WaylandCompositor` in
-  `ui/wayland-compositor.slint` says that `item-moved` "keeps the position for a toplevel that gets
-  the id later". It does not anymore (Q13): like the other callbacks, it does nothing for an unknown
-  id.
+- **Corrected** (`a3c5167`). `examples/launcher/src/main.rs:125`: "Quotes a word for the shell." was
+  above `main()`.
+- **Corrected** (`a3c5167`; new since `e5a787f`, from `17fb880`). The comment of the global
+  `WaylandCompositor` in `ui/wayland-compositor.slint` said that `item-moved` "keeps the position
+  for a toplevel that gets the id later". It does not anymore (Q13): like the other callbacks, it
+  does nothing for an unknown id.
 
 ## What was tried
 
@@ -545,5 +612,14 @@ In copies outside of the repository, with Slint 1.19.0:
   second global, the global not exported, two import statements.
 - A test against a real client: a button of -1, and an event handler set while a window exists.
 - A closure that ends in a call whose return type changes, compiled with rustc.
+
+Later, each of Q1 to Q15 was tried alone at `674011a`, with the library changed as little as
+possible: `cargo check --workspace --all-targets --all-features`, the protocol tests for Q1, Q2, Q3,
+Q6, Q8, Q9 and Q12 (153 passed, none failed, each), and Q2 under Xvfb. Each could be done as
+described. Not tried: all of them together (Q3 and Q9 both change `set_item_stacking()`, Q1 and Q8
+the same `match` in the tests), and `set_item_stacking()` with `None` at run time.
+
+At `a3c5167`, compiled again: what Q1, Q3, Q8, Q10 and the enum of Q15 break. Run against a real
+client there: the calls of Q16 that do and do not close a menu.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
