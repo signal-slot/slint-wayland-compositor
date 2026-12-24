@@ -85,9 +85,10 @@ component Frame inherits Rectangle {
     height: surface.height + self.bar-height;
     // A shadow is cast by the background, not by the children: the window's own surface
     // covers it, and windows that draw their own decoration bring their own shadow.
+    // Their color is transparent, as Slint draws an invisible shadow of zero blur all the same.
     background: toplevel.server-decorated ? #555b66 : transparent;
     drop-shadow-blur: toplevel.server-decorated ? 16px : 0px;
-    drop-shadow-color: #00000080;
+    drop-shadow-color: toplevel.server-decorated ? #00000080 : transparent;
 
     if toplevel.server-decorated: Rectangle {
         y: 0;
