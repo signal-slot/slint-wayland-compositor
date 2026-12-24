@@ -1202,6 +1202,13 @@ struct ToplevelModel {
 }
 
 impl ToplevelModel {
+    /// Tells the UI, also while Slint is about to render (`BeforeRendering`). The texture of an
+    /// image that is gone may be deleted by then, and OpenGL gives its name to the next one, so
+    /// the frame must not draw it anymore. Properties that change and rows that are removed
+    /// still count for that frame. The conditions of `if` elements and models that are replaced
+    /// do not: what they had the UI show is drawn once more. Whatever loses its image therefore
+    /// has to have its image property emptied or its row removed, here and in what
+    /// [`Compositor::bind`] sets up for the cursor and the icon of a drag.
     fn handle(&self, event: Event) {
         let mut rows = self.rows.borrow_mut();
         match event {
@@ -1264,7 +1271,9 @@ impl ToplevelModel {
             }
             Event::ToplevelRemoved(id) => {
                 if let Some(row) = rows.iter().position(|(row_id, _)| *row_id == id) {
-                    rows.remove(row);
+                    // First the views, for an item that still has them.
+                    let (_, views) = rows.remove(row);
+                    views.clear();
                     self.toplevels.remove(row);
                 }
             }
@@ -1552,8 +1561,15 @@ impl Compositor {
             let global = component.global::<ui::WaylandCompositor>();
             let shown = global.get_cursor_name();
             match cursor {
-                Cursor::Hidden => global.set_cursor_name("none".into()),
-                Cursor::Named(name) => global.set_cursor_name(name.into()),
+                // Without the image, which may be drawn once more: see ToplevelModel::handle().
+                Cursor::Hidden => {
+                    global.set_cursor_name("none".into());
+                    global.set_cursor_image(slint::Image::default());
+                }
+                Cursor::Named(name) => {
+                    global.set_cursor_name(name.into());
+                    global.set_cursor_image(slint::Image::default());
+                }
                 Cursor::Image { image, hotspot_x, hotspot_y, width, height } => {
                     global.set_cursor_name("".into());
                     global.set_cursor_image(image);
