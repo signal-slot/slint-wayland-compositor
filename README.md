@@ -44,9 +44,10 @@ and so is this crate.
 
 ## Requirements
 
-The crate is for Linux and needs Rust 1.95 or newer, as Slint 1.19 does. To build it you need a C
-compiler, `pkg-config` and two system libraries, here with their Debian package names:
-`libfontconfig1-dev` and `libxkbcommon-dev`.
+The crate is for Linux and needs Rust 1.96 or newer: Slint 1.19 declares less, but some of the
+newest versions of its dependencies, which a project without a lock file gets, need 1.96. To build
+it you need a C compiler, `pkg-config` and two system libraries, here with their Debian package
+names: `libfontconfig1-dev` and `libxkbcommon-dev`.
 
 Optional features need more. Slint's linuxkms backend, which runs a compositor without a windowing
 system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`, `libgbm-dev` and

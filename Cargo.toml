@@ -22,8 +22,9 @@ categories = ["gui"]
 include = ["/src", "/ui", "/tests", "/build.rs", "/README.md", "/LICENSE"]
 version.workspace = true
 edition.workspace = true
-# The highest `rust-version` any dependency declares: that of Slint 1.19.
-rust-version = "1.95"
+# What a fresh resolution of the dependencies needs, without this repository's Cargo.lock:
+# more than Slint 1.19 itself declares.
+rust-version = "1.96"
 license.workspace = true
 repository.workspace = true
 
