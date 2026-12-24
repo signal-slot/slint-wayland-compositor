@@ -266,6 +266,11 @@ pub struct State {
     /// Where the pointer was last reported in the window of the UI, if the UI told where
     /// the item is that it was reported for.
     pointer_position: Option<(f32, f32)>,
+    /// The toplevel the pointer was last reported to and where on it, until it leaves or is
+    /// taken away for a move or resize.
+    pointer_over: Option<(u32, f32, f32)>,
+    /// A popup is gone: what is under the pointer has to be looked up again.
+    look_under_pointer: bool,
     /// The buttons that are down. A set, so that a press or release that is reported twice
     /// or not at all cannot leave a move or resize going forever.
     buttons_down: HashSet<u32>,
@@ -390,6 +395,8 @@ impl State {
             presentation: Presentation::new(dh),
             drag_changed: false,
             pointer_position: None,
+            pointer_over: None,
+            look_under_pointer: false,
             buttons_down: HashSet::new(),
             pressed_toplevel: None,
             pointer_taken_from: None,
@@ -642,6 +649,7 @@ impl State {
         self.end_grab_without_popup();
         // First of all, as the rest goes by what has an image.
         self.convert_committed();
+        self.follow_pointer();
         self.follow_activation();
         if std::mem::take(&mut self.shm_freed) {
             self.retry_refused();
@@ -1393,7 +1401,21 @@ impl State {
             .window
             .surface_under(location + offset, WindowSurfaceType::ALL)
             .map(|(surface, origin)| (surface, origin.to_f64() - offset));
+        self.pointer_over = Some((id, x, y));
         self.move_pointer(focus, location);
+    }
+
+    /// Gives the pointer to what is under it once a popup is gone, without waiting for it to
+    /// move. While a button is down it stays with the surface that got the press.
+    fn follow_pointer(&mut self) {
+        if !self.buttons_down.is_empty() || !std::mem::take(&mut self.look_under_pointer) {
+            return;
+        }
+        let Some((id, x, y)) = self.pointer_over else { return };
+        // The item of a toplevel that was put aside may be gone without a word about the pointer.
+        if self.entry(id).is_some_and(|entry| entry.announced && !entry.minimized) {
+            self.pointer_motion(id, x, y);
+        }
     }
 
     /// Tells the UI where in its window to draw what is dragged.
@@ -1404,6 +1426,7 @@ impl State {
     }
 
     pub fn pointer_leave(&mut self) {
+        self.pointer_over = None;
         let Some(pointer) = self.seat.get_pointer() else { return };
         let location = pointer.current_location();
         self.move_pointer(None, location);
@@ -1890,6 +1913,7 @@ impl State {
                 keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
                 // smithay calls focus_changed() only when there is a new focus.
                 self.text_inputs.set_focus(None);
+                self.activation.focus_lost();
             }
         }
     }
@@ -2145,6 +2169,7 @@ impl XdgShellHandler for State {
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
         self.leave_output(surface.wl_surface());
+        self.look_under_pointer = true;
         self.mark_all_dirty();
     }
 
@@ -2331,7 +2356,8 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
-        self.activation.set_focused_client(client.as_ref().map(|client| client.id()));
+        let toplevel = focused.and_then(|surface| self.toplevel_of(surface));
+        self.activation.focus_changed(client.as_ref().map(|client| client.id()), toplevel);
         set_data_device_focus(&self.display_handle, seat, client.clone());
         set_primary_focus(&self.display_handle, seat, client.clone());
         self.offers.focus_changed(&self.display_handle.backend_handle(), client.as_ref());
