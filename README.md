@@ -54,6 +54,17 @@ system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`
 `libseat-dev`, the last one not in the `noseat` variant. For `bind-wayland-display` install
 `libwayland-dev`.
 
+At run time a compositor needs the libraries it is linked to, `libfontconfig1` and `libxkbcommon0`,
+and others that it only loads while it runs, so that neither the build nor `ldd` asks for them.
+Where Slint renders with OpenGL, one of them is libEGL (`libegl1`, with a driver like Mesa's
+`libegl-mesa0`), even on X11, where Slint may render with GLX from `libgl1` and `libglx-mesa0`.
+Without `libEGL.so.1` a compositor on X11 that renders like that panics at its first frame
+(`Failed to load LibEGL`), and one in a Wayland session does not start; Slint's software renderer
+works without it on X11. On X11 it also needs `libx11-6`, `libx11-xcb1`, `libxcursor1`, `libxi6`
+and `libxkbcommon-x11-0`, in a Wayland session `libwayland-client0` and `libwayland-egl1`, and with
+`bind-wayland-display` `libwayland-server0`. These are what Slint's winit backend was seen to load;
+the linuxkms backend was not looked at.
+
 ## Slint versions
 
 The crate works with Slint 1.19. The workspace build (the library and the examples, which import
