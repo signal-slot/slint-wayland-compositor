@@ -17,6 +17,7 @@ mod hostile_receive;
 mod hostile_requests;
 mod hostile_selection;
 mod input_region;
+mod key_levels;
 mod menu_focus;
 mod refusals;
 mod scale;
@@ -3302,6 +3303,22 @@ const TESTS: &[(&str, fn())] = &[
     ("input_region_lets_a_window_be_resized_in_its_shadow", input_region::resize_in_the_shadow),
     ("input_region_that_is_not_set_leaves_the_area_alone", input_region::area_without_a_region),
     ("input_region_is_cut_down_to_the_surface", input_region::area_is_cut_down_to_the_surface),
+    (
+        "key_levels_no_key_stays_down_when_shift_or_alt_gr_changes",
+        key_levels::no_key_stays_down_when_shift_or_alt_gr_changes,
+    ),
+    ("key_levels_only_the_renamed_key_goes_up", key_levels::only_the_renamed_key_goes_up),
+    ("key_levels_two_keys_that_are_renamed_both_go_up", key_levels::two_keys_that_are_renamed_both_go_up),
+    ("key_levels_keypad_keys_go_up_when_shift_changes", key_levels::keypad_keys_go_up_when_shift_changes),
+    ("key_levels_space_goes_up_when_it_is_renamed", key_levels::space_goes_up_when_it_is_renamed),
+    ("key_levels_caps_lock_and_shift_give_a_small_letter", key_levels::caps_lock_and_shift_give_a_small_letter),
+    (
+        "key_levels_letters_arrive_as_they_are_without_caps_lock",
+        key_levels::letters_arrive_as_they_are_without_caps_lock,
+    ),
+    ("key_levels_shortcuts_keep_the_shift_that_is_held", key_levels::shortcuts_keep_the_shift_that_is_held),
+    ("key_levels_alt_gr_of_another_keymap", key_levels::alt_gr_of_another_keymap),
+    ("key_levels_repeated_presses_and_released_keys", key_levels::repeated_presses_and_released_keys),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
     ("shift_is_added_for_text_that_needs_it", shift_is_added_for_text_that_needs_it),
     ("brackets_go_up_when_shift_is_released_first", brackets::go_up_when_shift_is_released_first),

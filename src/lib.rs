@@ -1049,8 +1049,17 @@ impl Compositor {
 
     /// Presses or releases the key that produced the `text` of a Slint `KeyEvent`, for the
     /// toplevel with the keyboard focus. The key is searched for in the keymap the clients
-    /// get, which is xkbcommon's default; a text that no key of it produces is ignored.
-    /// Clients repeat keys on their own, so repeated presses are not to be passed on.
+    /// get, which is xkbcommon's default: a US layout, unless the environment variable
+    /// `XKB_DEFAULT_LAYOUT` (or one of its neighbours, like `XKB_DEFAULT_VARIANT`) names another
+    /// one when the compositor is created. Only the first layout of it is searched, and the press
+    /// of a text that no key of it produces is ignored.
+    ///
+    /// The client gets the character of the text: Shift and AltGr are pressed or released around
+    /// the key if what is held does not lead there. Letters of shortcuts with Control, Alt or
+    /// Super are the exception, they arrive with the Shift and AltGr that are held.
+    ///
+    /// The release of a key may have another text than its press, if Shift or AltGr changed in
+    /// between. Clients repeat keys on their own, so repeated presses are not to be passed on.
     pub fn key(&self, text: &str, pressed: bool) {
         self.inner.with(|_, state| state.key(text, pressed));
     }

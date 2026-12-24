@@ -63,7 +63,7 @@ use crate::buffer::{
 use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
-use crate::keymap::{is_character, Keymap};
+use crate::keymap::{is_character, on_same_keypad_key, Keymap};
 use crate::limits::{Regions, ShmPools};
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
@@ -230,6 +230,9 @@ pub struct State {
     keymap: Option<Keymap>,
     /// Keys that are down, by the text Slint reported when they went down.
     pressed_keys: HashMap<String, Keycode>,
+    /// Whether the user held Shift and AltGr when these keys went down, by the same text. May
+    /// have keys that are up again.
+    pressed_with: HashMap<String, (bool, bool)>,
     /// The text fields of clients.
     pub text_inputs: TextInputs,
     /// Where the item of each toplevel is in the window of the UI, if the UI told.
@@ -356,6 +359,7 @@ impl State {
             needs_redraw: false,
             keymap,
             pressed_keys: HashMap::new(),
+            pressed_with: HashMap::new(),
             text_inputs: TextInputs::new(dh),
             item_positions: HashMap::new(),
             item_stacking: HashMap::new(),
@@ -1530,28 +1534,60 @@ impl State {
         pointer.frame(self);
     }
 
+    /// Whether the user holds Shift and AltGr.
+    fn held_levels(&self, keymap: &Keymap) -> (bool, bool) {
+        let level3 = keymap.level3();
+        let held = |is: &dyn Fn(Keycode) -> bool| self.pressed_keys.values().any(|k| is(*k));
+        (held(&|k| keymap.is_shift(k)), held(&|k| Some(k) == level3))
+    }
+
+    /// Which of the keys that are down a release is about, by the text they were pressed with.
+    ///
+    /// Slint names a key by what it types at that moment. After Shift or AltGr went down or up
+    /// while a key was down, its release has another text than its press, and maybe that of
+    /// another key. Something that types always goes up for the release of a character, as the
+    /// client would repeat a key that is left down without end. If it is the wrong one of two
+    /// keys, the other follows with the next release.
+    fn released_keys(&self, keymap: &Keymap, text: &str) -> Vec<String> {
+        let name = text.to_lowercase();
+        if self.pressed_keys.contains_key(&name) {
+            return vec![name];
+        }
+        // The same key at another level.
+        if let Some(resolved) = keymap.resolve(text) {
+            let keycode = resolved.location.keycode;
+            if let Some((name, _)) = self.pressed_keys.iter().find(|(_, k)| **k == keycode) {
+                return vec![name.clone()];
+            }
+        }
+        // Keys pressed with the Shift and AltGr of now would have been released with their name.
+        let held = self.held_levels(keymap);
+        let renamed: Vec<&String> =
+            self.pressed_keys.keys().filter(|name| self.pressed_with.get(*name) != Some(&held)).collect();
+        if let Some(name) = renamed.iter().find(|name| on_same_keypad_key(name, text)) {
+            return vec![name.to_string()];
+        }
+        if !is_character(text) {
+            return Vec::new();
+        }
+        // The text is what the key types on a layout of the host that differs from the keymap of
+        // the clients. Which key that is cannot be told. Space can be renamed, too: some layouts
+        // have a no-break space on another level.
+        let types = |name: &&String| is_character(name) || *name == " ";
+        let typed: Vec<String> = renamed.into_iter().filter(types).cloned().collect();
+        if !typed.is_empty() {
+            return typed;
+        }
+        // Not every backend tells about AltGr.
+        self.pressed_keys.keys().filter(types).cloned().collect()
+    }
+
     pub fn key(&mut self, text: &str, pressed: bool) {
         let Some(keymap) = &self.keymap else { return };
         if !pressed {
-            let name = text.to_lowercase();
-            let keycode = self.pressed_keys.remove(&name).or_else(|| {
-                // The text of a release can differ from the press when modifiers changed in
-                // between. Guess rather than leave a key down that the client then repeats.
-                let resolved = keymap.resolve(text)?.location.keycode;
-                let name = self.pressed_keys.iter().find(|(_, k)| **k == resolved).map(|(n, _)| n.clone())?;
-                self.pressed_keys.remove(&name)
-            });
-            if let Some(keycode) = keycode {
-                self.send_key(keycode, false);
-            } else if is_character(text) {
-                // Shift or AltGr changed while a key was down, and the key is now named after what
-                // it types on a layout the keymap of the clients does not have. Which one it is
-                // cannot be told, so every key that typed a character goes up.
-                let typed: Vec<String> = self.pressed_keys.keys().filter(|name| is_character(name)).cloned().collect();
-                for name in typed {
-                    if let Some(keycode) = self.pressed_keys.remove(&name) {
-                        self.send_key(keycode, false);
-                    }
+            for name in self.released_keys(keymap, text) {
+                if let Some(keycode) = self.pressed_keys.remove(&name) {
+                    self.send_key(keycode, false);
                 }
             }
             return;
@@ -1567,15 +1603,21 @@ impl State {
         // the clients got. Then the character needs a different state of Shift or AltGr than
         // the user is holding, which gets faked around the key press.
         let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
-        let wants_shift = resolved.location.level % 2 == 1;
+        let caps_lock = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().caps_lock);
+        let wants_shift = keymap.wants_shift(resolved.location, caps_lock);
         let wants_level3 = resolved.location.level >= 2;
-        let is_letter = text.chars().all(char::is_alphabetic);
-        let fake_shift = (resolved.printable && wants_shift && shift_keys.is_empty()).then(|| keymap.shift()).flatten();
-        let lift_shift = resolved.printable && !is_letter && !wants_shift;
+        // Whether a letter of a shortcut is a capital says nothing: that can come from Caps Lock.
+        // What counts is the Shift the user holds.
+        let shortcut = text.chars().all(char::is_alphabetic)
+            && self.pressed_keys.values().any(|k| keymap.is_shortcut_modifier(*k));
+        let fake_shift =
+            keymap.shift().filter(|_| resolved.printable && wants_shift && shift_keys.is_empty() && !shortcut);
+        let lift_shift = resolved.printable && !wants_shift && !shortcut;
         let level3 = keymap.level3();
         let level3_key = self.pressed_keys.values().copied().find(|k| Some(*k) == level3);
+        let held = (!shift_keys.is_empty(), level3_key.is_some());
         let fake_level3 = level3.filter(|_| resolved.printable && wants_level3 && level3_key.is_none());
-        let lift_level3 = level3_key.filter(|_| resolved.printable && !is_letter && !wants_level3);
+        let lift_level3 = level3_key.filter(|_| resolved.printable && !wants_level3 && !shortcut);
 
         let lifted: Vec<Keycode> = shift_keys.into_iter().filter(|_| lift_shift).chain(lift_level3).collect();
         let faked: Vec<Keycode> = fake_shift.into_iter().chain(fake_level3).collect();
@@ -1585,6 +1627,8 @@ impl State {
         for key in &faked {
             self.send_key(*key, true);
         }
+        self.pressed_with.retain(|name, _| self.pressed_keys.contains_key(name));
+        self.pressed_with.insert(text.to_lowercase(), held);
         self.pressed_keys.insert(text.to_lowercase(), keycode);
         self.send_key(keycode, true);
         for key in &faked {

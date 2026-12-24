@@ -20,6 +20,7 @@ pub struct KeyLocation {
 }
 
 pub struct Keymap {
+    keymap: xkb::Keymap,
     by_keysym: HashMap<u32, KeyLocation>,
 }
 
@@ -74,7 +75,7 @@ impl Keymap {
         for (_, keysym, location) in found {
             by_keysym.entry(keysym).or_insert(location);
         }
-        Some(Self { by_keysym })
+        Some(Self { keymap, by_keysym })
     }
 
     pub fn is_shift(&self, keycode: Keycode) -> bool {
@@ -90,6 +91,33 @@ impl Keymap {
     /// AltGr.
     pub fn level3(&self) -> Option<Keycode> {
         self.by_keysym.get(&xkb::keysyms::KEY_ISO_Level3_Shift).map(|l| l.keycode)
+    }
+
+    /// Whether this key makes a shortcut of the next one: Control, Alt or Super.
+    pub fn is_shortcut_modifier(&self, keycode: Keycode) -> bool {
+        use xkb::keysyms::*;
+        [KEY_Control_L, KEY_Control_R, KEY_Alt_L, KEY_Super_L, KEY_Super_R]
+            .iter()
+            .any(|sym| self.by_keysym.get(sym).is_some_and(|l| l.keycode == keycode))
+    }
+
+    /// Whether a key needs Shift to get to a level, for a client with this state of Caps Lock.
+    /// That turns the meaning of Shift around for most letters, but not for all: on a French
+    /// layout, the key of é types 2 with Shift either way.
+    pub fn wants_shift(&self, location: KeyLocation, caps_lock: bool) -> bool {
+        let mask = |name: &str, set: bool| match self.keymap.mod_get_index(name) {
+            index if set && index < 32 => 1 << index,
+            _ => 0,
+        };
+        let locked = mask(xkb::MOD_NAME_CAPS, caps_lock);
+        let level3 = mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
+        let mut state = xkb::State::new(&self.keymap);
+        let mut reaches = |shift: bool| {
+            state.update_mask(mask(xkb::MOD_NAME_SHIFT, shift) | level3, 0, locked, 0, 0, 0);
+            state.key_get_level(location.keycode, 0) == location.level
+        };
+        // Neither does for the levels of keys with unusual types: go by the order of the levels.
+        !reaches(false) && (reaches(true) || location.level % 2 == 1)
     }
 
     /// Resolves the `text` of a Slint `KeyEvent`.
@@ -122,6 +150,25 @@ pub fn is_character(text: &str) -> bool {
     let Some(ch) = chars.next() else { return false };
     // Slint names special keys with control characters and the private use area.
     chars.next().is_none() && special_keysym(ch).is_none() && ch >= ' ' && !matches!(ch, '\u{e000}'..='\u{f8ff}')
+}
+
+/// Whether these are the texts of one key of a keypad, whose digits and arrows change places when
+/// Shift goes down or up.
+pub fn on_same_keypad_key(text: &str, other: &str) -> bool {
+    const KEYS: [(&str, &str); 11] = [
+        ("0", "\u{F727}"),
+        ("1", "\u{F72B}"),
+        ("2", "\u{F701}"),
+        ("3", "\u{F72D}"),
+        ("4", "\u{F702}"),
+        ("6", "\u{F703}"),
+        ("7", "\u{F729}"),
+        ("8", "\u{F700}"),
+        ("9", "\u{F72C}"),
+        (".", "\u{7f}"),
+        (",", "\u{7f}"),
+    ];
+    KEYS.contains(&(text, other)) || KEYS.contains(&(other, text))
 }
 
 /// Keysyms of the keys Slint reports as special characters (see `slint::platform::Key`).
@@ -277,5 +324,45 @@ mod tests {
         assert_eq!(resolve("a"), Some((38, 0, true)));
         assert_eq!(resolve("A"), Some((38, 1, true)));
         assert_eq!(resolve("1"), Some((10, 0, true)));
+    }
+
+    /// Whether Shift is needed for a character without and with Caps Lock.
+    fn shift_for(layout: &str, ch: char) -> (bool, bool) {
+        let keymap = Keymap::for_layout(layout, "").expect("the keymap compiles");
+        let location = keymap.resolve(&ch.to_string()).expect("a key").location;
+        (keymap.wants_shift(location, false), keymap.wants_shift(location, true))
+    }
+
+    #[test]
+    fn caps_lock_turns_shift_around_for_letters_only() {
+        assert_eq!(shift_for("us", 'a'), (false, true));
+        assert_eq!(shift_for("us", 'A'), (true, false));
+        assert_eq!(shift_for("de", 'ä'), (false, true));
+        for (layout, ch) in [("us", '1'), ("us", ','), ("de", '@'), ("fr", 'é')] {
+            assert_eq!(shift_for(layout, ch), (false, false), "{layout} {ch:?}");
+        }
+        for (layout, ch) in [("us", '!'), ("us", '<'), ("fr", '2'), ("us", '¦')] {
+            assert_eq!(shift_for(layout, ch), (true, true), "{layout} {ch:?}");
+        }
+    }
+
+    #[test]
+    fn keys_that_make_shortcuts() {
+        let keymap = Keymap::new().expect("the default keymap compiles");
+        let is = |text: &str| keymap.is_shortcut_modifier(keymap.resolve(text).expect("a key").location.keycode);
+        for text in ["\u{11}", "\u{12}", "\u{16}", "\u{17}", "\u{18}"] {
+            assert!(is(text), "{text:?}");
+        }
+        for text in ["\u{10}", "\u{13}", "\u{14}", "\u{15}", "a"] {
+            assert!(!is(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn digits_and_arrows_of_the_keypad() {
+        assert!(on_same_keypad_key("1", "\u{F72B}"));
+        assert!(on_same_keypad_key("\u{7f}", "."));
+        assert!(!on_same_keypad_key("1", "\u{F702}"));
+        assert!(!on_same_keypad_key("1", "1"));
     }
 }
