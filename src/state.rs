@@ -13,7 +13,7 @@ use smithay::desktop::{
     find_popup_root_surface, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupUngrabStrategy, Window,
     WindowSurfaceType,
 };
-use smithay::input::keyboard::{FilterResult, Keycode, XkbConfig};
+use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerGrab,
 };
@@ -280,10 +280,17 @@ impl State {
         let dh = &display_handle;
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(dh, "seat0");
-        // Without a usable xkb installation there is still a pointer.
-        let keymap = match seat.add_keyboard(XkbConfig::default(), 400, 25) {
-            Ok(_) => Keymap::new(),
-            Err(_) => None,
+        // Without a usable xkb installation there is still a pointer. Without the directory
+        // of the XKB data there is no context, which neither smithay nor xkbcommon-rs check.
+        let has_context = !xkb::Context::new(xkb::CONTEXT_NO_FLAGS).get_raw_ptr().is_null();
+        let keymap = if has_context && seat.add_keyboard(XkbConfig::default(), 400, 25).is_ok() {
+            Keymap::new()
+        } else {
+            eprintln!(
+                "slint-wayland-compositor: no keyboard layout could be loaded, clients get no keyboard; \
+                 check that the XKB data (xkeyboard-config) is installed and that files can be opened"
+            );
+            None
         };
         seat.add_pointer();
 

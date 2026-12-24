@@ -80,7 +80,7 @@ use std::time::Duration;
 
 use async_io::Async;
 use slint::{Model, VecModel};
-use smithay::reexports::wayland_server::{Display, ListeningSocket};
+use smithay::reexports::wayland_server::{BindError, Display, ListeningSocket};
 
 use frames::Occasion;
 use state::{ClientState, State};
@@ -290,13 +290,19 @@ pub struct DragIcon {
 #[derive(Debug)]
 pub enum Error {
     /// The Wayland display could not be set up, or the file descriptors to wait for it or
-    /// for its socket could not be prepared. Holds the reason.
+    /// for its socket could not be prepared, usually because the process is at its limit of
+    /// open files. Holds the reason.
     Display(String),
-    /// No socket for clients could be created: `XDG_RUNTIME_DIR` is not set or cannot be
-    /// written to, or `wayland-0` to `wayland-32` are all taken. Holds the reason.
+    /// No socket for clients could be created: `XDG_RUNTIME_DIR` is not set or is a relative
+    /// path, is not a directory that can be written to, or is so long that the path of the
+    /// socket does not fit into the 107 bytes a Unix socket can have; or `wayland-0` to
+    /// `wayland-32` are all taken; or the process is out of file descriptors. Holds the
+    /// reason.
     Socket(String),
-    /// The Slint event loop is not available: no Slint backend could be initialized, or
-    /// the platform has no event loop.
+    /// The Slint event loop is not available: no Slint backend could be initialized, the
+    /// platform has no event loop, or this is not the thread of the event loop. Slint does
+    /// not tell which, nor why a backend failed; creating the window first does, as that
+    /// fails with the reason.
     EventLoop(slint::EventLoopError),
 }
 
@@ -315,6 +321,31 @@ impl std::error::Error for Error {}
 /// The largest width or height that is asked of a client or taken for a screen, in logical
 /// pixels. Sizes beyond it are clamped.
 pub const MAX_SIZE: i32 = 65535;
+
+/// What to tell about a socket that could not be created, with what can be done about it.
+fn socket_error(error: BindError) -> Error {
+    // Empty if it is not set, which is a case of its own.
+    let dir = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default());
+    let dir = dir.display();
+    Error::Socket(match error {
+        BindError::RuntimeDirNotSet => "XDG_RUNTIME_DIR is not set to an absolute path; a login session sets it, \
+             usually to /run/user/<user id>"
+            .into(),
+        // Also what opening the lock file is reported as when it fails for another reason.
+        BindError::PermissionDenied => format!(
+            "cannot create a lock file in XDG_RUNTIME_DIR ({dir}); it has to be a directory this user can write to, \
+             and the process needs a free file descriptor"
+        ),
+        BindError::AlreadyInUse => format!(
+            "wayland-0 to wayland-32 in XDG_RUNTIME_DIR ({dir}) are all taken; end a compositor that runs there, \
+             or use another directory"
+        ),
+        BindError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            format!("XDG_RUNTIME_DIR ({dir}) is too long for the path of a socket, set it to a shorter one: {error}")
+        }
+        BindError::Io(error) => format!("{error} (XDG_RUNTIME_DIR is {dir})"),
+    })
+}
 
 /// A length or distance from the UI as whole pixels. Whatever is not a finite number
 /// counts as zero, and nothing gets beyond [`MAX_SIZE`] in either direction.
@@ -502,15 +533,29 @@ impl Compositor {
     ///
     /// Until [`Compositor::bind`] or [`Compositor::set_output_size`] say otherwise, clients
     /// see a screen of 1920x1080 at a scale of 1.
+    ///
+    /// To be called on the thread of the Slint event loop, and best after the window has been
+    /// created: without a platform yet, this makes Slint set one up, and if that fails, the
+    /// reason is lost and creating a window afterwards fails with another one.
+    ///
+    /// If no keyboard layout can be loaded (the XKB data is missing, or `XKB_DEFAULT_LAYOUT`
+    /// and the like name none), this succeeds, says so on standard error, and clients get no
+    /// keyboard. Without one no surface has the keyboard focus, so there are also no text
+    /// fields to type into and no clipboard, and clients cannot hand over the focus.
     pub fn new() -> Result<Self, Error> {
         let mut display = Display::<State>::new().map_err(|e| Error::Display(e.to_string()))?;
-        let socket = ListeningSocket::bind_auto("wayland", 0..33).map_err(|e| Error::Socket(e.to_string()))?;
+        let socket = ListeningSocket::bind_auto("wayland", 0..33).map_err(socket_error)?;
         let socket_name = socket
             .socket_name()
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| Error::Socket("the socket has no name".into()))?;
 
         let io_error = |e: std::io::Error| Error::Display(e.to_string());
+        // async-io panics if it cannot get the descriptors for its reactor, which it sets up
+        // when it is first used. Fail here instead if there are not enough left for that and
+        // for the two below.
+        let spare: Result<Vec<_>, _> = (0..5).map(|_| display.backend().poll_fd().try_clone_to_owned()).collect();
+        drop(spare.map_err(io_error)?);
         let display_ready =
             Async::new(display.backend().poll_fd().try_clone_to_owned().map_err(io_error)?).map_err(io_error)?;
         let socket_ready = Async::new(socket.as_fd().try_clone_to_owned().map_err(io_error)?).map_err(io_error)?;
@@ -603,7 +648,9 @@ impl Compositor {
     /// text of unknown origin. `WaylandCompositor.launch-shell-command()` in `.slint` code
     /// ends up here.
     ///
-    /// Returns the id of the shell's process, or the error that kept `sh` from starting.
+    /// Returns the id of the shell's process, or the error that kept `sh` from starting. A
+    /// command the shell cannot run is not an error here: the shell starts, and complains on
+    /// the standard error it shares with the application.
     pub fn spawn_shell_command(&self, command: &str) -> std::io::Result<u32> {
         self.spawn_program("sh", ["-c", command])
     }
@@ -612,8 +659,10 @@ impl Compositor {
     /// arguments reach the program as they are.
     ///
     /// Returns the id of the process, which the toplevels of the client carry as
-    /// [`Toplevel::pid`] unless the program hands over to another process. Fails if the
-    /// program cannot be started.
+    /// [`Toplevel::pid`] unless the program hands over to another process.
+    ///
+    /// Fails if the program cannot be started. The error is that of
+    /// [`std::process::Command::spawn`] and does not name the program.
     pub fn spawn_program<I, S>(&self, program: impl AsRef<std::ffi::OsStr>, arguments: I) -> std::io::Result<u32>
     where
         I: IntoIterator<Item = S>,
@@ -658,6 +707,9 @@ impl Compositor {
     /// Popups made for input methods (`zwp_input_popup_surface_v2`) are not shown, and an
     /// input method that grabs the keyboard gets no keys: they go on to the client with the
     /// focus.
+    ///
+    /// Fails if the connection cannot be made or the program cannot be started, like
+    /// [`Compositor::spawn_program`].
     pub fn spawn_input_method<I, S>(&self, program: impl AsRef<std::ffi::OsStr>, arguments: I) -> std::io::Result<u32>
     where
         I: IntoIterator<Item = S>,
@@ -1321,14 +1373,14 @@ impl Compositor {
         let c = self.clone();
         global.on_launch_shell_command(move |command| {
             if let Err(error) = c.spawn_shell_command(&command) {
-                eprintln!("cannot launch {command}: {error}");
+                eprintln!("slint-wayland-compositor: cannot start sh to launch {command}: {error}");
             }
         });
         let c = self.clone();
         global.on_launch_program(move |program, arguments| {
             let arguments: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
             if let Err(error) = c.spawn_program(program.as_str(), &arguments) {
-                eprintln!("cannot launch {program}: {error}");
+                eprintln!("slint-wayland-compositor: cannot launch {program:?}: {error}");
             }
         });
     }
