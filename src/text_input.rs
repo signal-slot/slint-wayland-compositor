@@ -670,3 +670,25 @@ impl Dispatch<ZwpTextInputV3, ()> for State {
         state.text_inputs.destroyed(object);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_does_not_cut_the_character_after_the_cursor() {
+        let surrounding = SurroundingText::new("añ".into(), 1, 1).unwrap();
+        assert_eq!(surrounding.deletable(0, 1), (0, 0));
+        assert_eq!(surrounding.deletable(0, 2), (0, 2));
+    }
+
+    #[test]
+    fn what_is_inserted_does_not_pile_up() {
+        let mut surrounding = SurroundingText::new(String::new(), 0, 0).unwrap();
+        let piece = "a".repeat(MAX_TEXT);
+        for _ in 0..10 {
+            surrounding.insert(&piece);
+        }
+        assert!(surrounding.text.len() <= 2 * MAX_TEXT, "{} bytes are kept", surrounding.text.len());
+    }
+}
