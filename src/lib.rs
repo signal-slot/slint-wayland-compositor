@@ -49,6 +49,7 @@ mod xdg_requests;
 
 mod activation;
 mod buffer;
+mod drag_targets;
 mod frames;
 mod gpu;
 mod gpu_pass;

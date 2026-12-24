@@ -94,6 +94,8 @@ pub struct Log {
     /// What happened to this client as the target of a drag: "enter x y", "motion x y",
     /// "leave" and "drop".
     pub drag: Vec<String>,
+    /// Events of what is dragged that the version of this client does not have.
+    pub too_new: Vec<String>,
     /// How often this client was asked for what it offers.
     pub asked: usize,
     /// What was dropped on this client.
@@ -386,6 +388,32 @@ impl State {
         manager.get_device(self.seat.as_ref().expect("wl_seat"), qh, ())
     }
 
+    /// Makes a device for the clipboard and drags with another version of its manager.
+    pub fn add_data_device(&self, qh: &QueueHandle<Self>, version: u32) {
+        let manager: wl_data_device_manager::WlDataDeviceManager = self.bind_again(qh, version);
+        manager.get_data_device(self.seat.as_ref().expect("wl_seat"), qh, ());
+    }
+
+    /// Gives up the device every client here has. This client can neither copy nor drag then.
+    pub fn release_data_device(&mut self) {
+        self.data_device.as_ref().expect("wl_data_device").release();
+    }
+
+    /// Replaces the manager and the device every client here has, as if the client knew this
+    /// version only.
+    pub fn use_data_device_version(&mut self, qh: &QueueHandle<Self>, version: u32) {
+        self.release_data_device();
+        let manager: wl_data_device_manager::WlDataDeviceManager = self.bind_again(qh, version);
+        self.data_device = Some(manager.get_data_device(self.seat.as_ref().expect("wl_seat"), qh, ()));
+        self.data_device_manager = Some(manager);
+    }
+
+    /// Starts a drag that offers nothing to other clients.
+    pub fn start_drag_within(&self) {
+        let surface = self.surface.as_ref().expect("a window");
+        self.data_device.as_ref().expect("wl_data_device").start_drag(None, surface, None, self.button_serial);
+    }
+
     /// Starts to drag text from the window, with the button that is down.
     pub fn start_drag(&mut self, qh: &QueueHandle<Self>, text: &str) {
         self.start_drag_with(qh, text, None);
@@ -436,7 +464,9 @@ impl State {
         let source = self.data_device_manager.as_ref().expect("wl_data_device_manager").create_data_source(qh, ());
         source.offer(TEXT.into());
         self.offer_more_types(&source, |mime_type| source.offer(mime_type));
-        source.set_actions(wl_data_device_manager::DndAction::Copy);
+        if source.version() >= wl_data_source::REQ_SET_ACTIONS_SINCE {
+            source.set_actions(wl_data_device_manager::DndAction::Copy);
+        }
         self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), origin, icon, serial);
         self.selection = Some(text.into());
     }
@@ -1551,9 +1581,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
             }
             wl_data_device::Event::Enter { serial, x, y, id: Some(offer), .. } => {
                 offer.accept(serial, Some(TEXT.into()));
-                offer.set_actions(DndAction::Copy, DndAction::Copy);
+                if offer.version() >= wl_data_offer::REQ_SET_ACTIONS_SINCE {
+                    offer.set_actions(DndAction::Copy, DndAction::Copy);
+                }
                 state.drag_offer = Some(offer);
                 state.log.lock().unwrap().drag.push(format!("enter {x} {y}"));
+            }
+            wl_data_device::Event::Enter { x, y, id: None, .. } => {
+                state.log.lock().unwrap().drag.push(format!("enter {x} {y} without an offer"));
             }
             wl_data_device::Event::Motion { x, y, .. } => {
                 state.log.lock().unwrap().drag.push(format!("motion {x} {y}"));
@@ -1603,12 +1638,21 @@ delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
     fn event(
         state: &mut Self,
-        _: &wl_data_offer::WlDataOffer,
+        offer: &wl_data_offer::WlDataOffer,
         event: wl_data_offer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        // libwayland aborts the program for these, this library lets them through.
+        let too_new = match event {
+            wl_data_offer::Event::SourceActions { .. } => offer.version() < wl_data_offer::EVT_SOURCE_ACTIONS_SINCE,
+            wl_data_offer::Event::Action { .. } => offer.version() < wl_data_offer::EVT_ACTION_SINCE,
+            _ => false,
+        };
+        if too_new {
+            state.log.lock().unwrap().too_new.push(format!("{event:?} for version {}", offer.version()));
+        }
         if let wl_data_offer::Event::Offer { mime_type } = event {
             state.log.lock().unwrap().offered_types.push(mime_type);
         }

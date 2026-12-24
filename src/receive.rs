@@ -152,6 +152,12 @@ impl Offers {
         self.drag_over = None;
     }
 
+    /// Whether what was dragged last is offered to other clients. If not, only the client that
+    /// drags it is told.
+    pub fn drag_has_source(&self) -> bool {
+        self.drag.is_some()
+    }
+
     /// To be called when smithay has told the client of a surface that a drag is over it. Offers
     /// are only made when that is another surface than before.
     pub fn drag_moved(&mut self, handle: &Handle, surface: Option<&WlSurface>) {
