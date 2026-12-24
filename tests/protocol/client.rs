@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
     wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
@@ -76,6 +77,8 @@ pub struct Log {
     pub clipboard: Vec<String>,
     /// The same for the primary selection.
     pub primary: Vec<String>,
+    /// The MIME types of the clipboards and drags of others, in the order they were told.
+    pub offered_types: Vec<String>,
     /// What happened to this client as the target of a drag: "enter x y", "motion x y",
     /// "leave" and "drop".
     pub drag: Vec<String>,
@@ -115,6 +118,8 @@ pub struct State {
     data_device: Option<wl_data_device::WlDataDevice>,
     /// What this client offers as selection.
     selection: Option<String>,
+    /// MIME types to offer in addition to that of the text.
+    pub more_types: Vec<String>,
     /// File descriptors that have to live until the compositor got them.
     in_flight: Vec<OwnedFd>,
     /// Serial of the last button press, which is what a drag has to refer to.
@@ -246,11 +251,26 @@ impl State {
         self.cursor = Some(surface);
     }
 
+    /// Offers the types the test wants in addition to that of the text. There can be more than
+    /// the connection holds, so this waits for the compositor to read them.
+    fn offer_more_types(&self, source: &impl Proxy, offer: impl Fn(String)) {
+        let backend = source.backend().upgrade().expect("a connection");
+        for mime_type in &self.more_types {
+            offer(mime_type.clone());
+            while let Err(WaylandError::Io(error)) = backend.flush() {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     /// Offers text as the selection, like copying it does.
     pub fn copy(&mut self, qh: &QueueHandle<Self>, text: &str) {
         let source = self.data_device_manager.as_ref().expect("wl_data_device_manager").create_data_source(qh, ());
         source.offer(TEXT.into());
         self.data_device.as_ref().expect("wl_data_device").set_selection(Some(&source), 0);
+        // Not before, as the compositor tells this client about its own selection as well.
+        self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         self.selection = Some(text.into());
     }
 
@@ -259,6 +279,8 @@ impl State {
         let source = self.primary_manager.as_ref().expect("primary selection").create_source(qh, ());
         source.offer(TEXT.into());
         self.primary_device.as_ref().expect("primary selection device").set_selection(Some(&source), 0);
+        // Not before, as the compositor tells this client about its own selection as well.
+        self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         self.selection = Some(text.into());
     }
 
@@ -298,6 +320,7 @@ impl State {
     fn start_drag_with(&mut self, qh: &QueueHandle<Self>, text: &str, icon: Option<&wl_surface::WlSurface>) {
         let source = self.data_device_manager.as_ref().expect("wl_data_device_manager").create_data_source(qh, ());
         source.offer(TEXT.into());
+        self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         source.set_actions(wl_data_device_manager::DndAction::Copy);
         let surface = self.surface.as_ref().expect("a window");
         self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), surface, icon, self.button_serial);
@@ -681,6 +704,7 @@ impl Client {
             data_device_manager: None,
             data_device: None,
             selection: None,
+            more_types: Vec::new(),
             in_flight: Vec::new(),
             button_serial: 0,
             drag_icon: None,
@@ -1180,7 +1204,21 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
 }
 
 delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
-delegate_noop!(State: ignore wl_data_offer::WlDataOffer);
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            state.log.lock().unwrap().offered_types.push(mime_type);
+        }
+    }
+}
 
 impl Dispatch<xdg_surface::XdgSurface, Popup> for State {
     fn event(

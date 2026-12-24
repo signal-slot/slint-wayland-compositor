@@ -56,6 +56,9 @@ mod presentation;
 mod state;
 mod text_input;
 
+// Stands in for two of the delegate macros of smithay.
+mod selection;
+
 use std::cell::RefCell;
 use std::fmt;
 use std::os::fd::{AsFd, AsRawFd};
