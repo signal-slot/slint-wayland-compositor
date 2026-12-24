@@ -55,6 +55,7 @@ mod idle;
 mod input_method;
 mod keymap;
 mod popup_grab;
+mod popups;
 mod presentation;
 mod state;
 mod text_input;

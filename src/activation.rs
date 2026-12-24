@@ -41,6 +41,11 @@ impl Activation {
         self.focused_client = client;
     }
 
+    /// Whether this client was the last to get the keyboard.
+    pub fn is_focused_client(&self, client: &ClientId) -> bool {
+        self.focused_client.as_ref() == Some(client)
+    }
+
     /// The toplevel that is to be activated as soon as that is possible.
     pub fn requested(&self) -> Option<u32> {
         self.requested.map(|(id, _)| id)

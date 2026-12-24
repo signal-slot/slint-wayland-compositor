@@ -1167,6 +1167,16 @@ impl State {
         pointer.frame(self);
     }
 
+    /// Whether the active toplevel is of the client of this surface. The keyboard can be
+    /// elsewhere: activate() leaves it to a menu that is open, and when the press that follows
+    /// closes the menu, smithay gives it back to the window of the menu.
+    fn has_active_toplevel(&self, surface: &WlSurface) -> bool {
+        self.toplevels.iter().any(|entry| {
+            entry.surface().id().same_client_as(&surface.id())
+                && entry.toplevel().with_pending_state(|state| state.states.contains(xdg_toplevel::State::Activated))
+        })
+    }
+
     /// Whether a popup has a grab that is not of the client of this surface.
     fn popup_of_another_client_grabs(&self, surface: &WlSurface) -> bool {
         let is_of_another = |_, grab: &dyn PointerGrab<State>| {
@@ -1700,7 +1710,12 @@ impl XdgShellHandler for State {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        if !crate::popups::check_new(&self.display_handle, &surface, self.xdg_shell_state.popup_surfaces()) {
+            return;
+        }
         surface.with_pending_state(|state| state.geometry = positioner.get_geometry());
+        // Popups that are gone must not get this one as a child, if their surface is used again.
+        self.popups.cleanup();
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
@@ -1719,6 +1734,15 @@ impl XdgShellHandler for State {
     fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
         let Some(seat) = Seat::<State>::from_resource(&seat) else { return };
         let for_typing = surface.wl_surface().client().is_some_and(|client| ClientState::is_input_method(&client));
+        // A menu gets the keyboard for as long as it is open. One of a client that the user is
+        // not dealing with would take the keys from the window they are meant for. Those of input
+        // methods never get it, and their client may have no focus: a touch leaves none behind.
+        if !for_typing
+            && !self.has_active_toplevel(surface.wl_surface())
+            && !crate::popups::has_input(&seat, &self.activation, surface.wl_surface())
+        {
+            return surface.send_popup_done();
+        }
         // Both can be in use at once when one of them types into the other. There is one grab, and
         // smithay takes a second one for an error of the client, which would disconnect it.
         if self.popup_of_another_client_grabs(surface.wl_surface()) {

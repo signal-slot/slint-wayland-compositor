@@ -529,6 +529,37 @@ impl State {
         self.popup_role = Some((xdg_surface, popup));
     }
 
+    /// A new surface that can become a popup, or the parent of one.
+    pub fn new_xdg_surface(&self, qh: &QueueHandle<Self>) -> (wl_surface::WlSurface, xdg_surface::XdgSurface) {
+        let surface = self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ());
+        let xdg_surface = self.xdg_surface_of(qh, &surface);
+        (surface, xdg_surface)
+    }
+
+    pub fn xdg_surface_of(&self, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface) -> xdg_surface::XdgSurface {
+        self.wm_base.as_ref().expect("xdg_wm_base").get_xdg_surface(surface, qh, Popup)
+    }
+
+    /// Makes a surface a popup of another one, or of the window, whether that is allowed or not.
+    pub fn make_popup(
+        &self,
+        qh: &QueueHandle<Self>,
+        xdg_surface: &xdg_surface::XdgSurface,
+        parent: Option<&xdg_surface::XdgSurface>,
+    ) -> xdg_popup::XdgPopup {
+        let positioner = self.wm_base.as_ref().expect("xdg_wm_base").create_positioner(qh, ());
+        positioner.set_size(20, 20);
+        positioner.set_anchor_rect(1, 1, 1, 1);
+        let popup = xdg_surface.get_popup(parent.or(self.xdg_surface.as_ref()), &positioner, qh, ());
+        positioner.destroy();
+        popup
+    }
+
+    /// Asks for the keyboard and the pointer for a popup, with the serial of the last press.
+    pub fn grab_for(&self, popup: &xdg_popup::XdgPopup) {
+        popup.grab(self.seat.as_ref().expect("wl_seat"), self.button_serial);
+    }
+
     pub fn close_popup(&mut self) {
         let (xdg_surface, popup) = self.popup_role.take().expect("a popup");
         popup.destroy();

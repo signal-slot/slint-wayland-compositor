@@ -6,6 +6,7 @@
 mod accept;
 mod client;
 mod hostile_moves;
+mod hostile_popups;
 mod hostile_selection;
 
 use std::cell::RefCell;
@@ -3360,6 +3361,18 @@ const TESTS: &[(&str, fn())] = &[
     ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),
     ("single_pixel_buffer_frees_shared_memory", single_pixel_buffer_frees_shared_memory),
     ("popup_is_a_view_that_takes_the_pointer", popup_is_a_view_that_takes_the_pointer),
+    ("hostile_popup_does_not_get_the_keys", hostile_popups::does_not_get_the_keys),
+    ("hostile_popup_checks_leave_menus_alone", hostile_popups::checks_leave_menus_alone),
+    (
+        "hostile_popup_checks_leave_menus_of_input_methods_alone",
+        hostile_popups::checks_leave_menus_of_input_methods_alone,
+    ),
+    ("hostile_popup_checks_leave_menus_after_a_tap_alone", hostile_popups::checks_leave_menus_after_a_tap_alone),
+    ("hostile_popup_is_its_own_parent", hostile_popups::is_its_own_parent),
+    ("hostile_popups_are_the_parents_of_each_other", hostile_popups::are_the_parents_of_each_other),
+    ("hostile_popups_are_nested_too_deep", hostile_popups::are_nested_too_deep),
+    ("hostile_popups_are_moved_below_others", hostile_popups::are_moved_below_others),
+    ("hostile_popup_is_made_twice", hostile_popups::is_made_twice),
     ("decoration_follows_what_was_agreed", decoration_follows_what_was_agreed),
     ("buffer_that_is_too_large_is_not_shown", buffer_that_is_too_large_is_not_shown),
     ("shared_memory_of_all_clients_is_limited", shared_memory_of_all_clients_is_limited),
