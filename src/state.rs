@@ -1637,6 +1637,13 @@ impl State {
         }
     }
 
+    /// The toplevel that has the pointer, and where the pointer is in the window of the UI if
+    /// the UI told where the item is. Nothing while something is dragged, moved or resized.
+    pub fn pointer_on_item(&self) -> Option<(u32, (f32, f32))> {
+        let (id, ..) = self.pointer_over.filter(|_| !self.dragging)?;
+        Some((id, self.pointer_position?))
+    }
+
     /// Tells the UI where in its window to draw what is dragged.
     fn tell_drag_position(&mut self) {
         if let Some((x, y)) = self.pointer_position {
