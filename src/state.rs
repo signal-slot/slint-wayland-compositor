@@ -32,7 +32,7 @@ use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward, CompositorClientState,
-    CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
+    CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
@@ -638,7 +638,28 @@ impl State {
         // client side shadows end up outside of the item showing the toplevel.
         let mut views = Vec::new();
         self.collect_views(surface, Point::default() - geometry.loc, false, &mut |_, view| views.push(view));
+        // Where the item takes the pointer: one rectangle around the window geometry, the popups
+        // and what the input region of the main surface adds, within the surface. Clients that
+        // decorate themselves, like those of GTK, have the edges to resize the window by in the
+        // shadow outside of the geometry. What is subtracted from the region is not looked at,
+        // and neither are gaps: where the client takes no input within the rectangle, a press
+        // still goes to this toplevel and not to a window behind it.
         let mut input = Rectangle::from_size(geometry.size);
+        with_states(surface, |states| {
+            let renderer = states.data_map.get::<RendererSurfaceStateUserData>();
+            let size = renderer.and_then(|data| data.lock().unwrap().surface_size());
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            // Without a region the whole surface takes input, shadows and all: the item then
+            // keeps to the window.
+            let (Some(size), Some(region)) = (size, &attributes.current().input_region) else { return };
+            for (kind, area) in &region.rects {
+                let added = area.intersection(Rectangle::from_size(size)).filter(|area| !area.is_empty());
+                if let (RectangleKind::Add, Some(mut area)) = (kind, added) {
+                    area.loc -= geometry.loc;
+                    input = input.merge(area);
+                }
+            }
+        });
         for (popup, location) in PopupManager::popups_for_surface(surface) {
             let mut popup_geometry = popup.geometry();
             if popup_geometry.size.w <= 0 || popup_geometry.size.h <= 0 {

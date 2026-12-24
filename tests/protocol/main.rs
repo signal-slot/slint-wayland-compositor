@@ -12,6 +12,7 @@ mod hostile_objects;
 mod hostile_popups;
 mod hostile_requests;
 mod hostile_selection;
+mod input_region;
 mod menu_focus;
 mod scale;
 
@@ -3282,6 +3283,9 @@ const TESTS: &[(&str, fn())] = &[
     ("accept_output_is_left_when_a_toplevel_goes_away", accept::output_is_left_when_a_toplevel_goes_away),
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
+    ("input_region_lets_a_window_be_resized_in_its_shadow", input_region::resize_in_the_shadow),
+    ("input_region_that_is_not_set_leaves_the_area_alone", input_region::area_without_a_region),
+    ("input_region_is_cut_down_to_the_surface", input_region::area_is_cut_down_to_the_surface),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
     ("shift_is_added_for_text_that_needs_it", shift_is_added_for_text_that_needs_it),
     ("text_input_follows_the_keyboard_focus", text_input_follows_the_keyboard_focus),
