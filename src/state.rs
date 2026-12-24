@@ -71,6 +71,7 @@ use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
 use crate::text_input::TextInputs;
+use crate::waiting_buffers::{self, WaitingBuffers};
 use crate::xdg_requests::limit_configures;
 use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, View};
 
@@ -285,6 +286,9 @@ pub struct State {
     gpu_buffers: HashMap<ObjectId, ObjectId>,
     /// Destroyed buffers whose textures are to be deleted when no surface shows them anymore.
     dead_buffers: Vec<ObjectId>,
+    /// The buffers on the GPU of commits that wait. Those of them that are destroyed are in here
+    /// and not in `dead_buffers`.
+    waiting_buffers: WaitingBuffers,
     /// Something changed that Slint does not see as a change of an image.
     pub needs_redraw: bool,
 
@@ -447,6 +451,7 @@ impl State {
             pending_imports: Vec::new(),
             gpu_buffers: HashMap::new(),
             dead_buffers: Vec::new(),
+            waiting_buffers: WaitingBuffers::default(),
             needs_redraw: false,
             keymap,
             pressed_keys: HashMap::new(),
@@ -1367,6 +1372,7 @@ impl State {
         let gone = importer.take_gone_driver_buffers();
         self.needs_redraw |= !gone.is_empty();
         self.dead_buffers.extend(gone);
+        self.needs_redraw |= self.waiting_buffers.sort_out(&mut self.dead_buffers);
     }
 
     /// Stops to take buffers on the GPU, because the OpenGL context is about to go away.
@@ -1386,6 +1392,7 @@ impl State {
         self.pending_imports.clear();
         self.gpu_buffers.clear();
         self.dead_buffers.clear();
+        self.waiting_buffers.clear();
     }
 
     /// Slint begins to render a frame, which shows the toplevels the UI knows by now. One
@@ -2174,6 +2181,9 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface(surface);
+        waiting_buffers::track_surface(surface, |state: &mut Self, buffer| {
+            state.importer.as_ref()?.knows(buffer).then_some(&mut state.waiting_buffers)
+        });
         if let Some(client) = surface.client() {
             objects::count(&self.display_handle, &client, surface.id());
         }
@@ -2223,6 +2233,7 @@ impl CompositorHandler for State {
         self.refused.remove(&surface.id());
         self.idle.forget(surface);
         self.presentation.forget(surface);
+        self.waiting_buffers.forget(surface);
         self.text_inputs.surface_destroyed(surface);
         self.pending_imports.retain(|pending| pending != surface);
         if self.is_cursor(surface) {
