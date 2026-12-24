@@ -362,6 +362,18 @@ impl State {
         self.selection = Some(text.into());
     }
 
+    /// Another device for the clipboard, next to the one every client here has.
+    pub fn another_data_device(&self, qh: &QueueHandle<Self>) -> wl_data_device::WlDataDevice {
+        let manager = self.data_device_manager.as_ref().expect("wl_data_device_manager");
+        manager.get_data_device(self.seat.as_ref().expect("wl_seat"), qh, ())
+    }
+
+    /// The same for the primary selection.
+    pub fn another_primary_device(&self, qh: &QueueHandle<Self>) -> primary_device::ZwpPrimarySelectionDeviceV1 {
+        let manager = self.primary_manager.as_ref().expect("primary selection");
+        manager.get_device(self.seat.as_ref().expect("wl_seat"), qh, ())
+    }
+
     /// Starts to drag text from the window, with the button that is down.
     pub fn start_drag(&mut self, qh: &QueueHandle<Self>, text: &str) {
         self.start_drag_with(qh, text, None);

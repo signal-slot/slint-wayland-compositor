@@ -10,6 +10,7 @@ mod brackets;
 mod client;
 mod cursor_scale;
 mod hostile_configures;
+mod hostile_devices;
 mod hostile_limits;
 mod hostile_moves;
 mod hostile_objects;
@@ -3427,6 +3428,9 @@ const TESTS: &[(&str, fn())] = &[
         "hostile_number_of_types_is_cut_for_each_source",
         hostile_selection::hostile_number_of_types_is_cut_for_each_source,
     ),
+    ("hostile_devices_of_clients_that_left_are_forgotten", hostile_devices::of_clients_that_left_are_forgotten),
+    ("hostile_devices_beyond_the_limit", hostile_devices::beyond_the_limit),
+    ("hostile_devices_that_were_released_do_not_count", hostile_devices::that_were_released_do_not_count),
     ("text_is_dragged_from_window_to_window", text_is_dragged_from_window_to_window),
     ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
     ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),
