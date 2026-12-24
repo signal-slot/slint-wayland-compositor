@@ -3,7 +3,8 @@
 A checklist for the owner. What it says about the tree was checked at commit `1b5af10` on
 2026-12-24. There `cargo fmt`, clippy, the protocol tests (320), the unit tests (23), the item
 tests (19), rustdoc, `cargo package`, `scripts/check-package.sh` and `scripts/smoke-test.sh`
-passed, on Rust 1.100.1.
+passed, on Rust 1.100.1. The public API, the open points and the warnings of `cargo package` were
+checked again at `b4642c0`.
 
 ## 1. Before publishing
 
@@ -158,18 +159,35 @@ Yours to decide, faults first. Publishing this list decides none of them.
 
 ### Faults
 
+- A program can still use up the compositor without limit: the limits are per connection, the
+  number of connections is not limited, and a client that keeps making and releasing objects takes
+  the event loop's time. No fix is prepared, and the report that found it does not say whether to
+  fix it before publishing. The other ways a client could end the compositor or
+  make it grow that the checks for hostile requests and long runs found are fixed (`6cbb55c`,
+  `f803006`, `9a2f719`, `9c040c6`).
+- A client can start a drag with the serial of a press in another client's window, and a second
+  `start_drag` with one press makes the UI be told that no drag is going on. A fix is connected's
+  plan #745, item `drag-starts`, not in this tree.
 - A menu stays open when the empty desktop, a title bar or the task bar entry of its own window
   is clicked. A UI can close it by faking a press that hits nothing; a call for it would be an
   addition, which can also come in 0.1.x
   ([Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)).
 - A window that only has the pointer over it, not the keyboard, can take the keyboard by opening
   a menu (seen at `674011a`; the check that allows it is unchanged).
-- The cursor can change one pointer event late, as Slint applies it on pointer events only. The
-  arrow also stays after a menu item is picked until the pointer moves, which is this crate's
-  fault: the window does not get the pointer back when the menu closes. A fix is connected's plan
-  #745, item `fix-menu-pointer`, not in this tree.
+- The cursor can change one pointer event late, as Slint applies it on pointer events only.
 - With Slint's software renderers, `gpu_buffers_unavailable_reason()` stays "Slint has not started
-  to render". Its documentation says so.
+  to render", which is misleading. Its documentation says so. Cosmetic; not applied:
+
+```diff
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -393,3 +393,3 @@ impl State {
+             importer: None,
+-            gpu_unavailable: Some("Slint has not started to render".into()),
++            gpu_unavailable: Some("Slint has not started to render, or its renderer does not tell when it does".into()),
+             rendering: false,
+```
+
 - `pointer-button` passes a negative button on as a large number
   ([Q14](api-review.md#q14-raw-input-in-the-global)); this can be fixed without an API change.
 
@@ -185,7 +203,7 @@ Yours to decide, faults first. Publishing this list decides none of them.
   `syn` 3, which does not compile; `cargo update prettyplease --precise 0.3.0` solves it.
 - The lowest versions that five direct requirements allow do not resolve together; optional
   bounds: `libc` 0.2.183, `async-io` 2.3.2, `wayland-client` 0.31.10, `wayland-protocols` 0.32.8,
-  `wayland-protocols-misc` 0.3.8.
+  `wayland-protocols-misc` 0.3.8. They can wait for a 0.1.x.
 - A new user gets smithay 0.7.1, `Cargo.lock` has 0.7.0. Neither file has to change: what this
   crate compiles of smithay is the same in both. Optional:
   `cargo update -p smithay --precise 0.7.1`.
@@ -193,11 +211,42 @@ Yours to decide, faults first. Publishing this list decides none of them.
   resolution breaks (the weekly job updates Slint only, not smithay); there is no recurring check
   for advisories or yanked versions, and no CI job for the minimum Rust version (1.96 is what
   resolution gave on 2026-12-24).
+- Optional after publishing: a weekly run for smithay like the one for Slint, as a later 0.7.x
+  reaches users without a change here. It was not asked for, and changes to `.github` were kept
+  small.
+- Optional, to raise with Slint: generated code ignores a renamed dependency, and "Cannot find
+  requested import" does not mention a missing direct dependency (`README.md` covers both). The
+  late cursor is Slint issue #15233, where you could comment. Drafts for more points, also for
+  smithay (whose `AI.md` asks not to post generated text: reword them), are in the report of plan
+  #745, item `upstream-texts`.
 
 ### API and package
 
 - The decisions of [the API review](api-review.md#decisions-worth-making-before-publishing). After
-  publishing, a breaking change means 0.2.0.
+  publishing, a breaking change means 0.2.0. [Q2](api-review.md#q2-bind-and-set_event_handler)
+  needs a decision on what happens to windows that exist already: since `aac0606` another `bind()`
+  shows them all, and the first handler gets what is current (`6caf248`), but a later handler, as
+  one next to `bind()` would be, is not told. The event of
+  [Q8](api-review.md#q8-gpu_buffers_unavailable_reason) reaches applications that call `bind()`
+  only together with Q2.
+- What gets frozen is the present surface. Since `9cd222c` (the move to Slint 1.19), work on text
+  input, input methods, idle inhibition, stacking and drag icons added:
+  - `Compositor`: `idle_inhibited`, `set_item_stacking`, `set_stacking_order`, `commit_text`,
+    `set_preedit_text`, `delete_surrounding_text`, `add_input_method`, `spawn_input_method`,
+    `input_method_connected`.
+  - The types `TextInput`, `TextCursor`, `TextInputHints`, `TextInputPurpose` and `DragIcon`, the
+    field `Toplevel::input_method`, and of `Event` the variants `IdleInhibitedChanged`,
+    `TextInputChanged`, `InputMethodConnectedChanged`, `DragChanged` and `DragMoved`.
+  - `.slint`: the component `DragIcon`, `ShellSurfaceItem.stacking`,
+    `WaylandToplevel.input-method`, and in `WaylandCompositor` the properties `idle-inhibited`,
+    `input-method-connected`, `text-input-*` and `drag-*` and the callbacks `item-stacked`,
+    `commit-text`, `set-preedit-text` and `delete-surrounding-text`.
+- The Rust type `ui::ShellSurfaceItem` is gone and `ui::DragIcon` is there instead: Slint generates
+  one only for the last exported component. Exporting another one after `DragIcon` would change
+  that again, so decide before publishing
+  ([Q5](api-review.md#q5-the-module-ui)).
+- The comment on `WaylandToplevel.activated` does not say that `changed` does not fire for a window
+  that is active from the start: raise it in `init` too, as `examples/minimal` does.
 - `categories` is `["gui"]`; `"os::linux-apis"` and `"rendering"` are other valid slugs.
 - Licence: Slint's royalty-free licence does not permit distributing an application that exposes
   Slint's APIs. `README.md` does not mention this, although it matters to who builds a compositor
