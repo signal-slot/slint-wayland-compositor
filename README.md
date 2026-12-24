@@ -161,6 +161,9 @@ system on Slint's linuxkms backend, see its README.
   that have their own (Vivante). How much memory either kind may take is limited
   (`Compositor::set_shm_memory_limit()` and `set_gpu_memory_limit()`). Buffers on the GPU were seen
   to work on boards of the table below; the protocol tests have no GPU.
+- Viewports: a client can have its buffer scaled, and, if it is in shared memory, show only a part
+  of it (`wp_viewport.set_source`). A part that begins or ends within a pixel of the buffer is
+  rounded to whole ones.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter).
@@ -207,6 +210,9 @@ display then.
   full-size windows, new clients got no buffers until the launcher was restarted.
 - Buffer transforms are not applied: what a client draws rotated or flipped, and says so with
   `wl_surface.set_buffer_transform`, is shown the way it is in the buffer.
+- The part of a buffer that a client names with `wp_viewport.set_source` is not cut out of buffers
+  on the GPU and of those with a buffer transform: all of the buffer is shown, scaled to the size
+  the part should have.
 - Touch arrives as a pointer: Slint has no public way to send or receive more than one finger,
   though it recognises two-finger gestures inside, so there is no `wl_touch`. Clients see
   one finger at a time. A second finger does not make a click for the client while the first is

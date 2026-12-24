@@ -23,6 +23,7 @@ mod menu_switch;
 mod refusals;
 mod scale;
 mod subsurface_moves;
+mod viewport;
 
 use std::cell::RefCell;
 use std::os::fd::FromRawFd;
@@ -2913,9 +2914,8 @@ fn surface_damage_goes_through_the_viewport() {
     });
     let toplevel = window.paint(2, vec![Damage::Surface(8, 4, 20, 10)]);
     assert_eq!((toplevel.width, toplevel.height), (80.0, 60.0));
-    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| {
-        drawing(if within(&[(14, 22, 10, 5)], x, y) { 2 } else { 1 })(x, y)
-    });
+    // The source is new, so all of it is converted. What damage does after that is in viewport.rs.
+    assert_shows(&toplevel, (40, 30), |x, y| drawing(2)(x + 10, y + 20));
 }
 
 fn buffer_of_another_size_with_little_damage_is_shown_whole() {
@@ -3612,6 +3612,27 @@ const TESTS: &[(&str, fn())] = &[
     ("buffer_damage_is_all_that_is_converted", buffer_damage_is_all_that_is_converted),
     ("surface_damage_is_scaled_with_the_buffer", surface_damage_is_scaled_with_the_buffer),
     ("surface_damage_goes_through_the_viewport", surface_damage_goes_through_the_viewport),
+    ("viewport_source_is_all_that_is_shown", viewport::source_is_all_that_is_shown),
+    ("viewport_fractional_source_is_rounded_to_whole_pixels", viewport::fractional_source_is_rounded_to_whole_pixels),
+    ("viewport_source_is_scaled_with_the_buffer", viewport::source_is_scaled_with_the_buffer),
+    ("viewport_source_can_change_without_a_new_buffer", viewport::source_can_change_without_a_new_buffer),
+    (
+        "viewport_source_that_changes_and_changes_back_leaves_nothing_stale",
+        viewport::source_that_changes_and_changes_back_leaves_nothing_stale,
+    ),
+    ("viewport_damage_is_moved_into_the_source", viewport::damage_is_moved_into_the_source),
+    (
+        "viewport_part_with_a_pixel_for_each_of_the_output_is_shown_one_to_one",
+        viewport::part_with_a_pixel_for_each_of_the_output_is_shown_one_to_one,
+    ),
+    ("viewport_subsurface_shows_its_source", viewport::subsurface_shows_its_source),
+    ("viewport_cursor_shows_its_source", viewport::cursor_shows_its_source),
+    (
+        "viewport_only_the_source_counts_towards_the_memory_limit",
+        viewport::only_the_source_counts_towards_the_memory_limit,
+    ),
+    ("viewport_buffer_with_a_transform_is_not_cropped", viewport::buffer_with_a_transform_is_not_cropped),
+    ("viewport_hostile_sources_end_only_the_client", viewport::hostile_sources_end_only_the_client),
     (
         "buffer_of_another_size_with_little_damage_is_shown_whole",
         buffer_of_another_size_with_little_damage_is_shown_whole,

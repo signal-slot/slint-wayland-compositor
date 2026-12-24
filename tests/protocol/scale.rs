@@ -43,7 +43,9 @@ fn client_that_drew(fixture: &Fixture, drawn: Drawn) -> (Client, (f32, f32)) {
         let everything = [Damage::Buffer(0, 0, pixels.0, pixels.1)];
         state.paint_pixels(qh, pixels, Format::Argb8888, |_, _| BLUE, &everything);
     });
-    let expected = (pixels.0 as u32, pixels.1 as u32);
+    // The image is of the part that is shown.
+    let shown = source.unwrap_or((pixels.0.into(), pixels.1.into()));
+    let expected = (shown.0 as u32, shown.1 as u32);
     let toplevel = fixture.wait_for_toplevel("scaled", |t| {
         t.views.first().is_some_and(|view| (view.image.size().width, view.image.size().height) == expected)
     });
