@@ -89,20 +89,64 @@ component EntryButton inherits Rectangle {
     }
 }
 
-component CloseButton inherits Rectangle {
+// A round button of a title bar or a tab. The sign is small, the area that reacts around it is
+// large enough for a finger.
+component TitleButton inherits Rectangle {
+    in property <color> highlight: #ffffff60;
+    in property <string> label;
     callback clicked <=> touch.clicked;
 
-    width: 20px;
-    height: 20px;
-    border-radius: 10px;
-    background: touch.has-hover ? #ee6c4d : #ffffff30;
+    width: 48px;
+    height: 48px;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        touch.clicked();
+    }
+
+    Rectangle {
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: touch.has-hover ? root.highlight : #ffffff30;
+
+        @children
+    }
+
+    touch := TouchArea { }
+}
+
+component CloseButton inherits TitleButton {
+    highlight: #ee6c4d;
+    label: "Close";
 
     Text {
         text: "×";
         color: white;
     }
+}
 
-    touch := TouchArea { }
+component MinimizeButton inherits TitleButton {
+    label: "Minimize";
+
+    Rectangle {
+        width: 10px;
+        height: 2px;
+        background: white;
+    }
+}
+
+// Ends what a client asked for when it was maximized or made full screen.
+component RestoreButton inherits TitleButton {
+    label: "Restore";
+
+    Rectangle {
+        width: 10px;
+        height: 8px;
+        border-width: 1px;
+        border-color: white;
+    }
 }
 
 // The sign of a minimized window, in front of its name.
@@ -133,6 +177,11 @@ component ClientWindow inherits Rectangle {
     // Where the window floats.
     in-out property <length> float-x;
     in-out property <length> float-y;
+    // The right and bottom end of what a window can be dragged in.
+    in property <length> drag-right;
+    in property <length> drag-bottom;
+    // How many windows appeared before this one, for where it appears.
+    callback next-place() -> int;
     // The on-screen keyboard is there and types into this window.
     in property <bool> typed-into;
     // The z of this window, for the compositor to know which one is on top.
@@ -161,7 +210,13 @@ component ClientWindow inherits Rectangle {
 
     // This one fills the area, be it because of the mode or because its client asked.
     property <bool> fill: root.fill-mode || toplevel.maximized || toplevel.fullscreen;
-    property <length> bar-height: toplevel.server-decorated && !root.fill ? 30px : 0px;
+    // While the windows float, a client that fills the area gets a title bar to end that
+    // with, unless it draws its own decoration and so has a control for it. In full screen it
+    // draws none.
+    property <bool> restorable: !root.fill-mode && (toplevel.fullscreen || (toplevel.maximized && toplevel.server-decorated));
+    property <length> bar-height: (toplevel.server-decorated && !root.fill) || root.restorable ? 48px : 0px;
+    // The buttons at the right end of the title bar.
+    property <length> buttons-width: 96px;
     // The size to go back to when the window floats again. Windows that never floated
     // get a size that suits most of the demos.
     property <length> float-width: 800px;
@@ -207,10 +262,17 @@ component ClientWindow inherits Rectangle {
         root.float-y += delta-y - root.lift;
         root.lift = 0;
     }
+    // A move leaves enough of the title bar in the window of the launcher to drag it back by:
+    // all of its height, and 120px of its width.
+    function move(delta-x: length, delta-y: length) {
+        root.drag(delta-x, delta-y);
+        root.float-x = max(120px + root.buttons-width - root.width, min(root.float-x, root.drag-right - 120px));
+        root.float-y = max(0px, min(root.float-y, root.drag-bottom - 48px));
+    }
 
     function apply-mode() {
         if root.fill {
-            WaylandCompositor.resize(toplevel.id, root.area-width, root.area-height);
+            WaylandCompositor.resize(toplevel.id, root.area-width, root.area-height - root.bar-height);
         } else {
             WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
         }
@@ -258,7 +320,26 @@ component ClientWindow inherits Rectangle {
     property <float> appear: 0;
     opacity: self.appear;
     animate appear { duration: 250ms; easing: ease-out; }
+    // Puts a new window a step further than the one before it, without leaving the launcher
+    // where the window is small enough for that. Assigned once instead of bound: the index of
+    // a window changes when an earlier one goes away, which is not to move it.
+    function place() {
+        // A window that appears filling the area has not been told a size yet: that is the one
+        // to float with later.
+        if root.fill {
+            root.float-width = toplevel.width;
+            root.float-height = toplevel.height;
+        }
+        let place = root.next-place();
+        let height = toplevel.height + (toplevel.server-decorated ? 48px : 0px);
+        let columns = clamp(floor((root.drag-right - toplevel.width - root.area-x - 16px) / 40px) + 1, 1, 6);
+        let rows = clamp(floor((root.drag-bottom - height - 40px) / 48px) + 1, 1, 6);
+        root.float-x = max(root.area-x, min(root.area-x + 16px + mod(place, columns) * 40px, root.drag-right - toplevel.width));
+        root.float-y = max(0px, min(40px + mod(place, rows) * 48px, root.drag-bottom - height));
+    }
+
     init => {
+        root.place();
         self.settled-fill = self.fill;
         self.appear = 1;
         if root.fill-mode {
@@ -281,6 +362,11 @@ component ClientWindow inherits Rectangle {
         }
         root.apply-mode();
     }
+    changed bar-height => {
+        if root.fill {
+            root.apply-mode();
+        }
+    }
     changed area-width => {
         if root.fill {
             root.apply-mode();
@@ -300,9 +386,14 @@ component ClientWindow inherits Rectangle {
         background: toplevel.activated ? Palette.accent-background : Style.card;
         animate background { duration: 150ms; }
 
+        // Ends where the buttons begin.
         TouchArea {
+            x: 0;
+            width: max(0px, parent.width - root.buttons-width);
             moved => {
-                root.drag(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                if !root.fill {
+                    root.move(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                }
             }
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
@@ -314,7 +405,7 @@ component ClientWindow inherits Rectangle {
 
         Text {
             x: 12px;
-            width: parent.width - 52px;
+            width: parent.width - 16px - root.buttons-width;
             horizontal-alignment: left;
             vertical-alignment: center;
             overflow: elide;
@@ -323,8 +414,24 @@ component ClientWindow inherits Rectangle {
             text: toplevel.title != "" ? toplevel.title : toplevel.app-id;
         }
 
+        // A window that fills the area has no use for being out of the way of others.
+        if !root.restorable: MinimizeButton {
+            x: parent.width - 96px;
+            clicked => {
+                WaylandCompositor.set-minimized(toplevel.id, true);
+            }
+        }
+
+        if root.restorable: RestoreButton {
+            x: parent.width - 96px;
+            clicked => {
+                WaylandCompositor.set-fullscreen(toplevel.id, false);
+                WaylandCompositor.set-maximized(toplevel.id, false);
+            }
+        }
+
         CloseButton {
-            x: parent.width - self.width - 6px;
+            x: parent.width - self.width;
             clicked => {
                 WaylandCompositor.close(toplevel.id);
             }
@@ -341,7 +448,13 @@ component ClientWindow inherits Rectangle {
         // Move the whole window instead of the item within it.
         move-enabled: false;
         dragged(delta-x, delta-y) => {
-            if !root.fill {
+            if root.fill {
+                return;
+            }
+            // Resizing by the top or left edge moves the window as far as its size changes.
+            if root.toplevel.moving {
+                root.move(delta-x, delta-y);
+            } else {
                 root.drag(delta-x, delta-y);
             }
         }
@@ -355,14 +468,14 @@ component ClientWindow inherits Rectangle {
 component ModeSwitch inherits Rectangle {
     in-out property <bool> fill;
 
-    height: 32px;
-    border-radius: 16px;
+    height: 48px;
+    border-radius: 24px;
     background: Style.card.with-alpha(0.9);
 
     Rectangle {
         x: root.fill ? parent.width / 2 : 0;
         width: parent.width / 2;
-        border-radius: 16px;
+        border-radius: 24px;
         background: Palette.accent-background;
         animate x { duration: 200ms; easing: ease-in-out; }
     }
@@ -394,14 +507,40 @@ component WindowTab inherits Rectangle {
     property <bool> active: toplevel.activated && !toplevel.minimized;
     property <length> mark-width: toplevel.minimized ? 16px : 0px;
 
-    width: min(220px, label.preferred-width + 56px + self.mark-width);
+    // Left of the close button there is at least as much to hit as the button is.
+    width: clamp(label.preferred-width + 64px + self.mark-width, 96px, 220px);
+    height: 48px;
+    // Where the tab ends, while it is the one to be seen in the row.
+    callback reveal(left: length, right: length);
+    property <length> shown-at: root.active ? root.x + root.width : -1px;
+    function show() {
+        if root.active {
+            root.reveal(root.x, root.x + root.width);
+        }
+    }
+    changed shown-at => {
+        root.show();
+    }
+    // A new tab has its place only after the row was laid out.
+    property <bool> fresh: true;
+    Timer {
+        interval: 1ms;
+        running: root.fresh;
+        triggered => {
+            root.fresh = false;
+            root.show();
+        }
+    }
     border-radius: 8px;
     border-width: toplevel.minimized ? 1px : 0px;
     border-color: Style.card;
     background: root.active ? Palette.accent-background : touch.has-hover ? Style.card : transparent;
     animate background { duration: 150ms; }
 
+    // Ends where the close button begins.
     touch := TouchArea {
+        x: 0;
+        width: parent.width - 48px;
         clicked => {
             WaylandCompositor.activate(toplevel.id);
         }
@@ -413,7 +552,7 @@ component WindowTab inherits Rectangle {
 
     label := Text {
         x: 12px + root.mark-width;
-        width: parent.width - 44px - root.mark-width;
+        width: parent.width - 60px - root.mark-width;
         horizontal-alignment: left;
         overflow: elide;
         font-size: 0.82rem;
@@ -423,7 +562,7 @@ component WindowTab inherits Rectangle {
     }
 
     CloseButton {
-        x: parent.width - self.width - 6px;
+        x: parent.width - self.width;
         clicked => {
             WaylandCompositor.close(toplevel.id);
         }
@@ -490,7 +629,9 @@ export component LauncherWindow inherits Window {
     // The active window fills the space next to the list, instead of all windows floating.
     in-out property <bool> fill-mode;
     property <length> area-x: root.list-width + 48px;
-    property <length> tab-height: 44px;
+    property <length> tab-height: 52px;
+    // Grows with every window that appears.
+    property <int> opened;
     // Where the windows end: above the keyboard while there is one.
     property <length> area-bottom: keyboard.shown ? keyboard.y : root.height;
     // The windows take the whole space next to the list.
@@ -610,7 +751,8 @@ export component LauncherWindow inherits Window {
             // tabs are that. It is here, beside the windows, to cover none of them, and
             // scrolls rather than pushing the demos out of the list.
             if !root.fill-mode: Flickable {
-                height: min(minimized-list.preferred-height, 3 * 48px);
+                // Half a row more than three, to show that there are others.
+                height: min(minimized-list.preferred-height, 3.5 * 48px);
 
                 minimized-list := VerticalLayout {
                     alignment: start;
@@ -664,18 +806,45 @@ export component LauncherWindow inherits Window {
         height: root.area-bottom;
         background: black;
 
-        HorizontalLayout {
+        // Scrolls when there are more tabs than fit, and to the one of the active window.
+        tabs := Flickable {
+            x: 0;
             y: 0;
+            width: parent.width;
             height: root.tab-height;
-            // The tabs are to be hit with a finger.
-            padding: 6px;
-            padding-top: 2px;
-            padding-bottom: 2px;
-            spacing: 6px;
-            alignment: start;
+            content-width: max(self.width, tab-row.preferred-width);
+            // Closed tabs must not leave the row scrolled past its end.
+            changed content-width => {
+                self.content-x = max(self.content-x, self.width - self.content-width);
+            }
+            changed width => {
+                self.content-x = max(self.content-x, min(0px, self.width - self.content-width));
+            }
 
-            for toplevel in WaylandCompositor.toplevels: WindowTab {
-                toplevel: toplevel;
+            function reveal(left: length, right: length) {
+                if left - 6px < -self.content-x {
+                    self.content-x = 6px - left;
+                } else if right + 6px > self.width - self.content-x {
+                    self.content-x = self.width - right - 6px;
+                }
+            }
+
+            tab-row := HorizontalLayout {
+                x: 0;
+                width: tabs.content-width;
+                height: root.tab-height;
+                padding: 6px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                spacing: 6px;
+                alignment: start;
+
+                for toplevel in WaylandCompositor.toplevels: WindowTab {
+                    toplevel: toplevel;
+                    reveal(left, right) => {
+                        tabs.reveal(left, right);
+                    }
+                }
             }
         }
     }
@@ -686,11 +855,15 @@ export component LauncherWindow inherits Window {
         width: root.width;
         height: root.height;
 
-        for toplevel[index] in WaylandCompositor.toplevels: ClientWindow {
+        for toplevel in WaylandCompositor.toplevels: ClientWindow {
             property <int> order;
 
-            float-x: root.list-width + 64px + Math.mod(index, 6) * 40px;
-            float-y: 40px + Math.mod(index, 6) * 40px;
+            drag-right: root.width;
+            drag-bottom: root.area-bottom;
+            next-place => {
+                root.opened += 1;
+                return root.opened - 1;
+            }
             z: self.order;
             stacking: self.order;
             toplevel: toplevel;
