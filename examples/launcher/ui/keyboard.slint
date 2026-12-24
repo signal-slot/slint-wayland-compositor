@@ -1,11 +1,60 @@
 import { Palette } from "std-widgets.slint";
 import { WaylandCompositor } from "@wayland_compositor";
 
+// Which finger is on the keys, for a press that Slint makes up to be told from a new one.
+//
+// Slint has one pointer. When a second finger lands, it releases the button at the first one,
+// with the id of the second, and says nothing about where that is. When one of the two lifts, it
+// presses the button again for the other: that is the second finger, whose key was not told yet,
+// or the first, which has typed already and must not type once more.
+//
+// For all keys together, as the key at the finger can be another one after a change of the page.
+global Fingers {
+    // The touch-finger-id of the finger that is down, zero for none and for a mouse.
+    property <int> down;
+    // The one Slint released although it may still be down, and where it was in the window.
+    property <int> held;
+    property <length> held-x;
+    property <length> held-y;
+
+    // Returns whether the finger is a new one.
+    public function press(finger: int, x: length, y: length) -> bool {
+        // The second finger can be on something else than the keys, and then not everything
+        // tells them that the first was lifted. So one that comes at another place is a new one.
+        let known = root.held != 0 && finger == root.held && abs(x - root.held-x) < 48px && abs(y - root.held-y) < 48px;
+        root.held = 0;
+        root.down = finger;
+        return !known;
+    }
+    // Returns whether the finger was lifted.
+    public function release(finger: int, x: length, y: length) -> bool {
+        let lifted = finger == root.down;
+        root.held = lifted ? 0 : root.down;
+        root.held-x = x;
+        root.held-y = y;
+        root.down = 0;
+        return lifted;
+    }
+    // Something else than the keys was pressed: whichever finger was on them is lifted.
+    public function forget() {
+        root.held = 0;
+    }
+}
+
+// Acts when it is pressed and not when it is released: Slint tells about the press of a second
+// finger only after the first was lifted, and about its release maybe never.
+//
 // Takes no focus when it is pressed: that stays with the window that is typed into.
-component KeyCap inherits Rectangle {
+export component KeyCap inherits Rectangle {
     in property <string> text;
     in property <bool> highlighted;
-    callback clicked <=> touch.clicked;
+    // Wait until the finger is lifted, for a key that goes away: what is below it must not get
+    // the rest of the touch.
+    in property <bool> on-release;
+    callback tapped;
+
+    // The press that is going on began on this key.
+    property <bool> armed;
 
     // For a finger.
     height: 48px;
@@ -17,7 +66,7 @@ component KeyCap inherits Rectangle {
     accessible-role: button;
     accessible-label: root.text;
     accessible-action-default => {
-        touch.clicked();
+        root.tapped();
     }
 
     Text {
@@ -26,7 +75,30 @@ component KeyCap inherits Rectangle {
         font-size: 20px;
     }
 
-    touch := TouchArea { }
+    touch := TouchArea {
+        pointer-event(event) => {
+            if event.button != PointerEventButton.left {
+                return;
+            }
+            let x = self.absolute-position.x + self.mouse-x;
+            let y = self.absolute-position.y + self.mouse-y;
+            if event.kind == PointerEventKind.down {
+                if Fingers.press(event.touch-finger-id, x, y) {
+                    root.armed = true;
+                    if !root.on-release {
+                        root.tapped();
+                    }
+                }
+            } else if event.kind == PointerEventKind.up {
+                if Fingers.release(event.touch-finger-id, x, y) {
+                    if root.armed && root.on-release && self.mouse-x >= 0 && self.mouse-x < self.width && self.mouse-y >= 0 && self.mouse-y < self.height {
+                        root.tapped();
+                    }
+                    root.armed = false;
+                }
+            }
+        }
+    }
 }
 
 // A row of keys that type what is written on them.
@@ -40,14 +112,14 @@ component CharacterKeys inherits HorizontalLayout {
     for character in root.characters: KeyCap {
         width: root.key-width;
         text: character;
-        clicked => {
+        tapped => {
             root.typed(character);
         }
     }
 }
 
 // Types into the text field of a client. It is there while a client has one, unless an input
-// method client brings a keyboard of its own.
+// method client brings a keyboard of its own, and until the user puts it away.
 //
 // The height is the same whatever the keys are, so that windows need not change their size
 // when the text field does.
@@ -56,19 +128,78 @@ export component Keyboard inherits Rectangle {
     // text field for a moment.
     out property <bool> shown;
     out property <int> toplevel;
+    // The user has put it away although there is something to type into: the moment for a
+    // control that brings it back.
+    out property <bool> put-away: root.wanted && root.dismissed;
 
     // There is something to type into. What was typed into a text field must not end up in
     // whatever has the focus after it.
     property <bool> wanted: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
+    // Put away, until there is a text field anew or one in another window.
+    property <bool> dismissed;
+
+    function put-away-now() {
+        root.dismissed = true;
+        root.shown = false;
+    }
+    public function bring-back() {
+        root.dismissed = false;
+        root.shown = root.wanted;
+    }
+
+    // Clients that go from one text field to another do not always say that there is none in
+    // between, and then all there is to notice is that the text cursor is somewhere else. A press
+    // in the window that moves it once is a tap on a text field, which wants the keyboard. When
+    // the page is scrolled, the cursor moves many times.
+    property <bool> tapping;
+    property <int> cursor-moves;
+    property <length> cursor-x;
+    property <length> cursor-y;
+    property <length> text-input-x: WaylandCompositor.text-input-x;
+    property <length> text-input-y: WaylandCompositor.text-input-y;
+    changed text-input-x => {
+        root.follow-cursor();
+    }
+    changed text-input-y => {
+        root.follow-cursor();
+    }
+    function follow-cursor() {
+        // Both change at once.
+        if root.cursor-x != WaylandCompositor.text-input-x || root.cursor-y != WaylandCompositor.text-input-y {
+            root.cursor-x = WaylandCompositor.text-input-x;
+            root.cursor-y = WaylandCompositor.text-input-y;
+            root.cursor-moves += 1;
+        }
+    }
+    // The user pressed something in the window of a client.
+    public function window-pressed(toplevel: int) {
+        Fingers.forget();
+        if root.put-away && toplevel == root.toplevel {
+            root.follow-cursor();
+            root.cursor-moves = 0;
+            root.tapping = true;
+            tap.restart();
+        }
+    }
+    tap := Timer {
+        interval: 300ms;
+        running: root.tapping;
+        triggered => {
+            root.tapping = false;
+            if root.put-away && root.cursor-moves == 1 {
+                root.bring-back();
+            }
+        }
+    }
 
     // On the way from one text field to the next there is none for a moment, which is not to
     // be seen. When the keyboard appears, windows move and change their size: a tap on a text
     // field should be over by then, or the client takes it for a selection with the pointer.
     Timer {
         interval: 250ms;
-        running: root.shown != root.wanted;
+        running: root.shown != (root.wanted && !root.dismissed);
         triggered => {
-            root.shown = root.wanted;
+            root.shown = root.wanted && !root.dismissed;
         }
     }
 
@@ -83,7 +214,10 @@ export component Keyboard inherits Rectangle {
         if !root.wanted {
             return;
         }
-        root.toplevel = WaylandCompositor.text-input-toplevel;
+        if root.toplevel != WaylandCompositor.text-input-toplevel {
+            root.toplevel = WaylandCompositor.text-input-toplevel;
+            root.dismissed = false;
+        }
         if root.purpose != WaylandCompositor.text-input-purpose {
             root.purpose = WaylandCompositor.text-input-purpose;
             root.start();
@@ -94,6 +228,9 @@ export component Keyboard inherits Rectangle {
         root.page = root.purpose == "digits" || root.purpose == "number" || root.purpose == "phone" || root.purpose == "pin" || root.purpose == "date" || root.purpose == "time" || root.purpose == "datetime" ? "digits" : "letters";
     }
     changed wanted => {
+        if root.wanted {
+            root.dismissed = false;
+        }
         root.follow();
     }
     property <int> text-input-toplevel: WaylandCompositor.text-input-toplevel;
@@ -135,7 +272,9 @@ export component Keyboard inherits Rectangle {
     property <length> key-width: (root.width - 2 * root.gap - 9 * root.gap) / 10;
     // Two of these and seven keys are as wide as ten keys.
     property <length> wide-key-width: 1.5 * root.key-width + 0.5 * root.gap;
-    property <length> pad-key-width: (root.width - 2 * root.gap - 5 * root.gap) / 6;
+    // The keys beside the digits have room for two that are large enough for a finger.
+    property <length> pad-side-width: max(96px + root.gap, (root.width - 7 * root.gap) / 6);
+    property <length> pad-key-width: (root.width - 7 * root.gap - root.pad-side-width) / 5;
 
     property <[[string]]> characters: root.page == "letters" ? (root.shift ? [
         ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
@@ -162,6 +301,14 @@ export component Keyboard inherits Rectangle {
 
     // What is between the keys is not for the window below, and neither is the wheel.
     TouchArea {
+        pointer-event(event) => {
+            // A finger can move off its key while another one is down.
+            if event.kind == PointerEventKind.down {
+                Fingers.press(event.touch-finger-id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            } else if event.kind == PointerEventKind.up {
+                Fingers.release(event.touch-finger-id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
         scroll-event => {
             accept
         }
@@ -200,7 +347,7 @@ export component Keyboard inherits Rectangle {
                 width: root.wide-key-width;
                 text: root.page == "letters" ? "Shift" : "More";
                 highlighted: root.shift;
-                clicked => {
+                tapped => {
                     root.shift = !root.shift;
                 }
             }
@@ -216,7 +363,7 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 width: root.wide-key-width;
                 text: "Backspace";
-                clicked => {
+                tapped => {
                     root.press(Key.Backspace);
                 }
             }
@@ -228,15 +375,24 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 width: root.wide-key-width;
                 text: root.page == "letters" ? "?123" : "abc";
-                clicked => {
+                tapped => {
                     root.show-page(root.page == "letters" ? "symbols" : "letters");
                 }
             }
 
             KeyCap {
                 width: root.key-width;
+                text: "Hide";
+                on-release: true;
+                tapped => {
+                    root.put-away-now();
+                }
+            }
+
+            KeyCap {
+                width: root.key-width;
                 text: ",";
-                clicked => {
+                tapped => {
                     root.type(",");
                 }
             }
@@ -244,7 +400,7 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 horizontal-stretch: 1;
                 text: "Space";
-                clicked => {
+                tapped => {
                     root.type(" ");
                 }
             }
@@ -252,7 +408,7 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 width: root.key-width;
                 text: ".";
-                clicked => {
+                tapped => {
                     root.type(".");
                 }
             }
@@ -260,7 +416,7 @@ export component Keyboard inherits Rectangle {
             KeyCap {
                 width: root.wide-key-width;
                 text: "Return";
-                clicked => {
+                tapped => {
                     root.press(Key.Return);
                 }
             }
@@ -290,32 +446,47 @@ export component Keyboard inherits Rectangle {
         }
 
         VerticalLayout {
+            width: root.pad-side-width;
             spacing: root.gap;
 
             KeyCap {
                 text: "Backspace";
-                clicked => {
+                tapped => {
                     root.press(Key.Backspace);
                 }
             }
 
             KeyCap {
                 text: "Space";
-                clicked => {
+                tapped => {
                     root.type(" ");
                 }
             }
 
-            KeyCap {
-                text: "abc";
-                clicked => {
-                    root.show-page("letters");
+            HorizontalLayout {
+                spacing: root.gap;
+
+                KeyCap {
+                    width: (root.pad-side-width - root.gap) / 2;
+                    text: "abc";
+                    tapped => {
+                        root.show-page("letters");
+                    }
+                }
+
+                KeyCap {
+                    width: (root.pad-side-width - root.gap) / 2;
+                    text: "Hide";
+                    on-release: true;
+                    tapped => {
+                        root.put-away-now();
+                    }
                 }
             }
 
             KeyCap {
                 text: "Return";
-                clicked => {
+                tapped => {
                     root.press(Key.Return);
                 }
             }

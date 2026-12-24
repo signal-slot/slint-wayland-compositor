@@ -25,6 +25,14 @@ An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has
 that takes text, for devices with only a touch screen. Windows make room for it, and it stays
 away while an input method client is connected.
 
+Its Hide key puts it away and gives the windows their space back, to reach what it covers. The
+text field stays in use. The Keyboard button at the bottom left brings the keyboard back, and it
+comes back by itself with the next text field, be it because the client says so or because a
+tap moves the text cursor.
+
+It needs a client with the protocol text-input-v3. Slint has it, and so were GTK 3, GTK 4 and
+Qt 6.12 seen to have; Qt 5.15 and Qt 6.4 do not.
+
 ## On a board, without a windowing system
 
 ```sh
