@@ -32,6 +32,7 @@ mod refusals;
 mod scale;
 mod submenu;
 mod subsurface_moves;
+mod transforms;
 mod viewport;
 
 use std::cell::RefCell;
@@ -2978,11 +2979,14 @@ fn buffer_with_a_transform_is_shown_whole_whatever_its_damage() {
     for (number, transform) in [(2, Transform::_90), (3, Transform::_180), (4, Transform::Flipped)] {
         window.client.run(move |state, _| state.surface().set_buffer_transform(transform));
         let toplevel = window.paint(number, vec![Damage::Surface(0, 0, 10, 10)]);
-        assert_shows(&toplevel, DamagedWindow::SIZE, drawing(number));
+        transforms::assert_upright(&toplevel, transform, drawing(number));
     }
     window.client.run(|state, _| state.surface().set_buffer_transform(Transform::Normal));
     let toplevel = window.paint(1, vec![Damage::Surface(0, 0, 10, 10)]);
-    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| drawing(if x < 10 && y < 10 { 1 } else { 4 })(x, y));
+    assert_shows(&toplevel, DamagedWindow::SIZE, drawing(1));
+    // Without a transform before and after, the damage counts again.
+    let toplevel = window.paint(4, vec![Damage::Surface(0, 0, 10, 10)]);
+    assert_shows(&toplevel, DamagedWindow::SIZE, |x, y| drawing(if x < 10 && y < 10 { 4 } else { 1 })(x, y));
 }
 
 fn damage_outside_of_the_buffer_does_no_harm() {
@@ -3842,7 +3846,6 @@ const TESTS: &[(&str, fn())] = &[
         "viewport_only_the_source_counts_towards_the_memory_limit",
         viewport::only_the_source_counts_towards_the_memory_limit,
     ),
-    ("viewport_buffer_with_a_transform_is_not_cropped", viewport::buffer_with_a_transform_is_not_cropped),
     ("viewport_hostile_sources_end_only_the_client", viewport::hostile_sources_end_only_the_client),
     (
         "buffer_of_another_size_with_little_damage_is_shown_whole",
@@ -3857,6 +3860,36 @@ const TESTS: &[(&str, fn())] = &[
         "buffer_with_a_transform_is_shown_whole_whatever_its_damage",
         buffer_with_a_transform_is_shown_whole_whatever_its_damage,
     ),
+    ("every_transform_is_undone", transforms::every_transform_is_undone),
+    ("every_transform_with_a_buffer_scale", transforms::every_transform_with_a_buffer_scale),
+    ("every_transform_with_a_viewport_source", transforms::every_transform_with_a_viewport_source),
+    ("every_transform_with_a_scale_and_a_source", transforms::every_transform_with_a_scale_and_a_source),
+    (
+        "every_transform_is_converted_whole_whatever_the_damage",
+        transforms::every_transform_is_converted_whole_whatever_the_damage,
+    ),
+    ("every_transform_without_its_alpha", transforms::every_transform_without_its_alpha),
+    ("transform_changes_without_a_new_buffer", transforms::transform_changes_without_a_new_buffer),
+    (
+        "transform_of_a_subsurface_changes_with_the_parent",
+        transforms::transform_of_a_subsurface_changes_with_the_parent,
+    ),
+    (
+        "transform_that_changes_and_changes_back_leaves_nothing_stale",
+        transforms::transform_that_changes_and_changes_back_leaves_nothing_stale,
+    ),
+    (
+        "transform_that_moves_the_source_out_of_the_buffer",
+        transforms::transform_that_moves_the_source_out_of_the_buffer,
+    ),
+    ("transform_of_a_drag_icon", transforms::transform_of_a_drag_icon),
+    ("transform_of_a_cursor", transforms::transform_of_a_cursor),
+    ("transform_of_a_single_pixel_changes_nothing", transforms::transform_of_a_single_pixel_changes_nothing),
+    (
+        "transform_is_shown_one_to_one_at_a_fractional_scale",
+        transforms::transform_is_shown_one_to_one_at_a_fractional_scale,
+    ),
+    ("transform_keeps_the_logical_size_at_other_scales", transforms::transform_keeps_the_logical_size_at_other_scales),
     ("damage_outside_of_the_buffer_does_no_harm", damage_outside_of_the_buffer_does_no_harm),
     ("flood_of_damage_costs_no_more_than_the_whole_buffer", flood_of_damage_costs_no_more_than_the_whole_buffer),
     (

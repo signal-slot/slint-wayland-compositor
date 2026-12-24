@@ -1,7 +1,7 @@
 //! The part of a buffer in shared memory that the source of a viewport names is all that is
 //! shown of it, and all that is copied.
 
-use wayland_client::protocol::{wl_output::Transform, wl_shm::Format};
+use wayland_client::protocol::wl_shm::Format;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 
 use crate::client::{Damage, Extra};
@@ -246,18 +246,6 @@ pub fn only_the_source_counts_towards_the_memory_limit() {
     });
     fixture.wait("the window to go", || fixture.toplevel("one").is_none());
     assert_eq!(fixture.refusals.borrow().last().unwrap().reason, RefusalReason::TooLarge);
-}
-
-/// Until transforms are applied, a part of a buffer that has one cannot be told.
-pub fn buffer_with_a_transform_is_not_cropped() {
-    let window = DamagedWindow::new();
-    window.client.run(|state, qh| {
-        state.surface().set_buffer_transform(Transform::_90);
-        set_source(state, qh, (10.0, 20.0, 40.0, 30.0));
-    });
-    let toplevel = window.paint(2, vec![EVERYTHING]);
-    assert_shows(&toplevel, DamagedWindow::SIZE, drawing(2));
-    assert_eq!((toplevel.views[0].width, toplevel.views[0].height), (80.0, 60.0));
 }
 
 pub fn hostile_sources_end_only_the_client() {

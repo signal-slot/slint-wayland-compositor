@@ -907,6 +907,25 @@ impl State {
 
 /// For cursors and icons that are drawn for a fractional scale.
 impl State {
+    /// The surface of the subsurface made last.
+    pub fn subsurface_surface(&self) -> &wl_surface::WlSurface {
+        self.subsurface.as_ref().expect("a subsurface")
+    }
+
+    /// Shows a new buffer in a surface, with a color for every pixel of it.
+    pub fn paint_on(
+        &self,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        (width, height): (i32, i32),
+        color: impl Fn(i32, i32) -> u32,
+    ) {
+        let pixels = (0..width * height).flat_map(|i| color(i % width, i / width).to_le_bytes()).collect();
+        surface.attach(Some(&self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels)), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+    }
+
     pub fn cursor_surface(&self) -> &wl_surface::WlSurface {
         self.cursor.as_ref().expect("a cursor")
     }

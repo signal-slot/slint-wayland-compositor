@@ -182,6 +182,8 @@ system on Slint's linuxkms backend, see its README.
 - Viewports: a client can have its buffer scaled, and, if it is in shared memory, show only a part
   of it (`wp_viewport.set_source`). A part that begins or ends within a pixel of the buffer is
   rounded to whole ones.
+- Buffer transforms, for buffers in shared memory: what a client has drawn rotated or flipped, and
+  says so with `wl_surface.set_buffer_transform`, is shown upright.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter).
@@ -226,11 +228,10 @@ display then.
 - Buffers of a driver's own protocol (`bind-wayland-display`) are not freed by the compositor when
   the client destroys them or is gone. On the STM32MP257F-DK, after about 270 starts of clients with
   full-size windows, new clients got no buffers until the launcher was restarted.
-- Buffer transforms are not applied: what a client draws rotated or flipped, and says so with
-  `wl_surface.set_buffer_transform`, is shown the way it is in the buffer.
-- The part of a buffer that a client names with `wp_viewport.set_source` is not cut out of buffers
-  on the GPU and of those with a buffer transform: all of the buffer is shown, scaled to the size
-  the part should have.
+- Transform and source are not applied to buffers on the GPU. What a client draws rotated or
+  flipped, and says so with `wl_surface.set_buffer_transform`, is shown the way it is in the
+  buffer. Of a part that is named with `wp_viewport.set_source`, all of the buffer is shown, scaled
+  to the size the part should have.
 - Touch arrives as a pointer: Slint has no public way to send or receive more than one finger,
   though it recognises two-finger gestures inside, so there is no `wl_touch`. Clients see
   one finger at a time. A second finger does not make a click for the client while the first is

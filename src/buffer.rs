@@ -3,11 +3,14 @@
 use std::collections::HashMap;
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use smithay::backend::renderer::utils::RendererSurfaceState;
+use smithay::backend::renderer::utils::{RendererSurfaceState, RendererSurfaceStateUserData};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::Resource;
-use smithay::utils::{Buffer as BufferCoord, Rectangle, Transform};
+use smithay::utils::{Buffer as BufferCoord, Logical, Point, Rectangle, Size, Transform};
+use smithay::wayland::compositor::{
+    is_sync_subsurface, with_surface_tree_upward, BufferAssignment, SurfaceAttributes, TraversalAction,
+};
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
@@ -72,8 +75,10 @@ pub struct ShmLayout {
     width: i32,
     height: i32,
     format: wl_shm::Format,
-    /// The part of the buffer that the image shows.
+    /// The part of the buffer that the image shows, in pixels of the buffer.
     part: Area,
+    /// What the client did to its content, which is undone in the image.
+    transform: Transform,
 }
 
 impl ShmLayout {
@@ -85,14 +90,18 @@ impl ShmLayout {
 
 /// The layout of the buffer a surface shows, or `None` if that is not a wl_shm buffer.
 pub fn shm_layout(surface: &RendererSurfaceState) -> Option<ShmLayout> {
-    let source = source_in_buffer(surface);
     with_buffer_contents(surface.buffer()?, |_, _, data: BufferData| ShmLayout {
         width: data.width,
         height: data.height,
         format: data.format,
-        part: shown_part(data.width, data.height, source),
+        part: shown_part(data.width, data.height, source_in_buffer(surface, (data.width, data.height))),
+        transform: surface.buffer_transform(),
     })
     .ok()
+}
+
+fn is_shm(buffer: &WlBuffer) -> bool {
+    with_buffer_contents(buffer, |_, _, _| ()).is_ok()
 }
 
 /// Whether the viewport of a surface leaves the buffer whole.
@@ -102,23 +111,86 @@ fn has_whole_source(surface: &RendererSurfaceState) -> bool {
 }
 
 /// Whether the image of a surface is what the source of its viewport names, and nothing else of
-/// the buffer. If not, the image is that of the whole buffer.
-///
-/// That is not so for buffers on the GPU, which Slint gets whole, and for those with a transform:
-/// they are shown the way they are in the buffer, so there is no telling which part that would be.
+/// the buffer. If not, the image is that of the whole buffer: Slint gets buffers on the GPU whole.
 pub fn shows_source(surface: &RendererSurfaceState) -> bool {
-    has_whole_source(surface)
-        || (surface.buffer_transform() == Transform::Normal
-            && surface.buffer().is_some_and(|buffer| with_buffer_contents(buffer, |_, _, _| ()).is_ok()))
+    has_whole_source(surface) || surface.buffer().is_some_and(|buffer| is_shm(buffer))
 }
 
 /// The source of the viewport of a surface in pixels of its buffer, or `None` for all of it.
-fn source_in_buffer(surface: &RendererSurfaceState) -> Option<Rectangle<f64, BufferCoord>> {
-    if surface.buffer_transform() != Transform::Normal || has_whole_source(surface) {
+fn source_in_buffer(surface: &RendererSurfaceState, size: (i32, i32)) -> Option<Rectangle<f64, BufferCoord>> {
+    if has_whole_source(surface) {
         return None;
     }
-    let size = surface.buffer_size()?.to_f64();
-    Some(surface.view()?.src.to_buffer(f64::from(surface.buffer_scale()), surface.buffer_transform(), &size))
+    let [start, _, _, end] =
+        corners_in_buffer(surface.view()?.src, surface.buffer_scale(), surface.buffer_transform(), size.into());
+    let size = Size::from(((end.x - start.x).abs(), (end.y - start.y).abs()));
+    Some(Rectangle::new((start.x.min(end.x), start.y.min(end.y)).into(), size))
+}
+
+/// Where the corners of what a surface shows are in its buffer, in pixels of the buffer and not
+/// rounded: top left, top right, bottom left and bottom right, as seen on the surface.
+///
+/// The source of the viewport is in the coordinates that are left after the transform and the
+/// scale of the buffer. This looks at no pixels and is right for buffers of every kind.
+pub fn corners_in_buffer(
+    source: Rectangle<f64, Logical>,
+    scale: i32,
+    transform: Transform,
+    size: Size<i32, BufferCoord>,
+) -> [Point<f64, BufferCoord>; 4] {
+    let scale = f64::from(scale);
+    let (left, right) = (source.loc.x * scale, (source.loc.x + source.size.w) * scale);
+    let (top, bottom) = (source.loc.y * scale, (source.loc.y + source.size.h) * scale);
+    [(left, top), (right, top), (left, bottom), (right, bottom)]
+        .map(|(x, y)| point_in_buffer(x, y, transform, size.to_f64()))
+}
+
+/// Where a point of the content of a surface is in its buffer. Both are in pixels of the buffer,
+/// `size` is that of the buffer.
+///
+/// The client has flipped its content from left to right if the transform says so, and then
+/// turned it counterclockwise. smithay 0.7.0 has functions like this, but not all of them agree.
+fn point_in_buffer(x: f64, y: f64, transform: Transform, size: Size<f64, BufferCoord>) -> Point<f64, BufferCoord> {
+    let Size { w: width, h: height, .. } = size;
+    match transform {
+        Transform::Normal => (x, y),
+        Transform::_90 => (y, height - x),
+        Transform::_180 => (width - x, height - y),
+        Transform::_270 => (width - y, x),
+        Transform::Flipped => (width - x, y),
+        Transform::Flipped90 => (y, x),
+        Transform::Flipped180 => (x, height - y),
+        Transform::Flipped270 => (width - y, height - x),
+    }
+    .into()
+}
+
+/// Has a new transform take effect that a client committed without a new buffer, for the surfaces
+/// smithay is about to look at because of the commit.
+///
+/// smithay 0.7.0 looks at the transform of a surface only together with a new buffer, while the
+/// protocol has it count from the commit on. So smithay is given the buffer it has once more, which
+/// it neither releases nor takes for damaged. Buffers on the GPU are left alone.
+pub fn note_transforms(surface: &WlSurface) {
+    if is_sync_subsurface(surface) {
+        return;
+    }
+    with_surface_tree_upward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, states, _| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+            let data = data.lock().unwrap();
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let attributes = attributes.current();
+            if attributes.buffer.is_none() && data.buffer_transform() != attributes.buffer_transform.into() {
+                let shown = data.buffer().filter(|buffer| is_shm(buffer));
+                attributes.buffer = shown.map(|buffer| BufferAssignment::NewBuffer(WlBuffer::clone(buffer)));
+            }
+        },
+        |_, _, _| true,
+    );
 }
 
 /// The pixels of a buffer that are shown of a source.
@@ -212,13 +284,15 @@ pub fn is_showable(buffer: &WlBuffer) -> bool {
     .unwrap_or(false)
 }
 
-/// Copies the part of a wl_shm buffer that its layout names into an image. Returns `None` for
-/// anything else, and for buffers that, with all their pixels, are larger than
+/// Copies the part of a wl_shm buffer that its layout names into an image, upright. Returns
+/// `None` for anything else, and for buffers that, with all their pixels, are larger than
 /// [`MAX_DIMENSION`] or [`MAX_SHM_PIXELS`].
 ///
 /// With a previous image, only the damage is read from the buffer and everything else is what
-/// that image shows. The result is a new image in any case: Slint compares images by the
-/// pointer to their pixels, so it would not notice one that was changed in place.
+/// that image shows. With a transform, the damage does not count: smithay 0.7.0 gets damage in
+/// surface coordinates wrong for some of them. The result is a new image in any case: Slint
+/// compares images by the pointer to their pixels, so it would not notice one that was changed in
+/// place.
 pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option<Previous>) -> Option<Image> {
     let part = layout.part;
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
@@ -231,6 +305,9 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
         // SAFETY: smithay keeps the pool mapped for the duration of the callback and the
         // range was checked against `len` by `extent()`.
         let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+        if layout.transform != Transform::Normal {
+            return Some(Image::from_rgba8_premultiplied(upright_pixels(src, &extent, part, layout.transform)));
+        }
 
         let base = previous.and_then(|previous| {
             let areas = damaged_areas(previous.damage, part)?;
@@ -253,10 +330,8 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
             for y in top..bottom {
                 let line = &src[offset + (part.top + y) * stride..][..row];
                 let line = &line[(part.left + left) * 4..(part.left + right) * 4];
-                // Both formats are little endian 32 bit words, so B, G, R, A in memory.
-                // Wayland colors are premultiplied, like the image created below.
                 for (dst, bgra) in out[y * width..][left..right].iter_mut().zip(line.as_chunks::<4>().0) {
-                    *dst = Rgba8Pixel { r: bgra[2], g: bgra[1], b: bgra[0], a: if opaque { 255 } else { bgra[3] } };
+                    *dst = rgba(bgra, opaque);
                 }
             }
         }
@@ -264,6 +339,61 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
     })
     .ok()
     .flatten()
+}
+
+/// Both formats are little endian 32 bit words, so B, G, R, A in memory. Wayland colors are
+/// premultiplied, like the images made of them.
+#[inline(always)]
+fn rgba(bgra: &[u8; 4], opaque: bool) -> Rgba8Pixel {
+    Rgba8Pixel { r: bgra[2], g: bgra[1], b: bgra[0], a: if opaque { 255 } else { bgra[3] } }
+}
+
+/// The width and height of the pieces a buffer is turned in by 90 degrees. Each pixel of a row
+/// comes from another row of the buffer then: in pieces, what one row has brought into the cache
+/// is still there for the next. Smaller ones than this were slower, as they come back to the same
+/// pages of memory more often.
+const TURNED_PIECE: usize = 128;
+
+/// The pixels of a part of a buffer, with what the client did to its content undone. The part has
+/// to be within the buffer.
+fn upright_pixels(src: &[u8], extent: &Extent, part: Area, transform: Transform) -> SharedPixelBuffer<Rgba8Pixel> {
+    let Extent { offset, stride, opaque, .. } = *extent;
+    // Where the first pixel is, in a buffer of one by one.
+    let first = point_in_buffer(0.0, 0.0, transform, (1.0, 1.0).into());
+    let (from_right, from_bottom) = (first.x == 1.0, first.y == 1.0);
+    let row = |y: usize| {
+        let y = if from_bottom { part.bottom - 1 - y } else { part.top + y };
+        &src[offset + y * stride..][part.left * 4..part.right * 4]
+    };
+    let turned = matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270);
+    let (width, height) = if turned { (part.height(), part.width()) } else { (part.width(), part.height()) };
+    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32);
+    let out = pixels.make_mut_slice();
+
+    if !turned {
+        for (y, out) in out.chunks_exact_mut(width).enumerate() {
+            let line = row(y).as_chunks::<4>().0;
+            if from_right {
+                out.iter_mut().zip(line.iter().rev()).for_each(|(dst, bgra)| *dst = rgba(bgra, opaque));
+            } else {
+                out.iter_mut().zip(line).for_each(|(dst, bgra)| *dst = rgba(bgra, opaque));
+            }
+        }
+        return pixels;
+    }
+    // A column of the image is a row of the buffer.
+    for top in (0..height).step_by(TURNED_PIECE) {
+        for left in (0..width).step_by(TURNED_PIECE) {
+            for x in left..(left + TURNED_PIECE).min(width) {
+                let line = row(x).as_chunks::<4>().0;
+                for y in top..(top + TURNED_PIECE).min(height) {
+                    let column = if from_right { height - 1 - y } else { y };
+                    out[y * width + x] = rgba(&line[column], opaque);
+                }
+            }
+        }
+    }
+    pixels
 }
 
 /// Some of the pixels of a buffer or an image, and within it.
@@ -366,6 +496,25 @@ mod tests {
         // smithay refuses such buffers, there is no pixel to be left.
         let source = Rectangle::new((0.0, 0.0).into(), (5.0, 5.0).into());
         assert_eq!(shown_part(0, -5, Some(source)), area(0, 0, 0, 0));
+    }
+
+    /// A source of 6.5 to 27.5 by 11 to 25.5 pixels, in a buffer of 100 by 60.
+    #[test]
+    fn corners_of_a_fractional_source_for_every_transform() {
+        let source = Rectangle::new((3.25, 5.5).into(), (10.5, 7.25).into());
+        for (transform, corners) in [
+            (Transform::Normal, [(6.5, 11.0), (27.5, 11.0), (6.5, 25.5), (27.5, 25.5)]),
+            (Transform::_90, [(11.0, 53.5), (11.0, 32.5), (25.5, 53.5), (25.5, 32.5)]),
+            (Transform::_180, [(93.5, 49.0), (72.5, 49.0), (93.5, 34.5), (72.5, 34.5)]),
+            (Transform::_270, [(89.0, 6.5), (89.0, 27.5), (74.5, 6.5), (74.5, 27.5)]),
+            (Transform::Flipped, [(93.5, 11.0), (72.5, 11.0), (93.5, 25.5), (72.5, 25.5)]),
+            (Transform::Flipped90, [(11.0, 6.5), (11.0, 27.5), (25.5, 6.5), (25.5, 27.5)]),
+            (Transform::Flipped180, [(6.5, 49.0), (27.5, 49.0), (6.5, 34.5), (27.5, 34.5)]),
+            (Transform::Flipped270, [(89.0, 53.5), (89.0, 32.5), (74.5, 53.5), (74.5, 32.5)]),
+        ] {
+            let expected = corners.map(Point::from);
+            assert_eq!(corners_in_buffer(source, 2, transform, (100, 60).into()), expected, "{transform:?}");
+        }
     }
 
     #[test]
