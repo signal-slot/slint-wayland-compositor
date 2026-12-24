@@ -41,6 +41,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCa
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod frame_callbacks;
+mod gaps_text;
 mod hostile_xdg;
 mod program_start;
 mod rebind;
@@ -3352,6 +3353,26 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("input_method_popup_and_keyboard_grab_do_nothing", input_method_popup_and_keyboard_grab_do_nothing),
     ("input_method_is_started_with_its_own_connection", input_method_is_started_with_its_own_connection),
+    ("gaps_text_passwords_and_sensitive_data_are_sensitive", gaps_text::passwords_and_sensitive_data_are_sensitive),
+    ("gaps_text_destroyed_text_inputs_do_not_count", gaps_text::destroyed_text_inputs_do_not_count),
+    (
+        "gaps_text_pending_text_input_state_does_not_survive_leaving",
+        gaps_text::pending_text_input_state_does_not_survive_leaving,
+    ),
+    ("gaps_text_enable_drops_pending_text_input_state", gaps_text::enable_drops_pending_text_input_state),
+    ("gaps_text_input_method_deletes_no_part_of_a_character", gaps_text::input_method_deletes_no_part_of_a_character),
+    (
+        "gaps_text_kept_surrounding_text_does_not_grow_without_limit",
+        gaps_text::kept_surrounding_text_does_not_grow_without_limit,
+    ),
+    (
+        "gaps_text_preedit_text_replaces_the_selection_in_the_kept_text",
+        gaps_text::preedit_text_replaces_the_selection_in_the_kept_text,
+    ),
+    ("gaps_text_preedit_cursor_does_not_count_nul_bytes", gaps_text::preedit_cursor_does_not_count_nul_bytes),
+    ("gaps_text_empty_cursor_rectangle_is_not_told", gaps_text::empty_cursor_rectangle_is_not_told),
+    ("gaps_text_unavailable_input_method_gets_no_role_error", gaps_text::unavailable_input_method_gets_no_role_error),
+    ("gaps_text_unavailable_input_method_types_nothing", gaps_text::unavailable_input_method_types_nothing),
     ("only_one_window_is_active", only_one_window_is_active),
     ("compositor_sizes_and_closes_windows", compositor_sizes_and_closes_windows),
     ("client_asks_to_be_moved", client_asks_to_be_moved),
