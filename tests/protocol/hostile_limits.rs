@@ -33,7 +33,7 @@ fn flush(connection: &Connection) {
 }
 
 /// Waits until the compositor has handled all there is. The connection may still be full.
-fn wait_until_handled(connection: &Connection) {
+pub fn wait_until_handled(connection: &Connection) {
     while let Err(WaylandError::Io(error)) = connection.roundtrip() {
         if error.kind() != std::io::ErrorKind::WouldBlock {
             return;
@@ -58,13 +58,13 @@ fn wait_for_error(connection: &Connection) {
 impl Scene {
     /// Has the hostile client do something that is allowed, and returns when the compositor has
     /// handled it.
-    fn send(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
+    pub fn send(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
         self.run_and_wait(command, wait_until_handled);
     }
 
     /// Has the hostile client do something it is disconnected for. That has to be the last
     /// request.
-    fn send_too_much(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
+    pub fn send_too_much(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
         self.run_and_wait(command, wait_for_error);
     }
 
@@ -93,7 +93,7 @@ impl Scene {
 
     /// The hostile client is gone as it went beyond a limit its interface has no error for, and
     /// only that client.
-    fn expect_no_memory(&self, interface: &str) {
+    pub fn expect_no_memory(&self, interface: &str) {
         const NO_MEMORY: u32 = 2;
         self.fixture.wait("the hostile window to be removed", || self.fixture.toplevel("hostile").is_none());
         let error = || self.hostile.connection.backend().last_error();
@@ -111,7 +111,7 @@ impl Scene {
     }
 
     /// The client is still there, and what it draws is shown.
-    fn expect_not_disturbed(&self) {
+    pub fn expect_not_disturbed(&self) {
         assert!(self.hostile.connection.backend().last_error().is_none());
         self.hostile.run(|state, qh| state.paint(qh, 90, 60, BLUE));
         self.fixture.wait_for_toplevel("hostile", |t| t.width == 90.0);

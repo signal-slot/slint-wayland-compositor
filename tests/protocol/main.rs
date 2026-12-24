@@ -8,6 +8,7 @@ mod activation_order;
 mod client;
 mod hostile_limits;
 mod hostile_moves;
+mod hostile_objects;
 mod hostile_popups;
 mod hostile_requests;
 mod hostile_selection;
@@ -3457,6 +3458,9 @@ const TESTS: &[(&str, fn())] = &[
         "hostile_xdg_extreme_positioner_places_the_popup_at_the_limit",
         hostile_xdg::extreme_positioner_places_the_popup_at_the_limit,
     ),
+    ("hostile_objects_as_many_as_allowed_and_one_more", hostile_objects::as_many_as_allowed_and_one_more),
+    ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
+    ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
     ("hostile_limits_subsurfaces_nested_from_the_root_down", hostile_limits::subsurfaces_nested_from_the_root_down),
     ("hostile_limits_subsurfaces_nested_from_the_leaf_up", hostile_limits::subsurfaces_nested_from_the_leaf_up),
     (

@@ -55,6 +55,12 @@ const MAX_FEEDBACK: u64 = MAX_WAITING_COMMITS;
 /// is two to four per window, and video players have some dozens.
 const MAX_SHM_POOLS: usize = 512;
 
+/// How many surfaces, seats, pointers, keyboards, touches and outputs a client can have, all
+/// together, see `crate::objects`. Toolkits have one or two surfaces per window, and a handful of
+/// the others. This is four times [`MAX_TREE_SURFACES`], so several windows have room for far more
+/// subsurfaces than any is known to use. To remove as many takes about as long as a frame.
+pub const MAX_LISTED_OBJECTS: usize = 4096;
+
 /// `wl_display.error.no_memory`. There is no Rust type for the interface on the server side.
 const NO_MEMORY: u32 = 2;
 
@@ -62,8 +68,13 @@ const NO_MEMORY: u32 = 2;
 ///
 /// If the request creates an object, that has to be initialized before, see [`identify`].
 pub fn end_client(display: &DisplayHandle, resource: &impl Resource, message: &str) {
+    end_client_of(display, resource.id(), message);
+}
+
+/// The same with the id of any object of the client.
+pub fn end_client_of(display: &DisplayHandle, object: ObjectId, message: &str) {
     let handle = display.backend_handle();
-    let Ok(client) = handle.get_client(resource.id()) else { return };
+    let Ok(client) = handle.get_client(object.clone()) else { return };
     let mut wl_display = None;
     let _ = handle.with_all_objects_for(client, |id| {
         if id.protocol_id() == 1 {
@@ -72,7 +83,7 @@ pub fn end_client(display: &DisplayHandle, resource: &impl Resource, message: &s
     });
     // libwayland-server, which is in use with the feature `bind-wayland-display`, does not give
     // away the wl_display. What counts is that the client goes, and the message.
-    let id = wl_display.unwrap_or_else(|| resource.id());
+    let id = wl_display.unwrap_or(object);
     handle.post_error(id, NO_MEMORY, CString::new(message).unwrap_or_default());
 }
 

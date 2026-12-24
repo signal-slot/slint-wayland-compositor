@@ -62,6 +62,7 @@ use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::Keymap;
 use crate::limits::{Regions, ShmPools};
+use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
 use crate::text_input::TextInputs;
@@ -77,6 +78,8 @@ pub struct ClientState {
     pid: Option<u32>,
     /// Its pools of shared memory, see `crate::limits`.
     pub shm_pools: Mutex<ShmPools>,
+    /// How many objects it has that smithay keeps in lists.
+    pub objects: Objects,
 }
 
 impl ClientState {
@@ -1604,6 +1607,9 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface(surface);
+        if let Some(client) = surface.client() {
+            objects::count(&self.display_handle, &client, surface.id());
+        }
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -2002,8 +2008,7 @@ impl OutputHandler for State {}
 smithay::delegate_dmabuf!(State);
 // xdg_shell is in `crate::xdg_requests`.
 smithay::delegate_xdg_decoration!(State);
-smithay::delegate_seat!(State);
-smithay::delegate_output!(State);
+// wl_seat and what is made with it, and wl_output, are in `crate::objects`.
 smithay::delegate_cursor_shape!(State);
 smithay::delegate_fractional_scale!(State);
 smithay::delegate_viewporter!(State);

@@ -26,6 +26,7 @@ use smithay::wayland::compositor::{CompositorState, RegionUserData, SubsurfaceUs
 use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
 use crate::limits::{self, end_client, identify, ShmPools};
+use crate::objects;
 use crate::state::{ClientState, State};
 
 /// Where damage and regions end, in both directions. No surface gets anywhere near it, and what
@@ -81,6 +82,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
+        objects::forget(surface, client.clone());
         <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, surface, data);
     }
 }

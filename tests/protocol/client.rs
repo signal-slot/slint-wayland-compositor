@@ -11,7 +11,7 @@ use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
     wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
-    wl_subsurface, wl_surface,
+    wl_subsurface, wl_surface, wl_touch,
 };
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
@@ -92,6 +92,8 @@ pub struct Log {
 
 pub struct State {
     log: Arc<Mutex<Log>>,
+    /// The registry, and the names of the globals with their interfaces.
+    registry: Option<(wl_registry::WlRegistry, Vec<(u32, String)>)>,
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -757,6 +759,21 @@ impl State {
         self.compositor.as_ref().expect("wl_compositor")
     }
 
+    pub fn seat(&self) -> &wl_seat::WlSeat {
+        self.seat.as_ref().expect("wl_seat")
+    }
+
+    /// Binds a global once more.
+    pub fn bind_again<I>(&self, qh: &QueueHandle<Self>, version: u32) -> I
+    where
+        I: Proxy + 'static,
+        Self: Dispatch<I, ()>,
+    {
+        let (registry, globals) = self.registry.as_ref().expect("the registry");
+        let (name, _) = globals.iter().find(|(_, interface)| interface == I::interface().name).expect("the global");
+        registry.bind(*name, version, qh, ())
+    }
+
     /// Draws a square in the window. The damage is up to the caller, sizes are in pixels.
     pub fn paint_with_damage(
         &mut self,
@@ -837,6 +854,7 @@ impl Client {
         let handle = connection.clone();
         let mut state = State {
             log: log.clone(),
+            registry: None,
             compositor: None,
             shm: None,
             wm_base: None,
@@ -941,6 +959,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
     ) {
         let wl_registry::Event::Global { name, interface, version } = event else { return };
         state.log.lock().unwrap().globals.push(interface.clone());
+        state.registry.get_or_insert_with(|| (registry.clone(), Vec::new())).1.push((name, interface.clone()));
         match interface.as_str() {
             "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(4), qh, ())),
             "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
@@ -1033,6 +1052,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        // Those a test binds in addition are left alone.
+        if state.seat.as_ref() != Some(seat) {
+            return;
+        }
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(capabilities) } = event {
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 state.pointer = Some(seat.get_pointer(qh, ()));
@@ -1430,6 +1453,7 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for State {
 
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(State: ignore wl_touch::WlTouch);
 delegate_noop!(State: ignore zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
 delegate_noop!(State: ignore zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
