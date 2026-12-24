@@ -1,0 +1,139 @@
+//! Sizes and positions in requests of xdg_shell that are checked before smithay sees them.
+//!
+//! smithay 0.7.0 makes sizes of what clients send without looking at the sign, and adds up what
+//! is in an `xdg_positioner` without looking at the range. Debug builds panic over that, which
+//! ends the compositor and with it every other client; in release builds the values wrap around.
+//! The interfaces that is about are dispatched by hand below: what the protocol forbids is a
+//! protocol error, what is only extreme is cut down, and everything else is forwarded. The rest
+//! of the file is what `delegate_xdg_shell!` stands for, without these interfaces.
+
+use smithay::reexports::wayland_protocols::xdg::shell::server::{
+    xdg_popup::XdgPopup,
+    xdg_positioner::{self, XdgPositioner},
+    xdg_surface::{self, XdgSurface},
+    xdg_toplevel::{self, XdgToplevel},
+    xdg_wm_base::XdgWmBase,
+};
+use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::{
+    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource as _,
+};
+use smithay::wayland::shell::xdg::{
+    XdgPositionerUserData, XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData,
+};
+
+use crate::state::State;
+use crate::MAX_SIZE;
+
+/// Cuts a stretch that is not empty down to the part between `-MAX_SIZE` and `MAX_SIZE`, of
+/// which at least one pixel is left. An empty or negative one stays what it is.
+fn clip(position: &mut i32, length: &mut i32) {
+    if *length > 0 {
+        let end = position.saturating_add(*length);
+        *position = (*position).clamp(-MAX_SIZE, MAX_SIZE - 1);
+        *length = end.clamp(*position + 1, MAX_SIZE) - *position;
+    }
+}
+
+/// Cuts down what a positioner is told, so that no sum of it gets anywhere near the end of an
+/// `i32`. A size that is not allowed is still not allowed afterwards.
+fn limit(request: &mut xdg_positioner::Request) {
+    use xdg_positioner::Request;
+    match request {
+        Request::SetSize { width, height } | Request::SetParentSize { parent_width: width, parent_height: height } => {
+            *width = (*width).min(MAX_SIZE);
+            *height = (*height).min(MAX_SIZE);
+        }
+        Request::SetAnchorRect { x, y, width, height } => {
+            clip(x, width);
+            clip(y, height);
+        }
+        Request::SetOffset { x, y } => {
+            *x = (*x).clamp(-MAX_SIZE, MAX_SIZE);
+            *y = (*y).clamp(-MAX_SIZE, MAX_SIZE);
+        }
+        _ => {}
+    }
+}
+
+impl Dispatch<XdgPositioner, XdgPositionerUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        positioner: &XdgPositioner,
+        mut request: xdg_positioner::Request,
+        data: &XdgPositionerUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        // The size and the anchor rectangle are checked by smithay.
+        if let xdg_positioner::Request::SetParentSize { parent_width, parent_height } = request {
+            if parent_width < 0 || parent_height < 0 {
+                positioner.post_error(xdg_positioner::Error::InvalidInput, "the size of the parent is negative");
+                return;
+            }
+        }
+        limit(&mut request);
+        <XdgShellState as Dispatch<_, _, Self>>::request(state, client, positioner, request, data, display, data_init);
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, positioner: &XdgPositioner, data: &XdgPositionerUserData) {
+        <XdgShellState as Dispatch<_, _, Self>>::destroyed(state, client, positioner, data);
+    }
+}
+
+impl Dispatch<XdgSurface, XdgSurfaceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        surface: &XdgSurface,
+        request: xdg_surface::Request,
+        data: &XdgSurfaceUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        // An extreme geometry needs no limit: smithay cuts it down to what the surfaces cover,
+        // with sums that cannot overflow.
+        if let xdg_surface::Request::SetWindowGeometry { width, height, .. } = request {
+            if width <= 0 || height <= 0 {
+                surface.post_error(xdg_surface::Error::InvalidSize, "the size of the window geometry is not positive");
+                return;
+            }
+        }
+        <XdgShellState as Dispatch<_, _, Self>>::request(state, client, surface, request, data, display, data_init);
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, surface: &XdgSurface, data: &XdgSurfaceUserData) {
+        <XdgShellState as Dispatch<_, _, Self>>::destroyed(state, client, surface, data);
+    }
+}
+
+impl Dispatch<XdgToplevel, XdgShellSurfaceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        toplevel: &XdgToplevel,
+        request: xdg_toplevel::Request,
+        data: &XdgShellSurfaceUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use xdg_toplevel::Request;
+        if let Request::SetMinSize { width, height } | Request::SetMaxSize { width, height } = request {
+            if width < 0 || height < 0 {
+                toplevel.post_error(xdg_toplevel::Error::InvalidSize, "the minimum or maximum size is negative");
+                return;
+            }
+        }
+        <XdgShellState as Dispatch<_, _, Self>>::request(state, client, toplevel, request, data, display, data_init);
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, toplevel: &XdgToplevel, data: &XdgShellSurfaceUserData) {
+        <XdgShellState as Dispatch<_, _, Self>>::destroyed(state, client, toplevel, data);
+    }
+}
+
+// The rest of `delegate_xdg_shell!`.
+delegate_global_dispatch!(State: [XdgWmBase: ()] => XdgShellState);
+delegate_dispatch!(State: [XdgWmBase: XdgWmBaseUserData] => XdgShellState);
+delegate_dispatch!(State: [XdgPopup: XdgShellSurfaceUserData] => XdgShellState);

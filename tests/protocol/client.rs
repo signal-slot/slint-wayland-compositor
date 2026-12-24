@@ -154,6 +154,34 @@ pub struct Popup;
 /// Marks a single pixel buffer.
 pub struct SinglePixel;
 
+/// What the tests with odd sizes and positions in xdg_shell are made of.
+impl State {
+    pub fn positioner(&self, qh: &QueueHandle<Self>) -> xdg_positioner::XdgPositioner {
+        self.wm_base.as_ref().expect("xdg_wm_base").create_positioner(qh, ())
+    }
+
+    /// Opens a popup of one color where the positioner says. It draws in the size given here.
+    pub fn open_popup_at(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        positioner: &xdg_positioner::XdgPositioner,
+        width: i32,
+        height: i32,
+        color: u32,
+    ) {
+        let surface = self.compositor.as_ref().expect("wl_compositor").create_surface(qh, ());
+        let xdg_surface = self.wm_base.as_ref().expect("xdg_wm_base").get_xdg_surface(&surface, qh, Popup);
+        let popup = xdg_surface.get_popup(self.xdg_surface.as_ref(), positioner, qh, ());
+        surface.commit();
+        self.popup = Some((surface, width, height, color));
+        self.popup_role = Some((xdg_surface, popup));
+    }
+
+    pub fn popup(&self) -> &xdg_popup::XdgPopup {
+        &self.popup_role.as_ref().expect("a popup").1
+    }
+}
+
 const TEXT: &str = "text/plain;charset=utf-8";
 
 impl State {
