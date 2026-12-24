@@ -16,7 +16,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            libfontconfig1-dev libxkbcommon-dev libwayland-dev libinput-dev libudev-dev libgbm-dev libseat-dev
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libinput-dev libudev-dev libgbm-dev libseat-dev \
+            xvfb libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -27,3 +28,4 @@ jobs:
       - run: cargo doc --no-deps -p slint-wayland-compositor
         env:
           RUSTDOCFLAGS: -D warnings
+      - run: scripts/check-package.sh
