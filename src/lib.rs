@@ -109,6 +109,11 @@ pub struct View {
     /// whole number.
     pub height: f32,
     /// What the client drew, usually larger than the logical size when the output is scaled.
+    ///
+    /// If the client drew it into a buffer on the GPU, the image is not a copy: it is good
+    /// only as long as the compositor reports it, so until the next [`Event`] that says
+    /// something else about the toplevel, and only in the window the compositor is bound to.
+    /// An image kept for longer shows nothing, or what another client has drawn.
     pub image: slint::Image,
     /// The surface belongs to a popup like a menu, and not to the window itself.
     pub popup: bool,
@@ -269,7 +274,9 @@ pub enum Cursor {
     Named(&'static str),
     /// A picture of the client.
     Image {
-        /// The picture.
+        /// The picture. If it is in a buffer on the GPU, it is good only until the next
+        /// [`Event::CursorChanged`], and only in the window the compositor is bound to, see
+        /// [`View::image`].
         image: slint::Image,
         /// Horizontal position of the pixel of the image that is where the pointer is, in
         /// logical pixels.
@@ -286,7 +293,9 @@ pub enum Cursor {
 /// What follows the pointer while a client drags something, see [`Event::DragChanged`].
 #[derive(Clone, Debug)]
 pub struct DragIcon {
-    /// The picture.
+    /// The picture. If it is in a buffer on the GPU, it is good only until the next
+    /// [`Event::DragChanged`], and only in the window the compositor is bound to, see
+    /// [`View::image`].
     pub image: slint::Image,
     /// Horizontal position of the left edge of the image relative to the pointer, in
     /// logical pixels.
@@ -382,6 +391,14 @@ type DragPositionSetter = Box<dyn Fn(f32, f32)>;
 struct Core {
     display: Display<State>,
     state: State,
+}
+
+impl Drop for Core {
+    /// The importer has to go before the display, whose field is dropped first. Unlike what
+    /// `Inner` does before this, it is also done after a panic, as it asks nothing of the rest.
+    fn drop(&mut self) {
+        self.state.drop_importer();
+    }
 }
 
 struct Inner {
@@ -1329,9 +1346,10 @@ impl Compositor {
     /// all toplevels there are. The component bound before shows none from then on, and the
     /// other properties of its global stay what they were.
     ///
-    /// When the window of the component bound before goes away after that, clients may get no
-    /// buffers on the GPU anymore and have to use shared memory: its end can take with it
-    /// what was set up for the new window. (This is from reading the code, not tried.)
+    /// Buffers on the GPU belong to one window. Slint tells what it renders with only with the
+    /// first frame of a window that is shown. If the window has rendered before it is bound,
+    /// also because it was bound earlier, clients have to use shared memory until it is hidden
+    /// and shown again. (That is from reading the code of Slint 1.19, not tried.)
     ///
     /// The callbacks hold a [`Compositor`], so the compositor lives as long as the component,
     /// and as long as those that were bound before.
@@ -1345,7 +1363,11 @@ impl Compositor {
         let global = component.global::<ui::WaylandCompositor>();
         global.set_socket_name(self.socket_name().into());
         let window: *const slint::Window = component.window();
-        self.inner.bound_window.set(window);
+        let before = self.inner.bound_window.replace(window);
+        if !before.is_null() && before != window {
+            // It has another OpenGL context, in which the textures there mean nothing.
+            self.inner.with(|_, state| state.rendering_teardown());
+        }
 
         let weak = component.as_weak();
         self.inner.redraw.replace(Some(Box::new(move || {
@@ -1425,10 +1447,13 @@ impl Compositor {
                 slint::RenderingState::AfterRendering => {
                     // What clients draw now can be in the next frame. This is also what
                     // keeps them from drawing more often than Slint does.
-                    inner.with(|_, state| state.send_frames(Occasion::Rendered));
+                    inner.with(|_, state| {
+                        state.free_dead_buffers();
+                        state.send_frames(Occasion::Rendered);
+                    });
                 }
                 slint::RenderingState::RenderingTeardown => {
-                    inner.with_deferred(|state| state.rendering_teardown());
+                    inner.with_deferred(|state| state.context_ends());
                 }
                 _ => {}
             }

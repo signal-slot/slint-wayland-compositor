@@ -65,6 +65,8 @@ struct Texture {
 
 pub struct GpuImporter {
     egl: EGLDisplay,
+    /// The context the textures are in, only to tell whether it is the current one.
+    context: egl_ffi::egl::types::EGLContext,
     gl: gl::Gles2,
     /// What became of the dmabufs clients created, by the id of their `wl_buffer`.
     dmabuf_images: HashMap<ObjectId, EglImage>,
@@ -96,16 +98,37 @@ impl BufferCount {
         Ok(())
     }
 
-    /// Takes those out of the destroyed buffers that no surface shows, and out of the count.
-    /// `shown` has the buffer of each surface, by the id of the surface. The others stay in
-    /// both: a surface goes on to show a buffer that its client has destroyed.
+    /// Takes the destroyed buffers out of the count that no surface is going to show, while
+    /// their textures are still there. `shown` has the buffer of each surface, by the id of
+    /// the surface: what it shows, or will once that has a texture.
     #[allow(clippy::mutable_key_type)] // neither the hash nor `==` read what can change
-    fn take_unshown(&mut self, dead: &mut Vec<ObjectId>, shown: &HashMap<ObjectId, ObjectId>) -> Vec<ObjectId> {
+    fn make_room(&mut self, dead: &[ObjectId], shown: &HashMap<ObjectId, ObjectId>) {
+        if dead.is_empty() {
+            return;
+        }
+        let shown: HashSet<&ObjectId> = shown.values().collect();
+        for buffer in dead.iter().filter(|buffer| !shown.contains(buffer)) {
+            self.pixels.remove(buffer);
+        }
+    }
+
+    /// Takes those out of the destroyed buffers that no surface needs, and out of the count.
+    /// `shown` is that of [`Self::make_room`], `borrowed` has the buffers whose textures the
+    /// images of the surfaces borrow: a surface that waits for a texture has the image of
+    /// another buffer until then. The others stay in both, as a surface goes on to show a
+    /// buffer that its client has destroyed.
+    #[allow(clippy::mutable_key_type)] // see `make_room()`
+    fn take_unshown<'a>(
+        &mut self,
+        dead: &mut Vec<ObjectId>,
+        shown: &'a HashMap<ObjectId, ObjectId>,
+        borrowed: impl Iterator<Item = &'a ObjectId>,
+    ) -> Vec<ObjectId> {
         if dead.is_empty() {
             return Vec::new();
         }
-        let shown: HashSet<&ObjectId> = shown.values().collect();
-        let unshown: Vec<ObjectId> = dead.extract_if(.., |buffer| !shown.contains(buffer)).collect();
+        let needed: HashSet<&ObjectId> = shown.values().chain(borrowed).collect();
+        let unshown: Vec<ObjectId> = dead.extract_if(.., |buffer| !needed.contains(buffer)).collect();
         for buffer in &unshown {
             self.pixels.remove(buffer);
         }
@@ -138,8 +161,11 @@ impl GpuImporter {
     ///
     /// # Safety
     ///
-    /// `get_proc_address` has to resolve the functions of the current context, and the
-    /// importer may only be used and dropped while that context is current.
+    /// `get_proc_address` has to resolve the functions of the current context, and
+    /// [`Self::import`] may only be called while that context is current. The importer can be
+    /// dropped at any time on this thread, as long as a `wl_display` that was given to
+    /// [`Self::bind_wayland_display`] exists: if another context is current, or none, the
+    /// textures are left to the end of theirs.
     pub unsafe fn new(get_proc_address: &dyn Fn(&CStr) -> *const c_void) -> Result<Self, String> {
         use egl_ffi::egl;
 
@@ -182,6 +208,7 @@ impl GpuImporter {
 
         Ok(Self {
             egl,
+            context,
             gl,
             dmabuf_images: HashMap::new(),
             textures: HashMap::new(),
@@ -191,6 +218,13 @@ impl GpuImporter {
             #[cfg(feature = "bind-wayland-display")]
             driver_buffers: DriverBuffers::default(),
         })
+    }
+
+    /// Whether the OpenGL context that is current is the one the textures are in. In any other,
+    /// like that of another window, their names are those of something else.
+    pub fn is_current(&self) -> bool {
+        // SAFETY: EGL is loaded, and this only asks for the state of the thread.
+        unsafe { egl_ffi::egl::GetCurrentContext() == self.context }
     }
 
     /// What to tell clients about dmabufs: the device to render on, so that nothing has to
@@ -352,8 +386,12 @@ impl GpuImporter {
 
         let origin =
             if y_inverted { BorrowedOpenGLTextureOrigin::BottomLeft } else { BorrowedOpenGLTextureOrigin::TopLeft };
-        // SAFETY: the texture exists until `forget()` deletes it, which happens when the
-        // buffer is destroyed and no surface shows it anymore.
+        // SAFETY: the texture is in the context Slint renders with, and exists until `forget()`
+        // deletes it or that context ends. While the importer is used, `forget()` is only
+        // called for buffers that are destroyed and whose texture no image of a surface borrows
+        // anymore, and only after a frame before which the UI was told what is shown instead.
+        // An image the application keeps for longer is not known here: it shows nothing, or
+        // whatever texture has the name by then.
         let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
             .origin(origin)
             .build();
@@ -372,21 +410,37 @@ impl GpuImporter {
         Vec::new()
     }
 
+    /// Stops to count those of the destroyed buffers that [`Self::forget_unshown`] will free
+    /// after the frame, so that they do not take the room of what is imported for it. `shown`
+    /// has the buffer on the GPU of each surface that shows one, or will in this frame.
+    #[allow(clippy::mutable_key_type)] // see `BufferCount::make_room()`
+    pub fn make_room(&mut self, dead: &[ObjectId], shown: &HashMap<ObjectId, ObjectId>) {
+        self.count.make_room(dead, shown);
+    }
+
     /// Frees what belongs to those of the destroyed buffers that no surface shows, and takes
-    /// them out of `dead`. `shown` has the buffer of each surface that shows one on the GPU.
-    /// The OpenGL context has to be current.
-    #[allow(clippy::mutable_key_type)] // see `BufferCount::take_unshown()`
-    pub fn forget_unshown(&mut self, dead: &mut Vec<ObjectId>, shown: &HashMap<ObjectId, ObjectId>) {
-        for buffer in self.count.take_unshown(dead, shown) {
+    /// them out of `dead`. `shown` has the buffer on the GPU of each surface that shows one,
+    /// `borrowed` those the images of the surfaces were made of.
+    #[allow(clippy::mutable_key_type)] // see `BufferCount::make_room()`
+    pub fn forget_unshown<'a>(
+        &mut self,
+        dead: &mut Vec<ObjectId>,
+        shown: &'a HashMap<ObjectId, ObjectId>,
+        borrowed: impl Iterator<Item = &'a ObjectId>,
+    ) {
+        for buffer in self.count.take_unshown(dead, shown, borrowed) {
             self.forget(&buffer);
         }
     }
 
-    /// Frees what belongs to a buffer. The OpenGL context has to be current.
+    /// Frees what belongs to a buffer. No image of it may be drawn anymore. If the OpenGL
+    /// context of the texture is not the current one, the texture stays until that ends.
     fn forget(&mut self, buffer: &ObjectId) {
         if let Some(texture) = self.textures.remove(buffer) {
-            // SAFETY: the context is current and the texture is one of ours.
-            unsafe { self.gl.DeleteTextures(1, &texture.id.get()) };
+            if self.is_current() {
+                // SAFETY: the texture is one of ours, in the context that is current.
+                unsafe { self.gl.DeleteTextures(1, &texture.id.get()) };
+            }
         }
         if let Some(image) = self.dmabuf_images.remove(buffer) {
             self.destroy_image(image);
@@ -394,7 +448,8 @@ impl GpuImporter {
     }
 
     pub fn destroy_image(&self, image: EglImage) {
-        // SAFETY: the image was created on this display and is not used anymore.
+        // SAFETY: the image was created on this display and is not used anymore. This needs no
+        // context, and a texture that was made of the image keeps the memory by itself.
         unsafe { egl_ffi::egl::DestroyImageKHR(**self.egl.get_display_handle(), image) };
     }
 }
@@ -540,48 +595,138 @@ mod tests {
         assert_eq!(kept.get(&new), Some(&"new"));
         assert_eq!(buffers.0, [new]);
     }
+}
 
-    /// Room for two of the buffers below, which have one pixel.
-    fn count_of(buffers: &[&ObjectId]) -> BufferCount {
-        BufferCount { pixels: buffers.iter().map(|buffer| ((*buffer).clone(), 1)).collect(), pixel_limit: 2 }
+/// What becomes of destroyed buffers, which takes no OpenGL to find out.
+#[cfg(test)]
+#[allow(clippy::mutable_key_type)] // neither the hash nor `==` read what can change
+mod count_tests {
+    use std::iter::empty;
+    use std::os::unix::net::UnixStream;
+    use std::slice::from_ref;
+    use std::sync::Arc;
+
+    use smithay::reexports::wayland_server::protocol::wl_buffer;
+    use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, Display};
+
+    use super::*;
+
+    struct Server;
+
+    impl Dispatch<WlBuffer, ()> for Server {
+        fn request(
+            _: &mut Self,
+            _: &Client,
+            _: &WlBuffer,
+            _: wl_buffer::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
+    /// Ids of different objects. Any will do for the surfaces as well.
+    fn ids<const COUNT: usize>() -> [ObjectId; COUNT] {
+        let display = Display::<Server>::new().unwrap();
+        let (_client, stream) = UnixStream::pair().unwrap();
+        let mut handle = display.handle();
+        let client = handle.insert_client(stream, Arc::new(())).unwrap();
+        std::array::from_fn(|_| client.create_resource::<WlBuffer, (), Server>(&handle, 1, ()).unwrap().id())
+    }
+
+    /// The buffers have one pixel each.
+    fn count_of(buffers: &[&ObjectId], pixel_limit: usize) -> BufferCount {
+        BufferCount { pixels: buffers.iter().map(|buffer| ((*buffer).clone(), 1)).collect(), pixel_limit }
     }
 
     #[test]
-    #[allow(clippy::mutable_key_type)] // see `BufferCount::take_unshown()`
     fn texture_stays_and_counts_while_a_surface_shows_its_buffer() {
-        let mut server = Fixture::new();
-        let (buffer, other) = (server.create_buffer(FIRST), server.create_buffer(FIRST + 1));
-        // Any ids do for the surfaces.
-        let surfaces = [server.create_buffer(FIRST + 2), server.create_buffer(FIRST + 3)];
-        let mut count = count_of(&[&buffer, &other]);
-        let mut shown = HashMap::from(surfaces.clone().map(|surface| (surface, buffer.clone())));
-        let mut buffers = DriverBuffers(vec![buffer.clone(), other.clone()]);
-        server.destroy_buffer(FIRST);
-        let mut dead = buffers.take_gone();
-        assert_eq!(dead, std::slice::from_ref(&buffer));
+        let [buffer, other, first, second] = ids();
+        let mut count = count_of(&[&buffer, &other], 2);
+        let mut shown = HashMap::from([(first.clone(), buffer.clone()), (second.clone(), buffer.clone())]);
+        let mut dead = vec![buffer.clone()];
 
-        assert_eq!(count.take_unshown(&mut dead, &shown), [], "two surfaces show it");
+        // As in a frame: before it, room is made, after it, textures are deleted.
+        count.make_room(&dead, &shown);
+        assert_eq!(count.take_unshown(&mut dead, &shown, empty()), [], "two surfaces show it");
         assert!(count.admit(1, 1).is_err(), "still counted");
-        shown.insert(surfaces[0].clone(), other);
-        assert_eq!(count.take_unshown(&mut dead, &shown), [], "one surface shows it");
+        shown.insert(first, other);
+        count.make_room(&dead, &shown);
+        assert_eq!(count.take_unshown(&mut dead, &shown, empty()), [], "one surface shows it");
         assert!(count.admit(1, 1).is_err(), "still counted");
-        shown.remove(&surfaces[1]);
-        assert_eq!(count.take_unshown(&mut dead, &shown), [buffer], "no surface shows it");
+        shown.remove(&second);
+        assert_eq!(count.take_unshown(&mut dead, &shown, empty()), [buffer], "no surface shows it");
         assert!(count.admit(1, 1).is_ok(), "no longer counted");
         assert_eq!(dead, []);
-        assert_eq!(count.take_unshown(&mut dead, &shown), [], "told once");
+        assert_eq!(count.take_unshown(&mut dead, &shown, empty()), [], "told once");
     }
 
     #[test]
-    #[allow(clippy::mutable_key_type)] // see `BufferCount::take_unshown()`
-    fn texture_goes_at_once_if_no_surface_shows_its_buffer() {
-        let server = Fixture::new();
-        let (shown, unshown) = (server.create_buffer(FIRST), server.create_buffer(FIRST + 1));
-        let surface = server.create_buffer(FIRST + 2);
-        let mut count = count_of(&[&shown, &unshown]);
+    fn texture_goes_with_the_next_frame_if_no_surface_shows_its_buffer() {
+        let [shown, unshown, surface] = ids();
+        let mut count = count_of(&[&shown, &unshown], 2);
         let mut dead = vec![shown.clone(), unshown.clone()];
-        assert_eq!(count.take_unshown(&mut dead, &HashMap::from([(surface, shown.clone())])), [unshown]);
-        assert_eq!(dead, std::slice::from_ref(&shown));
+        let surfaces = HashMap::from([(surface, shown.clone())]);
+        assert_eq!(count.take_unshown(&mut dead, &surfaces, empty()), [unshown]);
+        assert_eq!(dead, from_ref(&shown));
         assert_eq!(count.pixels.keys().collect::<Vec<_>>(), [&shown]);
+    }
+
+    /// The surface has committed a new buffer, but its image is that of the old one until the
+    /// new one has a texture.
+    #[test]
+    fn texture_stays_while_an_image_borrows_it_but_makes_room_for_the_next() {
+        let [old, new, surface] = ids();
+        let mut count = count_of(&[&old], 1);
+        let shown = HashMap::from([(surface, new.clone())]);
+        let mut dead = vec![old.clone()];
+        assert_eq!(count.take_unshown(&mut dead, &shown, [&old].into_iter()), [], "the image borrows it");
+        assert_eq!(dead, from_ref(&old));
+        assert!(count.admit(1, 1).is_err(), "still counted");
+
+        count.make_room(&dead, &shown);
+        assert!(count.admit(1, 1).is_ok(), "the new one takes its place");
+        assert_eq!(dead, from_ref(&old), "its texture is still to be deleted");
+        count.pixels.insert(new.clone(), 1);
+        assert_eq!(count.take_unshown(&mut dead, &shown, [&new].into_iter()), [old]);
+        assert_eq!(count.pixels.keys().collect::<Vec<_>>(), [&new]);
+    }
+
+    /// A buffer that is destroyed after the commit and before the frame still gets its texture.
+    #[test]
+    fn buffer_that_waits_for_its_texture_is_kept_and_counted() {
+        let [buffer, surface] = ids();
+        let mut count = count_of(&[&buffer], 1);
+        let shown = HashMap::from([(surface, buffer.clone())]);
+        let mut dead = vec![buffer.clone()];
+        count.make_room(&dead, &shown);
+        assert_eq!(count.take_unshown(&mut dead, &shown, empty()), []);
+        assert!(count.admit(1, 1).is_err(), "still counted");
+        assert_eq!(dead, [buffer]);
+    }
+
+    /// Every surface of a client shows a buffer the client has destroyed, one more each frame.
+    #[test]
+    fn destroying_what_is_shown_does_not_get_around_the_limit() {
+        const LIMIT: usize = 8;
+        let ids: [ObjectId; 4 * LIMIT] = ids();
+        let (buffers, surfaces) = ids.split_at(2 * LIMIT);
+        let mut count = count_of(&[], LIMIT);
+        let (mut shown, mut dead) = (HashMap::new(), Vec::new());
+        for (buffer, surface) in buffers.iter().zip(surfaces) {
+            if count.admit(1, 1).is_ok() {
+                count.pixels.insert(buffer.clone(), 1);
+                shown.insert(surface.clone(), buffer.clone());
+                dead.push(buffer.clone());
+            }
+            count.make_room(&dead, &shown);
+            assert_eq!(count.take_unshown(&mut dead, &shown, shown.values()), []);
+        }
+        assert_eq!((count.pixels.len(), dead.len()), (LIMIT, LIMIT));
+
+        shown.clear();
+        assert_eq!(count.take_unshown(&mut dead, &shown, empty()).len(), LIMIT);
+        assert!(count.pixels.is_empty());
     }
 }
