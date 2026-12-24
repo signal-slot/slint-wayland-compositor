@@ -14,6 +14,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings   # clean
 cargo fmt --check                                                      # clean; rustfmt.toml sets 120 columns
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor   # clean; every public item is documented
 
+cargo test --lib                         # unit tests of the library; CI does not run them
 cargo test --test protocol               # the compositor against a real Wayland client, no screen needed
 cargo test --test protocol -- pointer    # only the tests whose name contains "pointer"
 
