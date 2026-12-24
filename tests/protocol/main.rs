@@ -27,6 +27,7 @@ mod hostile_requests;
 mod hostile_selection;
 mod input_region;
 mod key_levels;
+mod keypad_release;
 mod late_handler;
 mod lost_source;
 mod menu_focus;
@@ -3436,6 +3437,13 @@ const TESTS: &[(&str, fn())] = &[
     ("key_levels_shortcuts_keep_the_shift_that_is_held", key_levels::shortcuts_keep_the_shift_that_is_held),
     ("key_levels_alt_gr_of_another_keymap", key_levels::alt_gr_of_another_keymap),
     ("key_levels_repeated_presses_and_released_keys", key_levels::repeated_presses_and_released_keys),
+    ("keypad_release_after_num_lock_went_off", keypad_release::keypad_release_after_num_lock_went_off),
+    ("keypad_release_after_num_lock_went_on", keypad_release::keypad_release_after_num_lock_went_on),
+    ("keypad_release_of_5", keypad_release::keypad_release_of_5),
+    ("keypad_release_with_end_and_1_held", keypad_release::keypad_release_with_end_and_1_held),
+    ("keypad_release_with_point_and_comma_held", keypad_release::keypad_release_with_point_and_comma_held),
+    ("keypad_release_leaves_a_key_held_with_another", keypad_release::keypad_release_leaves_a_key_held_with_another),
+    ("keypad_release_with_alt_gr_that_is_not_told", keypad_release::keypad_release_with_alt_gr_that_is_not_told),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
     ("shift_is_added_for_text_that_needs_it", shift_is_added_for_text_that_needs_it),
     ("brackets_go_up_when_shift_is_released_first", brackets::go_up_when_shift_is_released_first),
