@@ -44,6 +44,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCa
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod frame_callbacks;
+mod gaps;
 mod gaps_text;
 mod hostile_xdg;
 mod popup_edges;
@@ -3718,6 +3719,16 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_objects_as_many_as_allowed_and_one_more", hostile_objects::as_many_as_allowed_and_one_more),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
+    ("views_leave_the_shadow_outside", gaps::views_leave_the_shadow_outside),
+    ("frame_callbacks_of_subsurfaces_and_cursors", gaps::frame_callbacks_of_subsurfaces_and_cursors),
+    ("drag_over_nothing_leaves", gaps::drag_over_nothing_leaves),
+    ("keys_are_not_left_down", gaps::keys_are_not_left_down),
+    ("resize_stays_within_its_rules", gaps::resize_stays_within_its_rules),
+    ("output_follows_size_and_scale", gaps::output_follows_size_and_scale),
+    ("shared_memory_limit_is_exact", gaps::shared_memory_limit_is_exact),
+    ("destroyed_objects_are_gone", gaps::destroyed_objects_are_gone),
+    ("popup_of_a_client_without_input", gaps::popup_of_a_client_without_input),
+    ("popup_reposition_is_answered", gaps::popup_reposition_is_answered),
     ("hostile_limits_subsurfaces_nested_from_the_root_down", hostile_limits::subsurfaces_nested_from_the_root_down),
     ("hostile_limits_subsurfaces_nested_from_the_leaf_up", hostile_limits::subsurfaces_nested_from_the_leaf_up),
     (
