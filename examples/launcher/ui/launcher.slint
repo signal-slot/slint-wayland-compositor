@@ -104,8 +104,16 @@ component CloseButton inherits Rectangle {
     touch := TouchArea { }
 }
 
+// The sign of a minimized window, in front of its name.
+component MinimizedMark inherits Rectangle {
+    width: 10px;
+    height: 2px;
+    background: Style.secondary-text;
+}
+
 // The window of a client. It either floats, with a title bar unless the client draws its
-// own, or fills an area, in which case only the active window is to be seen.
+// own, or fills an area, in which case only the active window is to be seen. While it is
+// minimized it is not to be seen at all.
 component ClientWindow inherits Rectangle {
     in property <WaylandToplevel> toplevel;
     // All windows fill the area, one at a time.
@@ -127,6 +135,26 @@ component ClientWindow inherits Rectangle {
     // The z of this window, for the compositor to know which one is on top.
     in property <int> stacking;
     callback raise();
+    // The window is gone from sight and must not keep the keyboard.
+    callback release-focus();
+
+    property <bool> minimized: toplevel.minimized;
+    changed minimized => {
+        if root.minimized {
+            // Only the active window had it. `activated` still says which that was: the client
+            // has yet to hear that it no longer is, and so has the one activated in its place,
+            // which takes the keyboard after this. Slint has taken it from the hidden item by
+            // now without giving it to anything, so `surface.has-focus` does not tell.
+            if toplevel.activated {
+                root.release-focus();
+            }
+        } else {
+            // It is back because it was activated: `activated` does not tell if the client
+            // has not committed since it was minimized.
+            surface.activate();
+            root.raise();
+        }
+    }
 
     // This one fills the area, be it because of the mode or because its client asked.
     property <bool> fill: root.fill-mode || toplevel.maximized || toplevel.fullscreen;
@@ -178,7 +206,7 @@ component ClientWindow inherits Rectangle {
             root.settling = false;
         }
     }
-    visible: !root.fill-mode || toplevel.activated;
+    visible: !toplevel.minimized && (!root.fill-mode || toplevel.activated);
     drop-shadow-blur: toplevel.server-decorated && !root.fill ? 24px : 0px;
     drop-shadow-color: #000000a0;
 
@@ -263,6 +291,8 @@ component ClientWindow inherits Rectangle {
         y: root.bar-height;
         toplevel: root.toplevel;
         stacking: root.stacking;
+        // Activating would bring back a window that starts out minimized.
+        focus-on-create: !root.toplevel.minimized;
         // Move the whole window instead of the item within it.
         move-enabled: false;
         dragged(delta-x, delta-y) => {
@@ -316,9 +346,15 @@ component ModeSwitch inherits Rectangle {
 component WindowTab inherits Rectangle {
     in property <WaylandToplevel> toplevel;
 
-    width: min(220px, label.preferred-width + 56px);
+    // A minimized window is not the active one, whatever its client last drew.
+    property <bool> active: toplevel.activated && !toplevel.minimized;
+    property <length> mark-width: toplevel.minimized ? 16px : 0px;
+
+    width: min(220px, label.preferred-width + 56px + self.mark-width);
     border-radius: 8px;
-    background: toplevel.activated ? Palette.accent-background : touch.has-hover ? Style.card : transparent;
+    border-width: toplevel.minimized ? 1px : 0px;
+    border-color: Style.card;
+    background: root.active ? Palette.accent-background : touch.has-hover ? Style.card : transparent;
     animate background { duration: 150ms; }
 
     touch := TouchArea {
@@ -327,14 +363,18 @@ component WindowTab inherits Rectangle {
         }
     }
 
-    label := Text {
+    if toplevel.minimized: MinimizedMark {
         x: 12px;
-        width: parent.width - 44px;
+    }
+
+    label := Text {
+        x: 12px + root.mark-width;
+        width: parent.width - 44px - root.mark-width;
         horizontal-alignment: left;
         overflow: elide;
         font-size: 0.82rem;
         font-weight: 500;
-        color: toplevel.activated ? Palette.accent-foreground : Palette.foreground;
+        color: root.active ? Palette.accent-foreground : toplevel.minimized ? Style.secondary-text : Palette.foreground;
         text: toplevel.title != "" ? toplevel.title : toplevel.app-id;
     }
 
@@ -342,6 +382,50 @@ component WindowTab inherits Rectangle {
         x: parent.width - self.width - 6px;
         clicked => {
             WaylandCompositor.close(toplevel.id);
+        }
+    }
+}
+
+// Brings back a minimized window. It takes no space while its window is not minimized, so
+// that there can be one for every window.
+component MinimizedEntry inherits Rectangle {
+    in property <WaylandToplevel> toplevel;
+
+    height: toplevel.minimized ? 48px : 0px;
+    visible: toplevel.minimized;
+
+    Rectangle {
+        y: parent.height - self.height;
+        height: 40px;
+        border-radius: 8px;
+        background: (touch.has-hover ? Palette.background.mix(Palette.foreground, 0.82) : Style.card).with-alpha(0.9);
+
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                WaylandCompositor.activate(root.toplevel.id);
+            }
+        }
+
+        accessible-role: button;
+        accessible-label: name.text;
+        accessible-action-default => {
+            WaylandCompositor.activate(root.toplevel.id);
+        }
+
+        MinimizedMark {
+            x: 14px;
+        }
+
+        name := Text {
+            x: 34px;
+            width: parent.width - 46px;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+            font-size: 0.82rem;
+            font-weight: 500;
+            text: root.toplevel.title != "" ? root.toplevel.title : root.toplevel.app-id;
         }
     }
 }
@@ -471,8 +555,25 @@ export component LauncherWindow inherits Window {
             }
         }
 
-        ModeSwitch {
-            fill <=> root.fill-mode;
+        VerticalLayout {
+            ModeSwitch {
+                fill <=> root.fill-mode;
+            }
+
+            // The way back for minimized windows while they float; in full screen mode the
+            // tabs are that. It is here, beside the windows, to cover none of them, and
+            // scrolls rather than pushing the demos out of the list.
+            if !root.fill-mode: Flickable {
+                height: min(minimized-list.preferred-height, 3 * 48px);
+
+                minimized-list := VerticalLayout {
+                    alignment: start;
+
+                    for toplevel in WaylandCompositor.toplevels: MinimizedEntry {
+                        toplevel: toplevel;
+                    }
+                }
+            }
         }
 
         flick := Flickable {
@@ -518,7 +619,10 @@ export component LauncherWindow inherits Window {
         HorizontalLayout {
             y: 0;
             height: root.tab-height;
+            // The tabs are to be hit with a finger.
             padding: 6px;
+            padding-top: 2px;
+            padding-bottom: 2px;
             spacing: 6px;
             alignment: start;
 
@@ -552,6 +656,9 @@ export component LauncherWindow inherits Window {
             raise => {
                 root.top += 1;
                 self.order = root.top;
+            }
+            release-focus => {
+                key-handler.focus();
             }
             init => {
                 root.top += 1;
