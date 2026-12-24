@@ -14,6 +14,8 @@ Environment=XDG_RUNTIME_DIR=/run/slint-launcher
 Environment=SLINT_BACKEND=linuxkms-skia-opengl
 # The panel is 720x1280; this is the landscape the case is made for.
 Environment=SLINT_KMS_ROTATION=90
+# With a monitor on HDMI, Slint takes that output and the panel stays without the launcher.
+Environment=SLINT_DRM_OUTPUT=DSI-1
 ExecStart=/opt/slint-demo/launcher
 TTYPath=/dev/tty1
 TTYReset=yes
