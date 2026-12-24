@@ -18,7 +18,7 @@ const UNRESPONSIVE: u32 = 6;
 impl Scene {
     /// Has the hostile client do something many times, and returns when the compositor has
     /// handled it. The client reads in between, or its connection would be full.
-    fn repeat(&self, times: usize, what: impl Fn(&mut State, &QueueHandle<State>, usize) + Clone + Send + 'static) {
+    pub fn repeat(&self, times: usize, what: impl Fn(&mut State, &QueueHandle<State>, usize) + Clone + Send + 'static) {
         const AT_ONCE: usize = 256;
         for start in (0..times).step_by(AT_ONCE) {
             let what = what.clone();
@@ -52,11 +52,11 @@ impl Scene {
         self.repeat(times, |state, qh, i| state.set_decoration(qh, Some(i % 2 == 0)));
     }
 
-    /// The first change comes with a configure of its own, which is answered.
-    fn start_to_decorate(&self) {
+    /// The object and its first mode come with a configure each, which are answered.
+    pub fn start_to_decorate(&self) {
         let before = self.configures();
         self.hostile.run(|state, qh| state.set_decoration(qh, Some(false)));
-        self.fixture.wait("the first configure", || self.configures() > before);
+        self.fixture.wait("the first configures", || self.configures() >= before + 2);
     }
 
     /// The window has as many configures without an answer as are allowed.
@@ -74,7 +74,7 @@ impl Scene {
         self.expect_connected();
     }
 
-    fn expect_connected(&self) {
+    pub fn expect_connected(&self) {
         // A roundtrip, as an error may still be on its way.
         self.repeat(1, |_, _, _| {});
     }
@@ -98,7 +98,7 @@ impl Scene {
     }
 
     /// Has the client send its last request, which is the one too much.
-    fn expect_end(&self, last: impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static) {
+    pub fn expect_end(&self, last: impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static) {
         self.hostile.run(last);
         self.fixture.wait("the hostile window to be removed", || self.fixture.toplevel("hostile").is_none());
         self.fixture.wait("the client to be disconnected", || !self.hostile.is_connected());

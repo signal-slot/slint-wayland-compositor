@@ -39,6 +39,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod hostile_xdg;
 mod rebind;
+mod shell_answers;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -3333,6 +3334,18 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_checks_let_subsurfaces_and_popups_move", hostile_moves::hostile_checks_let_subsurfaces_and_popups_move),
     ("hostile_minimum_size_does_no_harm", hostile_moves::hostile_minimum_size_does_no_harm),
     ("client_asks_to_be_maximized", client_asks_to_be_maximized),
+    ("shell_window_menu_is_not_announced", shell_answers::window_menu_is_not_announced),
+    ("shell_states_that_are_the_case_are_answered", shell_answers::states_that_are_the_case_are_answered),
+    (
+        "shell_decoration_modes_that_are_the_case_are_answered",
+        shell_answers::decoration_modes_that_are_the_case_are_answered,
+    ),
+    ("shell_changes_are_answered_with_the_size_of_the_ui", shell_answers::changes_are_answered_with_the_size_of_the_ui),
+    ("shell_change_the_ui_takes_back_is_answered", shell_answers::change_the_ui_takes_back_is_answered),
+    ("shell_answers_that_change_nothing_are_limited", shell_answers::answers_that_change_nothing_are_limited),
+    ("shell_decoration_goes_with_its_object", shell_answers::decoration_goes_with_its_object),
+    ("shell_empty_anchor_rectangle_is_allowed", shell_answers::empty_anchor_rectangle_is_allowed),
+    ("shell_negative_anchor_rectangle_is_an_error", shell_answers::negative_anchor_rectangle_is_an_error),
     ("client_sets_the_cursor", client_sets_the_cursor),
     ("clients_draw_for_the_scale_of_the_output", clients_draw_for_the_scale_of_the_output),
     ("scale_rounded_buffer_is_shown_one_to_one", scale::rounded_buffer_is_shown_one_to_one),

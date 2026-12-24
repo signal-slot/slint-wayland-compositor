@@ -44,7 +44,7 @@
 //! }
 //! ```
 
-// Stands in for `delegate_xdg_shell!` of smithay.
+// Stands in for `delegate_xdg_shell!` and `delegate_xdg_decoration!` of smithay.
 mod xdg_requests;
 
 mod activation;

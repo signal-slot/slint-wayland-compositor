@@ -8,7 +8,14 @@
 //! of the file is what `delegate_xdg_shell!` stands for, without these interfaces.
 //!
 //! Clients that ask for one configure after the other and answer none are ended here, too.
+//!
+//! `delegate_xdg_decoration!` is written out as well, because smithay does nothing about the
+//! toplevel when its decoration object is destroyed.
 
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
+};
 use smithay::reexports::wayland_protocols::xdg::shell::server::{
     xdg_popup::XdgPopup,
     xdg_positioner::{self, XdgPositioner},
@@ -21,8 +28,10 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{
     delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource as _,
 };
+use smithay::wayland::shell::xdg::decoration::{XdgDecorationManagerGlobalData, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
-    XdgPositionerUserData, XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData,
+    ToplevelSurface, XdgPositionerUserData, XdgShellState, XdgShellSurfaceUserData, XdgSurfaceUserData,
+    XdgWmBaseUserData,
 };
 
 use crate::limits::count_configures;
@@ -52,6 +61,9 @@ fn clip(position: &mut i32, length: &mut i32) {
 
 /// Cuts down what a positioner is told, so that no sum of it gets anywhere near the end of an
 /// `i32`. A size that is not allowed is still not allowed afterwards.
+///
+/// An anchor rectangle may be empty, but smithay takes that for an error as well: it gets one
+/// pixel instead, which puts a popup at its right or bottom edge one pixel off.
 fn limit(request: &mut xdg_positioner::Request) {
     use xdg_positioner::Request;
     match request {
@@ -60,6 +72,9 @@ fn limit(request: &mut xdg_positioner::Request) {
             *height = (*height).min(MAX_SIZE);
         }
         Request::SetAnchorRect { x, y, width, height } => {
+            if *width >= 0 && *height >= 0 {
+                (*width, *height) = ((*width).max(1), (*height).max(1));
+            }
             clip(x, width);
             clip(y, height);
         }
@@ -161,7 +176,36 @@ impl Dispatch<XdgToplevel, XdgShellSurfaceUserData> for State {
     }
 }
 
+impl Dispatch<ZxdgToplevelDecorationV1, ToplevelSurface> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        decoration: &ZxdgToplevelDecorationV1,
+        request: zxdg_toplevel_decoration_v1::Request,
+        toplevel: &ToplevelSurface,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let destroy = matches!(request, zxdg_toplevel_decoration_v1::Request::Destroy);
+        <XdgDecorationState as Dispatch<_, _, Self>>::request(
+            state, client, decoration, request, toplevel, display, data_init,
+        );
+        // Without the object nobody but the client decorates the toplevel.
+        if destroy && toplevel.alive() {
+            state.set_decoration_mode(toplevel.clone(), None);
+        }
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, decoration: &ZxdgToplevelDecorationV1, data: &ToplevelSurface) {
+        <XdgDecorationState as Dispatch<_, _, Self>>::destroyed(state, client, decoration, data);
+    }
+}
+
 // The rest of `delegate_xdg_shell!`.
 delegate_global_dispatch!(State: [XdgWmBase: ()] => XdgShellState);
 delegate_dispatch!(State: [XdgWmBase: XdgWmBaseUserData] => XdgShellState);
 delegate_dispatch!(State: [XdgPopup: XdgShellSurfaceUserData] => XdgShellState);
+
+// The rest of `delegate_xdg_decoration!`.
+delegate_global_dispatch!(State: [ZxdgDecorationManagerV1: XdgDecorationManagerGlobalData] => XdgDecorationState);
+delegate_dispatch!(State: [ZxdgDecorationManagerV1: ()] => XdgDecorationState);
