@@ -213,21 +213,19 @@ windowing system on:
 | Board | GPU | Result |
 |---|---|---|
 | Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1920x1080 for the launcher and a Slint demo as client, with FemtoVG and with Skia |
-| STM32MP257F-DK | Vivante | Skia at 1280x720: 60 fps for the launcher alone, 35 with a Slint demo animating with Skia, 25 to 26 with FemtoVG |
+| STM32MP257F-DK | Vivante | Skia at 1280x720: 60 fps for the launcher alone; in full screen mode, 39 to 46 with a Slint demo animating with Skia, 29 to 30 with FemtoVG |
 | reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel): 60 fps with the launcher on Skia and a Slint demo as client; with the launcher on FemtoVG and a demo redrawing every frame, 40 to 45 in full screen mode and 59 in a window; with touch; can be set up to boot into the launcher |
 
 The figures of the Raspberry Pi 5 are from before clients were paced by the frames of Slint, and
-were not measured again. The other frame rates were measured with Slint 1.19.0, on 2026-12-23 by
-the clock of the STM32MP257F-DK and on 2026-12-24 on the reTerminal, which also drove an HDMI
-display then.
+were not measured again. The other frame rates were measured with Slint 1.19.0 on 2026-12-24, those
+of the reTerminal with an HDMI display driven as well. Only the 60 fps of the launcher alone on the
+STM32MP257F-DK are older: from 2026-12-23 by its clock, before the launcher stopped drawing an
+invisible shadow.
 
 ## What does not
 
 - Translucent parts of buffers on the GPU come out too dark, with the FemtoVG and with the Skia
   renderer: both take borrowed textures for not premultiplied. Buffers in shared memory are right.
-- Buffers of a driver's own protocol (`bind-wayland-display`) are not freed by the compositor when
-  the client destroys them or is gone. On the STM32MP257F-DK, after about 270 starts of clients with
-  full-size windows, new clients got no buffers until the launcher was restarted.
 - Transform and source are not applied to buffers on the GPU. What a client draws rotated or
   flipped, and says so with `wl_surface.set_buffer_transform`, is shown the way it is in the
   buffer. Of a part that is named with `wp_viewport.set_source`, all of the buffer is shown, scaled
