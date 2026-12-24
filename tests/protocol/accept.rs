@@ -3,8 +3,10 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use super::program_start::AS_STARTER;
 use super::{is_closed, run_event_loop_for, socket_path, Compositor, Fixture, RED};
 
 /// Keeps the process from opening any file descriptor, until it is dropped.
@@ -82,6 +84,31 @@ pub fn accept_pauses_while_descriptors_are_out() {
         wait_for_answer(&second);
         wait_for_answer(&waiting_client(&compositor));
     }
+}
+
+/// The argument for `program_start::starter()` that ends up in [`run_out_from_the_start()`].
+pub const OUT_FROM_THE_START: &str = "out-from-the-start";
+
+/// Tries with more and more descriptors until there are enough. async-io would panic if it was
+/// left to find out, and does so only the first time a process uses it.
+pub fn run_out_from_the_start() {
+    let limit = NoDescriptors::new().0;
+    let mut failed = 0;
+    for descriptors in 3..100 {
+        set_limit(&libc::rlimit { rlim_cur: descriptors, ..limit });
+        match Compositor::new() {
+            Ok(_) => break,
+            Err(_) => failed += 1,
+        }
+    }
+    set_limit(&limit);
+    assert!((1..97).contains(&failed), "{failed} failures");
+}
+
+pub fn too_few_descriptors_for_a_compositor_are_an_error() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    let output = command.args([AS_STARTER, OUT_FROM_THE_START]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 pub fn accept_paused_compositor_goes_away_at_once() {

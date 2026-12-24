@@ -365,4 +365,43 @@ mod tests {
         assert!(!on_same_keypad_key("1", "\u{F702}"));
         assert!(!on_same_keypad_key("1", "1"));
     }
+
+    #[test]
+    fn keys_without_a_character() {
+        // By the codes of `linux/input-event-codes.h`, and all without Shift or AltGr but the
+        // one Slint has for Shift+Tab.
+        let codes = [
+            ("\u{10}", 42),
+            ("\u{11}", 29),
+            ("\u{12}", 56),
+            ("\u{14}", 58),
+            ("\u{15}", 54),
+            ("\u{16}", 97),
+            ("\u{17}", 125),
+            ("\u{18}", 126),
+            ("\u{7f}", 111),
+            ("\u{F700}", 103),
+            ("\u{F701}", 108),
+            ("\u{F702}", 105),
+            ("\u{F703}", 106),
+            ("\u{F704}", 59),
+            ("\u{F70D}", 68),
+            ("\u{F70E}", 87),
+            ("\u{F70F}", 88),
+            ("\u{F727}", 110),
+            ("\u{F729}", 102),
+            ("\u{F72B}", 107),
+            ("\u{F72C}", 104),
+            ("\u{F72D}", 109),
+            ("\u{F72F}", 70),
+            ("\u{F731}", 99),
+        ];
+        for (text, code) in codes {
+            assert_eq!(resolve(text), Some((code + 8, 0, false)), "{text:?}");
+        }
+        assert_eq!(resolve("\u{19}"), Some((15 + 8, 1, false)));
+        // AltGr is not on the right Alt key of the default layout, which is an Alt like the left
+        // one, but on the key xkb has for nothing else (`<LVL3>`).
+        assert_eq!(resolve("\u{13}"), Some((92, 0, false)));
+    }
 }

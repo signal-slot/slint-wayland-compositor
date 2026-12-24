@@ -6,12 +6,14 @@
 mod accept;
 mod activated_state;
 mod activation_order;
+mod bound_ui;
 mod brackets;
 mod client;
 mod client_size;
 mod cursor_scale;
 mod dropping;
 mod fill_size;
+mod from_ui;
 mod hostile_configures;
 mod hostile_devices;
 mod hostile_drags;
@@ -3837,6 +3839,18 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("sizes_that_are_no_sizes_do_no_harm", sizes_that_are_no_sizes_do_no_harm),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),
+    ("bound_ui_rows_are_updated_in_place", bound_ui::rows_are_updated_in_place),
+    ("bound_ui_row_goes_with_its_window", bound_ui::row_goes_with_its_window),
+    ("bound_ui_rows_tell_what_the_window_is_like", bound_ui::rows_tell_what_the_window_is_like),
+    ("bound_ui_callbacks_reach_the_clients", bound_ui::callbacks_reach_the_clients),
+    ("bound_ui_negative_numbers_for_text_fields", bound_ui::negative_numbers_for_text_fields),
+    ("from_ui_distances_and_positions_that_are_no_numbers", from_ui::distances_and_positions_that_are_no_numbers),
+    (
+        "accept_too_few_descriptors_for_a_compositor_are_an_error",
+        accept::too_few_descriptors_for_a_compositor_are_an_error,
+    ),
+    ("program_start_ended_program_leaves_no_zombie", program_start::ended_program_leaves_no_zombie),
+    ("hostile_receive_of_a_long_type", hostile_receive::long_type),
     (
         "program_does_not_get_the_wayland_socket_of_the_application",
         program_start::program_does_not_get_the_wayland_socket_of_the_application,
