@@ -12,6 +12,9 @@ RUN dpkg --add-architecture arm64 && apt-get update && apt-get install -y --no-i
     && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
+# cargo.sh passes the rust-version of Cargo.toml: a new value takes this step, and with it the
+# newest Rust, out of Docker's cache.
+ARG RUST_MINIMUM
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --target aarch64-unknown-linux-gnu \
     && chmod -R a+rX /opt/rustup /opt/cargo
 

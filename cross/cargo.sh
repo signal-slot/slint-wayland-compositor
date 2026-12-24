@@ -9,9 +9,18 @@
 set -e
 repo=$(cd "$(dirname "$0")/.." && pwd)
 workdir=${CROSS_WORKDIR:-$repo}
-image=slint-wayland-compositor-cross
 
-docker image inspect $image >/dev/null 2>&1 || docker build -t $image "$repo/cross"
+# The image keeps the Rust it was built with, so its name has the minimum Rust version and a
+# checksum of the Dockerfile: it is built again when either changes.
+rust=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' "$repo/Cargo.toml")
+if [ -z "$rust" ]; then
+    echo "cross/cargo.sh: no rust-version found in $repo/Cargo.toml" >&2
+    exit 1
+fi
+image=slint-wayland-compositor-cross:rust-$rust-$(cksum <"$repo/cross/Dockerfile" | cut -d' ' -f1)
+
+docker image inspect "$image" >/dev/null 2>&1 ||
+    docker build --build-arg RUST_MINIMUM="$rust" -t "$image" "$repo/cross"
 
 mounts="-v $repo:$repo"
 [ "$workdir" = "$repo" ] || mounts="$mounts -v $workdir:$workdir"
@@ -22,4 +31,4 @@ exec docker run --rm --user "$(id -u):$(id -g)" $mounts -w "$workdir" \
     -e CARGO_HOME="$repo/target/cross/cargo-home" -e HOME="$repo/target/cross/cargo-home" \
     -e CARGO_TARGET_DIR="$repo/target/cross" \
     -e PATH=/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    $image cargo "$@"
+    "$image" cargo "$@"
