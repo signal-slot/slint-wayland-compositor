@@ -820,7 +820,10 @@ fn text_input_follows_the_keyboard_focus() {
     fixture.compositor.activate(two.id);
     wait_for_text_input(&fixture, &second, &["enter"]);
     assert_eq!(*fixture.text_input.borrow(), TextInput::default());
-    assert_eq!(first.log(|log| log.text_input.iter().filter(|(_, event)| event == "leave").count()), 2);
+    // The two clients learn about it independently of each other.
+    let leaves = || first.log(|log| log.text_input.iter().filter(|(_, event)| event == "leave").count());
+    fixture.wait("the first client to be left", || leaves() >= 2);
+    assert_eq!(leaves(), 2);
 
     // Nobody without the focus gets to enable one.
     first.run(|state, _| {
@@ -3664,6 +3667,21 @@ const TESTS: &[(&str, fn())] = &[
     ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),
 ];
 
+/// Raises the soft limit on open files, as far as the hard limit allows: the clients and the
+/// compositor share this process, and the usual 1024 are not enough for all tests.
+fn raise_file_limit() {
+    const WANTED: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: the pointer is to a rlimit that lives for the call.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    if limit.rlim_max < WANTED {
+        eprintln!("The hard limit on open files is {}, below {WANTED}: tests may run out of them.", limit.rlim_max);
+    }
+    limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(WANTED));
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+}
+
 fn main() {
     if std::env::args().any(|argument| argument == AS_INPUT_METHOD) {
         return run_as_input_method();
@@ -3688,6 +3706,7 @@ fn main() {
         std::process::exit(1);
     }
     std::fs::create_dir_all(&runtime_dir).unwrap();
+    raise_file_limit();
     // SAFETY: no other thread is running yet.
     unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
     i_slint_backend_testing::init_integration_test_with_system_time();
