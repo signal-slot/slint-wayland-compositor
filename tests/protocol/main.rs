@@ -62,6 +62,7 @@ mod globals_order;
 mod hostile_xdg;
 mod hover_menu;
 mod popup_edges;
+mod popup_order;
 mod program_start;
 mod rebind;
 mod resize_drift;
@@ -3767,6 +3768,12 @@ const TESTS: &[(&str, fn())] = &[
     ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),
     ("single_pixel_buffer_frees_shared_memory", single_pixel_buffer_frees_shared_memory),
     ("popup_is_a_view_that_takes_the_pointer", popup_is_a_view_that_takes_the_pointer),
+    ("popup_order_submenu_is_above_its_menu", popup_order::submenu_is_above_its_menu),
+    ("popup_order_three_levels_are_above_each_other", popup_order::three_levels_are_above_each_other),
+    ("popup_order_the_later_of_two_is_on_top", popup_order::the_later_of_two_is_on_top),
+    ("popup_order_a_submenu_stays_below_the_next_popup", popup_order::a_submenu_stays_below_the_next_popup),
+    ("popup_order_is_kept_when_a_popup_closes", popup_order::is_kept_when_a_popup_closes),
+    ("popup_order_does_not_depend_on_which_is_shown_first", popup_order::does_not_depend_on_which_is_shown_first),
     ("popup_edges_flips", popup_edges::flips),
     ("popup_edges_slides", popup_edges::slides),
     ("popup_edges_is_resized", popup_edges::is_resized),
