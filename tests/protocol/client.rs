@@ -802,6 +802,34 @@ impl State {
     }
 }
 
+/// For cursors and icons that are drawn for a fractional scale.
+impl State {
+    pub fn cursor_surface(&self) -> &wl_surface::WlSurface {
+        self.cursor.as_ref().expect("a cursor")
+    }
+
+    pub fn drag_icon_surface(&self) -> &wl_surface::WlSurface {
+        self.drag_icon.as_ref().expect("an icon")
+    }
+
+    /// Shows a buffer of so many pixels, in the size a viewport gives it if there is one. Can
+    /// give a surface a viewport only once.
+    pub fn draw_in(
+        &self,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        (width, height): (i32, i32),
+        destination: Option<(i32, i32)>,
+    ) {
+        if let Some((width, height)) = destination {
+            self.viewport(qh, surface).set_destination(width, height);
+        }
+        surface.attach(Some(&self.buffer(qh, width, height, 0xff0000ff)), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+    }
+}
+
 /// What the tests with requests no proper client sends are made of.
 impl State {
     pub fn compositor(&self) -> &wl_compositor::WlCompositor {
