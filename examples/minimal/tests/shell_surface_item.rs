@@ -453,6 +453,62 @@ fn held_press_of_a_closed_toplevel() {
     assert_eq!(fixture.take(), [PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft]);
 }
 
+/// The first finger moves on to another toplevel while the second is down, and the second lifts:
+/// Slint presses again, for the first, in the item of that toplevel. Returns what is told then.
+fn finger_moves_to_another_toplevel(fixture: &Fixture, drag: bool) -> Vec<Call> {
+    two_fingers(fixture);
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(drag);
+    fixture.touch(0, TouchPhase::Moved, SECOND, 5.0, 6.0);
+    assert_eq!(fixture.take(), [], "moved while there are two fingers");
+    fixture.touch(1, TouchPhase::Ended, FIRST, 150.0, 60.0);
+    fixture.take()
+}
+
+/// During a drag the press of the client goes on in the other toplevel, without a release and a
+/// second press.
+fn finger_moves_on_during_a_drag() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    assert_eq!(finger_moves_to_another_toplevel(&fixture, true), [PointerMoved(2, 5.0, 6.0)]);
+    // Nothing is left that would end the press.
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+    fixture.touch(0, TouchPhase::Ended, SECOND, 5.0, 6.0);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(2, 5.0, 6.0), PointerLeft]);
+}
+
+/// Outside of a drag the press ends without a click, and the other toplevel gets one of its own.
+fn finger_moves_on_without_a_drag() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    // The item of the second toplevel knows nothing about the first, hence the position.
+    let mut expected = vec![PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft];
+    expected.extend(press_calls(2, 5.0, 6.0, LEFT));
+    // The first item loses the keyboard focus to the second.
+    expected.push(KeysReleased);
+    assert_eq!(finger_moves_to_another_toplevel(&fixture, false), expected);
+}
+
+/// A press on a menu is cancelled: the pointer goes to the corner of the window that is the
+/// farthest from the finger, for the release not to choose the entry under it.
+fn held_press_on_a_menu_ends() {
+    // Where the menu of 60 by 50 pixels is, where the finger is on it, and the corner.
+    for (menu, (x, y), (corner_x, corner_y)) in
+        [((20.0, 30.0), (30.0, 40.0), (199.0, 99.0)), ((130.0, 40.0), (170.0, 70.0), (0.0, 0.0))]
+    {
+        let mut with_menu = toplevel(1);
+        with_menu.views = ModelRc::new(VecModel::from(vec![
+            view(0.0, 0.0, 200.0, 100.0, false),
+            view(menu.0, menu.1, 60.0, 50.0, true),
+        ]));
+        let fixture = Fixture::new(vec![with_menu]);
+        fixture.touch(0, TouchPhase::Started, FIRST, x, y);
+        assert_eq!(fixture.take(), press_calls(1, x, y, LEFT));
+        fixture.touch(1, TouchPhase::Started, FIRST, 100.0, 10.0);
+        assert_eq!(fixture.take(), [PointerMoved(1, x, y)]);
+        mock_elapsed_time(Duration::from_millis(500));
+        assert_eq!(fixture.take(), [PointerMoved(1, corner_x, corner_y), PointerButton(LEFT, false), PointerLeft]);
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("click_and_motion", click_and_motion),
     ("other_buttons", other_buttons),
@@ -470,6 +526,9 @@ const TESTS: &[(&str, fn())] = &[
     ("first_finger_is_lifted", first_finger_is_lifted),
     ("held_press_ends", held_press_ends),
     ("held_press_of_a_closed_toplevel", held_press_of_a_closed_toplevel),
+    ("finger_moves_on_during_a_drag", finger_moves_on_during_a_drag),
+    ("finger_moves_on_without_a_drag", finger_moves_on_without_a_drag),
+    ("held_press_on_a_menu_ends", held_press_on_a_menu_ends),
 ];
 
 fn main() {
