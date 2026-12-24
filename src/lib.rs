@@ -133,13 +133,18 @@ pub struct Toplevel {
     /// [`Compositor::spawn_input_method`]. It is there to type into the others, so it never
     /// is the active one.
     pub input_method: bool,
-    /// The client agreed to not draw a title bar and borders itself.
+    /// The client agreed to not draw a title bar and borders itself. The compositor asks
+    /// clients to leave them to the UI, but not all of them can, and a client may ask to
+    /// draw its own. A UI draws a title bar and borders only if this is true, as the other
+    /// clients bring theirs.
     pub server_decorated: bool,
     /// The user is dragging the window around at the request of the client, which lasts
     /// until the buttons are released.
     pub moving: bool,
     /// The client or the UI want the toplevel to fill what the screen has to offer, which
-    /// the UI answers by asking for that size with [`Compositor::resize`].
+    /// the UI answers by asking for that size with [`Compositor::resize`]. When this ends,
+    /// ask with it for the size from before, which the UI has to remember: a client that is
+    /// left to choose (a size of zero) may well keep the large one.
     pub maximized: bool,
     /// The same for filling the screen without decoration.
     pub fullscreen: bool,
@@ -776,6 +781,8 @@ impl Compositor {
     /// Tells the client that a toplevel is maximized, or that it is not anymore.
     ///
     /// As with [`Compositor::set_fullscreen`], the size goes with [`Compositor::resize`].
+    /// What a client asks for itself shows in [`Toplevel::maximized`] and needs no call of
+    /// this in return: [`Compositor::resize`] answers it.
     pub fn set_maximized(&self, id: u32, maximized: bool) {
         self.inner.with(|_, state| state.set_maximized(id, maximized));
     }
@@ -802,6 +809,9 @@ impl Compositor {
 
     /// Makes a toplevel the active one, which is where key events go. One that is minimized
     /// is not anymore after that.
+    ///
+    /// When the client destroys the active toplevel, or that is minimized, the compositor
+    /// activates the one that was in use before, if there is one.
     ///
     /// The toplevels of an input method are an exception ([`Toplevel::input_method`]): they
     /// stop being minimized, and the one that is active and has the keyboard stays that.
