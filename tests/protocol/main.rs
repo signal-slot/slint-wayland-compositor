@@ -56,6 +56,7 @@ mod gaps_text;
 mod globals_order;
 mod hostile_xdg;
 mod hover_menu;
+mod images_gone;
 mod popup_edges;
 mod program_start;
 mod rebind;
@@ -3333,6 +3334,9 @@ const TESTS: &[(&str, fn())] = &[
         "socket_goes_away_when_an_event_handler_drops_the_compositor",
         socket_goes_away_when_an_event_handler_drops_the_compositor,
     ),
+    ("images_gone_cursor_is_empty_without_its_image", images_gone::cursor_is_empty_without_its_image),
+    ("images_gone_drag_icon_is_empty_after_the_drag", images_gone::drag_icon_is_empty_after_the_drag),
+    ("images_gone_views_go_with_their_toplevel", images_gone::views_go_with_their_toplevel),
     ("rebind_same_component_keeps_quiet_windows", rebind::same_component_keeps_quiet_windows),
     ("rebind_other_component_takes_over", rebind::other_component_takes_over),
     ("rebind_new_component_after_the_first_is_gone", rebind::new_component_after_the_first_is_gone),
