@@ -50,6 +50,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod frame_callbacks;
 mod gaps_text;
+mod globals_order;
 mod hostile_xdg;
 mod popup_edges;
 mod program_start;
@@ -3253,6 +3254,7 @@ fn dropped_compositor_frees_its_socket() {
 
 const TESTS: &[(&str, fn())] = &[
     ("window_appears_with_its_content", window_appears_with_its_content),
+    ("globals_of_a_seat_are_announced_before_it", globals_order::seat_comes_last),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
     ("late_handler_gets_the_last_frame_of_each_toplevel", late_handler::gets_the_last_frame_of_each_toplevel),
     ("late_handler_gets_nothing_of_a_toplevel_that_is_gone", late_handler::gets_nothing_of_a_toplevel_that_is_gone),
