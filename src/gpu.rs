@@ -12,7 +12,7 @@
 //!   (`EGL_WL_bind_wayland_display`). The drivers of Vivante GPUs work only this way.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{c_void, CStr};
+use std::ffi::{c_char, c_void, CStr};
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::mem::ManuallyDrop;
@@ -47,18 +47,62 @@ const MAX_GPU_BUFFERS: usize = 4096;
 pub const DEFAULT_GPU_MEMORY_LIMIT: usize = 2 << 30;
 
 /// Loads libEGL, which a system that renders with GLX need not have. smithay loads it when it
-/// first uses it, `make_sure_egl_is_loaded()` included, and panics if that fails.
+/// first uses it, `make_sure_egl_is_loaded()` included, and panics if that fails. It also panics
+/// when it calls a function that the library does not have.
 fn load_egl() -> Result<(), String> {
-    // SAFETY: the name ends with a NUL byte. The library is never closed, and what `dlerror()`
-    // returns is read before another call on this thread can change it.
+    load_egl_from(c"libEGL.so.1")
+}
+
+/// What [`load_egl`] does, with the name of the library.
+fn load_egl_from(name: &CStr) -> Result<(), String> {
+    // SAFETY: the names end with a NUL byte. The library is never closed, and what `dlerror()`
+    // returns is read before another call on this thread can change it. A symbol of this name
+    // is the function of EGL with this signature.
     unsafe {
-        if !libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL).is_null() {
-            return Ok(());
+        let library = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+        if library.is_null() {
+            let error = libc::dlerror();
+            let error = if error.is_null() { name.to_string_lossy() } else { CStr::from_ptr(error).to_string_lossy() };
+            return Err(format!("EGL cannot be loaded: {error}"));
         }
-        let error = libc::dlerror();
-        let error = if error.is_null() { "libEGL.so.1".into() } else { CStr::from_ptr(error).to_string_lossy() };
-        Err(format!("EGL cannot be loaded: {error}"))
+        let symbol = libc::dlsym(library, c"eglGetProcAddress".as_ptr());
+        let get_proc_address = std::mem::transmute::<*mut c_void, Option<GetProcAddress>>(symbol);
+        match missing_egl_function(get_proc_address) {
+            Some(missing) => {
+                let (name, missing) = (name.to_string_lossy(), missing.to_string_lossy());
+                Err(format!("EGL cannot be loaded: {name} has no {missing}"))
+            }
+            None => Ok(()),
+        }
     }
+}
+
+type GetProcAddress = unsafe extern "system" fn(*const c_char) -> *const c_void;
+
+/// The functions of EGL that smithay or this module call without looking whether they are
+/// there. What an extension brings is only called where the library says it has that.
+const EGL_FUNCTIONS: [&CStr; 10] = [
+    c"eglGetProcAddress",
+    c"eglQueryString",
+    c"eglGetError",
+    c"eglGetCurrentDisplay",
+    c"eglGetCurrentContext",
+    c"eglQueryContext",
+    c"eglChooseConfig",
+    c"eglGetConfigs",
+    c"eglQueryAPI",
+    c"eglGetConfigAttrib",
+];
+
+/// The first of [`EGL_FUNCTIONS`] that is not there. smithay loads every function again through
+/// `eglGetProcAddress`, itself included, so that is what has to know them.
+///
+/// # Safety
+///
+/// `get_proc_address` has to be `eglGetProcAddress`, or behave like it.
+unsafe fn missing_egl_function(get_proc_address: Option<GetProcAddress>) -> Option<&'static CStr> {
+    let Some(get_proc_address) = get_proc_address else { return Some(c"eglGetProcAddress") };
+    EGL_FUNCTIONS.into_iter().find(|name| get_proc_address(name.as_ptr()).is_null())
 }
 
 /// Whether there is as much memory behind a dmabuf as its size needs. With less, the GPU would
@@ -1232,5 +1276,43 @@ mod count_tests {
         shown.clear();
         assert_eq!(count.take_unshown(&mut dead, &shown, empty()).len(), LIMIT);
         assert!(count.pixels.is_empty());
+    }
+}
+
+/// A libEGL that lacks functions. No library is built: one that every system has and that is
+/// not EGL stands in for it.
+#[cfg(test)]
+mod loading_tests {
+    use super::*;
+
+    #[test]
+    fn library_without_egl_functions_is_reported() {
+        let error = load_egl_from(c"libc.so.6").unwrap_err();
+        assert_eq!(error, "EGL cannot be loaded: libc.so.6 has no eglGetProcAddress");
+    }
+
+    #[test]
+    fn library_that_is_not_there_is_reported() {
+        let error = load_egl_from(c"libnothing.so.1").unwrap_err();
+        assert!(error.starts_with("EGL cannot be loaded: libnothing.so.1"), "{error}");
+    }
+
+    #[test]
+    fn function_that_egl_does_not_give_is_named() {
+        unsafe extern "system" fn all(_: *const c_char) -> *const c_void {
+            std::ptr::dangling()
+        }
+        unsafe extern "system" fn all_but_one(name: *const c_char) -> *const c_void {
+            if CStr::from_ptr(name) == c"eglQueryAPI" {
+                std::ptr::null()
+            } else {
+                std::ptr::dangling()
+            }
+        }
+        // SAFETY: both only look at the name.
+        unsafe {
+            assert_eq!(missing_egl_function(Some(all)), None);
+            assert_eq!(missing_egl_function(Some(all_but_one)), Some(c"eglQueryAPI"));
+        }
     }
 }
