@@ -33,6 +33,7 @@ mod key_levels;
 mod keypad_release;
 mod late_handler;
 mod late_pointer;
+mod look_under;
 mod lost_source;
 mod menu_focus;
 mod menu_other_window;
@@ -4039,6 +4040,14 @@ const TESTS: &[(&str, fn())] = &[
     ("subsurface_moves_destroyed_leaves_at_once", subsurface_moves::destroyed_leaves_at_once),
     ("pointer_order_subsurface_below_its_parent", pointer_order::subsurface_below_its_parent),
     ("pointer_order_subsurface_above_its_parent", pointer_order::subsurface_above_its_parent),
+    ("look_under_pointer_when_the_role_is_destroyed", look_under::when_the_role_is_destroyed),
+    ("look_under_pointer_when_a_subsurface_moves", look_under::when_a_subsurface_moves),
+    ("look_under_pointer_when_a_subsurface_moves_below_it", look_under::when_a_subsurface_moves_below_it),
+    ("look_under_pointer_when_the_content_is_taken_away", look_under::when_the_content_is_taken_away),
+    ("look_under_pointer_when_the_geometry_changes", look_under::when_the_geometry_changes),
+    ("look_under_pointer_after_a_press", look_under::after_a_press),
+    ("look_under_pointer_repeats_nothing", look_under::repeats_nothing),
+    ("look_under_pointer_repeats_nothing_in_a_menu", look_under::repeats_nothing_in_a_menu),
     ("pointer_order_two_that_overlap", pointer_order::two_that_overlap),
     ("pointer_order_restacked", pointer_order::restacked),
     ("pointer_order_nested", pointer_order::nested),

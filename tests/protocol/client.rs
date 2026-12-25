@@ -948,7 +948,7 @@ impl State {
         surface.commit();
     }
 
-    fn buffer(&self, qh: &QueueHandle<Self>, width: i32, height: i32, color: u32) -> wl_buffer::WlBuffer {
+    pub fn buffer(&self, qh: &QueueHandle<Self>, width: i32, height: i32, color: u32) -> wl_buffer::WlBuffer {
         let pixels = color.to_le_bytes().repeat((width * height) as usize);
         self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels)
     }
