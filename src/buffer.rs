@@ -34,8 +34,9 @@ pub const MAX_DIMENSION: usize = 16384;
 pub const MAX_SHM_PIXELS: usize = 8192 * 8192;
 /// How much memory the copies of all shm buffers together may take, unless
 /// `Compositor::set_shm_memory_limit()` says otherwise. One buffer can be within its own
-/// limit, many of them on many surfaces still add up.
-pub const DEFAULT_SHM_MEMORY_LIMIT: usize = 1 << 30;
+/// limit, many of them on many surfaces still add up. A process of 32 bits has addresses for 2 to
+/// 4 GiB, which the pools of the clients need as well, and Slint panics when it gets no memory.
+pub const DEFAULT_SHM_MEMORY_LIMIT: usize = if cfg!(target_pointer_width = "32") { 1 << 29 } else { 1 << 30 };
 
 /// The memory that the copies of shm buffers take: that of each surface, and all together.
 #[derive(Default)]

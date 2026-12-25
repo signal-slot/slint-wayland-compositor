@@ -1050,8 +1050,9 @@ impl Compositor {
     }
 
     /// Sets how much memory the copies of the shared memory buffers of all clients may
-    /// take together, in bytes. The default is 1 GiB; buffers on the GPU do not count. A
-    /// copy takes four bytes per pixel.
+    /// take together, in bytes. The default is 1 GiB, and 512 MiB on 32-bit targets, where a
+    /// process has few addresses; buffers on the GPU do not count. A copy takes four bytes
+    /// per pixel.
     ///
     /// A buffer that does not fit is not shown, which [`Event::BufferRefused`] tells, and
     /// is shown when there is room for it. With a limit below what is in use, the largest

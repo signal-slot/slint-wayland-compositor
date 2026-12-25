@@ -8,9 +8,12 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use smithay::reexports::wayland_server::backend::protocol::Message;
 use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, ObjectId};
@@ -22,6 +25,7 @@ use smithay::wayland::compositor::{
 use smithay::wayland::shell::xdg::{XdgPopupSurfaceData, XdgToplevelSurfaceData};
 
 use crate::opaque::OpaquePieces;
+use crate::pool_files;
 use crate::state::State;
 
 /// How many subsurfaces can be nested in each other. Toolkits use two or three levels.
@@ -57,6 +61,28 @@ const MAX_FEEDBACK: u64 = MAX_WAITING_COMMITS;
 /// process often can have no more than 1024. Many toolkits make one for every buffer, which
 /// is two to four per window, and video players have some dozens.
 const MAX_SHM_POOLS: usize = 512;
+
+/// The process can run out of addresses before it runs out of memory.
+const FEW_ADDRESSES: bool = cfg!(target_pointer_width = "32");
+
+/// How many bytes the pools of shared memory of all clients can have together. smithay maps all of
+/// a pool, whatever is behind it. Where a process has 2 to 4 GiB of addresses, one client could
+/// take them all, and nothing can be allocated then: not the copy of a buffer, nor a thread.
+const MAX_MAPPED: usize = if FEW_ADDRESSES { 1 << 30 } else { usize::MAX };
+
+/// How many of these bytes one client can have. This is eight windows of 3840x2160 with two buffers.
+const MAX_MAPPED_OF_CLIENT: usize = MAX_MAPPED / 2;
+
+/// The bytes of the pools of all clients, of every compositor: addresses belong to the process.
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+
+/// The pools smithay has dropped that may still be mapped, with their bytes, which are in
+/// [`MAPPED`]. smithay unmaps them in a thread of its own, one after the other, and closing the
+/// file of one can take that thread a while. Only used with [`FEW_ADDRESSES`].
+static LEAVING: Mutex<Vec<(PoolFile, usize)>> = Mutex::new(Vec::new());
+
+/// How long to wait for that thread before a client is refused what it asks for.
+const UNMAP_PATIENCE: Duration = Duration::from_secs(1);
 
 /// How many surfaces, seats, pointers, keyboards, touches and outputs a client can have, all
 /// together, see `crate::objects`. Toolkits have one or two surfaces per window, and a handful of
@@ -116,7 +142,9 @@ impl ObjectData<State> for Placeholder {
         None
     }
 
-    fn destroyed(self: Arc<Self>, _: &Handle, _: &mut State, _: ClientId, _: ObjectId) {}
+    fn destroyed(self: Arc<Self>, _: &Handle, state: &mut State, _: ClientId, object: ObjectId) {
+        state.shm_pools.refused(&object);
+    }
 }
 
 /// Tells the id of an object a client is creating, and initializes it, so that an error can be
@@ -368,34 +396,219 @@ impl SelectionDevices {
     }
 }
 
-/// Stands for a pool whose memory and file descriptor smithay still has. It is shared by the
-/// `wl_shm_pool` and the buffers made from it, as smithay's pool is.
-struct Pool {
-    /// One more reference to [`ShmPools::count`].
-    _counted: Arc<()>,
+/// The pools of shared memory of one client, in numbers.
+#[derive(Default)]
+pub struct PoolSums {
+    pools: AtomicUsize,
+    bytes: AtomicUsize,
 }
 
-/// The pools of shared memory of one client.
+/// The file descriptor smithay has for a pool. It closes that after it has unmapped the pool.
+///
+/// The number can be that of any other file later, also of one that has just come from a client and
+/// that `pool_files::is_safe()` has not seen. To ask such a file for its device and inode, with
+/// `stat()` or `fstat()`, can wait for a filesystem of the client that never answers, which would
+/// stop the event loop for good. So the file is told by what the kernel knows by itself.
+#[derive(Clone, Copy)]
+struct PoolFile {
+    number: RawFd,
+    file: FileId,
+}
+
+/// Tells files that are open apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FileId {
+    /// Mount and inode as /proc/self/fdinfo has them, which asks no filesystem.
+    Fdinfo { mount: u64, inode: u64 },
+    /// Device and inode of a file that is safe to ask, for kernels before 5.14, whose fdinfo does
+    /// not have the inode.
+    Stat { device: u64, inode: u64 },
+}
+
+impl FileId {
+    /// Takes what /proc says about a descriptor. `stat` is called only if that does not tell and
+    /// `is_safe` says that the file can be asked.
+    fn new(fdinfo: &str, is_safe: impl FnOnce() -> bool, stat: impl FnOnce() -> Option<Self>) -> Option<Self> {
+        // The kernel's own lines come before those of the file.
+        let field = |name| fdinfo.lines().find_map(|line| line.strip_prefix(name)?.trim().parse().ok());
+        match (field("mnt_id:"), field("ino:")) {
+            (Some(mount), Some(inode)) => Some(Self::Fdinfo { mount, inode }),
+            _ if is_safe() => stat(),
+            _ => None,
+        }
+    }
+
+    /// Of the file that has this number now, which can be any. `None` is one that is not safe, and
+    /// so not that of a pool. The error is `NotFound` if there is no such file.
+    fn of(number: RawFd) -> io::Result<Option<Self>> {
+        let fdinfo = std::fs::read(format!("/proc/self/fdinfo/{number}"))?;
+        // Between the two, smithay's thread may close the file, but what clients send arrives on
+        // this thread only.
+        let is_safe = || pool_files::is_safe(number);
+        let stat = || {
+            let metadata = std::fs::metadata(format!("/proc/self/fd/{number}")).ok()?;
+            Some(Self::Stat { device: metadata.dev(), inode: metadata.ino() })
+        };
+        Ok(Self::new(&String::from_utf8_lossy(&fdinfo), is_safe, stat))
+    }
+}
+
+impl PoolFile {
+    /// `None` without /proc. An error means that there is no telling, as when the process has no
+    /// file descriptor left.
+    fn new(fd: BorrowedFd<'_>) -> io::Result<Option<Self>> {
+        let number = fd.as_raw_fd();
+        match FileId::of(number) {
+            Ok(file) => Ok(file.map(|file| Self { number, file })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        match FileId::of(self.number) {
+            Ok(file) => file == Some(self.file),
+            // If it cannot be looked at, it may still be there.
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
+    }
+}
+
+/// Takes the pools that are not mapped anymore off [`MAPPED`], and returns the bytes of those
+/// that may be. A file descriptor that has just come from a client was closed before, even if it
+/// is one of the same file.
+fn drop_unmapped(leaving: &mut Vec<(PoolFile, usize)>, new: Option<PoolFile>) -> usize {
+    leaving.retain(|(file, size)| {
+        let is_mapped = new.is_none_or(|new| new.number != file.number) && file.is_open();
+        if !is_mapped {
+            MAPPED.fetch_sub(*size, Ordering::Relaxed);
+        }
+        is_mapped
+    });
+    leaving.iter().map(|(_, size)| size).sum()
+}
+
+/// Stands for a pool whose memory and file descriptor smithay still has. It is shared by the
+/// `wl_shm_pool` and the buffers made from it, as smithay's pool is. The sums have it from when it
+/// is made until it is dropped.
+struct Pool {
+    size: AtomicUsize,
+    of_client: Arc<PoolSums>,
+    /// With [`FEW_ADDRESSES`], to tell when it is unmapped.
+    file: Option<PoolFile>,
+}
+
+impl Pool {
+    fn new(of_client: Arc<PoolSums>, file: Option<PoolFile>, size: usize) -> Self {
+        of_client.pools.fetch_add(1, Ordering::Relaxed);
+        let pool = Self { size: AtomicUsize::new(0), of_client, file };
+        pool.grow(size);
+        pool
+    }
+
+    fn grow(&self, bytes: usize) {
+        for sum in [&self.size, &self.of_client.bytes, &MAPPED] {
+            sum.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let size = *self.size.get_mut();
+        self.of_client.pools.fetch_sub(1, Ordering::Relaxed);
+        self.of_client.bytes.fetch_sub(size, Ordering::Relaxed);
+        let Some(file) = self.file else {
+            MAPPED.fetch_sub(size, Ordering::Relaxed);
+            return;
+        };
+        let mut leaving = LEAVING.lock().unwrap();
+        if leaving.len() == leaving.capacity() {
+            drop_unmapped(&mut leaving, None);
+            // So that it takes as many again until the next time.
+            let more = leaving.len().max(64);
+            leaving.reserve(more);
+        }
+        leaving.push((file, size));
+    }
+}
+
+/// The pools of shared memory of all clients.
+///
+/// They are not kept with the data of their client: that is out of reach while the objects of a
+/// client that is gone are destroyed, and smithay can hold on to it for good. To let go of them
+/// when the client is disconnected would be too early, as their memory is mapped until the
+/// objects are destroyed, which is after the requests of other clients.
 #[derive(Default)]
 pub struct ShmPools {
-    /// Every [`Pool`] has a reference to this.
-    count: Arc<()>,
     pools: HashMap<ObjectId, Arc<Pool>>,
     buffers: HashMap<ObjectId, Arc<Pool>>,
-    /// Buffers the client has destroyed. smithay may still have them, as what a surface shows.
+    /// Buffers that were destroyed. smithay may still have them, as what a surface shows.
     destroyed: Vec<(Weak<dyn Any + Send + Sync>, Arc<Pool>)>,
 }
 
 impl ShmPools {
-    /// Counts another pool.
-    pub fn add_pool(&mut self, pool: ObjectId) -> Result<(), &'static str> {
-        if Arc::strong_count(&self.count) > MAX_SHM_POOLS {
+    /// Counts another pool of this size. If that is not positive, smithay refuses the pool.
+    pub fn add_pool(
+        &mut self,
+        client: &Arc<PoolSums>,
+        pool: ObjectId,
+        fd: BorrowedFd<'_>,
+        size: i32,
+    ) -> Result<(), &'static str> {
+        let is_full = || client.pools.load(Ordering::Relaxed) >= MAX_SHM_POOLS;
+        if is_full() {
             self.drop_released();
         }
-        if Arc::strong_count(&self.count) > MAX_SHM_POOLS {
+        if is_full() {
             return Err("too many pools of shared memory");
         }
-        self.pools.insert(pool, Arc::new(Pool { _counted: self.count.clone() }));
+        let size = usize::try_from(size).unwrap_or(0);
+        let file = if FEW_ADDRESSES {
+            PoolFile::new(fd).map_err(|_| "no file descriptor left to look at shared memory")?
+        } else {
+            None
+        };
+        if file.is_some() {
+            drop_unmapped(&mut LEAVING.lock().unwrap(), file);
+        }
+        self.make_room(client, size)?;
+        self.pools.insert(pool, Arc::new(Pool::new(client.clone(), file, size)));
+        Ok(())
+    }
+
+    /// Counts what a pool grows by. smithay refuses to make one smaller.
+    pub fn resize_pool(&mut self, pool: &ObjectId, size: i32) -> Result<(), &'static str> {
+        let Some(pool) = self.pools.get(pool).cloned() else { return Ok(()) };
+        let more = usize::try_from(size).unwrap_or(0).saturating_sub(pool.size.load(Ordering::Relaxed));
+        self.make_room(&pool.of_client, more)?;
+        pool.grow(more);
+        Ok(())
+    }
+
+    /// Whether a client can have as many bytes mapped in addition.
+    fn make_room(&mut self, client: &PoolSums, bytes: usize) -> Result<(), &'static str> {
+        // Whether there is, once this many bytes are not mapped anymore.
+        let has_room_without = |leaving: usize| {
+            let fits = |sum: usize, limit| sum.saturating_add(bytes) <= limit;
+            fits(client.bytes.load(Ordering::Relaxed), MAX_MAPPED_OF_CLIENT)
+                && fits(MAPPED.load(Ordering::Relaxed).saturating_sub(leaving), MAX_MAPPED)
+        };
+        let has_room = || has_room_without(0);
+        if !has_room() {
+            self.drop_released();
+        }
+        let deadline = Instant::now() + UNMAP_PATIENCE;
+        while !has_room() {
+            let leaving = drop_unmapped(&mut LEAVING.lock().unwrap(), None);
+            if has_room() {
+                break;
+            }
+            if !has_room_without(leaving) || Instant::now() > deadline {
+                return Err("too much shared memory");
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
         Ok(())
     }
 
@@ -420,8 +633,57 @@ impl ShmPools {
         self.destroyed.push((Arc::downgrade(data), pool));
     }
 
+    /// Forgets a pool or a buffer that smithay refused to make.
+    fn refused(&mut self, object: &ObjectId) {
+        self.pools.remove(object);
+        self.buffers.remove(object);
+    }
+
     /// Lets go of the pools of buffers that smithay has let go of.
-    fn drop_released(&mut self) {
+    pub fn drop_released(&mut self) {
         self.destroyed.retain(|(data, _)| data.strong_count() > 0);
+        self.destroyed.shrink_to(2 * self.destroyed.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{AsFd, FromRawFd};
+
+    #[test]
+    fn files_are_told_by_fdinfo_alone() {
+        let id = |fdinfo| FileId::new(fdinfo, || panic!("looked at the file"), || panic!("asked the filesystem"));
+        let file = id("pos:\t0\nflags:\t02\nmnt_id:\t22\nino:\t5\n");
+        assert_eq!(file, Some(FileId::Fdinfo { mount: 22, inode: 5 }));
+        assert_ne!(file, id("pos:\t0\nflags:\t02\nmnt_id:\t22\nino:\t6\n"));
+        assert_ne!(file, id("pos:\t0\nflags:\t02\nmnt_id:\t23\nino:\t5\n"));
+    }
+
+    #[test]
+    fn only_safe_files_are_asked_on_old_kernels() {
+        let fdinfo = "pos:\t0\nflags:\t02\nmnt_id:\t22\n";
+        assert_eq!(FileId::new(fdinfo, || false, || panic!("asked the filesystem")), None);
+        let stat = Some(FileId::Stat { device: 1, inode: 5 });
+        assert_eq!(FileId::new(fdinfo, || true, || stat), stat);
+    }
+
+    #[test]
+    fn a_number_that_another_file_has_now_is_closed() {
+        // SAFETY: plain system call, whose new descriptor is owned right away.
+        let file = unsafe {
+            let number = libc::memfd_create(c"test-pool".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(number >= 0, "memfd_create failed");
+            OwnedFd::from_raw_fd(number)
+        };
+        let pool = PoolFile::new(file.as_fd()).unwrap().unwrap();
+        assert!(pool.is_open());
+        // A pipe is not safe, like a file of a client that was not looked at yet.
+        let (other, _writer) = io::pipe().unwrap();
+        // SAFETY: plain system call on two descriptors that are open. `file` owns the new one.
+        assert_eq!(unsafe { libc::dup2(other.as_raw_fd(), file.as_raw_fd()) }, file.as_raw_fd());
+        assert!(!pool.is_open());
+        drop(file);
+        assert!(!pool.is_open());
     }
 }

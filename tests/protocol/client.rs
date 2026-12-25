@@ -1157,6 +1157,10 @@ impl State {
         }
     }
 
+    pub fn shm(&self) -> &wl_shm::WlShm {
+        self.shm.as_ref().expect("wl_shm")
+    }
+
     /// Creates a pool of shared memory and says it has another size now.
     pub fn resize_pool(&self, qh: &QueueHandle<Self>, size: i32) {
         self.pool(qh).resize(size);

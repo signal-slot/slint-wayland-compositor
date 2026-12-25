@@ -6,6 +6,7 @@
 mod accept;
 mod activated_state;
 mod activation_order;
+mod address_space;
 mod border_subsurfaces;
 mod bound_ui;
 mod bounds;
@@ -4109,6 +4110,8 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("hostile_files_that_are_not_read_end_only_the_client", hostile_files::that_are_not_read_end_only_the_client),
     ("hostile_files_that_are_not_closed_end_only_the_client", hostile_files::that_are_not_closed_end_only_the_client),
+    #[cfg(target_pointer_width = "32")]
+    ("hostile_files_with_the_number_of_a_pool_do_no_harm", hostile_files::with_the_number_of_a_pool_do_no_harm),
     ("hostile_files_checks_let_files_on_a_disk_be_shown", hostile_files::checks_let_files_on_a_disk_be_shown),
     (
         "hostile_files_that_are_not_closed_can_get_the_clipboard",
@@ -4526,6 +4529,11 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_limits_feedback_nobody_commits_for", hostile_limits::feedback_nobody_commits_for),
     ("hostile_limits_feedback_within_the_limit", hostile_limits::feedback_within_the_limit),
     ("hostile_limits_pools_beyond_the_limit", hostile_limits::pools_beyond_the_limit),
+    #[cfg(target_pointer_width = "32")]
+    ("address_space_pools_that_take_all_addresses", address_space::pools_that_take_all_addresses),
+    #[cfg(target_pointer_width = "32")]
+    ("address_space_pools_that_grow_to_take_all_addresses", address_space::pools_that_grow_to_take_all_addresses),
+    ("address_space_pools_of_large_windows", address_space::pools_of_large_windows),
     ("hostile_limits_pools_within_the_limit", hostile_limits::pools_within_the_limit),
     ("hostile_limits_pools_with_many_buffers", hostile_limits::pools_with_many_buffers),
     ("hostile_receive_of_the_clipboard", hostile_receive::clipboard),
