@@ -1353,10 +1353,12 @@ impl State {
 
             let kind = buffer_type(buffer);
             let on_gpu = !matches!(kind, Some(BufferType::Shm | BufferType::SinglePixel));
+            // Not the buffer itself if that stands in for one that was destroyed while it waited.
+            let content = importer.as_ref().map_or_else(|| buffer.id(), |importer| importer.content_of(buffer.id()));
             let source = Source {
                 commit: Some(data.current_commit()),
                 shm: shm_layout(&data),
-                gpu: on_gpu.then(|| buffer.id()),
+                gpu: on_gpu.then(|| content.clone()),
             };
             if matches!(kind, Some(BufferType::SinglePixel)) {
                 // One pixel that says it all: nothing to import, and too small to
@@ -1378,14 +1380,14 @@ impl State {
                     Some(importer) if *rendering => {
                         let image = importer.import(buffer);
                         if image.is_some() {
-                            gpu_buffers.insert(id.clone(), buffer.id());
+                            gpu_buffers.insert(id.clone(), content);
                         }
                         image
                     }
                     Some(importer) => {
                         *needs_redraw = true;
-                        let image = importer.image(&buffer.id());
-                        gpu_buffers.insert(id.clone(), buffer.id());
+                        let image = importer.image(&content);
+                        gpu_buffers.insert(id.clone(), content);
                         if image.is_none() {
                             // Textures can only be created while Slint renders. Until
                             // then the surface keeps showing what it showed. It is the
@@ -2882,6 +2884,10 @@ impl CompositorHandler for State {
         self.presentation.commit(surface);
         move_subsurfaces(surface);
         note_transforms(surface);
+        // smithay would show nothing of a driver's buffer that was destroyed while it waited.
+        if let Some(importer) = &mut self.importer {
+            importer.stand_in_for_destroyed::<Self>(surface, &self.display_handle);
+        }
         on_commit_buffer_handler::<Self>(surface);
         // The state of a synchronized subsurface is applied when its parent commits.
         if !is_sync_subsurface(surface) {
