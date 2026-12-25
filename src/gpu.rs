@@ -24,6 +24,7 @@ use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags, WeakDmabuf};
 use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
 use smithay::backend::egl::{ffi as egl_ffi, EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::ffi as gl;
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{Dispatch, DisplayHandle, Resource};
@@ -293,8 +294,9 @@ pub fn hold_committed_buffers<D: 'static>(surface: &WlSurface, hold: fn(&mut D, 
     });
 }
 
-/// How many buffers can stand in for destroyed ones at a time. Each has a file descriptor, and
-/// clients have no reason to destroy what they are about to show.
+/// How many buffers can stand in for destroyed ones at a time, not counting those that the commit
+/// being applied replaces. Each has a file descriptor, and clients have no reason to destroy what
+/// they are about to show.
 pub const MAX_STAND_INS: usize = 256;
 
 /// The buffers of our own that smithay has in place of destroyed buffers of the driver's protocol,
@@ -323,19 +325,48 @@ impl StandIns {
         self.contents.retain(|_, (other, stand_in)| other != content && !stand_in.is_gone());
     }
 
+    /// How many of them the surfaces of this tree let go of in `on_commit_buffer_handler()`,
+    /// because the commit that is being applied has another buffer for them or takes theirs away.
+    /// No two surfaces have the same one.
+    fn leaving(&mut self, surface: &WlSurface) -> usize {
+        // This is asked for every commit, and hardly ever are there any.
+        if self.len() == 0 {
+            return 0;
+        }
+        let mut leaving = 0;
+        with_surface_tree_upward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, states, _| {
+                // Without this the surface keeps what it has.
+                if states.cached_state.get::<SurfaceAttributes>().current().buffer.is_none() {
+                    return;
+                }
+                let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+                let data = data.lock().unwrap();
+                leaving += usize::from(data.buffer().is_some_and(|shown| self.contents.contains_key(&shown.id())));
+            },
+            |_, _, _| true,
+        );
+        leaving
+    }
+
     /// A buffer that smithay takes for one of this size, for a surface that is to show the content
-    /// of `buffer`. `None` if there are too many, or without a free file descriptor.
+    /// of `buffer`. `None` if there are too many, not counting the `leaving` ones that go with the
+    /// commit this one is for, or without a free file descriptor.
     fn create<D>(
         &mut self,
         display: &DisplayHandle,
         surface: &WlSurface,
         buffer: &WlBuffer,
         (width, height): (i32, i32),
+        leaving: usize,
     ) -> Option<WlBuffer>
     where
         D: Dispatch<WlBuffer, Dmabuf> + 'static,
     {
-        if width <= 0 || height <= 0 || self.len() >= MAX_STAND_INS {
+        if width <= 0 || height <= 0 || self.len().saturating_sub(leaving) >= MAX_STAND_INS {
             return None;
         }
         // smithay asks a dmabuf for its size, and nothing else is asked of this one: its content
@@ -364,6 +395,11 @@ impl StandIns {
 /// destroyed buffer of its protocol anymore, and takes everything from the surface instead.
 /// `size_of` tells the width and height of such a buffer if its content is held; the surface then
 /// gets a buffer that only says this size, with everything else of the commit as it is.
+///
+/// smithay lets go of what the surfaces showed so far only after this, and there is no way to have
+/// it do so before. Those stand-ins do not count, or a commit that replaces many of them would find
+/// no room. Until `on_commit_buffer_handler()` has run there can thus be twice [`MAX_STAND_INS`],
+/// when as many as there may be are all replaced, and never more than [`MAX_STAND_INS`] afterwards.
 pub fn stand_in_for_destroyed<D>(
     surface: &WlSurface,
     display: &DisplayHandle,
@@ -376,6 +412,8 @@ pub fn stand_in_for_destroyed<D>(
     if is_sync_subsurface(surface) {
         return;
     }
+    // Before the first new one is made, as a surface further up in the tree makes room as well.
+    let leaving = stand_ins.leaving(surface);
     with_surface_tree_upward(
         surface,
         (),
@@ -387,7 +425,7 @@ pub fn stand_in_for_destroyed<D>(
                 return;
             }
             let Some(size) = size_of(&buffer.id()) else { return };
-            if let Some(stand_in) = stand_ins.create::<D>(display, surface, buffer, size) {
+            if let Some(stand_in) = stand_ins.create::<D>(display, surface, buffer, size, leaving) {
                 *buffer = stand_in;
             }
         },
