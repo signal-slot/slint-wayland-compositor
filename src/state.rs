@@ -899,7 +899,8 @@ impl State {
         // A surface that lost its role can still be committed, but is not on the output.
         let on_output = self.toplevel_of(surface).is_some() || self.is_cursor(surface) || self.is_drag_icon(surface);
         // SDL 2 takes a window that enters before it has content for one that is full screen
-        // already, and does not ask for that.
+        // already, and does not ask for that. GTK 3 then drops a size it was about to take and
+        // opens at 200x200; going by traces, it takes the early enter for a configure.
         let empty_window = Some(surface).filter(|surface| {
             self.toplevels.iter().any(|entry| entry.surface() == *surface)
                 && !with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
