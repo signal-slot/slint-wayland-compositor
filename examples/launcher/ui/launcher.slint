@@ -172,6 +172,50 @@ component MinimizedMark inherits Rectangle {
     background: Style.secondary-text;
 }
 
+// One side of the shadow of a window, darkest at the window.
+component ShadowEdge inherits Rectangle {
+    in property <angle> angle;
+
+    background: @linear-gradient(root.angle, #00000050 0%, #00000031 25%, #00000019 50%, #0000000b 75%, #00000000 100%);
+}
+
+// A part of a corner of the shadow. The center is 24px inside of the corner of the window, where
+// the sides begin, and given relative to this part.
+component ShadowCorner inherits Rectangle {
+    in property <length> center-x;
+    in property <length> center-y;
+
+    background: @radial-gradient(circle 48px at root.center-x root.center-y, #00000050 0%, #00000050 50%, #00000031 62.5%, #00000019 75%, #0000000b 87.5%, #00000000 100%);
+}
+
+// The shadow of a window that has settled, in place of a drop shadow. Small GPUs are slow at
+// filling, and Slint blends an image larger than the window for a drop shadow in every frame,
+// which FemtoVG blurs anew whenever the size changes. This one draws nothing below the window.
+component WindowShadow inherits Rectangle {
+    // How far the corners reach along the window: they meet above and below one that is narrow. Its
+    // title bar makes every window high enough.
+    property <length> reach: min(24px, root.width / 2);
+
+    // The sides, between the corners.
+    ShadowEdge { angle: 0deg; x: 24px; y: -24px; width: max(0px, parent.width - 48px); height: 24px; }
+    ShadowEdge { angle: 180deg; x: 24px; y: parent.height; width: max(0px, parent.width - 48px); height: 24px; }
+    ShadowEdge { angle: 270deg; x: -24px; y: 24px; width: 24px; height: max(0px, parent.height - 48px); }
+    ShadowEdge { angle: 90deg; x: parent.width; y: 24px; width: 24px; height: max(0px, parent.height - 48px); }
+
+    // Two parts for each corner: one above or below the window, and one beside it.
+    ShadowCorner { x: -24px; y: -24px; width: 24px + root.reach; height: 24px; center-x: 48px; center-y: 48px; }
+    ShadowCorner { x: -24px; y: 0; width: 24px; height: 24px; center-x: 48px; center-y: 24px; }
+
+    ShadowCorner { x: parent.width - root.reach; y: -24px; width: 24px + root.reach; height: 24px; center-x: root.reach - 24px; center-y: 48px; }
+    ShadowCorner { x: parent.width; y: 0; width: 24px; height: 24px; center-x: -24px; center-y: 24px; }
+
+    ShadowCorner { x: -24px; y: parent.height; width: 24px + root.reach; height: 24px; center-x: 48px; center-y: -24px; }
+    ShadowCorner { x: -24px; y: parent.height - 24px; width: 24px; height: 24px; center-x: 48px; center-y: 0; }
+
+    ShadowCorner { x: parent.width - root.reach; y: parent.height; width: 24px + root.reach; height: 24px; center-x: root.reach - 24px; center-y: -24px; }
+    ShadowCorner { x: parent.width; y: parent.height - 24px; width: 24px; height: 24px; center-x: -24px; center-y: 0; }
+}
+
 // The window of a client. It either floats, with a title bar unless the client draws its
 // own, or fills an area, in which case only the active window is to be seen. While it is
 // minimized it is not to be seen at all.
@@ -332,16 +376,22 @@ component ClientWindow inherits Rectangle {
     // Position and size are all in the coordinates of the window of the launcher, so that
     // they move together. A window that fills the area is cut to it: one that does not take
     // the size it is asked for must not cover the list.
-    x: root.fill ? root.area-x : root.float-x;
-    y: root.fill ? root.area-y : root.float-y - root.lift;
+    //
+    // A floating window is on whole pixels of the screen. Slint puts images there, but not
+    // rectangles: at a fractional scale factor there would be a gap between the client's part of
+    // the window and the shadow.
+    property <length> pixel: 1phx;
+    x: root.fill ? root.area-x : round(root.float-x / root.pixel) * root.pixel;
+    y: root.fill ? root.area-y : round((root.float-y - root.lift) / root.pixel) * root.pixel;
     width: root.fill ? root.area-width : root.transitioning ? root.float-width : surface.width;
     height: root.fill ? root.area-height
         : root.transitioning ? root.float-height + self.bar-height : surface.height + self.bar-height;
     animate x, y, width, height { duration: root.move-duration; easing: ease-in-out; }
     clip: root.fill || root.transitioning;
-    // A shadow is cast by the background, and a floating window with a title bar of ours has one:
-    // the window's own surface covers it, and translucent parts of the client show it.
-    background: root.transitioning || (toplevel.server-decorated && !root.fill) ? Style.card : transparent;
+    // Below the content only while that may not cover the frame. Afterwards the window covers all
+    // of it, and small GPUs are slow at filling; translucent parts of the client then show what is
+    // behind the window.
+    background: root.transitioning ? Style.card : transparent;
 
     // Long enough for the client to have drawn in the new size, and for the size it ends
     // up with to have been animated to.
@@ -353,10 +403,13 @@ component ClientWindow inherits Rectangle {
         }
     }
     visible: !toplevel.minimized && (!root.fill-mode || toplevel.activated);
-    drop-shadow-blur: toplevel.server-decorated && !root.fill ? 24px : 0px;
+    // A floating window with a title bar of ours has a shadow. `WindowShadow` is outside of the
+    // window, where the frame clips it during a transition: a drop shadow stands in for it then.
+    property <bool> casts-shadow: toplevel.server-decorated && !root.fill;
+    drop-shadow-blur: root.casts-shadow && root.transitioning ? 24px : 0px;
     // Slint draws a shadow without blur too, as an image of the size of the window, unless its
     // colour is transparent.
-    drop-shadow-color: toplevel.server-decorated && !root.fill ? #000000a0 : transparent;
+    drop-shadow-color: root.casts-shadow && root.transitioning ? #000000a0 : transparent;
 
     // Windows fade in.
     property <float> appear: 0;
@@ -428,6 +481,15 @@ component ClientWindow inherits Rectangle {
             root.apply-mode();
         }
         root.reveal-cursor();
+    }
+
+    // Where the window ends within a pixel, that one has the shadow below it, not a gap.
+    if root.casts-shadow && !root.transitioning: WindowShadow {
+        x: 0;
+        y: 0;
+        // The hundredth is for what is a whole number but for the precision.
+        width: floor(root.width / root.pixel + 0.01) * root.pixel;
+        height: floor(root.height / root.pixel + 0.01) * root.pixel;
     }
 
     if root.bar-height > 0: Rectangle {
@@ -680,6 +742,9 @@ export component LauncherWindow inherits Window {
     preferred-width: 1280px;
     preferred-height: 800px;
     default-font-family: "Inter";
+    // Seen only where the decoration below does not cover it: behind the windows in full screen
+    // mode. It clears the window, which costs less than a black rectangle over the decoration.
+    background: black;
 
     // Keyboard navigation state: the entry launched with the Return key.
     property <int> current-item: 0;
@@ -885,6 +950,9 @@ export component LauncherWindow inherits Window {
             vertical-stretch: 1;
 
             VerticalLayout {
+                // Small GPUs are slow at blending all the entries and their text in every frame.
+                // In a layer they are drawn again only when they change, and scrolling moves it.
+                cache-rendering-hint: true;
                 alignment: start;
                 spacing: root.item-spacing;
 
@@ -927,7 +995,6 @@ export component LauncherWindow inherits Window {
         y: 0;
         width: root.width - self.x;
         height: root.area-bottom;
-        background: black;
 
         // Scrolls when there are more tabs than fit, and to the one of the active window.
         tabs := Flickable {
