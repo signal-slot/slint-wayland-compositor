@@ -49,6 +49,7 @@ mod refused_use;
 mod scale;
 mod submenu;
 mod subsurface_moves;
+mod text_input_old;
 mod transforms;
 mod uncommitted;
 mod uncommitted_desync;
@@ -3627,6 +3628,19 @@ const TESTS: &[(&str, fn())] = &[
     ("text_input_deletes_characters", text_input_deletes_characters),
     ("text_input_that_is_disabled_gets_nothing", text_input_that_is_disabled_gets_nothing),
     ("text_input_takes_no_harm_from_odd_values", text_input_takes_no_harm_from_odd_values),
+    ("text_input_old_follows_the_keyboard_focus", text_input_old::follows_the_keyboard_focus),
+    ("text_input_old_needs_the_keyboard", text_input_old::needs_the_keyboard),
+    ("text_input_old_last_activated_counts", text_input_old::last_activated_counts),
+    ("text_input_old_tells_about_the_text_field", text_input_old::tells_about_the_text_field),
+    ("text_input_old_takes_text", text_input_old::takes_text),
+    ("text_input_old_deletes_characters", text_input_old::deletes_characters),
+    ("text_input_old_deletes_the_way_qt_counts", text_input_old::deletes_the_way_qt_counts),
+    ("text_input_old_takes_text_of_an_input_method", text_input_old::takes_text_of_an_input_method),
+    ("text_input_old_reset_voids_what_is_being_typed", text_input_old::reset_voids_what_is_being_typed),
+    ("text_input_old_makes_way_for_version_3", text_input_old::makes_way_for_version_3),
+    ("text_input_old_follows_a_menu", text_input_old::follows_a_menu),
+    ("text_input_old_surface_is_destroyed", text_input_old::surface_is_destroyed),
+    ("text_input_old_hostile_values", text_input_old::hostile_values),
     ("input_method_types_into_the_text_field", input_method_types_into_the_text_field),
     ("input_method_is_told_about_the_text_field", input_method_is_told_about_the_text_field),
     ("input_method_commit_with_another_serial_is_dropped", input_method_commit_with_another_serial_is_dropped),
