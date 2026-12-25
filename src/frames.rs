@@ -16,8 +16,9 @@ use smithay::wayland::compositor::{with_surface_tree_upward, SurfaceAttributes, 
 const WITHOUT_FRAME: Duration = Duration::from_millis(100);
 
 /// How long a minimized toplevel waits. Nobody sees what it draws, but clients that do
-/// other things from their callbacks must not get stuck.
-const WHILE_MINIMIZED: Duration = Duration::from_secs(1);
+/// other things from their callbacks must not get stuck. Its pictures from shared memory are
+/// converted no more often than that.
+pub const WHILE_MINIMIZED: Duration = Duration::from_secs(1);
 
 /// How often the timer looks when something is to be done as soon as it can be, at about the rate
 /// a display refreshes.

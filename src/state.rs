@@ -66,7 +66,7 @@ use crate::buffer::{
     ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::drag_targets::can_take_drags;
-use crate::frames::{has_callbacks, FrameWait, Occasion};
+use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
@@ -150,6 +150,10 @@ struct ToplevelEntry {
     /// The toplevel was left because its buffer is refused, and its client was not looked at for
     /// that since, see `leave_what_is_refused()`.
     left_refused: bool,
+    /// Until when pictures of the toplevel are held back while it is minimized, as some were
+    /// converted, and whether any are, see [`State::hold_back_minimized`].
+    next_pictures: Duration,
+    holds_pictures: bool,
     /// The client asked for an interactive move that lasts until the button is released.
     moving: bool,
     /// What the client or the UI want the toplevel to be. Giving it the size that goes
@@ -178,6 +182,14 @@ struct ToplevelEntry {
     frame: FrameWait,
     /// How many views the UI knows.
     told_views: usize,
+}
+
+/// What a picture that is to be converted takes compared with the one that is shown.
+#[derive(PartialEq)]
+enum NewerPicture {
+    /// Less memory, for which another surface may be refused if it is not freed at once.
+    Smaller,
+    AsLarge,
 }
 
 /// The user is resizing a toplevel at the request of its client.
@@ -1342,6 +1354,7 @@ impl State {
         let (surfaces, known) = &mut self.committed;
         let mut surfaces = std::mem::take(surfaces);
         surfaces.retain(|surface| known.remove(&surface.id()));
+        let mut surfaces = self.hold_back_minimized(surfaces);
         // Buffers that take less memory than before make room for those that take more. If
         // there is room for what is shown in the end, nothing is refused on the way there.
         surfaces.sort_by_cached_key(|surface| {
@@ -1354,6 +1367,59 @@ impl State {
         for surface in surfaces {
             self.update_image(&surface);
         }
+    }
+
+    /// Returns those of the surfaces that are to be converted now. The others stay in `committed`:
+    /// a client that does not wait for frame callbacks can draw a minimized toplevel thousands of
+    /// times per second, so what such a toplevel shows is converted at the pace of its callbacks,
+    /// popups and subsurfaces along with it. `frames_waiting()` has the timer come back for them.
+    fn hold_back_minimized(&mut self, surfaces: Vec<WlSurface>) -> Vec<WlSurface> {
+        for entry in &mut self.toplevels {
+            entry.holds_pictures = false;
+        }
+        if !self.toplevels.iter().any(|entry| entry.minimized) {
+            return surfaces;
+        }
+        let now = self.start.elapsed();
+        let (mut due, mut served) = (Vec::new(), HashSet::new());
+        for surface in surfaces {
+            let newer = self.newer_picture(&surface);
+            let id = self.toplevel_of(&surface).filter(|_| newer.is_some());
+            let Some(entry) = self.toplevels.iter_mut().find(|t| t.minimized && Some(t.id) == id) else {
+                due.push(surface);
+                continue;
+            };
+            if now >= entry.next_pictures {
+                served.insert(entry.id);
+                due.push(surface);
+            } else if newer == Some(NewerPicture::Smaller) {
+                due.push(surface);
+            } else {
+                entry.holds_pictures = true;
+                self.committed.1.insert(surface.id());
+                self.committed.0.push(surface);
+            }
+        }
+        for entry in self.toplevels.iter_mut().filter(|entry| served.contains(&entry.id)) {
+            entry.next_pictures = now + WHILE_MINIMIZED;
+        }
+        // The commits may be long ago.
+        self.dirty.extend(served);
+        due
+    }
+
+    /// The picture in shared memory that is to take the place of one a surface shows, if there is
+    /// one. A surface that shows nothing yet, or something else, has none to hold on to.
+    fn newer_picture(&self, surface: &WlSurface) -> Option<NewerPicture> {
+        let (seen, _) = self.images.get(&surface.id())?;
+        let before = seen.shm?;
+        with_states(surface, |states| {
+            let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
+            let layout = shm_layout(&data)?;
+            let is_newer = layout != before || seen.commit != Some(data.current_commit());
+            let is_smaller = layout.bytes() < before.bytes();
+            is_newer.then_some(if is_smaller { NewerPicture::Smaller } else { NewerPicture::AsLarge })
+        })
     }
 
     /// Converts the buffer of a surface into its image, unless that is what it shows.
@@ -1665,6 +1731,7 @@ impl State {
                     .any(|(popup, _)| has_callbacks(popup.wl_surface()));
             entry.frame.note(callbacks, now);
             add(entry.frame.due_in(now, follows, entry.minimized));
+            add(entry.holds_pictures.then(|| entry.next_pictures.saturating_sub(now)));
             let pending = entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
             let holding = entry.resize_settling.is_some() || entry.size_before_filling.is_some();
             add((holding || pending).then_some(Duration::ZERO));
@@ -2520,6 +2587,8 @@ impl State {
         }
         self.activation.done();
         self.activate(id);
+        // What was held back while it was minimized is told along with its return.
+        self.convert_committed();
     }
 
     pub fn close(&mut self, id: u32) {
@@ -3099,6 +3168,8 @@ impl XdgShellHandler for State {
             mapped: false,
             announced: false,
             left_refused: false,
+            next_pictures: Duration::ZERO,
+            holds_pictures: false,
             moving: false,
             maximized: false,
             fullscreen: false,

@@ -83,6 +83,7 @@ mod hostile_xdg;
 mod hover_menu;
 mod idle_timers;
 mod images_gone;
+mod minimized_pictures;
 mod pointer_late;
 mod pointer_order;
 mod popup_edges;
@@ -3341,6 +3342,29 @@ const TESTS: &[(&str, fn())] = &[
     ("key_no_shift_is_faked_while_the_right_one_is_held", gaps_more::no_shift_is_faked_while_the_right_one_is_held),
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
+    (
+        "minimized_pictures_many_commits_are_converted_once_per_second",
+        minimized_pictures::many_commits_are_converted_once_per_second,
+    ),
+    (
+        "minimized_pictures_last_picture_arrives_without_another_commit",
+        minimized_pictures::last_picture_arrives_without_another_commit,
+    ),
+    (
+        "minimized_pictures_restored_window_shows_the_last_picture_at_once",
+        minimized_pictures::restored_window_shows_the_last_picture_at_once,
+    ),
+    (
+        "minimized_pictures_window_restored_by_a_token_shows_the_last_picture_at_once",
+        minimized_pictures::window_restored_by_a_token_shows_the_last_picture_at_once,
+    ),
+    ("minimized_pictures_first_picture_is_shown_right_away", minimized_pictures::first_picture_is_shown_right_away),
+    ("minimized_pictures_damage_adds_up_while_minimized", minimized_pictures::damage_adds_up_while_minimized),
+    ("minimized_pictures_smaller_picture_makes_room_at_once", minimized_pictures::smaller_picture_makes_room_at_once),
+    (
+        "minimized_pictures_limit_of_memory_counts_for_what_is_held_back",
+        minimized_pictures::limit_of_memory_counts_for_what_is_held_back,
+    ),
     ("idle_timers_slow_client_gets_the_rest", idle_timers::slow_client_gets_the_rest),
     ("idle_timers_sleep_ends_early_for_another_client", idle_timers::sleep_ends_early_for_another_client),
     ("idle_timers_sleep_is_not_put_off_by_other_things", idle_timers::sleep_is_not_put_off_by_other_things),
