@@ -67,6 +67,7 @@ mod receive;
 mod resting_pointer;
 mod state;
 mod text_input;
+mod text_input_v1;
 mod uncommitted;
 mod waiting_buffers;
 
@@ -1287,8 +1288,9 @@ impl Compositor {
     ///
     /// The protocol counts in bytes, so this takes a client that tells which text is around
     /// the cursor, and deletes at most what it told. With other clients, and without a text
-    /// field, this does nothing. A Backspace key is better off with [`Compositor::key`], which
-    /// every client understands and which deletes the selection.
+    /// field, this does nothing, nor does it while something is selected in a client with the
+    /// older text-input-v1, which cannot keep that. A Backspace key is better off with
+    /// [`Compositor::key`], which every client understands and which deletes the selection.
     pub fn delete_surrounding_text(&self, before: u32, after: u32) {
         self.inner.with(|_, state| state.text_inputs.delete_surrounding_text(before, after));
     }
