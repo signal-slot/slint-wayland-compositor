@@ -3687,6 +3687,30 @@ const TESTS: &[(&str, fn())] = &[
         "lost_source_selection_stays_when_another_source_is_destroyed",
         lost_source::selection_stays_when_another_source_is_destroyed,
     ),
+    (
+        "lost_source_both_selections_are_empty_when_a_windowless_owner_destroys_its_sources",
+        lost_source::both_selections_are_empty_when_a_windowless_owner_destroys_its_sources,
+    ),
+    (
+        "lost_source_both_selections_are_empty_when_a_windowless_owner_disconnects",
+        lost_source::both_selections_are_empty_when_a_windowless_owner_disconnects,
+    ),
+    (
+        "lost_source_newer_selections_of_the_next_client_stay_when_the_old_sources_are_destroyed",
+        lost_source::newer_selections_of_the_next_client_stay_when_the_old_sources_are_destroyed,
+    ),
+    (
+        "lost_source_newer_selections_of_the_next_client_stay_when_the_old_owner_disconnects",
+        lost_source::newer_selections_of_the_next_client_stay_when_the_old_owner_disconnects,
+    ),
+    (
+        "lost_source_newer_selections_of_a_third_client_stay_when_the_old_sources_are_destroyed",
+        lost_source::newer_selections_of_a_third_client_stay_when_the_old_sources_are_destroyed,
+    ),
+    (
+        "lost_source_newer_selections_of_a_third_client_stay_when_the_old_owner_disconnects",
+        lost_source::newer_selections_of_a_third_client_stay_when_the_old_owner_disconnects,
+    ),
     ("text_is_dragged_from_window_to_window", text_is_dragged_from_window_to_window),
     ("selection_told_to_a_device_made_with_the_keyboard", selection_told::to_a_device_made_with_the_keyboard),
     ("selection_told_to_no_device_made_without_the_keyboard", selection_told::to_no_device_made_without_the_keyboard),
