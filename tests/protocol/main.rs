@@ -3696,6 +3696,7 @@ const TESTS: &[(&str, fn())] = &[
     ("old_drags_old_client_is_told_nothing_of_a_drag", old_drags::old_client_is_told_nothing_of_a_drag),
     ("old_drags_old_device_next_to_a_new_one_is_enough", old_drags::old_device_next_to_a_new_one_is_enough),
     ("old_drags_old_device_made_during_a_drag", old_drags::old_device_made_during_a_drag),
+    ("old_drags_client_with_many_objects", old_drags::client_with_many_objects),
     (
         "old_drags_client_without_a_device_can_make_one_during_a_drag",
         old_drags::client_without_a_device_can_make_one_during_a_drag,

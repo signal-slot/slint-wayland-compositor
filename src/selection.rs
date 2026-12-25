@@ -236,6 +236,8 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
         };
         <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, manager, request, data, display, data_init);
         if let Some(device) = made.and_then(|id| WlDataDevice::from_id(display, id).ok()) {
+            let (id, version) = (device.id(), device.version());
+            with_devices(manager, client.id(), |devices| devices.add_data_device(id, version));
             if state.client_has_keyboard(&device) {
                 state.offers.tell_data_device(display, &device);
             }
@@ -272,7 +274,10 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
 
     /// Also called when the client disconnects.
     fn destroyed(state: &mut Self, client: ClientId, device: &WlDataDevice, data: &DataDeviceUserData) {
-        with_devices(device, client.clone(), SelectionDevices::remove);
+        with_devices(device, client.clone(), |devices| {
+            devices.remove_data_device(&device.id());
+            devices.remove();
+        });
         state.gone_devices.clipboard.push(device.clone());
         <DataDeviceState as Dispatch<_, _, Self>>::destroyed(state, client, device, data);
     }

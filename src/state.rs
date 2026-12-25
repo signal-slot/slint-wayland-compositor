@@ -1805,7 +1805,7 @@ impl State {
             return false;
         }
         let Some(client) = surface.client() else { return true };
-        !can_take_drags(&self.display_handle.backend_handle(), client.id())
+        !can_take_drags(&client)
     }
 
     fn move_pointer(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {

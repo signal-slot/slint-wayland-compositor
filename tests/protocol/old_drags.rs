@@ -1,8 +1,11 @@
 //! Drags over clients that know `wl_data_device` from before version 3 only. libwayland aborts a
 //! program that gets an event its version does not have.
 
+use std::thread;
+use std::time::{Duration, Instant};
+
 use super::client::{Client, PointerEvent};
-use super::{Fixture, BLUE, BTN_LEFT, RED};
+use super::{run_event_loop_for, Fixture, BLUE, BTN_LEFT, RED};
 
 /// A window text is dragged from, and next to it one that is dragged over.
 struct Scene {
@@ -163,6 +166,59 @@ pub fn old_client_drags_to_others_but_not_to_itself() {
     scene.drop();
     scene.expect_pointer_at(&scene.source, 30.0);
     scene.expect_nothing_told(&scene.source);
+}
+
+/// Whether a client can be told of a drag is asked with every motion, so it must not take
+/// longer the more objects the client has.
+pub fn client_with_many_objects() {
+    const REGIONS: usize = 200_000;
+    const MOTIONS: usize = 100;
+    let scene = Scene::new();
+    let (few, three) = scene.fixture.client_with_window("three", 200, 100, RED);
+    scene.fixture.compositor.set_item_position(three.id, 600.0, 0.0);
+    let connection = scene.target.connection.clone();
+    scene.target.run(move |state, qh| {
+        for made in 1..=REGIONS {
+            state.compositor().create_region(qh, ());
+            if made % 100 == 0 {
+                while connection.flush().is_err() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        state.set_title("done");
+    });
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while scene.fixture.toplevel("done").is_none() {
+        assert!(Instant::now() < deadline, "timed out waiting for the regions");
+        run_event_loop_for(Duration::from_millis(5));
+    }
+    scene.start_drag();
+
+    let time_over = |left: f32| {
+        scene.move_to(left + 50.0);
+        let start = Instant::now();
+        for motion in 0..MOTIONS {
+            scene.move_to(left + if motion % 2 == 0 { 55.0 } else { 50.0 });
+        }
+        let taken = start.elapsed();
+        scene.fixture.settle();
+        taken
+    };
+    // The fastest of several rounds, in turn: whatever else the machine does only adds time.
+    let (mut over_few, mut over_many) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        over_few = over_few.min(time_over(600.0));
+        over_many = over_many.min(time_over(LEFT));
+    }
+    // The drag was over both. A client that is behind in reading is not told every motion.
+    for client in [&few, &scene.target] {
+        assert!(scene.drag_of(client).iter().any(|told| told.starts_with("motion")));
+    }
+    assert!(
+        over_many < 5 * over_few + Duration::from_millis(50),
+        "{MOTIONS} motions took {over_many:?} over a client with many objects, {over_few:?} over one with few"
+    );
 }
 
 pub fn drag_without_a_source_is_told_to_its_old_client() {
