@@ -709,4 +709,157 @@ mod tests {
         assert!(stands_in(&f, children.len() + 1));
         f.released();
     }
+
+    /// Adds synchronized subsurfaces to a parent, each with a commit that waits for it and whose
+    /// buffer is destroyed.
+    fn add_destroyed(f: &mut Fixture, parent: &wl_surface::WlSurface, count: usize) -> Vec<wl_surface::WlSurface> {
+        let qh = f.queue.handle();
+        let children: Vec<_> = (0..count)
+            .map(|_| {
+                let child = f.compositor.create_surface(&qh, ());
+                f.subcompositor.get_subsurface(&child, parent, &qh, ());
+                child
+            })
+            .collect();
+        commit_destroyed(f, &children);
+        children
+    }
+
+    fn commit_destroyed(f: &mut Fixture, surfaces: &[wl_surface::WlSurface]) {
+        for surface in surfaces {
+            f.commit_and_destroy(surface);
+            // libwayland-server reads no more at a time than a few of these.
+            f.frame();
+        }
+    }
+
+    /// How many surfaces have a stand-in of this size.
+    fn stand_ins_of(f: &Fixture, size: (i32, i32)) -> usize {
+        (0..f.server.surfaces.len()).filter(|surface| f.shown(*surface) == Some((size, true))).count()
+    }
+
+    /// Shows so many stand-ins and has single commits replace all of them.
+    fn replace_all_at_once(count: usize) {
+        let mut f = Fixture::new();
+        let parent = f.parent.clone();
+        f.server.hold_as = Some((6, 4));
+        let children = add_destroyed(&mut f, &parent, count);
+        parent.commit();
+        f.frame();
+        assert_eq!(stand_ins_of(&f, (6, 4)), count);
+
+        // More than once, as nothing may add up.
+        for size in [(8, 2), (3, 5), (6, 4)] {
+            f.server.hold_as = Some(size);
+            commit_destroyed(&mut f, &children);
+            parent.commit();
+            f.frame();
+            assert_eq!(stand_ins_of(&f, size), count, "of {count} replaced by {size:?}");
+            assert_eq!(f.server.stand_ins.len(), count);
+        }
+        assert_eq!(f.released(), 0, "the client has heard of nothing");
+    }
+
+    /// Those that a commit replaces are still there while the new ones are made.
+    #[test]
+    fn one_commit_replaces_many_stand_ins() {
+        replace_all_at_once(200);
+    }
+
+    #[test]
+    fn one_commit_replaces_as_many_stand_ins_as_there_can_be() {
+        replace_all_at_once(crate::gpu::MAX_STAND_INS);
+    }
+
+    /// Only what the commit replaces makes room: neither the surfaces of its tree without new
+    /// content do, nor those of another tree, whose commits wait for another parent.
+    #[test]
+    fn stand_ins_that_stay_make_no_room() {
+        const MAX: usize = crate::gpu::MAX_STAND_INS;
+        let mut f = Fixture::new();
+        let parent = f.parent.clone();
+        let elsewhere = f.compositor.create_surface(&f.queue.handle(), ());
+        f.server.hold_as = Some((6, 4));
+        let others = add_destroyed(&mut f, &elsewhere, 100);
+        elsewhere.commit();
+        let children = add_destroyed(&mut f, &parent, MAX - 100);
+        parent.commit();
+        f.frame();
+        assert_eq!(stand_ins_of(&f, (6, 4)), MAX);
+
+        // The first 50 have new content, the next 20 a commit without any. There is no room for
+        // 10 more, whatever waits elsewhere.
+        f.server.hold_as = Some((8, 2));
+        commit_destroyed(&mut f, &others[..30]);
+        commit_destroyed(&mut f, &children[..50]);
+        for child in &children[50..70] {
+            child.commit();
+        }
+        let more = add_destroyed(&mut f, &parent, 10);
+        parent.commit();
+        f.frame();
+        assert_eq!((stand_ins_of(&f, (6, 4)), stand_ins_of(&f, (8, 2))), (MAX - 50, 50));
+        assert_eq!(f.server.stand_ins.len(), MAX);
+
+        // What waited elsewhere takes the place of what was there.
+        elsewhere.commit();
+        f.frame();
+        assert_eq!((stand_ins_of(&f, (6, 4)), stand_ins_of(&f, (8, 2))), (MAX - 80, 80));
+        assert_eq!(f.server.stand_ins.len(), MAX);
+
+        // Nor is there more room with every try.
+        for _ in 0..3 {
+            commit_destroyed(&mut f, &more);
+            parent.commit();
+            f.frame();
+            assert_eq!(f.server.stand_ins.len(), MAX);
+        }
+        f.released();
+    }
+
+    #[test]
+    fn stand_ins_replaced_by_buffers_that_exist_or_none_make_room() {
+        const MAX: usize = crate::gpu::MAX_STAND_INS;
+        let mut f = Fixture::new();
+        let parent = f.parent.clone();
+        f.server.hold_as = Some((6, 4));
+        let children = add_destroyed(&mut f, &parent, MAX);
+        parent.commit();
+        f.frame();
+        assert_eq!(f.server.stand_ins.len(), MAX);
+
+        // In one commit, 10 get a buffer that exists, 10 none, 10 another destroyed one, and
+        // there are 25 more with destroyed ones.
+        f.server.hold_as = Some((8, 2));
+        let buffer = f.buffer();
+        for child in &children[..10] {
+            child.attach(Some(&buffer), 0, 0);
+            child.commit();
+        }
+        for child in &children[10..20] {
+            child.attach(None, 0, 0);
+            child.commit();
+        }
+        commit_destroyed(&mut f, &children[20..30]);
+        add_destroyed(&mut f, &parent, 25);
+        parent.commit();
+        f.frame();
+        assert_eq!((stand_ins_of(&f, (6, 4)), stand_ins_of(&f, (8, 2))), (MAX - 30, 30));
+        assert_eq!(f.server.stand_ins.len(), MAX, "there was room for 20 of the 25");
+        let surfaces = |range: std::ops::Range<usize>| range.map(|child| f.shown(child + 2)).collect::<Vec<_>>();
+        assert_eq!(surfaces(0..10), [Some(((1, 1), false)); 10]);
+        assert_eq!(surfaces(10..20), [None; 10]);
+        assert_eq!(surfaces(20..30), [Some(((8, 2), true)); 10]);
+
+        // They have no stand-in anymore, so replacing them makes no room.
+        for child in &children[..10] {
+            child.attach(None, 0, 0);
+            child.commit();
+        }
+        add_destroyed(&mut f, &parent, 10);
+        parent.commit();
+        f.frame();
+        assert_eq!(f.server.stand_ins.len(), MAX);
+        f.released();
+    }
 }
