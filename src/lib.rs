@@ -69,6 +69,7 @@ mod receive;
 mod state;
 mod text_input;
 mod uncommitted;
+mod viewport_requests;
 mod waiting_buffers;
 
 // Stands in for two of the delegate macros of smithay.

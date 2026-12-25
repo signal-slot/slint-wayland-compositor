@@ -76,13 +76,14 @@ pub fn bottom_to_top(toplevel: &WlSurface) -> Vec<Placed> {
     ordered
 }
 
-/// The window geometry of a popup. Without one it is what its surfaces cover.
+/// The window geometry of a popup: the part of what the client has set that its surfaces cover, as
+/// xdg_shell has it. Without one, or if it is nowhere near them, it is all that they cover.
+///
+/// smithay does the same for a toplevel (`Window::geometry()`), but gives that of a popup the way
+/// it was set, which can be some two billion pixels wide and high.
 pub fn popup_geometry(popup: &PopupKind) -> Rectangle<i32, Logical> {
-    let geometry = popup.geometry();
-    if geometry.size.w > 0 && geometry.size.h > 0 {
-        return geometry;
-    }
-    bbox_from_surface_tree(popup.wl_surface(), (0, 0))
+    let covered = bbox_from_surface_tree(popup.wl_surface(), (0, 0));
+    popup.geometry().intersection(covered).filter(|geometry| !geometry.is_empty()).unwrap_or(covered)
 }
 
 /// The surface of a window or its popups that takes the pointer at a position, and where that
