@@ -1018,12 +1018,8 @@ impl State {
         }
         let (popup, location) =
             PopupManager::popups_for_surface(entry.surface()).find(|(popup, _)| popup.wl_surface() == surface)?;
-        let mut geometry = popup.geometry();
-        if geometry.size.w <= 0 || geometry.size.h <= 0 {
-            // The same as in describe(), which places what the popup shows.
-            geometry = smithay::desktop::utils::bbox_from_surface_tree(surface, (0, 0));
-        }
-        Some((entry.id, location - geometry.loc))
+        // The same as in describe(), which places what the popup shows.
+        Some((entry.id, location - crate::popup_order::popup_geometry(&popup).loc))
     }
 
     fn describe(&self, entry: &ToplevelEntry) -> Toplevel {
@@ -1061,11 +1057,7 @@ impl State {
         });
         add_subsurface_input(surface, Point::default() - geometry.loc, &mut input);
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
-            let mut popup_geometry = popup.geometry();
-            if popup_geometry.size.w <= 0 || popup_geometry.size.h <= 0 {
-                // A popup without window geometry is what its surfaces cover.
-                popup_geometry = smithay::desktop::utils::bbox_from_surface_tree(popup.wl_surface(), (0, 0));
-            }
+            let popup_geometry = crate::popup_order::popup_geometry(&popup);
             let origin = location - popup_geometry.loc;
             self.collect_views(popup.wl_surface(), origin, true, &mut |_, view| views.push(view));
             input = input.merge(Rectangle::new(location, popup_geometry.size));
