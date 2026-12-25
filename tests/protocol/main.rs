@@ -4001,6 +4001,16 @@ const TESTS: &[(&str, fn())] = &[
         hostile_requests::hostile_empty_damage_with_a_viewport_does_no_harm,
     ),
     ("hostile_regions_are_ignored_or_clipped", hostile_requests::hostile_regions_are_ignored_or_clipped),
+    ("hostile_subsurface_far_away_is_brought_near", hostile_requests::hostile_subsurface_far_away_is_brought_near),
+    (
+        "hostile_subsurface_far_from_a_window_geometry_is_brought_near",
+        hostile_requests::hostile_subsurface_far_from_a_window_geometry_is_brought_near,
+    ),
+    ("hostile_nested_subsurfaces_far_away_add_up", hostile_requests::hostile_nested_subsurfaces_far_away_add_up),
+    (
+        "hostile_subsurface_of_a_popup_far_away_is_brought_near",
+        hostile_requests::hostile_subsurface_of_a_popup_far_away_is_brought_near,
+    ),
     ("hostile_damage_with_a_transform_does_no_harm", hostile_requests::hostile_damage_with_a_transform_does_no_harm),
     (
         "hostile_damage_limit_leaves_everything_damaged",

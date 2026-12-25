@@ -164,6 +164,106 @@ pub fn hostile_damage_with_a_transform_does_no_harm() {
     scene.expect_bystander_is_served();
 }
 
+/// How far from its parent a subsurface can be.
+const FAR: i32 = 65535;
+
+/// Where a toplevel is and the area it takes input in, as (x, y, width, height).
+fn input_of(t: &Toplevel) -> (f32, f32, f32, f32) {
+    (t.input_x, t.input_y, t.input_width, t.input_height)
+}
+
+/// Where each view of a toplevel is.
+fn positions_of(t: &Toplevel) -> Vec<(f32, f32)> {
+    t.views.iter().map(|view| (view.x, view.y)).collect()
+}
+
+pub fn hostile_subsurface_far_away_is_brought_near() {
+    // Where the client puts it, and where that is. The window has 200x100, the subsurface 10x10.
+    let cases = [
+        ((i32::MIN, i32::MIN), (-FAR, -FAR)),
+        ((i32::MAX, i32::MAX), (FAR, FAR)),
+        ((i32::MIN, i32::MAX), (-FAR, FAR)),
+        ((i32::MAX, i32::MIN), (FAR, -FAR)),
+        ((-FAR - 1, FAR + 1), (-FAR, FAR)),
+        // Within the limit, and so left alone.
+        ((-FAR, FAR), (-FAR, FAR)),
+        ((-20, 30), (-20, 30)),
+    ];
+    for ((x, y), (kept_x, kept_y)) in cases {
+        let scene = Scene::new();
+        scene.hostile.run(move |state, qh| state.add_subsurface(qh, x, y, 10, 10, BLUE));
+        let toplevel = scene.fixture.wait_for_toplevel("hostile", |t| t.views.len() == 2);
+        // Without a window geometry the window is what its surfaces cover.
+        let (left, top) = (kept_x.min(0), kept_y.min(0));
+        let size = ((kept_x + 10).max(200) - left, (kept_y + 10).max(100) - top);
+        assert_eq!((toplevel.width, toplevel.height), (size.0 as f32, size.1 as f32), "at {x}, {y}");
+        let window = (-left as f32, -top as f32);
+        let subsurface = ((kept_x - left) as f32, (kept_y - top) as f32);
+        assert_eq!(positions_of(&toplevel), [window, subsurface], "at {x}, {y}");
+        assert_eq!(input_of(&toplevel), (0.0, 0.0, size.0 as f32, size.1 as f32), "at {x}, {y}");
+        scene.expect_bystander_is_served();
+    }
+}
+
+/// The window then keeps its size, and only the area it takes input in grows. That ends at
+/// `MAX_SIZE` anyway, so a subsurface that begins there adds nothing.
+pub fn hostile_subsurface_far_from_a_window_geometry_is_brought_near() {
+    for (position, input) in [(i32::MIN, (-FAR, FAR + 200, FAR + 100)), (i32::MAX, (0, 200, 100))] {
+        let scene = Scene::new();
+        scene.hostile.run(move |state, qh| {
+            state.set_window_geometry(0, 0, 200, 100);
+            state.add_subsurface(qh, position, position, 10, 10, BLUE);
+        });
+        let toplevel = scene.fixture.wait_for_toplevel("hostile", |t| t.views.len() == 2);
+        assert_eq!((toplevel.width, toplevel.height), (200.0, 100.0));
+        let kept = position.clamp(-FAR, FAR) as f32;
+        assert_eq!(positions_of(&toplevel), [(0.0, 0.0), (kept, kept)]);
+        let (start, width, height) = input;
+        assert_eq!(input_of(&toplevel), (start as f32, start as f32, width as f32, height as f32));
+        scene.expect_bystander_is_served();
+    }
+}
+
+/// As many as `MAX_SUBSURFACE_DEPTH` in `src/limits.rs` allows, each as far from its parent as
+/// it can be: the sum must not overflow.
+pub fn hostile_nested_subsurfaces_far_away_add_up() {
+    const LEVELS: usize = 32;
+    for position in [i32::MIN, i32::MAX] {
+        let scene = Scene::new();
+        scene.hostile.run(move |state, qh| {
+            state.nest_subsurfaces_at(qh, state.surface(), LEVELS, (position, position), BLUE);
+        });
+        let toplevel = scene.fixture.wait_for_toplevel("hostile", |t| t.views.len() == LEVELS + 1);
+        let step = position.clamp(-FAR, FAR);
+        let leaf = LEVELS as i32 * step;
+        let size = ((leaf + 10).max(200) - leaf.min(0), (leaf + 10).max(100) - leaf.min(0));
+        assert_eq!((toplevel.width, toplevel.height), (size.0 as f32, size.1 as f32));
+        let expected: Vec<_> =
+            (0..=LEVELS as i32).map(|level| (level * step - leaf.min(0)) as f32).map(|at| (at, at)).collect();
+        assert_eq!(positions_of(&toplevel), expected);
+        scene.expect_bystander_is_served();
+    }
+}
+
+/// A popup without a window geometry is placed by what its surfaces cover.
+pub fn hostile_subsurface_of_a_popup_far_away_is_brought_near() {
+    for position in [i32::MIN, i32::MAX] {
+        let scene = Scene::new();
+        scene.hostile.run(|state, qh| state.open_popup(qh, 10, 20, 50, 40, BLUE));
+        scene.fixture.wait_for_toplevel("hostile", |t| t.views.len() == 2);
+        scene.hostile.run(move |state, qh| {
+            state.nest_subsurfaces_at(qh, state.popup_surface(), 1, (position, position), BLUE);
+        });
+        let toplevel = scene.fixture.wait_for_toplevel("hostile", |t| t.views.len() == 3);
+        let kept = position.clamp(-FAR, FAR);
+        // The popup is at 10, 20, and what it covers begins there.
+        let origin = (10 - kept.min(0), 20 - kept.min(0));
+        let subsurface = ((origin.0 + kept) as f32, (origin.1 + kept) as f32);
+        assert_eq!(positions_of(&toplevel)[1..], [(origin.0 as f32, origin.1 as f32), subsurface]);
+        scene.expect_bystander_is_served();
+    }
+}
+
 /// Not hostile but common, and what must not suffer from the limits.
 pub fn hostile_damage_limit_leaves_everything_damaged() {
     let scene = Scene::new();
