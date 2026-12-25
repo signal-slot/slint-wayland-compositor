@@ -285,6 +285,10 @@ only the two measured demos built, before the launcher's shadows became gradient
   client closes it. Until there is a call for this, a user interface can do it on such a press with
   `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
   a click of the left button (272) on nothing.
+- The clipboard and the primary selection are gone when the client they were copied in exits.
+- During a drag the cursor does not show whether a drop would be accepted.
+- A cursor that a client draws itself is part of its `ShellSurfaceItem`, so what the user interface
+  puts above that window covers it.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
   The keymap clients get is xkbcommon's default, a US layout unless `XKB_DEFAULT_LAYOUT` and its
   neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor, and only its first layout is
