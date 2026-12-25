@@ -237,3 +237,105 @@ pub fn selection_stays_when_another_source_is_destroyed() {
         assert!(first.is_connected());
     }
 }
+
+const BOTH: [Kind; 2] = [Kind::Clipboard, Kind::Primary];
+
+/// The first client has the keyboard and owns both selections. Its window goes, so the second
+/// client gets the keyboard and is offered both, while the sources of the first are still there.
+fn owner_without_window() -> (Fixture, Client, Client, Toplevel) {
+    let fixture = Fixture::new();
+    let (first, one) = fixture.client_with_window("one", 100, 100, RED);
+    let (second, two) = fixture.client_with_window("two", 100, 100, BLUE);
+    give_keyboard(&fixture, &first, &one);
+    BOTH.iter().for_each(|kind| kind.offer(&first, "offered"));
+    fixture.settle();
+    assert!(!second.log(|log| log.keyboard_focus));
+
+    first.run(|state, _| state.close());
+    // Nobody but the compositor hands it on.
+    fixture.wait("the keyboard focus", || second.log(|log| log.keyboard_focus));
+    fixture.wait("both texts to arrive", || BOTH.iter().all(|kind| !kind.told(&second).0.is_empty()));
+    fixture.settle();
+    assert!(BOTH.iter().all(|kind| kind.told(&second).0 == ["offered"]));
+    (fixture, first, second, two)
+}
+
+/// The first client destroys both sources and stays, or goes without doing that.
+fn lose_both(first: Client, disconnect: bool) -> Option<Client> {
+    if disconnect {
+        drop(first);
+        return None;
+    }
+    BOTH.iter().for_each(|kind| kind.destroy_first_source(&first));
+    Some(first)
+}
+
+fn expect_both_empty(disconnect: bool) {
+    let (fixture, first, second, _) = owner_without_window();
+    let before = BOTH.map(|kind| kind.told(&second).1);
+    let _first = lose_both(first, disconnect);
+    fixture.wait("both selections to be empty", || {
+        BOTH.iter().zip(before).all(|(kind, before)| kind.told(&second).1 > before)
+    });
+    fixture.settle();
+    for (kind, before) in BOTH.iter().zip(before) {
+        assert_eq!(kind.told(&second), (vec!["offered".to_string()], before + 1));
+    }
+    assert!(second.log(|log| log.keyboard_focus));
+    assert!(second.is_connected());
+}
+
+pub fn both_selections_are_empty_when_a_windowless_owner_destroys_its_sources() {
+    expect_both_empty(false);
+}
+
+pub fn both_selections_are_empty_when_a_windowless_owner_disconnects() {
+    expect_both_empty(true);
+}
+
+/// Has the second client, or a third one, set both selections before the sources of the first one
+/// end, and expects them to stay.
+fn expect_newer_kept(by_third: bool, disconnect: bool) {
+    let (fixture, first, second, two) = owner_without_window();
+    let third = by_third.then(|| {
+        let (third, three) = fixture.client_with_window("three", 100, 100, RED);
+        give_keyboard(&fixture, &third, &three);
+        BOTH.iter().for_each(|kind| kind.offer(&third, "newer"));
+        fixture.settle();
+        give_keyboard(&fixture, &second, &two);
+        third
+    });
+    if third.is_none() {
+        BOTH.iter().for_each(|kind| kind.offer(&second, "newer"));
+    }
+    let has_newer =
+        |client: &Client| BOTH.iter().all(|kind| kind.told(client).0.last().is_some_and(|text| text == "newer"));
+    fixture.wait("the newer text", || has_newer(&second));
+    fixture.settle();
+    let before = BOTH.map(|kind| kind.told(&second));
+
+    let _first = lose_both(first, disconnect);
+    fixture.settle();
+    assert_eq!(BOTH.map(|kind| kind.told(&second)), before);
+    // Whoever comes next is offered them, too.
+    let (next, last) = fixture.client_with_window("next", 100, 100, RED);
+    give_keyboard(&fixture, &next, &last);
+    fixture.wait("the newer text for the next client", || has_newer(&next));
+    assert!(second.is_connected());
+}
+
+pub fn newer_selections_of_the_next_client_stay_when_the_old_sources_are_destroyed() {
+    expect_newer_kept(false, false);
+}
+
+pub fn newer_selections_of_the_next_client_stay_when_the_old_owner_disconnects() {
+    expect_newer_kept(false, true);
+}
+
+pub fn newer_selections_of_a_third_client_stay_when_the_old_sources_are_destroyed() {
+    expect_newer_kept(true, false);
+}
+
+pub fn newer_selections_of_a_third_client_stay_when_the_old_owner_disconnects() {
+    expect_newer_kept(true, true);
+}
