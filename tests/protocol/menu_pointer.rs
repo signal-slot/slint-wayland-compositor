@@ -165,7 +165,7 @@ pub fn stays_where_a_click_closed_the_menu() {
 
     // It is looked up again once the button is up, and is where it was.
     fixture.compositor.pointer_button(BTN_LEFT, false);
-    assert_eq!(told(fixture, second), [RELEASE, Motion(5.0, 5.0)]);
+    assert_eq!(told(fixture, second), [RELEASE]);
     assert_eq!(told(fixture, first), []);
     expect_keys_in_second(&handover);
 }
@@ -200,9 +200,61 @@ pub fn stays_with_an_input_method() {
     // Closing the menu tells the position once more.
     assert_eq!(told(fixture, &typist), [Motion(10.0, 20.0)]);
     fixture.compositor.pointer_button(BTN_LEFT, false);
-    assert_eq!(told(fixture, &typist), [RELEASE, Motion(10.0, 20.0)]);
+    assert_eq!(told(fixture, &typist), [RELEASE]);
     assert!(!typist.log(|log| log.keyboard_focus));
     expect_keys_in_second(&handover);
+}
+
+/// Some clients take a motion to where the pointer is for a new hover, and show a tooltip again.
+pub fn pointer_that_did_not_move_is_not_told() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 20.0);
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 20.0);
+    assert_eq!(told(&fixture, &client), [Enter(10.0, 20.0)]);
+
+    // As a UI does around a click.
+    click(&fixture, &toplevel, 10.0, 20.0);
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 20.0);
+    assert_eq!(told(&fixture, &client), [PRESS, RELEASE]);
+
+    fixture.compositor.pointer_motion(toplevel.id, 11.0, 20.0);
+    assert_eq!(told(&fixture, &client), [Motion(11.0, 20.0)]);
+}
+
+pub fn surface_that_moves_below_the_pointer_is_told() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    client.run(move |state, qh| {
+        let (surface, subsurface) = state.empty_subsurface(qh);
+        subsurface.set_position(10, 10);
+        surface.attach(Some(&state.small_buffer(qh, &state.pool(qh))), 0, 0);
+        surface.commit();
+        state.commit();
+        sender.send(subsurface).unwrap();
+    });
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    let subsurface = receiver.recv().unwrap();
+    fixture.compositor.pointer_motion(toplevel.id, 11.0, 12.0);
+    assert_eq!(told(&fixture, &client), [Enter(1.0, 2.0)]);
+
+    client.run(move |state, _| {
+        subsurface.set_position(9, 9);
+        state.commit();
+    });
+    fixture.wait_for_toplevel("one", |t| t.views[1].x == 9.0);
+    fixture.compositor.pointer_motion(toplevel.id, 11.0, 12.0);
+    assert_eq!(told(&fixture, &client), [Motion(2.0, 3.0)]);
+}
+
+pub fn pointer_that_comes_back_to_the_same_place_is_told() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 20.0);
+    fixture.compositor.pointer_leave();
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 20.0);
+    assert_eq!(told(&fixture, &client), [Enter(10.0, 20.0), Leave, Enter(10.0, 20.0)]);
 }
 
 // Tokens for the activation of another window. The menu has a grab, so the keyboard enters the

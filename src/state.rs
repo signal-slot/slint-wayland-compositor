@@ -1862,6 +1862,17 @@ impl State {
 
     fn send_motion(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        // What the client has been told is not told again: some take that for a new hover. A grab
+        // of the pointer may still repeat it.
+        let told = !pointer.is_grabbed()
+            && focus.as_ref().is_some_and(|(surface, _)| pointer.current_focus().as_ref() == Some(surface))
+            && self.pointer_origins[0] == focus
+            && pointer.current_location() == location;
+        if told {
+            // This never counts as use of the pointer, it only takes that from who lost it.
+            self.used_with_pointer.moved(&pointer);
+            return;
+        }
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
         let surface = focus.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(self, focus.clone(), &event);

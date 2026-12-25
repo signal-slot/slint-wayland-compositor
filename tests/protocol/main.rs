@@ -3783,6 +3783,12 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
     ("menu_focus_is_not_held_by_a_menu_that_was_refused", menu_focus::is_not_held_by_a_menu_that_was_refused),
+    ("pointer_that_did_not_move_is_not_told", menu_pointer::pointer_that_did_not_move_is_not_told),
+    ("surface_that_moves_below_the_pointer_is_told", menu_pointer::surface_that_moves_below_the_pointer_is_told),
+    (
+        "pointer_that_comes_back_to_the_same_place_is_told",
+        menu_pointer::pointer_that_comes_back_to_the_same_place_is_told,
+    ),
     ("menu_pointer_returns_to_the_window", menu_pointer::returns_to_the_window),
     ("menu_pointer_clicks_the_window_without_moving", menu_pointer::clicks_the_window_without_moving),
     ("menu_pointer_waits_for_the_button", menu_pointer::waits_for_the_button),
