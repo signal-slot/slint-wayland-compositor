@@ -22,7 +22,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use i_slint_backend_testing::mock_elapsed_time;
-use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::accessibility::{AccessibilityAction, AccessibleStringProperty};
 use i_slint_core::input::TouchPhase;
 use i_slint_core::item_tree::ItemRc;
 use i_slint_core::items::AccessibleRole;
@@ -220,6 +220,12 @@ impl Fixture {
     /// The middle of the item with this role and label, if it is neither hidden nor clipped away
     /// nor out of the window.
     fn find_as(&self, role: AccessibleRole, label: &str) -> Option<LogicalPosition> {
+        let item = self.item(role, label)?;
+        let middle = item.map_to_window(item.geometry().center());
+        Some(LogicalPosition::new(middle.x, middle.y))
+    }
+
+    fn item(&self, role: AccessibleRole, label: &str) -> Option<ItemRc> {
         fn search(item: ItemRc, role: AccessibleRole, label: &str) -> Option<ItemRc> {
             let mut child = item.first_child();
             while let Some(item) = child {
@@ -233,9 +239,7 @@ impl Fixture {
                 && item.is_visible())
             .then_some(item)
         }
-        let item = search(ItemRc::new_root(WindowInner::from_pub(self.ui.window()).component()), role, label)?;
-        let middle = item.map_to_window(item.geometry().center());
-        Some(LogicalPosition::new(middle.x, middle.y))
+        search(ItemRc::new_root(WindowInner::from_pub(self.ui.window()).component()), role, label)
     }
 
     fn position_of(&self, label: &str) -> LogicalPosition {
@@ -796,6 +800,201 @@ fn hide_and_back_with_a_finger() {
     assert_eq!(fixture.typed(), "a");
 }
 
+/// A key that is pressed, or released.
+fn half(key: Key, pressed: bool) -> [Call; 1] {
+    [Key(SharedString::from(key).into(), pressed)]
+}
+
+/// The client repeats a key for as long as it is down, so it has to be down with the finger.
+fn held_backspace_is_down_until_the_finger_is_lifted() {
+    for page in ["letters", "symbols", "digits"] {
+        let fixture = Fixture::with_keyboard();
+        match page {
+            "symbols" => drop(fixture.tap("?123")),
+            "digits" => fixture.enter_field(1, "number"),
+            _ => (),
+        }
+        fixture.take();
+        fixture.down(0, "Backspace");
+        assert_eq!(fixture.take(), half(Key::Backspace, true), "{page}");
+        // Nobody holds a finger perfectly still.
+        fixture.slide(0, 3.0, 2.0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.take(), [], "{page}: presses or a release while the finger is down");
+        fixture.up(0);
+        assert_eq!(fixture.take(), half(Key::Backspace, false), "{page}");
+        fixture.wait(4 * A_WHILE);
+        assert_eq!(fixture.take(), [], "{page}: something is left of it");
+    }
+}
+
+/// Everything else types once, when it is pressed.
+fn other_keys_do_not_repeat() {
+    let fixture = by_keys();
+    for (label, typed) in [("Return", Key::Return), ("Tab", Key::Tab), ("Esc", Key::Escape)] {
+        fixture.down(0, label);
+        assert_eq!(fixture.take(), key(typed), "{label}");
+        fixture.wait(A_WHILE);
+        fixture.up(0);
+        assert_eq!(fixture.take(), [], "{label}");
+    }
+    let fixture = Fixture::with_keyboard();
+    fixture.down(0, "a");
+    fixture.wait(A_WHILE);
+    fixture.up(0);
+    assert_eq!(fixture.typed(), "a");
+}
+
+/// Slint does not always tell that a finger was lifted.
+fn held_key_is_released_after_three_seconds() {
+    let fixture = Fixture::with_keyboard();
+    fixture.down(0, "Backspace");
+    assert_eq!(fixture.take(), half(Key::Backspace, true));
+    fixture.wait(Duration::from_millis(2900));
+    assert_eq!(fixture.take(), [], "released too early");
+    fixture.wait(Duration::from_millis(200));
+    assert_eq!(fixture.take(), half(Key::Backspace, false));
+    // A lift that is told after all changes nothing, and the next press has all of its time.
+    fixture.up(0);
+    assert_eq!(fixture.take(), []);
+    fixture.down(0, "Backspace");
+    fixture.wait(Duration::from_millis(2900));
+    assert_eq!(fixture.take(), half(Key::Backspace, true));
+    fixture.up(0);
+    assert_eq!(fixture.take(), half(Key::Backspace, false));
+}
+
+fn held_key_ends_when_the_finger_slides_off() {
+    let fixture = Fixture::with_keyboard();
+    fixture.down(0, "Backspace");
+    fixture.take();
+    fixture.slide(0, 0.0, -60.0);
+    assert_eq!(fixture.take(), half(Key::Backspace, false));
+    // Coming back does not begin anew.
+    fixture.slide(0, 0.0, 60.0);
+    fixture.wait(A_WHILE);
+    fixture.up(0);
+    assert_eq!(fixture.take(), []);
+}
+
+fn held_key_ends_with_a_cancelled_touch() {
+    let fixture = Fixture::with_keyboard();
+    fixture.down(0, "Backspace");
+    fixture.take();
+    let position = fixture.fingers.borrow_mut().remove(&0).unwrap();
+    fixture.touch(0, TouchPhase::Cancelled, position);
+    assert_eq!(fixture.take(), half(Key::Backspace, false));
+    assert_eq!(fixture.tap("Backspace"), key(Key::Backspace));
+}
+
+/// Slint then says that the first finger was lifted, and may never tell when it really is.
+fn held_key_ends_with_a_second_finger() {
+    for first_up in [0, 1] {
+        let fixture = Fixture::with_keyboard();
+        fixture.down(0, "Backspace");
+        fixture.take();
+        fixture.down(1, "q");
+        assert_eq!(fixture.take(), half(Key::Backspace, false));
+        fixture.wait(A_WHILE);
+        fixture.up(first_up);
+        fixture.wait(A_WHILE);
+        fixture.up(1 - first_up);
+        let calls = fixture.take();
+        assert!(calls.is_empty() || calls == [text("q")], "{calls:?}");
+    }
+}
+
+/// What is held for one text field must not go on in whatever comes after it.
+fn held_key_ends_with_its_text_field() {
+    type Change = fn(&Fixture);
+    let changes: [(&str, Change); 5] = [
+        ("no text field", |fixture| fixture.leave_field()),
+        ("another window", |fixture| fixture.enter_field(2, "normal")),
+        ("digits", |fixture| fixture.enter_field(1, "number")),
+        ("an input method", |fixture| fixture.compositor().set_input_method_connected(true)),
+        ("another page", |fixture| {
+            let key = fixture.position_of("?123");
+            fixture.touch(1, TouchPhase::Started, key);
+            fixture.up(0);
+        }),
+    ];
+    for (name, change) in changes {
+        let fixture = Fixture::with_keyboard();
+        fixture.down(0, "Backspace");
+        fixture.take();
+        change(&fixture);
+        assert_eq!(fixture.take(), half(Key::Backspace, false), "{name}");
+        fixture.wait(4 * A_WHILE);
+        let calls = fixture.take();
+        assert!(!calls.iter().any(|call| matches!(call, Key(..))), "{name}: {calls:?}");
+    }
+}
+
+/// The keyboard called up for the first window, which does not tell about text fields.
+fn by_keys() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert!(fixture.find("Ctrl").is_some(), "no keyboard that sends keys");
+    fixture.take();
+    fixture
+}
+
+fn held_arrows() {
+    let fixture = by_keys();
+    let arrows = [("←", Key::LeftArrow), ("↓", Key::DownArrow), ("↑", Key::UpArrow), ("→", Key::RightArrow)];
+    for (label, arrow) in arrows {
+        fixture.down(0, label);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.take(), half(arrow, true), "{label}");
+        fixture.up(0);
+        assert_eq!(fixture.take(), half(arrow, false), "{label}");
+    }
+}
+
+/// Keys go to whichever window is active: a key that is held must not go on in the next one.
+fn held_key_ends_when_another_window_becomes_active() {
+    for label in ["Backspace", "↑"] {
+        let fixture = by_keys();
+        fixture.down(0, label);
+        assert_eq!(fixture.take().len(), 1, "{label}");
+        fixture.change(1, |toplevel| toplevel.activated = false);
+        fixture.change(2, |toplevel| toplevel.activated = true);
+        let calls = fixture.take();
+        assert!(matches!(calls[..], [Key(_, false)]), "{label}: {calls:?}");
+        fixture.wait(4 * A_WHILE);
+        fixture.up(0);
+        let calls = fixture.take();
+        assert!(!calls.iter().any(|call| matches!(call, Key(..))), "{label}: {calls:?}");
+    }
+}
+
+/// Ctrl is for one key press: the client would make many of a key that stays down.
+fn ctrl_does_not_repeat() {
+    let fixture = by_keys();
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    let [left_down, left_up] = key(Key::LeftArrow);
+    fixture.tap("Ctrl");
+    fixture.down(0, "←");
+    assert_eq!(fixture.take(), [ctrl_down, left_down.clone(), left_up.clone(), ctrl_up]);
+    fixture.wait(A_WHILE);
+    fixture.up(0);
+    assert_eq!(fixture.take(), []);
+    // It is used up.
+    fixture.down(0, "←");
+    fixture.wait(A_WHILE);
+    fixture.up(0);
+    assert_eq!(fixture.take(), [left_down, left_up]);
+}
+
+/// Assistive technology presses keys without a finger that could be lifted.
+fn accessible_action_does_not_hold() {
+    let fixture = Fixture::with_keyboard();
+    let backspace = fixture.item(AccessibleRole::Button, "Backspace").unwrap();
+    backspace.accessible_action(&AccessibilityAction::Default);
+    assert_eq!(fixture.take(), key(Key::Backspace));
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
@@ -819,6 +1018,17 @@ const TESTS: &[(&str, fn())] = &[
     ("three_fingers", three_fingers),
     ("second_finger_beside_the_keyboard", second_finger_beside_the_keyboard),
     ("hide_and_back_with_a_finger", hide_and_back_with_a_finger),
+    ("held_backspace_is_down_until_the_finger_is_lifted", held_backspace_is_down_until_the_finger_is_lifted),
+    ("other_keys_do_not_repeat", other_keys_do_not_repeat),
+    ("held_key_is_released_after_three_seconds", held_key_is_released_after_three_seconds),
+    ("held_key_ends_when_the_finger_slides_off", held_key_ends_when_the_finger_slides_off),
+    ("held_key_ends_with_a_cancelled_touch", held_key_ends_with_a_cancelled_touch),
+    ("held_key_ends_with_a_second_finger", held_key_ends_with_a_second_finger),
+    ("held_key_ends_with_its_text_field", held_key_ends_with_its_text_field),
+    ("held_arrows", held_arrows),
+    ("held_key_ends_when_another_window_becomes_active", held_key_ends_when_another_window_becomes_active),
+    ("ctrl_does_not_repeat", ctrl_does_not_repeat),
+    ("accessible_action_does_not_hold", accessible_action_does_not_hold),
 ];
 
 fn main() {
