@@ -90,6 +90,14 @@ struct Fixture {
     cursor: Cell<f32>,
 }
 
+/// A window that is shown stays alive, and every step of time would be for those of all tests
+/// before as well, which makes the tests slower the more there are.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.ui.hide();
+    }
+}
+
 impl Fixture {
     /// The launcher with two windows, of which the first is active. There is no text field.
     fn new() -> Self {
@@ -329,6 +337,73 @@ impl Fixture {
                 call => panic!("{call:?} while typing"),
             })
             .collect()
+    }
+
+    /// Switches to full screen mode, where only the active window is to be seen.
+    fn full_screen(&self) {
+        // The switch is no accessible button, but has its text.
+        let button = self.find_as(AccessibleRole::Text, "Full screen").expect("no \"Full screen\"");
+        self.click_at(button);
+        self.wait(A_WHILE);
+        self.take();
+    }
+
+    /// Another window becomes the active one, with a text field or without, all in one update as
+    /// from the compositor. No time goes by, so the keyboard has not appeared or gone yet.
+    fn go_to(&self, id: i32, field: Option<&str>) {
+        for row in 0..self.toplevels.row_count() {
+            let mut toplevel = self.toplevels.row_data(row).unwrap();
+            toplevel.activated = toplevel.id == id;
+            if toplevel.activated {
+                toplevel.minimized = false;
+            }
+            self.toplevels.set_row_data(row, toplevel);
+        }
+        match field {
+            Some(purpose) => self.enter_field(id, purpose),
+            None => self.leave_field(),
+        }
+    }
+
+    /// Like `tap`, without the sizes that windows are asked to have.
+    fn sent(&self, label: &str) -> Vec<Call> {
+        let mut calls = self.tap(label);
+        calls.retain(|call| !matches!(call, Resize(..)));
+        calls
+    }
+
+    /// How many rows of keys are to be seen.
+    fn rows(&self) -> usize {
+        let labels = ["Esc", "Tab", "Ctrl", "←", "q", "a", "z", "Space"];
+        let mut rows: Vec<i32> = labels.iter().filter_map(|label| self.find(label)).map(|key| key.y as i32).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.len()
+    }
+
+    /// The keyboard that sends keys: with a fifth row for what a terminal cannot do without.
+    fn assert_sends_keys(&self) {
+        assert_eq!(self.rows(), 5, "not the keyboard that sends keys");
+        for label in ["Esc", "Tab", "Ctrl", "←", "↓", "↑", "→"] {
+            assert!(self.find(label).is_some(), "no \"{label}\"");
+        }
+        assert_eq!(self.find("Keyboard"), None, "a button beside the keyboard");
+        assert_eq!(self.sent("a"), letter("a"));
+    }
+
+    /// The keyboard for text fields.
+    fn assert_types_text(&self) {
+        assert_eq!(self.rows(), 4, "not the keyboard for text fields");
+        for label in ["Esc", "Tab", "Ctrl", "←", "↓", "↑", "→"] {
+            assert_eq!(self.find(label), None);
+        }
+        assert_eq!(self.sent("a"), [text("a")]);
+    }
+
+    /// No keyboard, but the button that brings it up.
+    fn assert_only_the_button(&self) {
+        assert!(!self.shown(), "a keyboard");
+        assert!(self.find("Keyboard").is_some(), "no button for the keyboard");
     }
 
     /// The size a toplevel was asked last to have, if it was asked since the last time.
@@ -930,14 +1005,333 @@ fn held_key_ends_with_its_text_field() {
     }
 }
 
-/// The keyboard called up for the first window, which does not tell about text fields.
-fn by_keys() -> Fixture {
+/// A letter as a key, pressed and released.
+fn letter(letter: &str) -> [Call; 2] {
+    [Key(letter.into(), true), Key(letter.into(), false)]
+}
+
+/// The launcher with two windows without text fields, in full screen mode or with floating ones.
+fn in_mode(fill: bool) -> Fixture {
     let fixture = Fixture::new();
+    if fill {
+        fixture.full_screen();
+    }
+    fixture
+}
+
+/// The same with the keyboard called up for the first window.
+fn by_keys_in(fill: bool) -> Fixture {
+    let fixture = in_mode(fill);
     fixture.tap("Keyboard");
     fixture.wait(A_WHILE);
     assert!(fixture.find("Ctrl").is_some(), "no keyboard that sends keys");
     fixture.take();
     fixture
+}
+
+/// Right after a change of the window the keyboard is still to be seen: nothing on it may type.
+fn assert_keys_go_nowhere(fixture: &Fixture) {
+    assert!(fixture.shown(), "gone already, which leaves no key to tap");
+    let mut labels = vec!["a", "Space", ",", ".", "Return", "Backspace"];
+    labels.extend(["Esc", "Tab", "←", "→"].iter().filter(|label| fixture.find(label).is_some()));
+    for label in labels {
+        assert_eq!(fixture.sent(label), [], "\"{label}\"");
+    }
+}
+
+fn without_a_text_field_there_is_only_the_button() {
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        fixture.wait(4 * A_WHILE);
+        fixture.assert_only_the_button();
+        fixture.go_to(2, None);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+    }
+}
+
+fn button_brings_up_a_keyboard_that_sends_keys() {
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        assert_eq!(fixture.sent("Keyboard"), []);
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+        for character in 'a'..='z' {
+            let character = character.to_string();
+            assert_eq!(fixture.sent(&character), letter(&character));
+        }
+        for (label, typed) in [("Space", " "), (",", ","), (".", ".")] {
+            assert_eq!(fixture.sent(label), letter(typed));
+        }
+        assert_eq!(fixture.sent("Return"), key(Key::Return));
+        assert_eq!(fixture.sent("Backspace"), key(Key::Backspace));
+        // A finger types when it lands, and lets go of the key when it is lifted at the latest.
+        fixture.down(0, "k");
+        assert_eq!(fixture.take(), letter("k"));
+        fixture.up(0);
+        assert_eq!(fixture.take(), []);
+    }
+}
+
+fn keys_give_way_to_a_text_field() {
+    for fill in [false, true] {
+        // In the same window, and in another one.
+        for window in [1, 2] {
+            let fixture = by_keys_in(fill);
+            fixture.go_to(window, Some("normal"));
+            // Without waiting: the keyboard is there already.
+            assert_eq!(fixture.sent("b"), [text("b")]);
+            fixture.wait(A_WHILE);
+            fixture.assert_types_text();
+            for character in 'a'..='z' {
+                let character = character.to_string();
+                assert_eq!(fixture.sent(&character), [text(&character)]);
+            }
+            assert_eq!(fixture.sent("Space"), [text(" ")]);
+        }
+    }
+}
+
+fn text_field_gives_way_to_the_window_called_up_for() {
+    for fill in [false, true] {
+        for window in [1, 2] {
+            let fixture = by_keys_in(fill);
+            fixture.go_to(window, Some("normal"));
+            fixture.wait(A_WHILE);
+            fixture.assert_types_text();
+            fixture.go_to(1, None);
+            assert_eq!(fixture.sent("b"), letter("b"));
+            fixture.wait(A_WHILE);
+            fixture.assert_sends_keys();
+        }
+    }
+}
+
+/// What no key may do: land in a window the keyboard was not called up for.
+fn text_field_gives_way_to_a_window_not_called_up_for() {
+    for fill in [false, true] {
+        // Nothing was called up, and the keyboard was for the first window.
+        for called_up in [false, true] {
+            // The other window is left for, or its own text field goes.
+            for field_in in [1, 2] {
+                let fixture = if called_up { by_keys_in(fill) } else { in_mode(fill) };
+                fixture.go_to(field_in, Some("normal"));
+                fixture.wait(A_WHILE);
+                fixture.assert_types_text();
+                // Window 1 is the one called up for, if any.
+                let other = if called_up || field_in == 1 { 2 } else { 1 };
+                fixture.go_to(other, None);
+                assert_keys_go_nowhere(&fixture);
+                fixture.wait(A_WHILE);
+                fixture.assert_only_the_button();
+            }
+        }
+
+        // It is called up for one window at a time.
+        let fixture = by_keys_in(fill);
+        fixture.go_to(2, None);
+        assert_keys_go_nowhere(&fixture);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+        fixture.sent("Keyboard");
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+        fixture.go_to(1, None);
+        assert_keys_go_nowhere(&fixture);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+    }
+}
+
+fn put_away_without_a_text_field_it_comes_for_one() {
+    for fill in [false, true] {
+        for window in [1, 2] {
+            let fixture = by_keys_in(fill);
+            assert_eq!(fixture.sent("Hide"), []);
+            fixture.wait(A_WHILE);
+            fixture.assert_only_the_button();
+            fixture.go_to(window, Some("normal"));
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "no keyboard for a text field");
+            fixture.assert_types_text();
+            // What was called up before Hide is over.
+            fixture.go_to(1, None);
+            fixture.wait(A_WHILE);
+            fixture.assert_only_the_button();
+        }
+    }
+}
+
+fn put_away_in_a_text_field_it_stays_away_without_one() {
+    for fill in [false, true] {
+        for called_up in [false, true] {
+            // The same window loses its text field, or another one without is next.
+            for window in [1, 2] {
+                let fixture = if called_up { by_keys_in(fill) } else { in_mode(fill) };
+                fixture.go_to(1, Some("normal"));
+                fixture.wait(A_WHILE);
+                fixture.assert_types_text();
+                assert_eq!(fixture.sent("Hide"), []);
+                fixture.wait(A_WHILE);
+                fixture.assert_only_the_button();
+                fixture.go_to(window, None);
+                for _ in 0..20 {
+                    fixture.wait(A_MOMENT);
+                    fixture.assert_only_the_button();
+                }
+                fixture.go_to(1, None);
+                fixture.wait(A_WHILE);
+                fixture.assert_only_the_button();
+            }
+        }
+    }
+}
+
+fn minimized_window_takes_its_keys_with_it() {
+    for fill in [false, true] {
+        let fixture = by_keys_in(fill);
+        // The compositor activates the other window in the same update.
+        for row in 0..fixture.toplevels.row_count() {
+            let mut toplevel = fixture.toplevels.row_data(row).unwrap();
+            toplevel.minimized = toplevel.id == 1;
+            toplevel.activated = toplevel.id == 2;
+            fixture.toplevels.set_row_data(row, toplevel);
+        }
+        fixture.settle();
+        assert_keys_go_nowhere(&fixture);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+        // Back again, it is the window the keyboard was called up for.
+        fixture.go_to(1, None);
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+
+        // With nothing left to type into there is no button either.
+        for id in [1, 2] {
+            fixture.change(id, |toplevel| (toplevel.minimized, toplevel.activated) = (true, false));
+        }
+        assert_keys_go_nowhere(&fixture);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown());
+        assert_eq!(fixture.find("Keyboard"), None, "a button without a window");
+    }
+}
+
+fn closed_window_takes_its_keys_with_it() {
+    for fill in [false, true] {
+        let fixture = by_keys_in(fill);
+        fixture.toplevels.remove(fixture.toplevels.iter().position(|toplevel| toplevel.id == 1).unwrap());
+        fixture.go_to(2, None);
+        assert_keys_go_nowhere(&fixture);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+
+        // The last one.
+        fixture.sent("Keyboard");
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+        fixture.toplevels.remove(0);
+        fixture.settle();
+        assert_keys_go_nowhere(&fixture);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown());
+        assert_eq!(fixture.find("Keyboard"), None, "a button without a window");
+    }
+}
+
+fn input_method_takes_the_place_of_the_keyboard_that_sends_keys() {
+    for fill in [false, true] {
+        let fixture = by_keys_in(fill);
+        fixture.compositor().set_input_method_connected(true);
+        fixture.settle();
+        assert_keys_go_nowhere(&fixture);
+        for window in [1, 2, 1] {
+            fixture.go_to(window, None);
+            fixture.wait(A_WHILE);
+            assert!(!fixture.shown(), "a keyboard beside an input method");
+            assert_eq!(fixture.find("Keyboard"), None, "a button beside an input method");
+        }
+        fixture.compositor().set_input_method_connected(false);
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+
+        // Nothing was called up.
+        let fixture = in_mode(fill);
+        fixture.compositor().set_input_method_connected(true);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown());
+        assert_eq!(fixture.find("Keyboard"), None, "a button beside an input method");
+        fixture.compositor().set_input_method_connected(false);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+    }
+}
+
+fn special_keys_arrive_as_themselves() {
+    for fill in [false, true] {
+        let fixture = by_keys_in(fill);
+        let keys = [
+            ("Esc", Key::Escape),
+            ("Tab", Key::Tab),
+            ("←", Key::LeftArrow),
+            ("↓", Key::DownArrow),
+            ("↑", Key::UpArrow),
+            ("→", Key::RightArrow),
+        ];
+        for (label, expected) in keys {
+            assert_eq!(fixture.sent(label), key(expected), "\"{label}\"");
+        }
+    }
+}
+
+fn ctrl_is_for_one_key() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    let with_ctrl = |[down, up]: [Call; 2]| [ctrl_down.clone(), down, up, ctrl_up.clone()];
+    let fixture = by_keys();
+    let keys = [
+        ("c", letter("c")),
+        ("Space", letter(" ")),
+        ("Return", key(Key::Return)),
+        ("Backspace", key(Key::Backspace)),
+        ("Esc", key(Key::Escape)),
+        ("Tab", key(Key::Tab)),
+        ("←", key(Key::LeftArrow)),
+        ("↓", key(Key::DownArrow)),
+        ("↑", key(Key::UpArrow)),
+        ("→", key(Key::RightArrow)),
+    ];
+    for (label, expected) in keys {
+        // Ctrl alone sends nothing.
+        assert_eq!(fixture.sent("Ctrl"), []);
+        assert_eq!(fixture.sent(label), with_ctrl(expected.clone()), "Ctrl and \"{label}\"");
+        assert_eq!(fixture.sent(label), expected, "\"{label}\" after Ctrl");
+    }
+    // Another tap takes it back.
+    fixture.sent("Ctrl");
+    fixture.sent("Ctrl");
+    assert_eq!(fixture.sent("c"), letter("c"));
+    // Whatever page the key is on.
+    fixture.sent("Ctrl");
+    fixture.sent("?123");
+    assert_eq!(fixture.sent("1"), with_ctrl(letter("1")));
+    assert_eq!(fixture.sent("1"), letter("1"));
+    fixture.sent("abc");
+
+    // It is not kept for another window, nor for after a text field.
+    for field in [None, Some("normal")] {
+        let fixture = by_keys();
+        fixture.sent("Ctrl");
+        fixture.go_to(2, field);
+        fixture.wait(A_MOMENT);
+        fixture.go_to(1, None);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.sent("c"), letter("c"), "after {field:?}");
+    }
+}
+
+/// The keyboard called up for the first window, which does not tell about text fields.
+fn by_keys() -> Fixture {
+    by_keys_in(false)
 }
 
 fn held_arrows() {
@@ -954,18 +1348,27 @@ fn held_arrows() {
 
 /// Keys go to whichever window is active: a key that is held must not go on in the next one.
 fn held_key_ends_when_another_window_becomes_active() {
-    for label in ["Backspace", "↑"] {
-        let fixture = by_keys();
-        fixture.down(0, label);
-        assert_eq!(fixture.take().len(), 1, "{label}");
-        fixture.change(1, |toplevel| toplevel.activated = false);
-        fixture.change(2, |toplevel| toplevel.activated = true);
-        let calls = fixture.take();
-        assert!(matches!(calls[..], [Key(_, false)]), "{label}: {calls:?}");
-        fixture.wait(4 * A_WHILE);
-        fixture.up(0);
-        let calls = fixture.take();
-        assert!(!calls.iter().any(|call| matches!(call, Key(..))), "{label}: {calls:?}");
+    let keys = [
+        ("Backspace", Key::Backspace),
+        ("←", Key::LeftArrow),
+        ("↓", Key::DownArrow),
+        ("↑", Key::UpArrow),
+        ("→", Key::RightArrow),
+    ];
+    for fill in [false, true] {
+        for (label, held) in keys {
+            let fixture = by_keys_in(fill);
+            fixture.down(0, label);
+            assert_eq!(fixture.take(), half(held, true), "{label}");
+            fixture.go_to(2, None);
+            let mut calls = fixture.take();
+            calls.retain(|call| !matches!(call, Resize(..)));
+            assert_eq!(calls, half(held, false), "{label}, full screen: {fill}");
+            fixture.wait(4 * A_WHILE);
+            fixture.up(0);
+            let calls = fixture.take();
+            assert!(!calls.iter().any(|call| matches!(call, Key(..))), "{label}: {calls:?}");
+        }
     }
 }
 
@@ -1029,6 +1432,21 @@ const TESTS: &[(&str, fn())] = &[
     ("held_key_ends_when_another_window_becomes_active", held_key_ends_when_another_window_becomes_active),
     ("ctrl_does_not_repeat", ctrl_does_not_repeat),
     ("accessible_action_does_not_hold", accessible_action_does_not_hold),
+    ("without_a_text_field_there_is_only_the_button", without_a_text_field_there_is_only_the_button),
+    ("button_brings_up_a_keyboard_that_sends_keys", button_brings_up_a_keyboard_that_sends_keys),
+    ("keys_give_way_to_a_text_field", keys_give_way_to_a_text_field),
+    ("text_field_gives_way_to_the_window_called_up_for", text_field_gives_way_to_the_window_called_up_for),
+    ("text_field_gives_way_to_a_window_not_called_up_for", text_field_gives_way_to_a_window_not_called_up_for),
+    ("put_away_without_a_text_field_it_comes_for_one", put_away_without_a_text_field_it_comes_for_one),
+    ("put_away_in_a_text_field_it_stays_away_without_one", put_away_in_a_text_field_it_stays_away_without_one),
+    ("minimized_window_takes_its_keys_with_it", minimized_window_takes_its_keys_with_it),
+    ("closed_window_takes_its_keys_with_it", closed_window_takes_its_keys_with_it),
+    (
+        "input_method_takes_the_place_of_the_keyboard_that_sends_keys",
+        input_method_takes_the_place_of_the_keyboard_that_sends_keys,
+    ),
+    ("special_keys_arrive_as_themselves", special_keys_arrive_as_themselves),
+    ("ctrl_is_for_one_key", ctrl_is_for_one_key),
 ];
 
 fn main() {
