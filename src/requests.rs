@@ -230,6 +230,7 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         // The surface is gone from its parent at once, without a commit, and cannot be traced back
         // to its toplevel anymore.
         state.mark_all_dirty();
+        state.subsurface_removed();
     }
 }
 

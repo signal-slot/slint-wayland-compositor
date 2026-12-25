@@ -78,6 +78,7 @@ mod hostile_xdg;
 mod hover_menu;
 mod idle_timers;
 mod images_gone;
+mod pointer_late;
 mod pointer_order;
 mod popup_edges;
 mod popup_order;
@@ -3971,6 +3972,10 @@ const TESTS: &[(&str, fn())] = &[
     ("pointer_order_input_regions", pointer_order::input_regions),
     ("pointer_order_popup_with_subsurfaces", pointer_order::popup_with_subsurfaces),
     ("pointer_order_popup_without_a_geometry", pointer_order::popup_without_a_geometry),
+    ("pointer_late_destroyed_subsurface_gives_way", pointer_late::destroyed_subsurface_gives_way),
+    ("pointer_late_destroyed_subsurface_with_the_button_down", pointer_late::destroyed_subsurface_with_the_button_down),
+    ("pointer_late_closed_popup_over_an_item_that_moved", pointer_late::closed_popup_over_an_item_that_moved),
+    ("pointer_late_refused_window_is_not_given_the_pointer", pointer_late::refused_window_is_not_given_the_pointer),
     ("single_pixel_window_has_the_size_of_its_viewport", single_pixel_window_has_the_size_of_its_viewport),
     ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),
     ("single_pixel_buffer_frees_shared_memory", single_pixel_buffer_frees_shared_memory),
