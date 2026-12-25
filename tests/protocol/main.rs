@@ -3413,6 +3413,11 @@ const TESTS: &[(&str, fn())] = &[
     ("rebind_other_component_takes_over", rebind::other_component_takes_over),
     ("rebind_new_component_after_the_first_is_gone", rebind::new_component_after_the_first_is_gone),
     ("rebind_component_learns_about_everything_that_goes_on", rebind::component_learns_about_everything_that_goes_on),
+    ("event_handler_binds_while_it_runs", event_handler::binds_while_it_runs),
+    (
+        "event_handler_replaced_by_every_handler_does_not_nest_without_end",
+        event_handler::replaced_by_every_handler_does_not_nest_without_end,
+    ),
     ("socket_and_other_file_descriptors_are_closed", socket_and_other_file_descriptors_are_closed),
     ("dropping_lets_go_of_client_memory", dropping::lets_go_of_client_memory),
     ("dropping_lets_go_of_the_memory_of_every_client", dropping::lets_go_of_the_memory_of_every_client),
