@@ -83,7 +83,7 @@ mod pool_files;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::rc::{Rc, Weak};
@@ -631,6 +631,37 @@ fn is_of_one_connection(error: &std::io::Error) -> bool {
         || error.raw_os_error() == Some(libc::EPROTO)
 }
 
+/// Another descriptor for the same file, as libwayland-server makes one. Unlike `try_clone()`
+/// it may be a standard stream's, and fails for want of descriptors at any limit with `EMFILE`.
+fn duplicate(fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+    // SAFETY: the descriptor is borrowed, so it is open.
+    let duplicate = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if duplicate < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: it was just made, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
+/// Gives the state our end of the connection to a client, and ends the connection if that
+/// fails.
+///
+/// wayland-backend hands the descriptor to libwayland-server, which leaves it open when it
+/// cannot make a client of it: nobody would own it, and the client would wait for good.
+fn add_client(state: &mut State, stream: UnixStream, data: ClientState) -> std::io::Result<()> {
+    let connection = stream.as_raw_fd();
+    state.add_client(stream, data).inspect_err(|error| {
+        // SAFETY: this takes any number. The descriptor is still open: libwayland-server does
+        // not close it, and the Rust backend keeps the stream.
+        unsafe { libc::shutdown(connection, libc::SHUT_RDWR) };
+        // Only libwayland-server fails for want of descriptors, so nothing else closes this one.
+        if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+            // SAFETY: as above, it is open and nothing owns it.
+            unsafe { libc::close(connection) };
+        }
+    })
+}
+
 /// Waits for [`ACCEPT_PAUSE`], for the task that accepts clients. Like [`readable`], it does
 /// not keep the compositor alive: the timer belongs to it, and when it is dropped, nothing
 /// wakes the task anymore.
@@ -766,10 +797,23 @@ impl Compositor {
             let mut reported = false;
             while let Some(inner) = readable(&weak, |inner| &inner.socket_ready).await {
                 let error = inner.with(|_, state| loop {
-                    match inner.socket.accept() {
+                    // libwayland-server watches a client through a duplicate of its descriptor.
+                    // Without room for that, the client is better left waiting than accepted.
+                    let spare = cfg!(feature = "bind-wayland-display")
+                        .then(|| duplicate(inner.socket_ready.get_ref().as_fd()))
+                        .transpose();
+                    let spare = match spare {
+                        Ok(spare) => spare,
+                        Err(error) => break Some(error),
+                    };
+                    let accepted = inner.socket.accept();
+                    drop(spare);
+                    match accepted {
                         Ok(Some(stream)) => {
                             let data = ClientState::new(&stream);
-                            let _ = state.add_client(stream, data);
+                            if let Err(error) = add_client(state, stream, data) {
+                                break Some(error);
+                            }
                         }
                         Ok(None) => {
                             reported = false;
@@ -967,7 +1011,7 @@ impl Compositor {
 
     fn insert_input_method(&self, stream: UnixStream, pid: Option<u32>) -> std::io::Result<()> {
         let data = ClientState::for_input_method(&stream, pid);
-        self.inner.with(|_, state| state.add_client(stream, data))
+        self.inner.with(|_, state| add_client(state, stream, data))
     }
 
     /// Whether a client is the input method: one that was added with

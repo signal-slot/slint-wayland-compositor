@@ -8,7 +8,7 @@ use slint_wayland_compositor::{Compositor, MAX_SIZE};
 
 use super::accept::{is_answered, set_limit, wait_for_answer, waiting_client, NoDescriptors};
 use super::program_start::AS_STARTER;
-use super::{run_event_loop_for, Client, Fixture, BLUE, RED};
+use super::{is_closed, run_event_loop_for, Client, Fixture, BLUE, RED};
 
 /// A size that does not fit into the `int` of the protocol must not come out negative, which
 /// would be taken for the smallest one.
@@ -49,13 +49,21 @@ pub fn run_accept_reports(compositor: &Compositor) {
     assert!(!is_answered(&first));
 
     eprintln!("step: one left");
+    // What one client takes: libwayland-server watches it through a duplicate of its descriptor.
+    let one_client: libc::rlim_t = if cfg!(feature = "bind-wayland-display") { 2 } else { 1 };
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: the pointer is to a rlimit that lives for the call.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
-    set_limit(&libc::rlimit { rlim_cur: free as libc::rlim_t + 1, ..limit });
+    if one_client > 1 {
+        // Not enough for a client, which has to go on waiting rather than be turned away.
+        set_limit(&libc::rlimit { rlim_cur: free as libc::rlim_t + 1, ..limit });
+        several_attempts();
+        assert!(!is_answered(&first) && !is_closed(&first), "a client did not go on waiting");
+    }
+    set_limit(&libc::rlimit { rlim_cur: free as libc::rlim_t + one_client, ..limit });
     wait_for_answer(&first);
     several_attempts();
-    assert!(!is_answered(&second), "both were accepted with one descriptor");
+    assert!(!is_answered(&second), "both were accepted with the descriptors of one");
 
     eprintln!("step: enough");
     drop(none_left);
