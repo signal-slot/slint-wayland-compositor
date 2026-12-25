@@ -31,6 +31,7 @@ mod hostile_popups;
 mod hostile_receive;
 mod hostile_requests;
 mod hostile_selection;
+mod hostile_sizes;
 mod input_region;
 mod key_levels;
 mod keypad_release;
@@ -4512,6 +4513,30 @@ const TESTS: &[(&str, fn())] = &[
         "hostile_xdg_extreme_positioner_places_the_popup_at_the_limit",
         hostile_xdg::extreme_positioner_places_the_popup_at_the_limit,
     ),
+    ("hostile_sizes_popup_geometry_ends_with_its_surfaces", hostile_sizes::popup_geometry_ends_with_its_surfaces),
+    ("hostile_sizes_checks_leave_popups_with_shadows_alone", hostile_sizes::checks_leave_popups_with_shadows_alone),
+    (
+        "hostile_sizes_checks_leave_popups_with_subsurfaces_alone",
+        hostile_sizes::checks_leave_popups_with_subsurfaces_alone,
+    ),
+    ("hostile_sizes_destination_of_a_window_is_cut_down", hostile_sizes::destination_of_a_window_is_cut_down),
+    (
+        "hostile_sizes_destination_of_other_surfaces_is_cut_down",
+        hostile_sizes::destination_of_other_surfaces_is_cut_down,
+    ),
+    ("hostile_sizes_destination_and_geometry_of_a_popup", hostile_sizes::destination_and_geometry_of_a_popup),
+    (
+        "hostile_sizes_destination_with_a_source_and_a_transform",
+        hostile_sizes::destination_with_a_source_and_a_transform,
+    ),
+    ("hostile_sizes_destination_of_a_part_of_a_subsurface", hostile_sizes::destination_of_a_part_of_a_subsurface),
+    ("hostile_sizes_destination_of_a_single_pixel_buffer", hostile_sizes::destination_of_a_single_pixel_buffer),
+    (
+        "hostile_sizes_destination_without_a_size_is_still_an_error",
+        hostile_sizes::destination_without_a_size_is_still_an_error,
+    ),
+    ("hostile_sizes_source_without_a_size_is_still_an_error", hostile_sizes::source_without_a_size_is_still_an_error),
+    ("hostile_sizes_destination_can_be_unset", hostile_sizes::destination_can_be_unset),
     ("hostile_objects_as_many_as_allowed_and_one_more", hostile_objects::as_many_as_allowed_and_one_more),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),

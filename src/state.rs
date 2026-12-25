@@ -3796,7 +3796,7 @@ impl OutputHandler for State {}
 // wl_seat and what is made with it, and wl_output, are in `crate::objects`.
 smithay::delegate_cursor_shape!(State);
 smithay::delegate_fractional_scale!(State);
-smithay::delegate_viewporter!(State);
+// wp_viewporter is in `crate::viewport_requests`.
 smithay::delegate_single_pixel_buffer!(State);
 
 #[cfg(test)]
