@@ -71,6 +71,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+mod dropped_seat;
 mod event_handler;
 mod frame_callbacks;
 mod gaps;
@@ -3454,6 +3455,13 @@ const TESTS: &[(&str, fn())] = &[
         event_handler::replaced_by_every_handler_does_not_nest_without_end,
     ),
     ("socket_and_other_file_descriptors_are_closed", socket_and_other_file_descriptors_are_closed),
+    ("dropped_seat_after_the_clients_left", dropped_seat::after_the_clients_left),
+    ("dropped_seat_with_clients_connected", dropped_seat::with_clients_connected),
+    ("dropped_seat_from_the_event_handler", dropped_seat::from_the_event_handler),
+    ("dropped_seat_during_a_drag", dropped_seat::during_a_drag),
+    ("dropped_seat_during_a_drag_without_a_source", dropped_seat::during_a_drag_without_a_source),
+    ("dropped_seat_during_a_resize", dropped_seat::during_a_resize),
+    ("dropped_seat_with_a_menu_open", dropped_seat::with_a_menu_open),
     ("dropping_lets_go_of_client_memory", dropping::lets_go_of_client_memory),
     ("dropping_lets_go_of_the_memory_of_every_client", dropping::lets_go_of_the_memory_of_every_client),
     ("dropping_lets_go_from_the_event_handler", dropping::lets_go_from_the_event_handler),

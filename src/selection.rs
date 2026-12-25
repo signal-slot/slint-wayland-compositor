@@ -9,7 +9,8 @@
 //! smithay also keeps every device (`wl_data_device` and that of the primary selection) in a list
 //! it goes through whenever the focus changes, and takes one off only when the client asks for
 //! its destruction. Nearly all clients just disconnect. The devices that are gone are therefore
-//! noted here, and smithay is told with the request the client did not send.
+//! noted here, and smithay is told with the request the client did not send, also when the
+//! compositor is dropped.
 //!
 //! A drag is only started for the client that got the press which is going on, and only one at a
 //! time. smithay goes by the serial of the press alone.
@@ -24,13 +25,16 @@
 //! which it takes the place of.
 
 use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
     zwp_primary_selection_device_manager_v1::{self, ZwpPrimarySelectionDeviceManagerV1},
     zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
     zwp_primary_selection_source_v1::{self, ZwpPrimarySelectionSourceV1},
 };
-use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
+use smithay::reexports::wayland_server::backend::protocol::Message;
+use smithay::reexports::wayland_server::backend::{ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::{
     wl_data_device::{self, WlDataDevice},
     wl_data_device_manager::{self, WlDataDeviceManager},
@@ -182,18 +186,16 @@ fn with_devices<T>(
     Some(f(&mut devices))
 }
 
-/// To be called before smithay makes a device: has it forget those that are gone, so that they do
-/// not pile up, and counts the new one.
+/// Has smithay forget the devices that are gone.
 ///
 /// This cannot be done as soon as a device is gone, as a request can only be forwarded while one is
 /// handled. Which client that is from does not matter to smithay here.
-fn before_new_device(
+fn forget_gone_devices(
     state: &mut State,
     client: &Client,
-    manager: &impl Resource,
     display: &DisplayHandle,
     data_init: &mut DataInit<'_, State>,
-) -> Result<(), &'static str> {
+) {
     let gone = std::mem::take(&mut state.gone_devices);
     for device in gone.clipboard {
         let Some(data) = device.data::<DataDeviceUserData>() else { continue };
@@ -207,7 +209,60 @@ fn before_new_device(
             state, client, &device, destroy, data, display, data_init,
         );
     }
+}
+
+/// To be called before smithay makes a device: has it forget those that are gone, so that they do
+/// not pile up, and counts the new one.
+fn before_new_device(
+    state: &mut State,
+    client: &Client,
+    manager: &impl Resource,
+    display: &DisplayHandle,
+    data_init: &mut DataInit<'_, State>,
+) -> Result<(), &'static str> {
+    forget_gone_devices(state, client, display, data_init);
     with_devices(manager, client.id(), SelectionDevices::add).unwrap_or(Ok(()))
+}
+
+/// Marks the device of `forget_devices_for_good()`, which smithay does not know.
+struct Forgetting;
+
+impl Dispatch<WlDataDevice, Forgetting> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        _device: &WlDataDevice,
+        _request: wl_data_device::Request,
+        _data: &Forgetting,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        forget_gone_devices(state, client, display, data_init);
+    }
+}
+
+/// Has smithay forget the devices of all clients once those are disconnected, for a compositor that
+/// is dropped. The seat has the list, a device in it has its `wl_seat`, and that has the seat: with a
+/// device left, the seat would stay for good, with the keyboard and the file of its keymap.
+///
+/// No client is there anymore whose request could be handled, so one of our own makes one. It is
+/// not sent, but given to the object it is for. Without file descriptors for the client, the seat
+/// stays.
+pub fn forget_devices_for_good(state: &mut State, display: &DisplayHandle) {
+    if state.gone_devices.clipboard.is_empty() && state.gone_devices.primary.is_empty() {
+        return;
+    }
+    let Ok((ours, _theirs)) = UnixStream::pair() else { return };
+    let Ok(client) = display.clone().insert_client(ours, Arc::new(())) else { return };
+    let handle = display.backend_handle();
+    if let Ok(device) = client.create_resource::<WlDataDevice, _, State>(display, 3, Forgetting) {
+        if let Ok(data) = handle.get_object_data::<State>(device.id()) {
+            let opcode = wl_data_device::REQ_RELEASE_OPCODE;
+            let release = Message { sender_id: device.id(), opcode, args: Default::default() };
+            data.request(&handle, state, client.id(), release);
+        }
+    }
+    handle.kill_client(client.id(), DisconnectReason::ConnectionClosed);
 }
 
 impl Dispatch<WlDataDeviceManager, ()> for State {

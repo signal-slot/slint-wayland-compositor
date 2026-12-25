@@ -452,8 +452,8 @@ struct Inner {
 impl Drop for Inner {
     /// Disconnects the clients while there still is a state to tell about it. Dropping the
     /// display alone calls no `destroyed()`, and only there does smithay break the cycle that
-    /// keeps a surface, with its buffer and the shared memory of that. The events this makes
-    /// are not delivered.
+    /// keeps a surface, with its buffer and the shared memory of that. The seat, with the file of
+    /// the keymap, is in cycles as well. The events this makes are not delivered.
     fn drop(&mut self) {
         // What a panic left behind may make this panic as well, which would end the process.
         if std::thread::panicking() {
@@ -466,6 +466,10 @@ impl Drop for Inner {
             // Nothing the client sent is handled anymore, which is reported as an error.
             let _ = display.backend().dispatch_single_client(state, client);
         }
+        // As after every request: a drag or a menu that goes on keeps the seat, which has it.
+        state.refresh();
+        let handle = display.handle();
+        selection::forget_devices_for_good(state, &handle);
     }
 }
 
