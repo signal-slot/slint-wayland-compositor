@@ -74,6 +74,8 @@ mod selection;
 mod requests;
 // Stands in for `delegate_seat!` and `delegate_output!` of smithay.
 mod objects;
+// Asked before smithay maps a file of a client.
+mod pool_files;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;

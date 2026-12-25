@@ -11,6 +11,7 @@
 //! objects, where they stay for as long as the client does. They are destroyed with the surface
 //! here.
 
+use std::os::fd::AsFd;
 use std::sync::Mutex;
 
 use smithay::reexports::wayland_server::backend::ClientId;
@@ -35,6 +36,7 @@ use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
 use crate::limits::{self, end_client, identify, ShmPools};
 use crate::objects;
+use crate::pool_files;
 use crate::state::{ClientState, State};
 use crate::uncommitted::keep_during_commit;
 
@@ -267,6 +269,10 @@ impl Dispatch<WlShm, ()> for State {
         let request = match request {
             Request::CreatePool { id, fd, size } => {
                 let (id, pool) = identify(id, data_init);
+                if !pool_files::is_safe(fd.as_fd()) {
+                    pool_files::close(fd);
+                    return shm.post_error(wl_shm::Error::InvalidFd, "wl_shm takes no files of FUSE or unknown mounts");
+                }
                 let mut added = Ok(());
                 with_pools(shm, client.id(), |pools| added = pools.add_pool(pool));
                 if let Err(message) = added {
