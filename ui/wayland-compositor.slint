@@ -225,6 +225,12 @@ global StandIn {
     in-out property <bool> meta;
 }
 
+// The toplevel the pointer was reported to last. Slint tells an item that the pointer has left it
+// only after the item it went to was told about the pointer, which has it by then.
+global PointerOn {
+    in-out property <int> toplevel;
+}
+
 // Shows a toplevel and lets the user interact with it.
 //
 // The item has the size of the toplevel. It takes the keyboard focus when it is clicked
@@ -671,6 +677,7 @@ export component ShellSurfaceItem {
             // Before anything that can open or close a menu. There is no position when the
             // events are cancelled.
             if event.kind != PointerEventKind.cancel {
+                PointerOn.toplevel = root.toplevel.id;
                 root.pointer-x = self.x + self.mouse-x;
                 root.pointer-y = self.y + self.mouse-y;
                 root.pointer-window-x = root.window-x;
@@ -734,7 +741,7 @@ export component ShellSurfaceItem {
 
         changed has-hover => {
             // A gesture of two fingers takes the hover away as well.
-            if !self.has-hover && HeldPress.toplevel != root.toplevel.id {
+            if !self.has-hover && HeldPress.toplevel != root.toplevel.id && PointerOn.toplevel == root.toplevel.id {
                 WaylandCompositor.pointer-left();
             }
         }

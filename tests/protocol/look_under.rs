@@ -5,7 +5,7 @@ use std::sync::mpsc::channel;
 
 use wayland_client::protocol::{wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 
-use crate::client::PointerEvent::{Button, Enter, Leave};
+use crate::client::PointerEvent::{Axis, Button, Enter, Leave, Motion};
 use crate::client::{Client, PointerEvent};
 use crate::{Fixture, Toplevel, BLUE, BTN_LEFT, RED};
 
@@ -76,6 +76,13 @@ impl Window {
         });
         self.wait_for_views(&[(0.0, 0.0), (x as f32, y as f32)]);
     }
+
+    /// Has the window begin further to the right on its surface, which stays below the pointer.
+    fn change_geometry(&self, x: i32) {
+        self.client.run(move |state, _| state.set_window_geometry(x, 0, 200 - x, 100));
+        self.wait_for_views(&[(-x as f32, 0.0), ((50 - x) as f32, 20.0)]);
+        self.fixture.settle();
+    }
 }
 
 /// The surface is kept, and nothing is committed after it.
@@ -128,7 +135,46 @@ pub fn when_the_geometry_changes() {
     window.client.run(|state, _| state.set_window_geometry(20, 10, 180, 90));
     window.wait_for_views(&[(-20.0, -10.0), (30.0, 10.0)]);
     // From 10,10 of the subsurface, which is at 30,10 of the window now.
-    assert_eq!(window.told_with_click(), [PointerEvent::Motion(30.0, 20.0), PRESS, RELEASE]);
+    assert_eq!(window.told_with_click(), [Motion(30.0, 20.0), PRESS, RELEASE]);
+}
+
+/// A client that changes its window whenever it is told would be told forever. A click still comes
+/// where the pointer is.
+pub fn when_the_geometry_changes_too_often() {
+    let window = Window::with_pointer(false);
+    let change = |x| window.change_geometry(x);
+    (1..=5).for_each(change);
+    let motion = |x| Motion(x, 10.0);
+    assert_eq!(window.told(), [motion(11.0), motion(12.0), motion(13.0)]);
+    assert_eq!(window.told_with_click(), [motion(15.0), PRESS, RELEASE]);
+    // Another surface is always told, or a click would go to the wrong one.
+    (6..=10).for_each(change);
+    window.told();
+    let role = window.role.clone();
+    window.client.run(move |state, _| {
+        role.set_position(120, 20);
+        state.commit();
+    });
+    window.wait_for_views(&[(-10.0, 0.0), (110.0, 20.0)]);
+    assert_eq!(window.told(), [Leave, Enter(70.0, 30.0)]);
+}
+
+/// The wheel is something the user does, like a click.
+pub fn when_the_geometry_changes_with_the_wheel() {
+    let window = Window::with_pointer(false);
+    let scroll = || window.fixture.compositor.pointer_axis(0.0, -60.0);
+    let scrolled = || Axis(0, 15.0);
+    // A client that scrolls by showing another part of its surface.
+    for x in 1..=5 {
+        scroll();
+        window.change_geometry(x);
+        assert_eq!(window.told(), [scrolled(), Motion(10.0 + x as f64, 10.0)]);
+    }
+    // What was not told anymore comes before the scrolling, which is for what is there now.
+    (6..=10).for_each(|x| window.change_geometry(x));
+    assert_eq!(window.told(), [Motion(16.0, 10.0), Motion(17.0, 10.0)]);
+    scroll();
+    assert_eq!(window.told(), [Motion(20.0, 10.0), scrolled()]);
 }
 
 /// What got the press keeps the pointer where it was until the button is up.
@@ -142,7 +188,7 @@ pub fn after_a_press() {
     window.wait_for_views(&[(-20.0, -10.0), (30.0, 10.0)]);
     assert_eq!(window.told(), []);
     compositor.pointer_button(BTN_LEFT, false);
-    assert_eq!(window.told(), [RELEASE, PointerEvent::Motion(40.0, 60.0)]);
+    assert_eq!(window.told(), [RELEASE, Motion(40.0, 60.0)]);
 
     // The same when it is another surface that is there afterwards.
     let window = Window::with_pointer(false);
