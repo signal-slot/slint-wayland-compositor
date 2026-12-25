@@ -124,7 +124,7 @@ pub struct Log {
 }
 
 pub struct State {
-    log: Arc<Mutex<Log>>,
+    pub log: Arc<Mutex<Log>>,
     /// The registry, and the names of the globals with their interfaces.
     registry: Option<(wl_registry::WlRegistry, Vec<(u32, String)>)>,
     compositor: Option<wl_compositor::WlCompositor>,
