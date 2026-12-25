@@ -158,23 +158,43 @@ mod tests {
         XdgActivationTokenData { timestamp, ..Default::default() }
     }
 
-    /// A second more than allowed, and one that leaves time for the test.
+    /// A second more than allowed, and two less.
     const OLD: Duration = Duration::from_secs(11);
     const YOUNG: Duration = Duration::from_secs(8);
+
+    /// Runs `run` with the data of something that was made `YOUNG` ago, again until it was over
+    /// before that reached its lifetime: the library measures the age itself, so only then is it
+    /// certain to have seen something young, however long the machine stood still.
+    fn while_young<T>(mut run: impl FnMut(XdgActivationTokenData) -> T) -> T {
+        assert!(YOUNG < LIFETIME, "nothing is young");
+        loop {
+            let data = made(YOUNG);
+            let timestamp = data.timestamp;
+            let seen = run(data);
+            if timestamp.elapsed() < LIFETIME {
+                return seen;
+            }
+        }
+    }
 
     #[test]
     fn tokens_and_requests_are_forgotten_after_their_lifetime() {
         let display = Display::<State>::new().unwrap();
         let mut activation = State::new(display.handle()).activation;
         let old = activation.tokens.create_external_token(made(OLD)).0.clone();
-        let young = activation.tokens.create_external_token(made(YOUNG)).0.clone();
-        for (age, kept) in [(OLD, None), (YOUNG, Some(1))] {
-            activation.requested = Some((1, made(age).timestamp));
-            activation.forget_expired();
-            assert_eq!(activation.requested(), kept);
-        }
+        activation.requested = Some((1, made(OLD).timestamp));
+        activation.forget_expired();
+        assert_eq!(activation.requested(), None);
         assert!(activation.tokens.data_for_token(&old).is_none());
-        assert!(activation.tokens.data_for_token(&young).is_some());
+
+        let (young_is_kept, requested) = while_young(|data| {
+            let young = activation.tokens.create_external_token(data.clone()).0.clone();
+            activation.requested = Some((1, data.timestamp));
+            activation.forget_expired();
+            (activation.tokens.data_for_token(&young).is_some(), activation.requested())
+        });
+        assert!(young_is_kept);
+        assert_eq!(requested, Some(1));
     }
 
     /// The client of the test below, which has nothing to do with what it is told.
@@ -221,9 +241,9 @@ mod tests {
         display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
 
         let client = std::thread::spawn(move || open_window(theirs));
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // No deadline: how long this takes is up to the machine. A client that fails ends its
+        // thread, too, and join() tells.
         while !client.is_finished() {
-            assert!(Instant::now() < deadline, "the client has no window");
             display.dispatch_clients(&mut state).unwrap();
             display.flush_clients().unwrap();
             std::thread::sleep(Duration::from_millis(1));
@@ -231,10 +251,16 @@ mod tests {
         let _connection = client.join().unwrap();
         let surface = state.xdg_shell_state().toplevel_surfaces()[0].wl_surface().clone();
 
-        for (age, expected) in [(OLD, None), (YOUNG, state.toplevel_of(&surface))] {
-            state.request_activation(XdgActivationToken::from(String::new()), made(age), surface.clone());
-            assert_eq!(state.activation.requested(), expected);
-        }
-        assert!(state.activation.requested().is_some());
+        let window = state.toplevel_of(&surface);
+        assert!(window.is_some());
+        let token = || XdgActivationToken::from(String::new());
+
+        state.request_activation(token(), made(OLD), surface.clone());
+        assert_eq!(state.activation.requested(), None);
+        let requested = while_young(|data| {
+            state.request_activation(token(), data, surface.clone());
+            state.activation.requested()
+        });
+        assert_eq!(requested, window);
     }
 }
