@@ -621,6 +621,17 @@ fn windows_of_a_demo_are_raised_together() {
     assert_eq!(fixture.stacked(), [4, 5, 3, 2]);
 }
 
+/// Starting a demo that runs raises its window also when that one is active already, and so
+/// does not change.
+fn covered_active_window_is_raised() {
+    let fixture = Fixture::new(&[1]);
+    // An input method's window appears above the active one and is never activated itself.
+    fixture.open(WaylandToplevel { input_method: true, ..toplevel(2) });
+    assert_eq!(fixture.stacked(), [1, 2]);
+    fixture.raise_all(&[1]);
+    assert_eq!(fixture.stacked(), [2, 1]);
+}
+
 fn minimized_windows_of_a_demo_come_back() {
     let fixture = Fixture::new(&[1, 2, 3, 4]);
     for id in [1, 2, 4] {
@@ -674,6 +685,7 @@ const TESTS: &[(&str, fn())] = &[
     ("active_window_gets_the_keys_from_the_list", active_window_gets_the_keys_from_the_list),
     ("keys_are_given_to_no_other_window", keys_are_given_to_no_other_window),
     ("windows_of_a_demo_are_raised_together", windows_of_a_demo_are_raised_together),
+    ("covered_active_window_is_raised", covered_active_window_is_raised),
     ("minimized_windows_of_a_demo_come_back", minimized_windows_of_a_demo_come_back),
     ("activations_by_the_compositor_are_told", activations_by_the_compositor_are_told),
 ];
