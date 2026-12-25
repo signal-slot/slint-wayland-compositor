@@ -121,31 +121,50 @@ component CharacterKeys inherits HorizontalLayout {
 }
 
 // Types into the text field of a client. It is there while a client has one, unless an input
-// method client brings a keyboard of its own, and until the user puts it away.
+// method client brings a keyboard of its own, and until the user puts it away. For a client that
+// does not tell about its text fields the user calls it up, and it sends keys.
 //
-// The height is the same whatever the keys are, so that windows need not change their size
-// when the text field does.
+// The height is the same for all text fields, so that windows need not change their size when
+// the text field does. Only what sends keys has a row more.
 export component Keyboard inherits Rectangle {
     // Whether the keyboard is to be seen, and the toplevel it types into. Both outlast the
     // text field for a moment.
     out property <bool> shown;
     out property <int> toplevel;
-    // The user has put it away although there is something to type into: the moment for a
-    // control that brings it back.
-    out property <bool> put-away: root.wanted && root.dismissed;
+    // The user has put it away although there is something to type into.
+    property <bool> put-away: root.wanted && root.dismissed;
+
+    // The toplevel that keys go to, zero if there is none.
+    in property <int> active-toplevel;
+    // There is a window to type into, so there can be a keyboard: the moment for a control that
+    // brings it up.
+    out property <bool> available: (root.text-field || root.active-toplevel != 0) && !WaylandCompositor.input-method-connected;
+
+    // The client has told about a text field.
+    property <bool> text-field: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
+    // Not every client can tell about its text fields. This is the toplevel the user called the
+    // keyboard up for all the same, zero for none. It gets keys instead of text, and only while
+    // it is the active one: keys go to whichever window that is.
+    property <int> called-for;
+    out property <bool> by-keys: !root.text-field && root.called-for != 0 && root.called-for == root.active-toplevel && !WaylandCompositor.input-method-connected;
 
     // There is something to type into. What was typed into a text field must not end up in
     // whatever has the focus after it.
-    property <bool> wanted: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
+    property <bool> wanted: root.text-field || root.by-keys;
     // Put away, until there is a text field anew or one in another window.
     property <bool> dismissed;
 
     function put-away-now() {
-        root.dismissed = true;
+        root.dismissed = root.text-field;
+        root.called-for = 0;
         root.shown = false;
     }
     public function bring-back() {
         root.dismissed = false;
+        if !root.text-field {
+            root.called-for = root.active-toplevel;
+        }
+        root.follow();
         root.shown = root.wanted;
     }
 
@@ -210,29 +229,39 @@ export component Keyboard inherits Rectangle {
     property <string> page: "letters";
     // For the next letter only. Among the symbols it shows the rest of them.
     property <bool> shift;
+    // For the next key only, whatever the page.
+    property <bool> control;
 
     // Remembers what is about the text field, as it is not known anymore once it is gone.
     function follow() {
         if !root.wanted {
             return;
         }
-        if root.toplevel != WaylandCompositor.text-input-toplevel {
-            root.toplevel = WaylandCompositor.text-input-toplevel;
+        root.by-keys-shown = root.by-keys;
+        let toplevel = root.by-keys ? root.called-for : WaylandCompositor.text-input-toplevel;
+        if root.toplevel != toplevel {
+            root.toplevel = toplevel;
             root.dismissed = false;
         }
-        if root.purpose != WaylandCompositor.text-input-purpose {
-            root.purpose = WaylandCompositor.text-input-purpose;
+        let purpose = root.by-keys ? "normal" : WaylandCompositor.text-input-purpose;
+        if root.purpose != purpose {
+            root.purpose = purpose;
             root.start();
         }
     }
     function start() {
         root.shift = false;
+        root.control = false;
         root.page = root.purpose == "digits" || root.purpose == "number" || root.purpose == "phone" || root.purpose == "pin" || root.purpose == "date" || root.purpose == "time" || root.purpose == "datetime" ? "digits" : "letters";
     }
     changed wanted => {
         if root.wanted {
             root.dismissed = false;
         }
+        root.follow();
+    }
+    changed by-keys => {
+        root.control = false;
         root.follow();
     }
     property <int> text-input-toplevel: WaylandCompositor.text-input-toplevel;
@@ -243,6 +272,8 @@ export component Keyboard inherits Rectangle {
     changed text-input-purpose => {
         root.follow();
     }
+    // Outlasts by-keys like `shown` does, for the keyboard not to change before it goes.
+    property <bool> by-keys-shown;
     changed shown => {
         if !root.shown {
             root.start();
@@ -250,8 +281,10 @@ export component Keyboard inherits Rectangle {
     }
 
     function type(text: string) {
-        if root.wanted {
+        if root.text-field {
             WaylandCompositor.commit-text(text);
+        } else {
+            root.press(text);
         }
         if root.page == "letters" {
             root.shift = false;
@@ -261,9 +294,16 @@ export component Keyboard inherits Rectangle {
     // them know these keys.
     function press(key: string) {
         if root.wanted {
+            if root.control {
+                WaylandCompositor.key(Key.Control, true);
+            }
             WaylandCompositor.key(key, true);
             WaylandCompositor.key(key, false);
+            if root.control {
+                WaylandCompositor.key(Key.Control, false);
+            }
         }
+        root.control = false;
     }
     function show-page(page: string) {
         root.page = page;
@@ -289,7 +329,8 @@ export component Keyboard inherits Rectangle {
     ]) : (root.shift ? [
         ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
         ["[", "]", "{", "}", "<", ">", "^", "~", "|", "\\"],
-        ["(", ")", "`", "€", "£", "°", "§"],
+        // Many keyboard layouts have no key for the others.
+        root.by-keys-shown ? ["(", ")", "`", "/", "-", "'", "\""] : ["(", ")", "`", "€", "£", "°", "§"],
     ] : [
         ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
         ["@", "#", "$", "%", "&", "*", "-", "_", "+", "="],
@@ -297,7 +338,11 @@ export component Keyboard inherits Rectangle {
     ]);
 
     visible: root.shown;
-    height: 4 * 48px + 5 * root.gap;
+    // With a row more for what programs like a terminal cannot do without.
+    height: root.by-keys-shown ? 5 * 48px + 6 * root.gap : 4 * 48px + 5 * root.gap;
+    // Drawn anew only when a key changes and not with every frame of a client, which small GPUs
+    // are slow at. An animation in here would undo that.
+    cache-rendering-hint: true;
     // Opaque, as small GPUs are slow at blending.
     background: Palette.background.mix(Palette.foreground, 0.92);
 
@@ -319,6 +364,48 @@ export component Keyboard inherits Rectangle {
     if root.page != "digits": VerticalLayout {
         padding: root.gap;
         spacing: root.gap;
+
+        if root.by-keys-shown: HorizontalLayout {
+            spacing: root.gap;
+
+            KeyCap {
+                horizontal-stretch: 1;
+                text: "Esc";
+                tapped => {
+                    root.press(Key.Escape);
+                }
+            }
+
+            KeyCap {
+                horizontal-stretch: 1;
+                text: "Tab";
+                tapped => {
+                    root.press(Key.Tab);
+                }
+            }
+
+            KeyCap {
+                horizontal-stretch: 1;
+                text: "Ctrl";
+                highlighted: root.control;
+                tapped => {
+                    root.control = !root.control;
+                }
+            }
+
+            for arrow in [
+                { sign: "←", key: Key.LeftArrow },
+                { sign: "↓", key: Key.DownArrow },
+                { sign: "↑", key: Key.UpArrow },
+                { sign: "→", key: Key.RightArrow },
+            ]: KeyCap {
+                horizontal-stretch: 1;
+                text: arrow.sign;
+                tapped => {
+                    root.press(arrow.key);
+                }
+            }
+        }
 
         HorizontalLayout {
             CharacterKeys {

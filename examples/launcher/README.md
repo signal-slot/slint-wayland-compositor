@@ -30,8 +30,11 @@ text field stays in use. The Keyboard button at the bottom left brings the keybo
 comes back by itself with the next text field, be it because the client says so or because a
 tap moves the text cursor.
 
-It needs a client with the protocol text-input-v3. Slint has it, and so were GTK 3, GTK 4 and
-Qt 6.12 seen to have; Qt 5.15 and Qt 6.4 do not.
+It comes by itself for clients with the protocol text-input-v3. Slint has it, and so were GTK 3,
+GTK 4 and Qt 6.12 seen to have; Qt 5.15, Qt 6.4 and weston-terminal do not. For those the
+Keyboard button calls it up: the button is there whenever a window is in use and the keyboard is
+not. The keyboard then sends keys, and has a row more with Esc, Tab, Ctrl (for the next key only)
+and the arrows. It does so only while the window it was called up for is in use, and until Hide.
 
 ## On a board, without a windowing system
 
