@@ -162,7 +162,9 @@ pub fn drag_before_the_drop() {
     // Whenever the drag comes back there is a new offer, which has a limit as well.
     fixture.compositor.pointer_motion(one, 200.0, 60.0);
     drag_over(&fixture, &second, one);
-    // The source was told which type the target takes.
+    fixture.settle();
+    // The source was told which type the target takes, which counts like a request until it has
+    // answered the ping.
     answer_pings(&fixture, &first);
 
     let busy = keep_busy(&fixture, &first);

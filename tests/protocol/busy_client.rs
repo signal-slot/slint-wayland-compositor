@@ -194,8 +194,8 @@ pub fn survives_keys_that_repeat_or_go_elsewhere() {
         run_event_loop_for(Duration::ZERO);
         // Keys cannot be left out: a client that falls behind with them is ended, and the rest
         // would go to the busy one.
-        if n % 100 == 99 {
-            fixture.wait("the keys", || other.log(|log| log.keys.len() == 2 * (n + 1)));
+        if n % 50 == 49 {
+            fixture.wait("the keys so far", || other.log(|log| log.keys.len() == 2 * (n + 1)));
         }
     }
     compositor.pointer_motion(toplevel.id, 12.0, 34.0);

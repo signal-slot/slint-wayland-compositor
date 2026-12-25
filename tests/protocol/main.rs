@@ -57,7 +57,7 @@ use std::cell::RefCell;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 
 use client::{Client, Damage, PointerEvent};
@@ -106,6 +106,8 @@ struct Fixture {
     input_method: Rc<RefCell<Vec<bool>>>,
     /// Every change of whether idling is inhibited.
     idle: Rc<RefCell<Vec<bool>>>,
+    /// The clients made with `client()`.
+    clients: RefCell<Vec<client::CatchUp>>,
 }
 
 /// What a UI knows about a drag.
@@ -156,11 +158,14 @@ impl Fixture {
                 Event::BufferRefused(refusal) => refused.borrow_mut().push(refusal),
             }
         });
-        Self { compositor, toplevels, cursor, text_input, drag, refusals, input_method, idle }
+        let clients = RefCell::new(Vec::new());
+        Self { compositor, toplevels, cursor, text_input, drag, refusals, input_method, idle, clients }
     }
 
     fn client(&self) -> Client {
-        Client::connect(self.compositor.socket_name())
+        let client = Client::connect(self.compositor.socket_name());
+        self.clients.borrow_mut().push(client.catch_up_handle());
+        client
     }
 
     /// A client with a window, and that window as the compositor sees it.
@@ -213,9 +218,27 @@ impl Fixture {
         is_done.recv_timeout(Duration::from_secs(5)).expect("the client to be done");
     }
 
-    /// Lets the event loop run for a while, for things that are expected not to happen.
+    /// Lets the event loop run for a while, for things that are expected not to happen. The
+    /// clients have done what they were told before, and know what came of it after.
     fn settle(&self) {
+        self.catch_up();
         run_event_loop_for(Duration::from_millis(150));
+        self.catch_up();
+    }
+
+    /// Lets the event loop run until the clients of `client()` have run their commands and read
+    /// what the compositor sent them. Some tests keep a client busy, which then does not answer:
+    /// this gives up on it after a second.
+    fn catch_up(&self) {
+        let mut waiting: Vec<_> = self.clients.borrow().iter().filter_map(client::CatchUp::ask).collect();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            waiting.retain(|answer| answer.try_recv() == Err(TryRecvError::Empty));
+            if waiting.is_empty() || Instant::now() >= deadline {
+                return;
+            }
+            run_event_loop_for(Duration::from_millis(5));
+        }
     }
 }
 
