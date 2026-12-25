@@ -1891,3 +1891,22 @@ impl Dispatch<primary_source::ZwpPrimarySelectionSourceV1, ()> for State {
 
 delegate_noop!(State: ignore primary_manager::ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(State: ignore primary_offer::ZwpPrimarySelectionOfferV1);
+
+/// For content that is looked at again after its buffer is gone.
+impl State {
+    /// Shows a new buffer in the window and destroys it right after the commit.
+    pub fn paint_and_destroy(
+        &self,
+        qh: &QueueHandle<Self>,
+        (width, height): (i32, i32),
+        color: impl Fn(i32, i32) -> u32,
+    ) {
+        let pixels = (0..width * height).flat_map(|i| color(i % width, i / width).to_le_bytes()).collect();
+        let buffer = self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels);
+        let surface = self.surface();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, width, height);
+        surface.commit();
+        buffer.destroy();
+    }
+}

@@ -230,6 +230,9 @@ invisible shadow.
   flipped, and says so with `wl_surface.set_buffer_transform`, is shown the way it is in the
   buffer. Of a part that is named with `wp_viewport.set_source`, all of the buffer is shown, scaled
   to the size the part should have.
+- The opaque region of a surface (`wl_surface.set_opaque_region`) is not looked at for buffers on
+  the GPU. Of a buffer in shared memory, the alpha is ignored only where the region covers all of
+  the surface, not where it covers a part.
 - Touch arrives as a pointer: Slint has no public way to send or receive more than one finger,
   though it recognises two-finger gestures inside, so there is no `wl_touch`. Clients see
   one finger at a time. A second finger does not make a click for the client while the first is
