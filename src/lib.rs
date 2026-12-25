@@ -1165,9 +1165,13 @@ impl Compositor {
     }
 
     /// Scrolls what the pointer is over by what a Slint `scroll-event` reports: how far the
-    /// content is to move in logical pixels, 60 for one notch of a wheel.
+    /// content is to move in logical pixels, 60 for one notch of a wheel. Distances are clamped
+    /// to [`MAX_SIZE`] in either direction.
     pub fn pointer_axis(&self, delta_x: f32, delta_y: f32) {
         if delta_x.is_finite() && delta_y.is_finite() {
+            // smithay adds up what it tells clients with an old wl_seat, which could overflow.
+            let max = MAX_SIZE as f32;
+            let [delta_x, delta_y] = [delta_x, delta_y].map(|delta| delta.clamp(-max, max));
             self.inner.with(|_, state| state.pointer_axis(delta_x, delta_y));
         }
     }

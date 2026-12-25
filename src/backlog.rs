@@ -85,6 +85,10 @@ pub fn is_behind(surface: &WlSurface) -> bool {
     surface.client().is_some_and(|client| client.get_data::<ClientState>().is_some_and(|data| data.backlog.is_behind()))
 }
 
+/// The most scrolling that is kept in one direction for a client that is behind. What it is told
+/// in the end has to fit into the protocol's numbers, and into those smithay adds up.
+pub const MAX_SCROLLED: f32 = (1 << 24) as f32;
+
 /// What the pointer did on a surface whose client is behind.
 pub struct HeldPointer {
     /// What was told about the pointer last.
