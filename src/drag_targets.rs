@@ -10,10 +10,10 @@
 //! told to send whatever the version. So a drag takes no notice of the windows of such clients,
 //! as if nothing were there.
 
-use smithay::reexports::wayland_server::backend::{ClientId, Handle};
-use smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice;
 use smithay::reexports::wayland_server::protocol::wl_data_offer;
-use smithay::reexports::wayland_server::Resource;
+use smithay::reexports::wayland_server::Client;
+
+use crate::state::ClientState;
 
 /// Whether a client can be told about something that another client, or itself, drags.
 ///
@@ -21,16 +21,13 @@ use smithay::reexports::wayland_server::Resource;
 /// there is nobody to be told. That is to be no as well: a device made while the drag is over the
 /// client would be told how the pointer moves, but never that it entered.
 ///
-/// The devices are looked up each time, as a client can make another one during the drag.
-pub fn can_take_drags(handle: &Handle, client: ClientId) -> bool {
-    let mut devices = Vec::new();
-    let _ = handle.with_all_objects_for(client, |object| {
-        if object.interface().name == WlDataDevice::interface().name {
-            devices.push(object);
-        }
-    });
+/// This is asked with every motion, as a client can make another device during the drag. The
+/// devices are therefore noted as they are made and destroyed (`crate::selection`): to look
+/// through all objects of the client would take as long as it pleases.
+pub fn can_take_drags(client: &Client) -> bool {
+    let Some(data) = client.get_data::<ClientState>() else { return false };
+    let devices = data.selection_devices.lock().unwrap();
     // An offer has the version of the device it is made for.
-    let is_new =
-        |device| handle.object_info(device).is_ok_and(|info| info.version >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE);
-    !devices.is_empty() && devices.into_iter().all(is_new)
+    let mut versions = devices.data_devices();
+    versions.len() > 0 && versions.all(|version| version >= wl_data_offer::EVT_SOURCE_ACTIONS_SINCE)
 }

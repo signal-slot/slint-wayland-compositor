@@ -281,23 +281,45 @@ impl Regions {
     }
 }
 
-/// The number of devices for selections one client has.
+/// The devices for selections one client has.
 #[derive(Default)]
-pub struct SelectionDevices(usize);
+pub struct SelectionDevices {
+    /// How many there are, of both kinds.
+    count: usize,
+    /// The version of each `wl_data_device`, which drags ask with every motion, see
+    /// `crate::drag_targets`. By its id, as a device that is destroyed no longer tells its
+    /// version with libwayland-server.
+    data_devices: HashMap<ObjectId, u32>,
+}
 
 impl SelectionDevices {
     /// Counts another device.
     pub fn add(&mut self) -> Result<(), &'static str> {
-        if self.0 == MAX_SELECTION_DEVICES {
+        if self.count == MAX_SELECTION_DEVICES {
             return Err("too many devices for selections");
         }
-        self.0 += 1;
+        self.count += 1;
         Ok(())
     }
 
     /// Forgets a device that is gone.
     pub fn remove(&mut self) {
-        self.0 = self.0.saturating_sub(1);
+        self.count = self.count.saturating_sub(1);
+    }
+
+    /// Notes the version of a `wl_data_device` that was made, and counted by [`Self::add`].
+    pub fn add_data_device(&mut self, device: ObjectId, version: u32) {
+        self.data_devices.insert(device, version);
+    }
+
+    /// Forgets the version of a `wl_data_device` that is gone.
+    pub fn remove_data_device(&mut self, device: &ObjectId) {
+        self.data_devices.remove(device);
+    }
+
+    /// The versions of the `wl_data_device` objects the client has.
+    pub fn data_devices(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        self.data_devices.values().copied()
     }
 }
 
