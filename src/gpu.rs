@@ -25,8 +25,9 @@ use smithay::backend::allocator::{Buffer, Format, Fourcc};
 use smithay::backend::egl::{ffi as egl_ffi, EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::ffi as gl;
 use smithay::reexports::wayland_server::backend::ObjectId;
-use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{DisplayHandle, Resource};
+use smithay::wayland::compositor::{add_pre_commit_hook, with_states, BufferAssignment, SurfaceAttributes};
 use smithay::wayland::dmabuf::get_dmabuf;
 
 use crate::RefusalReason;
@@ -91,9 +92,6 @@ fn has_memory(dmabuf: &Dmabuf) -> bool {
 struct Texture {
     id: NonZeroU32,
     image: Image,
-    /// Owns the `EGLImage` of a buffer of the driver's protocol.
-    #[cfg(feature = "bind-wayland-display")]
-    _contents: Option<smithay::backend::egl::EGLBuffer>,
 }
 
 pub struct GpuImporter {
@@ -108,7 +106,7 @@ pub struct GpuImporter {
     #[cfg(feature = "bind-wayland-display")]
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
     #[cfg(feature = "bind-wayland-display")]
-    driver_buffers: DriverBuffers,
+    driver_buffers: DriverBuffers<smithay::backend::egl::EGLBuffer>,
 }
 
 /// What the buffers that something is kept for take of the limits.
@@ -190,17 +188,61 @@ impl BufferCount {
 /// is not its own is destroyed, by its client or together with it, from the moment it first
 /// gets to see it. The ids are good as keys because they are of that one object: another
 /// buffer that gets the same number in the protocol, or the same address, has another id.
+///
+/// `Contents` is what gives access to the content and keeps it: an `EGLImage`, except in tests.
 #[cfg(feature = "bind-wayland-display")]
-#[derive(Default)]
-struct DriverBuffers(Vec<ObjectId>);
+struct DriverBuffers<Contents> {
+    /// What is held, from the commit of the buffer until it is destroyed and not needed anymore.
+    /// All that are in here are counted, whether they have a texture or not.
+    held: HashMap<ObjectId, Contents>,
+    /// Those of them that were not gone when that was last asked.
+    existing: Vec<ObjectId>,
+}
 
 #[cfg(feature = "bind-wayland-display")]
-impl DriverBuffers {
+impl<Contents> DriverBuffers<Contents> {
+    fn new() -> Self {
+        Self { held: HashMap::new(), existing: Vec::new() }
+    }
+
+    /// What is held of a buffer. If that is nothing yet, `read` is asked for the width, the height
+    /// and the contents, which it can only tell while the buffer exists, and they are held and
+    /// counted if there is room.
+    fn hold(
+        &mut self,
+        count: &mut BufferCount,
+        buffer: &ObjectId,
+        read: impl FnOnce() -> Option<(usize, usize, Contents)>,
+    ) -> Option<&Contents> {
+        if !self.held.contains_key(buffer) {
+            let (width, height, contents) = read()?;
+            count.admit(width, height).ok()?;
+            count.pixels.insert(buffer.clone(), width * height);
+            self.existing.push(buffer.clone());
+            self.held.insert(buffer.clone(), contents);
+        }
+        self.held.get(buffer)
+    }
+
     /// Takes out those that are gone. This is asked all the time, and reads one flag for
     /// each buffer: `Resource::is_alive()` would take a lock for each.
     fn take_gone(&mut self) -> Vec<ObjectId> {
-        self.0.extract_if(.., |buffer| buffer.as_ptr().is_null()).collect()
+        self.existing.extract_if(.., |buffer| buffer.as_ptr().is_null()).collect()
     }
+}
+
+/// Has `hold` called with every buffer that a client commits to this surface, while the buffer
+/// still exists. The commit may be one that waits for the parent of the surface.
+pub fn hold_committed_buffers<D: 'static>(surface: &WlSurface, hold: fn(&mut D, &WlBuffer)) {
+    add_pre_commit_hook::<D, _>(surface, move |state, _, surface| {
+        with_states(surface, |states| {
+            if let Some(BufferAssignment::NewBuffer(buffer)) =
+                &states.cached_state.get::<SurfaceAttributes>().pending().buffer
+            {
+                hold(state, buffer);
+            }
+        });
+    });
 }
 
 impl GpuImporter {
@@ -263,7 +305,7 @@ impl GpuImporter {
             #[cfg(feature = "bind-wayland-display")]
             reader: None,
             #[cfg(feature = "bind-wayland-display")]
-            driver_buffers: DriverBuffers::default(),
+            driver_buffers: DriverBuffers::new(),
         })
     }
 
@@ -324,8 +366,44 @@ impl GpuImporter {
         self.dmabuf_images.insert(buffer, image);
     }
 
+    /// Takes hold of the content of a buffer of the driver's protocol, for when it is committed:
+    /// its client may destroy it before Slint renders, and nobody gets at the content from then
+    /// on. Does nothing for other buffers. Does not need the OpenGL context.
+    #[cfg(feature = "bind-wayland-display")]
+    pub fn hold(&mut self, buffer: &WlBuffer) {
+        use smithay::backend::renderer::{buffer_type, BufferType};
+
+        // Clients commit the same few buffers over and over: most are held already.
+        if !self.knows(&buffer.id()) && matches!(buffer_type(buffer), Some(BufferType::Egl)) {
+            self.driver_contents(buffer);
+        }
+    }
+
+    #[cfg(not(feature = "bind-wayland-display"))]
+    pub fn hold(&mut self, _buffer: &WlBuffer) {}
+
+    /// What is held of a buffer of the driver's protocol, from now on if there was nothing yet.
+    #[cfg(feature = "bind-wayland-display")]
+    fn driver_contents(&mut self, buffer: &WlBuffer) -> Option<&smithay::backend::egl::EGLBuffer> {
+        use smithay::backend::egl::Format;
+
+        let Self { reader, driver_buffers, count, .. } = self;
+        driver_buffers.hold(count, &buffer.id(), || {
+            let contents = reader.as_ref()?.egl_buffer_contents(buffer).ok()?;
+            // Video formats would need a shader of their own to be shown.
+            if !matches!(contents.format, Format::RGB | Format::RGBA) {
+                return None;
+            }
+            Some((contents.size.w.max(0) as usize, contents.size.h.max(0) as usize, contents))
+        })
+    }
+
     /// Whether anything is kept for a buffer.
     pub fn knows(&self, buffer: &ObjectId) -> bool {
+        #[cfg(feature = "bind-wayland-display")]
+        if self.driver_buffers.held.contains_key(buffer) {
+            return true;
+        }
         self.dmabuf_images.contains_key(buffer) || self.textures.contains_key(buffer)
     }
 
@@ -346,41 +424,20 @@ impl GpuImporter {
             let size = dmabuf.size();
             let opaque = matches!(dmabuf.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888);
             let (texture, image) = self.texture(egl_image, size.w, size.h, dmabuf.y_inverted(), opaque)?;
-            self.textures.insert(
-                id,
-                Texture {
-                    id: texture,
-                    image: image.clone(),
-                    #[cfg(feature = "bind-wayland-display")]
-                    _contents: None,
-                },
-            );
+            self.textures.insert(id, Texture { id: texture, image: image.clone() });
             return Some(image);
         }
 
         #[cfg(feature = "bind-wayland-display")]
         {
             use smithay::backend::egl::Format;
-            let contents = self.reader.as_ref()?.egl_buffer_contents(buffer).ok()?;
-            // Video formats would need a shader of their own to be shown.
-            if !matches!(contents.format, Format::RGB | Format::RGBA) {
-                return None;
-            }
-            // These buffers show up when they are committed, so this is where they count.
-            let (width, height) = (contents.size.w.max(0) as usize, contents.size.h.max(0) as usize);
-            self.count.admit(width, height).ok()?;
-            let (texture, image) = self.texture(
-                contents.image(0)?,
-                contents.size.w,
-                contents.size.h,
-                contents.y_inverted,
-                contents.format == Format::RGB,
-            )?;
-            // Only now that nothing can fail anymore: `knows()` does not see a buffer without
-            // a texture, so nothing would ever take it out of the count again.
-            self.count.pixels.insert(id.clone(), width * height);
-            self.driver_buffers.0.push(id.clone());
-            self.textures.insert(id, Texture { id: texture, image: image.clone(), _contents: Some(contents) });
+            // Held since the commit, unless there was no room then. If this fails below, it stays
+            // held and counted until the buffer is destroyed, like a dmabuf.
+            let contents = self.driver_contents(buffer)?;
+            let (egl_image, size) = (contents.image(0)?, contents.size);
+            let (y_inverted, opaque) = (contents.y_inverted, contents.format == Format::RGB);
+            let (texture, image) = self.texture(egl_image, size.w, size.h, y_inverted, opaque)?;
+            self.textures.insert(id, Texture { id: texture, image: image.clone() });
             Some(image)
         }
 
@@ -489,6 +546,9 @@ impl GpuImporter {
         if let Some(image) = self.dmabuf_images.remove(buffer) {
             self.destroy_image(image);
         }
+        // This destroys its `EGLImage`.
+        #[cfg(feature = "bind-wayland-display")]
+        self.driver_buffers.held.remove(buffer);
     }
 
     pub fn destroy_image(&self, image: EglImage) {
@@ -500,7 +560,11 @@ impl GpuImporter {
 
 impl Drop for GpuImporter {
     fn drop(&mut self) {
-        let buffers: Vec<ObjectId> = self.dmabuf_images.keys().chain(self.textures.keys()).cloned().collect();
+        let buffers = self.dmabuf_images.keys().chain(self.textures.keys());
+        // Before the `reader` goes, which takes the driver's protocol off the `wl_display`.
+        #[cfg(feature = "bind-wayland-display")]
+        let buffers = buffers.chain(self.driver_buffers.held.keys());
+        let buffers: Vec<ObjectId> = buffers.cloned().collect();
         for buffer in buffers {
             self.forget(&buffer);
         }
@@ -648,6 +712,24 @@ mod tests {
     /// The number a client gives to the first object it creates: 1 is its `wl_display`.
     const FIRST: u32 = 2;
 
+    /// What `WlBuffer::id()` is for a new buffer of the only client when that attaches it.
+    pub fn create_buffer(display: &DisplayHandle, number: u32) -> ObjectId {
+        // SAFETY: the display has one client, so the first link is that of a client. The object
+        // is a `wl_buffer`, and its handlers are there for good.
+        unsafe {
+            let list = wl_display_get_client_list(display.backend_handle().display_ptr().cast());
+            // `struct wl_list` is the pointers to the previous and the next link.
+            let [_, first] = *list.cast::<[*mut c_void; 2]>();
+            let client = wl_client_from_link(first);
+            let buffer = wl_resource_create(client, &raw const wl_buffer_interface, 1, number);
+            assert!(!buffer.is_null());
+            wl_resource_set_implementation(buffer, (&raw const REQUESTS).cast(), std::ptr::null_mut(), None);
+            let id = ObjectId::from_ptr(WlBuffer::interface(), buffer.cast()).unwrap();
+            assert_eq!(id, ObjectId::from_ptr(WlBuffer::interface(), buffer.cast()).unwrap());
+            id
+        }
+    }
+
     /// A server with one client, which is nothing but its end of the connection.
     struct Fixture {
         display: Display<()>,
@@ -662,22 +744,8 @@ mod tests {
             Self { display, client }
         }
 
-        /// What `WlBuffer::id()` is for a new buffer when a client attaches it.
         fn create_buffer(&self, number: u32) -> ObjectId {
-            // SAFETY: the display has one client, so the first link is that of a client. The
-            // object is a `wl_buffer`, and its handlers are there for good.
-            unsafe {
-                let list = wl_display_get_client_list(self.display.handle().backend_handle().display_ptr().cast());
-                // `struct wl_list` is the pointers to the previous and the next link.
-                let [_, first] = *list.cast::<[*mut c_void; 2]>();
-                let client = wl_client_from_link(first);
-                let buffer = wl_resource_create(client, &raw const wl_buffer_interface, 1, number);
-                assert!(!buffer.is_null());
-                wl_resource_set_implementation(buffer, (&raw const REQUESTS).cast(), std::ptr::null_mut(), None);
-                let id = ObjectId::from_ptr(WlBuffer::interface(), buffer.cast()).unwrap();
-                assert_eq!(id, ObjectId::from_ptr(WlBuffer::interface(), buffer.cast()).unwrap());
-                id
-            }
+            create_buffer(&self.display.handle(), number)
         }
 
         /// Has the client send `wl_buffer.destroy`.
@@ -692,25 +760,34 @@ mod tests {
         }
     }
 
+    /// With a pixel each.
+    fn held<'a>(ids: impl IntoIterator<Item = &'a ObjectId>) -> DriverBuffers<()> {
+        let mut buffers = DriverBuffers::new();
+        for id in ids {
+            buffers.hold(&mut BufferCount { pixels: HashMap::new(), pixel_limit: 1 }, id, || Some((1, 1, ()))).unwrap();
+        }
+        buffers
+    }
+
     #[test]
     fn driver_buffer_is_gone_when_its_client_destroys_it() {
         let mut server = Fixture::new();
         let (first, second) = (server.create_buffer(FIRST), server.create_buffer(FIRST + 1));
-        let mut buffers = DriverBuffers(vec![first.clone(), second]);
+        let mut buffers = held([&first, &second]);
         server.dispatch();
         assert_eq!(buffers.take_gone(), []);
 
         server.destroy_buffer(FIRST);
         assert_eq!(buffers.take_gone(), [first]);
         assert_eq!(buffers.take_gone(), [], "told once");
-        assert_eq!(buffers.0.len(), 1, "the other one is still there");
+        assert_eq!(buffers.existing.len(), 1, "the other one is still there");
     }
 
     #[test]
     fn driver_buffers_are_gone_when_their_client_is() {
         let mut server = Fixture::new();
         let ids = [server.create_buffer(FIRST), server.create_buffer(FIRST + 1)];
-        let mut buffers = DriverBuffers(ids.to_vec());
+        let mut buffers = held(&ids);
         assert_eq!(buffers.take_gone(), []);
 
         server.client.shutdown(std::net::Shutdown::Both).unwrap();
@@ -724,7 +801,7 @@ mod tests {
         let mut server = Fixture::new();
         let old = server.create_buffer(FIRST);
         let mut kept = HashMap::from([(old.clone(), "old")]);
-        let mut buffers = DriverBuffers(vec![old.clone()]);
+        let mut buffers = held([&old]);
         server.destroy_buffer(FIRST);
 
         // Before anybody has looked: what is kept for the old one is still there.
@@ -734,11 +811,293 @@ mod tests {
         assert_eq!(kept.get(&new), None);
 
         kept.insert(new.clone(), "new");
-        buffers.0.push(new.clone());
+        buffers.existing.push(new.clone());
         assert_eq!(buffers.take_gone(), std::slice::from_ref(&old));
         kept.remove(&old);
         assert_eq!(kept.get(&new), Some(&"new"));
-        assert_eq!(buffers.0, [new]);
+        assert_eq!(buffers.existing, [new]);
+    }
+}
+
+/// What is held of the buffers a client commits. The client sends its requests, and the buffers
+/// are made with libwayland-server like those above. Neither EGL nor OpenGL is there, so `Server`
+/// does what `State` and [`GpuImporter`] do with their results.
+#[cfg(all(test, feature = "bind-wayland-display"))]
+#[allow(clippy::mutable_key_type)] // neither the hash nor `==` read what can change
+mod hold_tests {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use smithay::delegate_compositor;
+    use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+    use smithay::reexports::wayland_server::{Client, Display};
+    use smithay::wayland::buffer::BufferHandler;
+    use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+
+    use super::tests::create_buffer;
+    use super::*;
+
+    // The numbers the client gives its objects.
+    const REGISTRY: u32 = 2;
+    const COMPOSITOR: u32 = 3;
+    const SURFACE: u32 = 4;
+    const FIRST: u32 = 5;
+    const SECOND: u32 = 6;
+
+    struct Server {
+        compositor_state: CompositorState,
+        count: BufferCount,
+        /// The contents are only there to be counted.
+        buffers: DriverBuffers<Rc<()>>,
+        content: Rc<()>,
+        /// The buffer the surface shows, by the id of the surface, like `State::gpu_buffers`.
+        shown: HashMap<ObjectId, ObjectId>,
+        surface: Option<WlSurface>,
+        dead: Vec<ObjectId>,
+        textures: HashSet<ObjectId>,
+    }
+
+    impl Server {
+        /// What is held of a buffer, which has one pixel. Nothing can be read of one that is gone.
+        fn contents(&mut self, buffer: &WlBuffer) -> Option<&Rc<()>> {
+            let id = buffer.id();
+            let content = &self.content;
+            self.buffers.hold(&mut self.count, &id, || (!id.as_ptr().is_null()).then(|| (1, 1, content.clone())))
+        }
+
+        /// How many buffers have their contents held, and how many are counted.
+        fn kept(&self) -> (usize, usize) {
+            assert_eq!(Rc::strong_count(&self.content) - 1, self.buffers.held.len());
+            (self.buffers.held.len(), self.count.pixels.len())
+        }
+    }
+
+    #[derive(Default)]
+    struct ServerClient(CompositorClientState);
+
+    impl ClientData for ServerClient {
+        fn initialized(&self, _: ClientId) {}
+        fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+    }
+
+    impl BufferHandler for Server {
+        fn buffer_destroyed(&mut self, _: &WlBuffer) {
+            panic!("nobody tells about buffers of a driver");
+        }
+    }
+
+    impl CompositorHandler for Server {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor_state
+        }
+
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<ServerClient>().unwrap().0
+        }
+
+        fn new_surface(&mut self, surface: &WlSurface) {
+            hold_committed_buffers(surface, |server: &mut Self, buffer| {
+                server.contents(buffer);
+            });
+            self.surface = Some(surface.clone());
+        }
+
+        fn commit(&mut self, surface: &WlSurface) {
+            with_states(surface, |states| match &states.cached_state.get::<SurfaceAttributes>().current().buffer {
+                Some(BufferAssignment::NewBuffer(buffer)) => self.shown.insert(surface.id(), buffer.id()),
+                Some(BufferAssignment::Removed) => self.shown.remove(&surface.id()),
+                None => None,
+            });
+        }
+    }
+
+    delegate_compositor!(Server);
+
+    struct Fixture {
+        display: Display<Server>,
+        server: Server,
+        client: UnixStream,
+    }
+
+    impl Fixture {
+        /// With room for this many buffers.
+        fn new(room: usize) -> Self {
+            let display = Display::new().unwrap();
+            let (client, stream) = UnixStream::pair().unwrap();
+            display.handle().insert_client(stream, Arc::new(ServerClient::default())).unwrap();
+            let server = Server {
+                compositor_state: CompositorState::new::<Server>(&display.handle()),
+                count: BufferCount { pixels: HashMap::new(), pixel_limit: room },
+                buffers: DriverBuffers::new(),
+                content: Rc::new(()),
+                shown: HashMap::new(),
+                surface: None,
+                dead: Vec::new(),
+                textures: HashSet::new(),
+            };
+            let mut fixture = Self { display, server, client };
+            const GET_REGISTRY: u16 = 1;
+            fixture.send(1, GET_REGISTRY, &[REGISTRY]);
+            // `wl_registry.bind` of the first global, whose interface has 13 letters and a NUL.
+            let text = *b"wl_compositor\0\0\0";
+            let word = |at: usize| u32::from_ne_bytes(text[at..at + 4].try_into().unwrap());
+            fixture.send(REGISTRY, 0, &[1, 14, word(0), word(4), word(8), word(12), 1, COMPOSITOR]);
+            fixture.send(COMPOSITOR, 0, &[SURFACE]);
+            fixture.dispatch();
+            assert!(fixture.server.surface.is_some());
+            for number in [FIRST, SECOND] {
+                create_buffer(&fixture.display.handle(), number);
+            }
+            fixture
+        }
+
+        fn send(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
+            let size = 8 + 4 * arguments.len() as u32;
+            let words = [&[object, size << 16 | u32::from(opcode)], arguments].concat();
+            self.client.write_all(&words.iter().flat_map(|word| word.to_ne_bytes()).collect::<Vec<u8>>()).unwrap();
+        }
+
+        /// `wl_surface.attach` and `wl_surface.commit`.
+        fn commit(&mut self, buffer: u32) {
+            self.send(SURFACE, 1, &[buffer, 0, 0]);
+            self.send(SURFACE, 6, &[]);
+        }
+
+        fn destroy(&mut self, buffer: u32) {
+            self.send(buffer, 0, &[]);
+        }
+
+        fn dispatch(&mut self) {
+            self.display.dispatch_clients(&mut self.server).unwrap();
+        }
+
+        /// Reads the requests and renders. Tells whether the surface has a texture to show, which
+        /// OpenGL refuses to make if `fails`.
+        fn frame(&mut self, fails: bool) -> bool {
+            self.dispatch();
+            let server = &mut self.server;
+            server.dead.extend(server.buffers.take_gone());
+            server.count.make_room(&server.dead, &server.shown);
+            let surface = server.surface.clone().unwrap();
+            let buffer = with_states(&surface, |states| {
+                match &states.cached_state.get::<SurfaceAttributes>().current().buffer {
+                    Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer.clone()),
+                    _ => None,
+                }
+            });
+            let shows = buffer.is_some_and(|buffer| {
+                let shows = server.textures.contains(&buffer.id()) || server.contents(&buffer).is_some() && !fails;
+                if shows {
+                    server.textures.insert(buffer.id());
+                } else {
+                    server.shown.remove(&surface.id());
+                }
+                shows
+            });
+            for buffer in server.count.take_unshown(&mut server.dead, &server.shown, std::iter::empty()) {
+                server.textures.remove(&buffer);
+                assert!(server.buffers.held.remove(&buffer).is_some(), "given back once");
+            }
+            shows
+        }
+    }
+
+    #[test]
+    fn driver_buffer_destroyed_right_after_its_commit_is_shown() {
+        let mut f = Fixture::new(1);
+        f.commit(FIRST);
+        f.destroy(FIRST);
+        assert!(f.frame(false));
+        assert_eq!(f.server.kept(), (1, 1));
+        assert!(f.frame(false), "and stays");
+        assert_eq!(f.server.kept(), (1, 1));
+
+        f.commit(0);
+        assert!(!f.frame(false));
+        assert_eq!(f.server.kept(), (0, 0));
+    }
+
+    #[test]
+    fn driver_buffer_counts_once_however_often_it_is_committed() {
+        let mut f = Fixture::new(2);
+        for _ in 0..3 {
+            f.commit(FIRST);
+            f.commit(FIRST);
+            f.dispatch();
+            assert_eq!(f.server.kept(), (1, 1));
+            assert!(f.frame(false));
+        }
+        assert_eq!(f.server.buffers.existing.len(), 1);
+        f.destroy(FIRST);
+        f.commit(0);
+        f.frame(false);
+        assert_eq!(f.server.kept(), (0, 0));
+    }
+
+    #[test]
+    fn driver_buffer_replaced_before_the_frame_is_given_back() {
+        let mut f = Fixture::new(2);
+        f.commit(FIRST);
+        f.destroy(FIRST);
+        f.commit(SECOND);
+        f.dispatch();
+        assert_eq!(f.server.kept(), (2, 2));
+        assert!(f.frame(false));
+        assert_eq!(f.server.kept(), (1, 1));
+        assert_eq!(f.server.textures.len(), 1, "the first never got one");
+    }
+
+    #[test]
+    fn driver_buffer_without_room_at_its_commit_is_tried_again_for_the_frame() {
+        let mut f = Fixture::new(1);
+        f.commit(FIRST);
+        assert!(f.frame(false));
+        // The first one still counts when the second is committed, but not in the frame.
+        f.destroy(FIRST);
+        f.commit(SECOND);
+        f.dispatch();
+        assert_eq!(f.server.kept(), (1, 1));
+        assert!(f.frame(false));
+        assert_eq!(f.server.kept(), (1, 1));
+        f.destroy(SECOND);
+        f.commit(0);
+        f.frame(false);
+        assert_eq!(f.server.kept(), (0, 0));
+    }
+
+    #[test]
+    fn driver_buffer_that_never_finds_room_is_not_counted() {
+        let mut f = Fixture::new(0);
+        f.commit(FIRST);
+        assert!(!f.frame(false));
+        f.destroy(FIRST);
+        assert!(!f.frame(false));
+        assert_eq!(f.server.kept(), (0, 0));
+        assert!(f.server.dead.is_empty());
+    }
+
+    #[test]
+    fn driver_buffer_whose_import_fails_counts_until_it_is_destroyed() {
+        let mut f = Fixture::new(1);
+        f.commit(FIRST);
+        assert!(!f.frame(true));
+        assert_eq!(f.server.kept(), (1, 1));
+        // Another try, which does not count it a second time.
+        f.commit(FIRST);
+        assert!(!f.frame(true));
+        assert_eq!(f.server.kept(), (1, 1));
+        f.destroy(FIRST);
+        f.frame(true);
+        assert_eq!(f.server.kept(), (0, 0));
+        assert!(f.server.dead.is_empty());
+
+        // Destroyed before it fails.
+        f.commit(SECOND);
+        f.destroy(SECOND);
+        assert!(!f.frame(true));
+        assert_eq!(f.server.kept(), (0, 0));
     }
 }
 

@@ -2763,6 +2763,12 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface(surface);
+        // Before the next hook, which is about buffers that something is kept for.
+        crate::gpu::hold_committed_buffers(surface, |state: &mut Self, buffer| {
+            if let Some(importer) = &mut state.importer {
+                importer.hold(buffer);
+            }
+        });
         waiting_buffers::track_surface(surface, |state: &mut Self, buffer| {
             state.importer.as_ref()?.knows(buffer).then_some(&mut state.waiting_buffers)
         });
