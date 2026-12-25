@@ -35,9 +35,8 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    get_children, get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward,
-    CompositorClientState, CompositorHandler, CompositorState, RectangleKind, SubsurfaceCachedState, SurfaceAttributes,
-    SurfaceData, TraversalAction,
+    get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward, CompositorClientState,
+    CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
@@ -72,16 +71,20 @@ use crate::buffer::{
 use crate::dmabuf_requests::DmabufPlanes;
 use crate::drag_press::DragPress;
 use crate::drag_targets::can_take_drags;
+use crate::fifo::{self, Fifo};
 use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
-use crate::limits::{newly_applied_commits, PoolSums, Regions, SelectionDevices, ShmPools};
+use crate::limits::{
+    forget_queued_commit, newly_applied_commits, PoolSums, QueuedCommits, Regions, SelectionDevices, ShmPools,
+};
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
 use crate::resting_pointer::MAX_TOLD;
 use crate::text_input::TextInputs;
+use crate::uncommitted::{self, place_subsurfaces};
 use crate::view_rows::shown_in_frame;
 use crate::waiting_buffers::{self, WaitingBuffers};
 use crate::xdg_requests::limit_configures;
@@ -107,6 +110,8 @@ pub struct ClientState {
     pub selection_devices: Mutex<SelectionDevices>,
     /// How much of what it was told it has not read, see `crate::backlog`.
     pub backlog: Backlog,
+    /// How many of its commits wait for a barrier, see `crate::limits`.
+    pub queued_commits: QueuedCommits,
 }
 
 impl ClientState {
@@ -469,6 +474,8 @@ pub struct State {
     kept_from_drag: Option<(u32, f32, f32)>,
     /// Commits whose clients want to know when they are shown.
     pub presentation: Presentation,
+    /// The barriers clients set to queue one commit per frame.
+    pub fifo: Fifo,
     /// The UI has to be told about the drag or its icon.
     drag_changed: bool,
     /// Where the pointer was last reported in the window of the UI, if the UI told where
@@ -659,6 +666,7 @@ impl State {
             drag_icon_frame: FrameWait::default(),
             kept_from_drag: None,
             presentation: Presentation::new(dh),
+            fifo: Fifo::new(dh),
             drag_changed: false,
             pointer_position: None,
             pointer_over: None,
@@ -1044,6 +1052,8 @@ impl State {
 
     /// Turns everything that changed since the last call into events for the UI.
     pub fn refresh(&mut self) {
+        // Before anything looks at what the surfaces show.
+        self.apply_released();
         // Before anything else asks for the pointer.
         self.end_what_lost_its_source();
         self.popups.cleanup();
@@ -1753,6 +1763,7 @@ impl State {
     pub fn before_rendering(&mut self) {
         // What clients have drawn just now belongs into the frame, and decides which textures
         // of buffers that are gone are still needed.
+        self.apply_released();
         self.convert_committed();
         // Including those the clients destroyed just now, which make room for new ones. Their
         // textures only go after the frame: the images that are replaced below still borrow
@@ -1907,7 +1918,57 @@ impl State {
         let callbacks = self.drag_icon.as_ref().is_some_and(|(surface, _)| has_callbacks(surface));
         self.drag_icon_frame.note(callbacks, now);
         add(self.drag_icon_frame.due_in(now, follows, false));
+        let any_minimized = self.toplevels.iter().any(|entry| entry.minimized);
+        for (surface, wait) in self.fifo.held() {
+            let minimized = any_minimized && self.frame_of(surface).1;
+            next = next.into_iter().chain(wait.due_in(now, follows, minimized)).min();
+        }
         next
+    }
+
+    /// Whether what a surface is a part of was in the latest frame, and whether it is minimized.
+    fn frame_of(&self, surface: &WlSurface) -> (bool, bool) {
+        let root = root_surface(surface);
+        if self.is_cursor(&root) {
+            return (self.cursor_frame.in_frame, false);
+        }
+        if self.is_drag_icon(&root) {
+            return (self.drag_icon_frame.in_frame, false);
+        }
+        let entry = self.toplevel_of(&root).and_then(|id| self.entry(id));
+        entry.map_or((false, false), |entry| (entry.frame.in_frame, entry.minimized))
+    }
+
+    /// Clears the barriers of commits that had their frame, or have waited long enough for one,
+    /// which is decided like for frame callbacks, and applies the commits that waited for them.
+    fn clear_barriers(&mut self, occasion: Occasion) {
+        let now = self.start.elapsed();
+        let due: Vec<WlSurface> = self
+            .fifo
+            .held()
+            .filter(|(surface, wait)| {
+                let (in_frame, minimized) = self.frame_of(surface);
+                wait.is_due_in(in_frame, now, occasion, self.follows_rendering, minimized)
+            })
+            .map(|(surface, _)| surface.clone())
+            .collect();
+        for surface in due {
+            self.fifo.clear(&surface);
+        }
+        self.apply_released();
+    }
+
+    /// Applies the commits that waited for barriers that are cleared.
+    ///
+    /// This can be outside of a request handler. With libwayland-server, a client that is ended by
+    /// one of its commits then only goes with its next request, but until then nothing more can come
+    /// of it than of the commits that wait already.
+    pub fn apply_released(&mut self) {
+        for client in self.fifo.take_released() {
+            let Some(data) = client.get_data::<ClientState>() else { continue };
+            let display = self.display_handle.clone();
+            data.compositor_state.blocker_cleared(self, &display);
+        }
     }
 
     /// Tells the clients whose turn it is that it is a good time to draw the next frame.
@@ -1965,6 +2026,8 @@ impl State {
                 );
             }
         }
+        // Last, as what is applied now was not in the frame.
+        self.clear_barriers(occasion);
     }
 
     // Requests from the UI
@@ -3312,22 +3375,6 @@ fn root_surface(surface: &WlSurface) -> WlSurface {
     root
 }
 
-/// Moves the subsurfaces of a surface that commits to where they were told to be, which is state
-/// of the parent. smithay applies it with the next commit of a desynchronized subsurface itself,
-/// which may never come. It has moved the synchronized ones already.
-fn move_subsurfaces(surface: &WlSurface) {
-    // What is in a synchronized subsurface waits with it.
-    if is_sync_subsurface(surface) {
-        return;
-    }
-    for child in get_children(surface).iter().filter(|child| !is_sync_subsurface(child)) {
-        with_states(child, |states| {
-            let mut state = states.cached_state.get::<SubsurfaceCachedState>();
-            state.current().location = state.pending().location;
-        });
-    }
-}
-
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -3339,6 +3386,8 @@ impl CompositorHandler for State {
 
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface(surface);
+        fifo::track_surface(surface);
+        uncommitted::track_surface(surface);
         // Before the next hook, which is about buffers that something is kept for.
         crate::gpu::hold_committed_buffers(surface, |state: &mut Self, buffer| {
             if let Some(importer) = &mut state.importer {
@@ -3357,10 +3406,9 @@ impl CompositorHandler for State {
         self.limit_configures_of_refused(&surface.id());
         let had_content = has_content(surface);
         self.presentation.commit(surface);
-        // Then the surface may have been told other positions since its last commit.
-        if !self.applies_waiting {
-            move_subsurfaces(surface);
-        }
+        self.fifo.commit(surface, self.start.elapsed());
+        forget_queued_commit(surface);
+        place_subsurfaces(surface);
         note_transforms(surface);
         // smithay would show nothing of a driver's buffer that was destroyed while it waited.
         if let Some(importer) = &mut self.importer {
@@ -3419,6 +3467,7 @@ impl CompositorHandler for State {
         self.idle.forget(surface);
         self.presentation.forget(surface);
         self.waiting_buffers.forget(surface);
+        self.fifo.forget(surface);
         self.text_inputs.surface_destroyed(surface);
         self.pending_imports.retain(|pending| pending != surface);
         if self.is_cursor(surface) {

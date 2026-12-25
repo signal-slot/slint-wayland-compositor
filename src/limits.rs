@@ -30,7 +30,8 @@ use smithay::wayland::shell::xdg::{XdgPopupSurfaceData, XdgToplevelSurfaceData};
 use crate::opaque::OpaquePieces;
 use crate::pool_files;
 use crate::requests::MAX_EXTENT;
-use crate::state::State;
+use crate::state::{ClientState, State};
+use crate::uncommitted::committed_along;
 
 /// How many subsurfaces can be nested in each other. Toolkits use two or three levels.
 const MAX_SUBSURFACE_DEPTH: usize = 32;
@@ -46,6 +47,20 @@ const MAX_WAITING_COMMITS: u64 = 4096;
 /// How many rectangles the regions of the commits that wait can have together, for each surface.
 /// Every commit has a copy of both regions of its surface, with 20 bytes per rectangle.
 const MAX_WAITING_RECTANGLES: u64 = 1 << 18;
+
+/// How many commits of a client can wait for the barriers of `crate::fifo`, over all its surfaces.
+/// smithay goes through all of them with every commit of the client, so this is far less than
+/// [`MAX_WAITING_COMMITS`]. Clients have a handful of them: one per buffer they draw into.
+const MAX_QUEUED_COMMITS: usize = 512;
+
+/// How many surfaces those commits can be about together. A commit takes the state of all
+/// synchronized subsurfaces along, some hundred bytes for each. This is for a tree as large as
+/// they get ([`MAX_TREE_SURFACES`]) with 16 commits that wait.
+const MAX_QUEUED_SURFACES: usize = 1 << 14;
+
+/// How many rectangles the regions of all these surfaces can have together: every one of the
+/// commits has a copy of them.
+const MAX_QUEUED_RECTANGLES: usize = MAX_WAITING_RECTANGLES as usize;
 
 /// How many rectangles a region can be made of. Rounded corners take some dozens, a window of
 /// any other shape one or two per row of pixels.
@@ -271,10 +286,11 @@ pub fn take_damage(surface: &WlSurface) -> bool {
 /// Counts a commit, which is about to be made.
 pub fn count_commit(surface: &WlSurface) -> Result<(), &'static str> {
     with_states(surface, |states| {
+        let rectangles = count_rectangles(states) as u64;
         let mut sent = states.cached_state.get::<Sent>();
         let applied = *sent.current();
         let pending = sent.pending();
-        let (rectangles, damage) = {
+        let damage = {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let attributes = attributes.pending();
             // smithay puts the damage of the commits that wait into one list. Once that is full,
@@ -284,9 +300,7 @@ pub fn count_commit(surface: &WlSurface) -> Result<(), &'static str> {
             if own > 0 && waiting + own > MAX_DAMAGE_RECTANGLES as u64 {
                 damage_all(&mut attributes.damage);
             }
-            let regions = [&attributes.opaque_region, &attributes.input_region];
-            let rectangles = regions.into_iter().flatten().map(|region| region.rects.len() as u64).sum::<u64>();
-            (rectangles, attributes.damage.len() as u64)
+            attributes.damage.len() as u64
         };
         pending.commits += 1;
         pending.rectangles += rectangles;
@@ -301,6 +315,95 @@ pub fn count_commit(surface: &WlSurface) -> Result<(), &'static str> {
             Ok(())
         }
     })
+}
+
+/// The commits of one client that wait for a barrier, or for another commit that does.
+#[derive(Default)]
+pub struct QueuedCommits(Arc<Queued>);
+
+#[derive(Default)]
+struct Queued {
+    commits: AtomicUsize,
+    surfaces: AtomicUsize,
+    rectangles: AtomicUsize,
+}
+
+/// What one of them adds to that, until this is dropped. It goes through smithay's queue with the
+/// commit.
+struct QueuedCommit {
+    all: Arc<Queued>,
+    surfaces: usize,
+    rectangles: usize,
+}
+
+impl Drop for QueuedCommit {
+    fn drop(&mut self) {
+        self.all.commits.fetch_sub(1, Ordering::Relaxed);
+        self.all.surfaces.fetch_sub(self.surfaces, Ordering::Relaxed);
+        self.all.rectangles.fetch_sub(self.rectangles, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct QueuedState(Option<QueuedCommit>);
+
+impl Cacheable for QueuedState {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        std::mem::take(self)
+    }
+
+    fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
+        if self.0.is_some() {
+            *into = self;
+        }
+    }
+}
+
+/// Counts a commit that is about to be made of a surface that is no synchronized subsurface.
+/// `waits` says that it has to wait for a barrier. If not, it still has to if any other does:
+/// which of them it depends on is not looked at.
+pub fn count_queued_commit(surface: &WlSurface, waits: bool) -> Result<(), &'static str> {
+    let Some(client) = surface.client() else { return Ok(()) };
+    let Some(data) = client.get_data::<ClientState>() else { return Ok(()) };
+    let all = &data.queued_commits.0;
+    if !waits && all.commits.load(Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+    let mut along = committed_along(surface);
+    along.push(surface.clone());
+    let rectangles = |surface: &WlSurface| with_states(surface, count_rectangles);
+    let commit =
+        QueuedCommit { all: all.clone(), surfaces: along.len(), rectangles: along.iter().map(rectangles).sum() };
+    let commits = all.commits.fetch_add(1, Ordering::Relaxed) + 1;
+    let surfaces = all.surfaces.fetch_add(commit.surfaces, Ordering::Relaxed) + commit.surfaces;
+    let rectangles = all.rectangles.fetch_add(commit.rectangles, Ordering::Relaxed) + commit.rectangles;
+    with_states(surface, |states| states.cached_state.get::<QueuedState>().pending().0 = Some(commit));
+    if commits > MAX_QUEUED_COMMITS {
+        Err("too many commits wait for a barrier")
+    } else if surfaces > MAX_QUEUED_SURFACES {
+        Err("too many surfaces in commits that wait for a barrier")
+    } else if rectangles > MAX_QUEUED_RECTANGLES {
+        Err("too many rectangles in commits that wait for a barrier")
+    } else {
+        Ok(())
+    }
+}
+
+/// The state of a surface was applied, so its commit does not wait anymore.
+pub fn forget_queued_commit(surface: &WlSurface) {
+    with_states(surface, |states| {
+        if states.cached_state.has::<QueuedState>() {
+            states.cached_state.get::<QueuedState>().current().0 = None;
+        }
+    });
+}
+
+/// How many rectangles there are in the regions the next commit of a surface has.
+fn count_rectangles(states: &SurfaceData) -> usize {
+    let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+    let pending = attributes.pending();
+    let regions = [&pending.opaque_region, &pending.input_region];
+    regions.into_iter().flatten().map(|region| region.rects.len()).sum()
 }
 
 /// The commits of a surface that were applied when it was last asked for them, see
