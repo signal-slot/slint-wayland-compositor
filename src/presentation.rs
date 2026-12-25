@@ -65,6 +65,10 @@ impl Cacheable for CommitFeedback {
 /// Has to be called for every new surface.
 pub fn track_surface(surface: &WlSurface) {
     add_pre_commit_hook::<State, _>(surface, |state, _, surface| {
+        // This is no commit of the client, and must not take the place of the last one.
+        if state.applies_waiting {
+            return;
+        }
         with_states(surface, |states| {
             let asked = std::mem::take(states.cached_state.get::<PresentationFeedbackCachedState>().pending());
             let feedback = (!asked.callbacks.is_empty()).then(|| Arc::new(Mutex::new(asked)));

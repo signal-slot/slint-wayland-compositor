@@ -30,7 +30,8 @@ use smithay::reexports::wayland_server::{
     delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
 };
 use smithay::wayland::compositor::{
-    with_states, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes, SurfaceUserData,
+    is_sync_subsurface, with_states, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes,
+    SurfaceUserData,
 };
 use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
@@ -38,7 +39,7 @@ use crate::limits::{self, end_client, identify, ShmPools};
 use crate::objects;
 use crate::pool_files;
 use crate::state::{ClientState, State};
-use crate::uncommitted::keep_during_commit;
+use crate::uncommitted::{apply_waiting, keep_during_commit, note_role};
 use crate::MAX_SIZE;
 
 /// Where damage and regions end, in both directions. No surface gets anywhere near it, and what
@@ -197,12 +198,15 @@ impl Dispatch<WlSubcompositor, ()> for State {
         data_init: &mut DataInit<'_, Self>,
     ) {
         use wl_subcompositor::Request;
+        let mut added = None;
         let request = match request {
             Request::GetSubsurface { id, surface, parent } => {
                 if let Err(message) = limits::check_subsurface(&surface, &parent) {
                     let _ = identify(id, data_init);
                     return subcompositor.post_error(wl_subcompositor::Error::BadParent, message);
                 }
+                let (id, subsurface) = identify(id, data_init);
+                added = Some((surface.clone(), subsurface));
                 Request::GetSubsurface { id, surface, parent }
             }
             other => other,
@@ -216,6 +220,11 @@ impl Dispatch<WlSubcompositor, ()> for State {
             display,
             data_init,
         );
+        if let Some((surface, id)) = added {
+            if let Ok(subsurface) = WlSubsurface::from_id(display, id) {
+                note_role(&surface, &subsurface);
+            }
+        }
     }
 
     fn destroyed(state: &mut Self, client: ClientId, subcompositor: &WlSubcompositor, data: &()) {
@@ -247,9 +256,14 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
                 return;
             }
         }
+        let waits = matches!(request, Request::SetDesync) && is_sync_subsurface(data.surface());
         <CompositorState as Dispatch<_, _, Self>>::request(
             state, client, subsurface, request, data, display, data_init,
         );
+        // It still does if a surface above is a synchronized subsurface.
+        if waits && !is_sync_subsurface(data.surface()) {
+            apply_waiting(state, client, data.surface(), display, data_init);
+        }
     }
 
     fn destroyed(state: &mut Self, client: ClientId, subsurface: &WlSubsurface, data: &SubsurfaceUserData) {

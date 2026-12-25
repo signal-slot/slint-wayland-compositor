@@ -19,7 +19,7 @@ const MORE_DEVICES: usize = MAX_SELECTION_DEVICES - 2;
 /// outside, but it takes memory.
 struct CountingAllocator;
 
-static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+pub static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;

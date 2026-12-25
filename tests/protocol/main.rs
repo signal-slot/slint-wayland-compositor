@@ -49,6 +49,7 @@ mod submenu;
 mod subsurface_moves;
 mod transforms;
 mod uncommitted;
+mod uncommitted_desync;
 mod unmap;
 mod viewport;
 mod viewport_children;
@@ -3393,6 +3394,35 @@ const TESTS: &[(&str, fn())] = &[
     (
         "uncommitted_frame_callbacks_count_although_the_parent_commits",
         uncommitted::frame_callbacks_count_although_the_parent_commits,
+    ),
+    ("uncommitted_desync_content_that_waited_is_shown", uncommitted_desync::content_that_waited_is_shown),
+    ("uncommitted_desync_what_was_not_committed_is_kept", uncommitted_desync::what_was_not_committed_is_kept),
+    (
+        "uncommitted_desync_waits_for_a_synchronized_one_above_it",
+        uncommitted_desync::waits_for_a_synchronized_one_above_it,
+    ),
+    ("uncommitted_desync_applies_what_waited_below", uncommitted_desync::applies_what_waited_below),
+    (
+        "uncommitted_desync_synchronized_one_below_waits_for_its_parent",
+        uncommitted_desync::synchronized_one_below_waits_for_its_parent,
+    ),
+    (
+        "uncommitted_desync_position_of_one_below_goes_with_its_parent",
+        uncommitted_desync::position_of_one_below_goes_with_its_parent,
+    ),
+    (
+        "uncommitted_desync_new_one_is_shown_where_it_is_going_to_be",
+        uncommitted_desync::new_one_is_shown_where_it_is_going_to_be,
+    ),
+    ("uncommitted_desync_frame_callback_is_answered_once", uncommitted_desync::frame_callback_is_answered_once),
+    ("uncommitted_desync_feedback_is_told_once", uncommitted_desync::feedback_is_told_once),
+    (
+        "uncommitted_desync_commits_that_waited_do_not_count_anymore",
+        uncommitted_desync::commits_that_waited_do_not_count_anymore,
+    ),
+    (
+        "uncommitted_desync_hostile_surface_that_is_gone_commits_nothing",
+        uncommitted_desync::surface_that_is_gone_commits_nothing,
     ),
     ("frame_callbacks_go_with_a_surface", frame_callbacks::go_with_a_surface),
     ("frame_callbacks_go_with_a_synchronized_subsurface", frame_callbacks::go_with_a_synchronized_subsurface),
