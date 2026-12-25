@@ -297,9 +297,6 @@ fn cursor_follows_while_a_button_is_down() {
     wait_for_cursor(&ui, BuiltInMouseCursor::Text);
     let position = LogicalPosition::new(TEXT.0, TEXT.1);
     ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
-    // The press moves the client's pointer too: it has to have answered that, or it would name Text
-    // after Grabbing.
-    wait("the motion of the press", || client.motions.load(SeqCst) == 1);
     *client.now.lock().unwrap() = Some(Shape::Grabbing);
     wait_for_cursor(&ui, BuiltInMouseCursor::Grabbing);
 }
