@@ -10,10 +10,10 @@ use super::program_start::AS_STARTER;
 use super::{is_closed, run_event_loop_for, socket_path, Compositor, Fixture, RED};
 
 /// Keeps the process from opening any file descriptor, until it is dropped.
-struct NoDescriptors(libc::rlimit);
+pub(super) struct NoDescriptors(libc::rlimit);
 
 impl NoDescriptors {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         // SAFETY: the pointer is to a rlimit that lives for the call.
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
@@ -30,7 +30,7 @@ impl Drop for NoDescriptors {
     }
 }
 
-fn set_limit(limit: &libc::rlimit) {
+pub(super) fn set_limit(limit: &libc::rlimit) {
     // SAFETY: the pointer is to a rlimit that lives for the call.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) }, 0);
 }
@@ -44,7 +44,7 @@ fn thread_time() -> Duration {
 }
 
 /// A client that waits to be accepted and has asked for an answer.
-fn waiting_client(compositor: &Compositor) -> UnixStream {
+pub(super) fn waiting_client(compositor: &Compositor) -> UnixStream {
     let mut stream = UnixStream::connect(socket_path(compositor)).expect("connecting to the compositor");
     // wl_display.sync with 2 as the id of the callback: object, size and opcode, argument.
     let sync: Vec<u8> = [1u32, 12 << 16, 2].iter().flat_map(|word| word.to_ne_bytes()).collect();
@@ -53,11 +53,11 @@ fn waiting_client(compositor: &Compositor) -> UnixStream {
     stream
 }
 
-fn is_answered(mut stream: &UnixStream) -> bool {
+pub(super) fn is_answered(mut stream: &UnixStream) -> bool {
     stream.read(&mut [0; 256]).is_ok_and(|length| length > 0)
 }
 
-fn wait_for_answer(stream: &UnixStream) {
+pub(super) fn wait_for_answer(stream: &UnixStream) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !is_answered(stream) {
         assert!(Instant::now() < deadline, "timed out waiting for an answer");

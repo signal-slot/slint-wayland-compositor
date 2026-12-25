@@ -74,6 +74,7 @@ pub fn starter(case: &str) {
             // This prints the message of a panic of the standard library.
             assert!(compositor.spawn_input_method("/nonexistent/program", [""; 0]).is_err());
         }
+        super::gaps_more::ACCEPT_REPORTS => super::gaps_more::run_accept_reports(&compositor),
         _ => panic!("no such case"),
     }
 }

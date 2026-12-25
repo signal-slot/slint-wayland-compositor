@@ -292,6 +292,14 @@ mod tests {
     }
 
     #[test]
+    fn composed_text_is_not_the_key_of_its_first_character() {
+        // As an input method of the host composes it, also one letter with a combining accent.
+        for text in ["ab", "a ", "e\u{301}", "\nx"] {
+            assert_eq!(resolve(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
     fn control_characters_beyond_the_letters_are_no_key() {
         for text in ["\u{1c}", "\u{1d}", "\u{1e}", "\u{1f}"] {
             assert_eq!(resolve(text), None, "{text:?}");
