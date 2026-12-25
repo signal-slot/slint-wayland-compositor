@@ -111,11 +111,13 @@ while [ "$(wc -l <"$work/display")" -eq 0 ]; do
     tries=$((tries + 1))
     # The shell has reaped it by now if it is gone, as it does while it waits for sleep.
     if ! kill -0 "$xvfb" 2>/dev/null; then
+        status=0
+        wait "$xvfb" || status=$?
         xvfb=
-        fail "Xvfb exited before it was ready"
+        fail "Xvfb exited with status $status before it was ready"
     fi
-    if [ "$tries" -gt 100 ]; then
-        fail "Xvfb did not start within 10 s"
+    if [ "$tries" -gt 300 ]; then
+        fail "Xvfb was not ready after 30 s"
     fi
     sleep 0.1
 done
