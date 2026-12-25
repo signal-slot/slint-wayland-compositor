@@ -31,6 +31,7 @@ mod hostile_selection;
 mod input_region;
 mod key_levels;
 mod keypad_release;
+mod late_faults;
 mod late_handler;
 mod late_pointer;
 mod look_under;
@@ -4387,6 +4388,11 @@ const TESTS: &[(&str, fn())] = &[
     ("scrolling_in_small_steps_adds_up_to_whole_notches", scrolling::small_steps_add_up_to_whole_notches),
     ("scrolling_leaves_nothing_over_for_the_next_client", scrolling::what_is_left_over_is_not_for_the_next_client),
     ("scrolling_by_nothing_sends_nothing", scrolling::scrolling_by_nothing_sends_nothing),
+    ("late_faults_focus_within_a_client_with_many_objects", late_faults::focus_within_a_client_with_many_objects),
+    ("late_faults_many_subsurfaces_destroyed", late_faults::many_subsurfaces_destroyed_next_to_many_toplevels),
+    ("late_faults_popup_of_a_hidden_window", late_faults::popup_of_a_window_that_was_hidden_goes_by_no_old_position),
+    ("late_faults_ui_comes_to_rest", late_faults::ui_that_sets_a_state_in_every_event_comes_to_rest),
+    ("late_faults_client_gets_its_answer", late_faults::client_gets_its_answer_from_a_ui_that_sets_the_same_state),
     ("bound_ui_rows_are_updated_in_place", bound_ui::rows_are_updated_in_place),
     ("bound_ui_row_goes_with_its_window", bound_ui::row_goes_with_its_window),
     ("bound_ui_rows_tell_what_the_window_is_like", bound_ui::rows_tell_what_the_window_is_like),

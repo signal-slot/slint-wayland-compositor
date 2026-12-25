@@ -225,6 +225,11 @@ impl Offers {
         std::mem::take(&mut self.drag_offers)
     }
 
+    /// Whether this client was the last one to be told about the selections, with nobody after it.
+    pub fn is_focused(&self, client: Option<&Client>) -> bool {
+        client.is_some_and(|client| self.focused.as_ref() == Some(&client.id()))
+    }
+
     /// To be called when smithay has told the client that gets the keyboard about the selections.
     pub fn focus_changed(&mut self, handle: &Handle, client: Option<&Client>) {
         self.focused = client.map(|client| client.id());
