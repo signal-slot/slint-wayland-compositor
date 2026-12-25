@@ -1,0 +1,36 @@
+[Unit]
+Description=Slint demo launcher, a Wayland compositor written with Slint
+After=systemd-user-sessions.service systemd-udev-trigger.service
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+
+[Service]
+# Raspberry Pi OS has no user of a fixed name: put in the one of the board.
+User=signal-slot
+Group=signal-slot
+SupplementaryGroups=video render input
+RuntimeDirectory=slint-launcher
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/slint-launcher
+Environment=SLINT_BACKEND=linuxkms-skia-opengl
+# Without this, Slint takes the mode the monitor prefers, which may be 3840x2160 at 30 Hz. It is
+# not set here because the launcher does not start on a monitor that lacks the mode.
+#Environment=SLINT_DRM_MODE=1920x1080@60
+ExecStart=/opt/slint-demo/launcher
+# Brings the login prompt back, which nothing else does. Only when the unit is being stopped, and
+# not when it is restarted or the launcher ended by itself: the two would share tty1.
+ExecStop=-+/bin/sh -c 'systemctl list-jobs --no-legend slint-launcher.service | grep -qw stop && systemctl --no-block --job-mode=fail start getty@tty1.service'
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+# Not "tty": the keys go to tty1 as well, and Ctrl+C would end the launcher with all its demos.
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=5
+# The demos are stopped along with the launcher.
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
