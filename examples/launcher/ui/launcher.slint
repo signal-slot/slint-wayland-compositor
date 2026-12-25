@@ -239,7 +239,7 @@ component ClientWindow inherits Rectangle {
     in property <WaylandToplevel> toplevel;
     // All windows fill the area, one at a time.
     in property <bool> fill-mode;
-    // A window that is activated from the list comes to the front as well.
+    // A window comes to the front when it becomes the active one, whoever activated it.
     property <bool> active: toplevel.activated;
     changed active => {
         if root.active {
@@ -259,8 +259,8 @@ component ClientWindow inherits Rectangle {
     in property <length> area-width;
     in property <length> area-height;
     // Where the window floats.
-    in-out property <length> float-x;
-    in-out property <length> float-y;
+    property <length> float-x;
+    property <length> float-y;
     // The right and bottom end of what a window can be dragged in.
     in property <length> drag-right;
     in property <length> drag-bottom;
@@ -290,10 +290,9 @@ component ClientWindow inherits Rectangle {
     // Where the title bar ends to the eye: the buttons stay in the window of the launcher, as
     // long as there is room for them and for a part to drag the window by.
     property <length> bar-width: clamp(root.drag-right - root.x, min(root.width, 120px + root.buttons-width), root.width);
-    // The size to go back to when the window floats again. Windows that never floated
-    // get a size that suits most of the demos.
-    property <length> float-width: 800px;
-    property <length> float-height: 480px;
+    // The size to go back to when the window floats again, noted when it begins to fill the area.
+    property <length> float-width;
+    property <length> float-height;
 
     // How far a window is moved up for its text cursor to be above the keyboard, which begins
     // where the area ends.
@@ -480,10 +479,6 @@ component ClientWindow inherits Rectangle {
         if root.fill {
             root.apply-mode();
         }
-        // The window stays where it appears. That may depend on its place in the model, which
-        // changes when an earlier window goes: assigning ends such a binding.
-        root.float-x = root.float-x;
-        root.float-y = root.float-y;
     }
     // Clients drop their decoration for the mode, and get it back when it ends.
     changed fill-mode => {
@@ -1106,13 +1101,6 @@ export component LauncherWindow inherits Window {
             height: root.tab-height;
             visible: !root.tabs-covered;
             content-width: max(self.width, tab-row.preferred-width);
-            // Closed tabs must not leave the row scrolled past its end.
-            changed content-width => {
-                self.content-x = max(self.content-x, self.width - self.content-width);
-            }
-            changed width => {
-                self.content-x = max(self.content-x, min(0px, self.width - self.content-width));
-            }
 
             // Of a tab that is wider than the row the beginning, which has the name.
             function reveal(left: length, right: length) {
