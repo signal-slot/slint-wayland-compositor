@@ -22,9 +22,19 @@
 //! So do the actions of a drag (`set_actions`), which smithay tells the source whenever the target
 //! chooses another one. What is too much is kept back in [`DragActions`], and only the last one: it
 //! is told when the source has read, and at the latest before the drop and before the target finishes.
+//!
+//! The file descriptor of a `receive` can be of any file, also of one that is slow to close, which
+//! must not hold up the event loop. wayland-backend closes a copy of its own there once it was sent,
+//! so such a file is not sent: the source gets a pipe, and a thread writes into the file what comes
+//! out of it, see [`relay`].
 
-use std::os::fd::{AsFd, OwnedFd};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
     zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
@@ -44,6 +54,7 @@ use smithay::wayland::selection::data_device::{with_source_metadata, DataDeviceH
 use smithay::wayland::selection::{SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::ShellClient;
 
+use crate::pool_files;
 use crate::selection::{MAX_BYTES, MAX_TYPES};
 use crate::state::{ClientState, State};
 
@@ -244,6 +255,17 @@ impl Offers {
         }
     }
 
+    /// To be called when a request to set a selection was handled: smithay has told this client about
+    /// it if the selection is its own now.
+    pub fn selection_told(&self, handle: &Handle, client: &Client) {
+        if !self.is_focused(Some(client)) {
+            return;
+        }
+        let of_client = |source: &Option<Source>| source.as_ref().map(|source| source.client.clone());
+        check_offers::<WlDataOffer>(handle, client, of_client(&self.clipboard).as_ref(), None);
+        check_offers::<ZwpPrimarySelectionOfferV1>(handle, client, of_client(&self.primary).as_ref(), None);
+    }
+
     /// Tells a device what the clipboard is. To be called for one that was made while its client has
     /// the keyboard: smithay tells those there are when the client gets it. It could only be made to
     /// tell all of them again, which for a client that makes many is more than its connection holds.
@@ -338,8 +360,8 @@ impl Offers {
 /// Puts the limit in front of the offers a client was just told about. To be called before any
 /// other request of it is handled.
 ///
-/// smithay does not say which ones those are. Of the others, only those of the client's own
-/// selection have no limit yet: they get one here, too, which does no harm. Returns all that got one.
+/// smithay does not say which ones those are, but all others have a limit already. Returns those that
+/// got one.
 fn check_offers<Offer: Resource>(
     handle: &Handle,
     client: &Client,
@@ -369,7 +391,6 @@ fn check_offers<Offer: Resource>(
 ///
 /// To move the drag away from its target is not enough: when the surface it began in is gone,
 /// smithay ends it as soon as the pointer is asked for anything, with a drop where it was last.
-/// Offers of selections, see [`check_offers`], take no notice of this.
 pub fn refuse_drag(handle: &Handle, state: &mut State, offers: Vec<ObjectId>) {
     for id in offers {
         // The client may be gone, or done with it.
@@ -393,6 +414,130 @@ fn can_be_sent(handle: &Handle, client: ClientId, length: usize) -> bool {
     // Without the client, nothing is sent.
     let Ok(data) = handle.get_client_data(client) else { return true };
     (*data).downcast_ref::<ClientState>().is_none_or(|data| data.unread.lock().unwrap().accept(bytes))
+}
+
+/// Whether closing a file waits for nobody, without asking the file itself. That is so for pipes,
+/// which nearly all programs use here, and which have to be closed soon: the reader waits for that.
+/// It is not for a filesystem in user space, nor for a socket with `SO_LINGER`.
+fn closes_at_once(file: BorrowedFd) -> bool {
+    // SAFETY: a plain system call on a descriptor that is open.
+    let is_pipe = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPIPE_SZ) } >= 0;
+    is_pipe || pool_files::is_safe(file)
+}
+
+/// How many files can be written to by [`relay`] at the same time. Each takes a thread and two
+/// descriptors for as long as the source or the file likes.
+const MAX_RELAYS: usize = 16;
+
+/// How long to wait before writing again to a file that took nothing although it had room.
+const WRITE_PAUSE: Duration = Duration::from_millis(10);
+
+static RELAYS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns a pipe for the source to write to in place of a file that may be slow to close. If there
+/// cannot be another, the file is closed, and who asked reads nothing.
+fn relay(file: OwnedFd) -> Option<OwnedFd> {
+    let count = |relays| (relays < MAX_RELAYS).then_some(relays + 1);
+    if RELAYS.try_update(Ordering::Relaxed, Ordering::Relaxed, count).is_err() {
+        pool_files::close(file);
+        return None;
+    }
+    // The thread gets the file once it runs: one that cannot be started would close it here.
+    let (give, take) = channel::<OwnedFd>();
+    let started = std::io::pipe().and_then(|(mut reader, writer)| {
+        std::thread::Builder::new().name("writing a selection".into()).spawn(move || {
+            if let Ok(file) = take.recv() {
+                let mut file = File::from(file);
+                // If the file takes no more, the source is told by the end of the pipe.
+                let _ = write_all_of(&mut reader, &mut file);
+                drop(reader);
+                drop(file);
+            }
+            RELAYS.fetch_sub(1, Ordering::Relaxed);
+        })?;
+        Ok(writer)
+    });
+    match started {
+        Ok(writer) => {
+            // The thread waits for it.
+            let _ = give.send(file);
+            Some(writer.into())
+        }
+        Err(_) => {
+            RELAYS.fetch_sub(1, Ordering::Relaxed);
+            pool_files::close(file);
+            None
+        }
+    }
+}
+
+/// Writes all there is to read into a file, and waits whenever it takes no more for now, as the source
+/// would. The file may be non-blocking, which has to stay: that is shared with the client it is from.
+fn write_all_of(reader: &mut impl Read, file: &mut File) -> std::io::Result<()> {
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let mut rest = match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(length) => &buffer[..length],
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let mut has_waited = false;
+        while !rest.is_empty() {
+            match file.write(rest) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(length) => {
+                    rest = &rest[length..];
+                    has_waited = false;
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => (),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    // A filesystem in user space can say that there is room and still take nothing.
+                    if has_waited {
+                        std::thread::sleep(WRITE_PAUSE);
+                    }
+                    wait_for_room(file.as_fd())?;
+                    has_waited = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Waits until a file can be written to, or until writing would fail.
+fn wait_for_room(file: BorrowedFd) -> std::io::Result<()> {
+    let mut poll = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+    // SAFETY: one entry is passed, which lives for the call, and its descriptor is open.
+    if unsafe { libc::poll(&mut poll, 1, -1) } >= 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == ErrorKind::Interrupted {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Replaces the file of a request if it may be slow to close, or returns `None` if that cannot be.
+fn with_quick_file(request: Message<ObjectId, OwnedFd>) -> Option<Message<ObjectId, OwnedFd>> {
+    let Message { sender_id, opcode, args } = request;
+    let replace = |argument: Argument<ObjectId, OwnedFd>| match argument {
+        Argument::Fd(file) if !closes_at_once(file.as_fd()) => relay(file).map(Argument::Fd),
+        other => Some(other),
+    };
+    Some(Message { sender_id, opcode, args: args.into_iter().map(replace).collect::<Option<_>>()? })
+}
+
+/// Closes the file of a request that is not passed on.
+fn close_file(request: Message<ObjectId, OwnedFd>) {
+    for argument in request.args {
+        match argument {
+            Argument::Fd(file) if !closes_at_once(file.as_fd()) => pool_files::close(file),
+            _ => (),
+        }
+    }
 }
 
 /// The action the target of a drag chose, which all of its offers for one stay of the drag share.
@@ -435,8 +580,7 @@ impl DragActions {
     /// anything.
     ///
     /// What is chosen is worked out like smithay does. Nothing is passed on uncounted that could have
-    /// it tell the source: among the offers can be one of a selection, see [`check_offers`], for which
-    /// smithay takes no notice of actions, so that `told` is wrong. That client only fools itself.
+    /// it tell the source.
     fn choose(
         &self,
         handle: &Handle,
@@ -586,8 +730,10 @@ impl ObjectData<State> for CheckedOffer {
         request: Message<ObjectId, OwnedFd>,
     ) -> Option<Arc<dyn ObjectData<State>>> {
         if !self.accepts(handle, &request) {
+            close_file(request);
             return None;
         }
+        let request = with_quick_file(request)?;
         let request = match (&self.drag, request.opcode) {
             (Some(drag), wl_data_offer::REQ_SET_ACTIONS_OPCODE) => {
                 drag.choose(handle, state, &self.offer, &client, request)?

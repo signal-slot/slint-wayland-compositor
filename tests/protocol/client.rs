@@ -174,10 +174,10 @@ pub struct State {
     /// What follows the pointer while this client drags something.
     drag_icon: Option<wl_surface::WlSurface>,
     /// What is being dragged over this client.
-    drag_offer: Option<wl_data_offer::WlDataOffer>,
+    pub drag_offer: Option<wl_data_offer::WlDataOffer>,
     /// The clipboard and the primary selection, of whichever client.
-    offer: Option<wl_data_offer::WlDataOffer>,
-    primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
+    pub offer: Option<wl_data_offer::WlDataOffer>,
+    pub primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
     /// How often to ask for what is dropped, before the usual once.
     pub requests_on_drop: usize,
     /// How often to change the action of what is dropped, from copying to moving, before finishing.
@@ -1805,7 +1805,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         if let wl_data_source::Event::Send { fd, .. } = event {
             state.log.lock().unwrap().asked += 1;
             let text = state.selection.clone().unwrap_or_default();
-            let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), text.as_bytes());
+            write_patiently(fd, text.as_bytes());
         }
     }
 }
@@ -1913,6 +1913,20 @@ fn change_action_often(offer: &wl_data_offer::WlDataOffer, times: usize) {
     }
 }
 
+/// Writes everything, also into a file that is non-blocking, as programs do that poll it.
+fn write_patiently(fd: OwnedFd, mut data: &[u8]) {
+    let mut file = std::fs::File::from(fd);
+    while !data.is_empty() {
+        match std::io::Write::write(&mut file, data) {
+            Ok(length) => data = &data[length..],
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 /// A pipe whose content ends up in the log once the other side has written it. Returns
 /// the end to write to, which has to live until the compositor got it.
 fn read_into(log: Arc<Mutex<Log>>, store: impl FnOnce(&mut Log, String) + Send + 'static) -> OwnedFd {
@@ -1971,7 +1985,7 @@ impl Dispatch<primary_source::ZwpPrimarySelectionSourceV1, ()> for State {
         if let primary_source::Event::Send { fd, .. } = event {
             state.log.lock().unwrap().asked += 1;
             let text = state.selection.clone().unwrap_or_default();
-            let _ = std::io::Write::write_all(&mut std::fs::File::from(fd), text.as_bytes());
+            write_patiently(fd, text.as_bytes());
         }
     }
 }
