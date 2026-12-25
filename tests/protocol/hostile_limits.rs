@@ -23,7 +23,7 @@ const MAX_SHM_POOLS: usize = 512;
 
 /// Sends what there is to send. That can be more than the connection holds, so this waits for
 /// the compositor to read. If the client was disconnected there is nothing to wait for.
-fn flush(connection: &Connection) {
+pub fn flush(connection: &Connection) {
     while let Err(WaylandError::Io(error)) = connection.flush() {
         if error.kind() != std::io::ErrorKind::WouldBlock {
             return;

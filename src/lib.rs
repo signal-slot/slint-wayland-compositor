@@ -53,6 +53,7 @@ mod buffer;
 // Stands in for `delegate_dmabuf!` of smithay.
 mod dmabuf_requests;
 mod drag_targets;
+mod fifo;
 mod frames;
 mod gpu;
 mod gpu_pass;

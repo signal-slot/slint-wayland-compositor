@@ -82,6 +82,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 mod dropped_seat;
 mod event_handler;
+mod fifo;
 mod frame_callbacks;
 mod gaps;
 mod gaps_more;
@@ -4546,6 +4547,36 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
     ("views_leave_the_shadow_outside", gaps::views_leave_the_shadow_outside),
     ("frame_callbacks_of_subsurfaces_and_cursors", gaps::frame_callbacks_of_subsurfaces_and_cursors),
+    ("fifo_commits_are_applied_one_per_frame", fifo::commits_are_applied_one_per_frame),
+    ("fifo_commit_without_a_wait_is_applied_at_once", fifo::commit_without_a_wait_is_applied_at_once),
+    ("fifo_commits_that_change_nothing_go_on", fifo::commits_that_change_nothing_go_on),
+    ("fifo_commits_that_only_wait_go_on", fifo::commits_that_only_wait_go_on),
+    ("fifo_minimized_window_gets_a_turn_per_second", fifo::minimized_window_gets_a_turn_per_second),
+    ("fifo_surface_without_a_role_goes_on", fifo::surface_without_a_role_goes_on),
+    ("fifo_cursor_goes_on", fifo::cursor_goes_on),
+    ("fifo_synchronized_subsurface_does_not_wait", fifo::synchronized_subsurface_does_not_wait),
+    ("fifo_desynchronized_subsurface_takes_turns", fifo::desynchronized_subsurface_takes_turns),
+    ("fifo_subsurface_that_becomes_desynchronized_goes_on", fifo::subsurface_that_becomes_desynchronized_goes_on),
+    ("fifo_subsurface_that_becomes_synchronized_goes_on", fifo::subsurface_that_becomes_synchronized_goes_on),
+    ("fifo_wait_that_is_not_committed_is_kept", fifo::wait_that_is_not_committed_is_kept),
+    ("fifo_synchronized_subsurface_waits_with_its_parent", fifo::synchronized_subsurface_waits_with_its_parent),
+    ("fifo_child_goes_on_when_its_parent_is_destroyed", fifo::child_goes_on_when_its_parent_is_destroyed),
+    ("fifo_subsurface_moves_with_the_commit_that_waits", fifo::subsurface_moves_with_the_commit_that_waits),
+    ("fifo_damage_of_commits_that_waited", fifo::damage_of_commits_that_waited),
+    ("fifo_destroyed_buffer_of_a_commit_that_waits_is_shown", fifo::destroyed_buffer_of_a_commit_that_waits_is_shown),
+    ("fifo_feedback_of_commits_that_wait", fifo::feedback_of_commits_that_wait),
+    ("fifo_surfaces_go_while_commits_wait", fifo::surfaces_go_while_commits_wait),
+    ("fifo_client_goes_while_commits_wait", fifo::client_goes_while_commits_wait),
+    ("hostile_fifo_second_object_of_a_surface", fifo::hostile_second_object_of_a_surface),
+    ("hostile_fifo_barriers_of_a_destroyed_surface", fifo::hostile_barriers_of_a_destroyed_surface),
+    ("hostile_fifo_commit_that_waits_ends_only_the_client", fifo::hostile_commit_that_waits_ends_only_the_client),
+    ("hostile_fifo_configures_of_commits_that_wait", fifo::hostile_configures_of_commits_that_wait),
+    ("hostile_fifo_limits_commits_that_wait_for_a_barrier", fifo::hostile_limits_commits_that_wait_for_a_barrier),
+    ("hostile_fifo_limits_commits_that_wait_within_the_limit", fifo::hostile_limits_commits_that_wait_within_the_limit),
+    ("hostile_fifo_limits_surfaces_of_commits_that_wait", fifo::hostile_limits_surfaces_of_commits_that_wait),
+    ("hostile_fifo_limits_rectangles_of_commits_that_wait", fifo::hostile_limits_rectangles_of_commits_that_wait),
+    ("hostile_fifo_limits_commits_made_by_changing_the_mode", fifo::hostile_limits_commits_made_by_changing_the_mode),
+    ("fifo_others_are_served_while_commits_wait", fifo::others_are_served_while_commits_wait),
     ("drag_over_nothing_leaves", gaps::drag_over_nothing_leaves),
     ("keys_are_not_left_down", gaps::keys_are_not_left_down),
     ("resize_stays_within_its_rules", gaps::resize_stays_within_its_rules),

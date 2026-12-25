@@ -232,14 +232,18 @@ system on Slint's linuxkms backend, see its README.
   The tests render nothing, so they cover what happens without a frame. On the STM32MP257F-DK and
   the reTerminal of the table below, clients got one round of callbacks per rendered frame, also
   below 60 Hz.
+- fifo-v1: a client can queue frames that are shown one after the other, each for one that is
+  rendered, or at the pace of the frame callbacks where there is none. SDL 3 only starts as a Wayland
+  client by itself where this is offered, and otherwise prefers X11.
 - presentation-time: clients learn which of their commits were shown and which were not. The time
   is when Slint had rendered the frame, see below. The protocol tests cover which commits are
   discarded; what is reported as shown was seen on the STM32MP257F-DK, where every commit got one
   answer.
 - What a client can pile up on its surfaces is limited: how deep and how large trees of subsurfaces
-  are, the commits of subsurfaces that wait for the parent, the rectangles of regions, frame
-  callbacks, presentation feedback and pools of shared memory. The limits are far above what
-  toolkits need. A client that goes beyond one is disconnected, the others are served as before.
+  are, the commits that wait for the parent of a subsurface or for their turn (fifo-v1), the
+  rectangles of regions, frame callbacks, presentation feedback and pools of shared memory. The
+  limits are far above what toolkits need. A client that goes beyond one is disconnected, the
+  others are served as before.
 - Some of what clients should not do is checked: a number of invalid values end the client or are
   ignored, a popup gets the keyboard only if its client is in use, only the client that got the
   press can start a move or resize, and no more than 256 MIME types (16 KiB of names) of a

@@ -12,6 +12,10 @@
 //! The other way around, smithay leaves what was committed waiting when a subsurface becomes
 //! desynchronized, although there is nothing to wait for anymore. [`apply_waiting()`] has it
 //! applied, with one more commit that says nothing new.
+//!
+//! Where a subsurface is, smithay takes from what is pending when the subsurface commits, and not
+//! from the commit of the parent that said so. That one may still wait, for its own parent or for
+//! a barrier, or not be made yet. [`place_subsurfaces()`] therefore goes by [`Positions`].
 
 use std::sync::Mutex;
 
@@ -21,9 +25,10 @@ use smithay::reexports::wayland_server::protocol::wl_surface::{self, WlSurface};
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource, Weak};
 use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{
-    get_children, is_sync_subsurface, with_states, Cacheable, CompositorState, SubsurfaceCachedState,
-    SubsurfaceUserData, SurfaceAttributes, SurfaceData, SurfaceUserData,
+    add_pre_commit_hook, get_children, get_parent, is_sync_subsurface, with_states, Cacheable, CompositorState,
+    SubsurfaceCachedState, SubsurfaceUserData, SurfaceAttributes, SurfaceData, SurfaceUserData,
 };
+use smithay::wayland::fifo::FifoCachedState;
 use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
@@ -32,10 +37,11 @@ use crate::state::State;
 
 /// The states that requests of a client change before the commit they are for. One that only
 /// changes while its surface commits, in a hook, has nothing in it that is not committed.
-const STATES: [CachedState; 4] = [
+const STATES: [CachedState; 5] = [
     CachedState::of::<SurfaceAttributes>(),
     CachedState::of::<ViewportCachedState>(),
     CachedState::of::<PresentationFeedbackCachedState>(),
+    CachedState::of::<FifoCachedState>(),
     // Counts along with the others, frame callbacks and feedback that were asked for included.
     CachedState::of::<Sent>(),
 ];
@@ -77,7 +83,7 @@ fn swap<T: Cacheable + Default + Send + 'static>(states: &SurfaceData) {
 }
 
 /// The subsurfaces whose pending state smithay commits together with a surface.
-fn committed_along(surface: &WlSurface) -> Vec<WlSurface> {
+pub fn committed_along(surface: &WlSurface) -> Vec<WlSurface> {
     if is_sync_subsurface(surface) {
         return Vec::new();
     }
@@ -114,12 +120,14 @@ struct Role {
     /// position is state of the parent, but smithay has it go along with the commits of the
     /// subsurface.
     position: Option<Point<i32, Logical>>,
+    /// The same for the last commit of the parent that was applied.
+    applied: Option<Point<i32, Logical>>,
 }
 
 /// Has to be called for every new subsurface.
 pub fn note_role(surface: &WlSurface, subsurface: &WlSubsurface) {
     // Weak, as the object has a reference to the surface.
-    let role = Role { subsurface: subsurface.downgrade(), position: None };
+    let role = Role { subsurface: subsurface.downgrade(), position: None, applied: None };
     with_states(surface, |states| {
         *states.data_map.get_or_insert_threadsafe(Mutex::<Option<Role>>::default).lock().unwrap() = Some(role);
     });
@@ -131,6 +139,68 @@ fn with_role<T>(surface: &WlSurface, f: impl FnOnce(&mut Role) -> T) -> Option<T
 
 fn with_position<T>(surface: &WlSurface, f: impl FnOnce(&mut SubsurfaceCachedState) -> T) -> T {
     with_states(surface, |states| f(states.cached_state.get::<SubsurfaceCachedState>().current()))
+}
+
+/// Where a commit of a surface puts the subsurfaces it has. It goes through smithay's queue with
+/// the commit. The last one there is has all of them.
+#[derive(Default)]
+struct Positions(Vec<(Weak<WlSurface>, Point<i32, Logical>)>);
+
+impl Cacheable for Positions {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        std::mem::take(self)
+    }
+
+    fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
+        if !self.0.is_empty() {
+            *into = self;
+        }
+    }
+}
+
+/// Has to be called for every new surface.
+pub fn track_surface(surface: &WlSurface) {
+    add_pre_commit_hook::<State, _>(surface, |state, _, surface| {
+        // This is no commit of the client, which may have said something else since its last one.
+        if state.applies_waiting {
+            return;
+        }
+        let children = get_children(surface);
+        if children.is_empty() {
+            return;
+        }
+        let position = |child: &WlSurface| {
+            with_states(child, |states| states.cached_state.get::<SubsurfaceCachedState>().pending().location)
+        };
+        let positions = children.iter().map(|child| (child.downgrade(), position(child))).collect();
+        with_states(surface, |states| states.cached_state.get::<Positions>().pending().0 = positions);
+    });
+}
+
+/// The state of a surface was applied: puts its subsurfaces where that has them, and itself where
+/// its parent has it. This has to come before smithay looks at the positions.
+pub fn place_subsurfaces(surface: &WlSurface) {
+    // smithay moves a synchronized one with its parent only.
+    if !is_sync_subsurface(surface) {
+        if let Some(position) = with_role(surface, |role| role.applied).flatten() {
+            with_position(surface, |state| state.location = position);
+        }
+    }
+    let positions = with_states(surface, |states| {
+        if states.cached_state.has::<Positions>() {
+            std::mem::take(&mut states.cached_state.get::<Positions>().current().0)
+        } else {
+            Default::default()
+        }
+    });
+    for (child, position) in positions {
+        // It may have got another parent since.
+        let Some(child) = child.upgrade().ok().filter(|child| get_parent(child).as_ref() == Some(surface)) else {
+            continue;
+        };
+        with_role(&child, |role| role.applied = Some(position));
+        with_position(&child, |state| state.location = position);
+    }
 }
 
 /// Notes where a surface that has committed has its subsurfaces.
@@ -168,6 +238,8 @@ pub fn apply_waiting(
         return;
     }
 
+    // What waited for a barrier that is cleared must not be taken for a part of this.
+    state.apply_released();
     state.applies_waiting = true;
     // Parents come first: what waited in their commits is older than what still waits below.
     for surface in below.iter().filter(|surface| !is_sync_subsurface(surface)) {
