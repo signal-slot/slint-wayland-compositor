@@ -27,7 +27,7 @@ slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -284,35 +284,15 @@ impl Starting {
 
 /// Brings the windows of a demo to the front, and remembers in which order windows were used
 /// to do that: the one used last ends up on top.
-///
-/// The UI raises a window when it sees it become the active one. Activated all at once, only
-/// the last would be seen to, so they are activated one after the other.
 struct Windows {
     compositor: slint_wayland_compositor::Compositor,
     /// The ids of the toplevels, the one used last at the end.
     used: RefCell<Vec<i32>>,
-    /// Those that are still to be raised.
-    queue: RefCell<VecDeque<i32>>,
-    /// The one being raised: its id, for how many ticks, and whether the UI has seen it.
-    raising: std::cell::Cell<Option<(i32, u32, bool)>>,
-    // Runs only while windows are being raised.
-    timer: slint::Timer,
 }
 
 impl Windows {
-    /// How often to look whether the UI has seen a window become active.
-    const TICK: Duration = Duration::from_millis(20);
-    /// How long a client gets to answer, in ticks, before the next window is raised.
-    const PATIENCE: u32 = 25;
-
     fn new(compositor: slint_wayland_compositor::Compositor) -> Self {
-        Self {
-            compositor,
-            used: Default::default(),
-            queue: Default::default(),
-            raising: Default::default(),
-            timer: Default::default(),
-        }
+        Self { compositor, used: Default::default() }
     }
 
     fn record(&self, id: i32) {
@@ -321,82 +301,36 @@ impl Windows {
         used.push(id);
     }
 
-    /// The UI activated a toplevel, on a press or for a new window.
-    fn activated_by_ui(&self, id: i32) {
-        // Somebody wants another window: leave it at that.
-        if self.raising.get().is_some_and(|(raising, ..)| raising != id) {
-            self.queue.borrow_mut().clear();
-            self.raising.set(None);
-            self.timer.stop();
-        }
+    fn activate(&self, id: i32) {
         self.record(id);
         self.compositor.activate(id as u32);
     }
 
-    /// Raises all toplevels of a process, and brings back those that are minimized. Returns
-    /// false if it has none.
-    fn raise(self: &Rc<Self>, ui: &LauncherWindow, pid: u32) -> bool {
+    /// Raises all toplevels of a process, brings back those that are minimized, and gives the
+    /// keyboard to the one used last. Returns false if it has none.
+    fn raise(&self, ui: &LauncherWindow, pid: u32) -> bool {
         let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
-        // The compositor activates windows by itself, too: after one is closed, or when a
-        // client asks for it.
-        let mut active = toplevels.iter().filter(|toplevel| toplevel.activated);
-        if let (Some(toplevel), None) = (active.next(), active.next()) {
-            self.record(toplevel.id);
-        }
         self.used.borrow_mut().retain(|id| toplevels.iter().any(|toplevel| toplevel.id == *id));
 
         let mut ids: Vec<i32> =
             toplevels.iter().filter(|toplevel| toplevel.pid == pid as i32).map(|toplevel| toplevel.id).collect();
-        if ids.is_empty() {
-            return false;
-        }
         // Those that were never used go to the bottom.
         ids.sort_by_key(|id| self.used.borrow().iter().position(|other| other == id));
-        *self.queue.borrow_mut() = ids.into();
-        self.raise_next(ui);
+        let Some(&last) = ids.last() else { return false };
 
-        let windows = Rc::downgrade(self);
-        let ui = ui.as_weak();
-        self.timer.start(slint::TimerMode::Repeated, Self::TICK, move || {
-            if let (Some(windows), Some(ui)) = (windows.upgrade(), ui.upgrade()) {
-                windows.tick(&ui);
-            }
-        });
+        // Before anything is activated, which can change the rows.
+        let places: Vec<i32> = toplevels
+            .iter()
+            .map(|toplevel| ids.iter().position(|id| *id == toplevel.id).map_or(0, |place| place as i32 + 1))
+            .collect();
+        ui.invoke_raise_all(ModelRc::new(VecModel::from(places)));
+        // All of them, in this order: when the last is closed, the compositor activates the one
+        // before it. The UI only gets to see the last become active.
+        for id in ids {
+            self.activate(id);
+        }
+        ui.global::<Launcher>().invoke_give_keys(last);
         true
-    }
-
-    fn raise_next(&self, ui: &LauncherWindow) {
-        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
-        loop {
-            let Some(id) = self.queue.borrow_mut().pop_front() else {
-                self.raising.set(None);
-                self.timer.stop();
-                return;
-            };
-            // It may have been closed meanwhile.
-            if toplevels.iter().any(|toplevel| toplevel.id == id) {
-                self.raising.set(Some((id, 0, false)));
-                self.record(id);
-                self.compositor.activate(id as u32);
-                return;
-            }
-        }
-    }
-
-    fn tick(&self, ui: &LauncherWindow) {
-        let Some((id, ticks, seen)) = self.raising.get() else { return self.timer.stop() };
-        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
-        let Some(pid) = toplevels.iter().find(|toplevel| toplevel.id == id).map(|toplevel| toplevel.pid) else {
-            return self.raise_next(ui);
-        };
-        // It is the only active one of its client: what follows is a change the UI notices.
-        let active = toplevels.iter().filter(|t| t.pid == pid).all(|t| t.activated == (t.id == id));
-        // One more tick for the UI to act on it.
-        if (active && seen) || ticks >= Self::PATIENCE {
-            self.raise_next(ui);
-        } else {
-            self.raising.set(Some((id, ticks + 1, active)));
-        }
     }
 }
 
@@ -508,7 +442,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // which windows are used.
     let windows = Rc::new(Windows::new(compositor.clone()));
     let used = windows.clone();
-    ui.global::<WaylandCompositor>().on_activate(move |id| used.activated_by_ui(id));
+    ui.global::<WaylandCompositor>().on_activate(move |id| used.activate(id));
+    // The compositor activates windows by itself, too: after one is closed, or when a client asks
+    // for it.
+    let used = windows.clone();
+    launcher.on_activated(move |id| used.record(id));
 
     // The process each entry was started as, to switch to it instead of starting another.
     let running = RefCell::new(HashMap::<&str, Process>::new());

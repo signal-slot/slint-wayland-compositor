@@ -21,6 +21,19 @@ export global Launcher {
     in property <[LauncherEntry]> entries;
     in property <string> status;
     callback launch(int);
+    // A toplevel became the active one, whoever activated it.
+    callback activated(id: int);
+
+    // The toplevel that was chosen last. The count tells when: one can be chosen again.
+    out property <int> chosen;
+    out property <int> choices;
+    // Gives the keyboard to a toplevel that is activated as well. Its item takes it by itself
+    // only when it becomes the active one, and it may be that already while the list has the
+    // keyboard. Nothing is kept for a window that is not there yet.
+    public function give-keys(id: int) {
+        self.chosen = id;
+        self.choices += 1;
+    }
 }
 
 global Style {
@@ -228,6 +241,14 @@ component ClientWindow inherits Rectangle {
     changed active => {
         if root.active {
             root.raise();
+            Launcher.activated(toplevel.id);
+        }
+    }
+    property <int> choices: Launcher.choices;
+    changed choices => {
+        // An input method types into the others and leaves the keyboard to them.
+        if Launcher.chosen == toplevel.id && !toplevel.input-method && !surface.has-focus {
+            surface.focus();
         }
     }
     in property <length> area-x;
@@ -664,6 +685,7 @@ component WindowTab inherits Rectangle {
         clicked => {
             ListKeys.in-use = false;
             WaylandCompositor.activate(toplevel.id);
+            Launcher.give-keys(toplevel.id);
         }
     }
 
@@ -758,6 +780,17 @@ export component LauncherWindow inherits Window {
     property <length> beside-minimized: 229px + 100px + (keyboard.available ? 64px : 0px);
     // Grows with every window that is raised above the others.
     property <int> top;
+    // Several windows raised at once, so that none of them is seen on top but the last: for each
+    // toplevel its place among them, from 1 for the lowest, or 0 for one that stays where it is.
+    property <[int]> raised;
+    property <int> raised-above;
+    property <int> raises;
+    public function raise-all(places: [int]) {
+        root.raised = places;
+        root.raised-above = root.top;
+        root.top += places.length;
+        root.raises += 1;
+    }
     // The active window fills the space next to the list, instead of all windows floating.
     in-out property <bool> fill-mode;
     property <length> area-x: root.list-width + 48px;
@@ -1045,8 +1078,14 @@ export component LauncherWindow inherits Window {
         width: root.width;
         height: root.height;
 
-        for toplevel in WaylandCompositor.toplevels: ClientWindow {
+        for toplevel[index] in WaylandCompositor.toplevels: ClientWindow {
             property <int> order;
+            property <int> raises: root.raises;
+            changed raises => {
+                if root.raised[index] > 0 {
+                    self.order = root.raised-above + root.raised[index];
+                }
+            }
 
             drag-right: root.width;
             drag-bottom: root.area-bottom;
