@@ -7,7 +7,7 @@
 
 import { Palette } from "std-widgets.slint";
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
-import { KeyCap, Keyboard } from "keyboard.slint";
+import { Fingers, KeyCap, Keyboard } from "keyboard.slint";
 import "assets/Inter-VariableFont.ttf";
 
 export { WaylandCompositor }
@@ -51,6 +51,40 @@ global ListKeys {
     in-out property <bool> in-use;
 }
 
+// A client's menu closes on a press beside its windows. What is pressed in the launcher is not told to
+// the compositor otherwise.
+global Menus {
+    // Whether there is a menu, or another popup, of any window.
+    in property <bool> open;
+    // A press with the pointer on no window.
+    public function close() {
+        if root.open {
+            WaylandCompositor.pointer-left();
+            WaylandCompositor.pointer-button(272, true);
+            WaylandCompositor.pointer-button(272, false);
+        }
+    }
+}
+
+// What every press on the launcher itself does, beside the windows and the keyboard. The button that
+// brings the keyboard back belongs to that: it is there to type into the client, whose menu stays.
+global Presses {
+    public function begin() {
+        Fingers.forget();
+        Menus.close();
+    }
+}
+
+// For everything of the launcher that can be tapped. What handles `pointer-event` by itself has to
+// call `Presses.begin()` as well.
+component TapArea inherits TouchArea {
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down {
+            Presses.begin();
+        }
+    }
+}
+
 component EntryButton inherits Rectangle {
     in property <string> title;
     in property <string> description;
@@ -67,7 +101,7 @@ component EntryButton inherits Rectangle {
     border-width: root.selected ? 2px : 0;
     border-color: Palette.accent-background;
 
-    touch := TouchArea {
+    touch := TapArea {
         mouse-cursor: pointer;
         clicked => {
             ListKeys.in-use = false;
@@ -141,7 +175,7 @@ component TitleButton inherits Rectangle {
         @children
     }
 
-    touch := TouchArea {
+    touch := TapArea {
         clicked => {
             ListKeys.in-use = false;
             root.clicked();
@@ -325,7 +359,34 @@ component ClientWindow inherits Rectangle {
     in property <length> full-height;
     property <length> fill-limit: 440px;
     property <length> fill-height: root.typed-by-keys ? root.area-height : max(root.area-height, min(root.full-height, root.fill-limit));
-    property <length> fill-lift: root.fill ? max(0px, min(root.lift, surface.height + root.bar-height - root.area-height)) : 0px;
+    property <length> wanted-fill-lift: root.fill ? max(0px, min(root.lift, surface.height + root.bar-height - root.area-height)) : 0px;
+    property <length> fill-lift: !root.fill ? 0px : root.held-by-menu ? root.lift-below-menu : root.wanted-fill-lift;
+    // A menu of the client is open, or another popup: they are above everything else of a window.
+    property <bool> menu-open: toplevel.views[toplevel.views.length - 1].popup;
+    // A menu takes the keyboard from the text field, but was put where there was room for it with
+    // the window where it was. So that stays until the menu is closed, or the menu would move away
+    // under the finger. Not so for a popup that leaves the keyboard where it is, or has the text
+    // field itself, and not when the user has put the keyboard away or gone to another window.
+    property <bool> held-by-menu: root.menu-open && !root.liftable && !root.keyboard-put-away && toplevel.activated;
+    in property <bool> keyboard-put-away;
+    property <length> lift-below-menu;
+    changed wanted-fill-lift => {
+        if !root.held-by-menu {
+            root.lift-below-menu = root.wanted-fill-lift;
+        }
+    }
+    changed held-by-menu => {
+        if !root.held-by-menu {
+            root.lift-below-menu = root.wanted-fill-lift;
+        }
+        root.reveal-cursor();
+    }
+    // The text field in use is in this window or in a popup of it.
+    property <bool> has-text-field: WaylandCompositor.text-input-active && WaylandCompositor.text-input-toplevel == toplevel.id;
+    // A menu is put where there is room in the window of the launcher, and may reach over the tabs,
+    // the list and the title bar. Not while the window is moved up for a text field: its content
+    // would cover them as well, for every list of completions that opens while typing.
+    property <bool> menu-reaches-out: root.menu-open && !(root.has-text-field && root.fill-lift > 0px);
     property <length> cursor-x: WaylandCompositor.text-input-x;
     property <length> cursor-y: WaylandCompositor.text-input-y;
     property <length> cursor-height: WaylandCompositor.text-input-height;
@@ -334,7 +395,9 @@ component ClientWindow inherits Rectangle {
     // from one text field to the next.
     function reveal-cursor() {
         if !root.liftable {
-            root.lift = 0;
+            if !root.held-by-menu {
+                root.lift = 0;
+            }
         } else if root.typed-by-keys {
             // All of a floating window, or its upper part. One that fills the area is asked
             // to be as low as that is.
@@ -430,7 +493,7 @@ component ClientWindow inherits Rectangle {
 
     // Position and size are all in the coordinates of the window of the launcher, so that
     // they move together. A window that fills the area is cut to it: one that does not take
-    // the size it is asked for must not cover the list.
+    // the size it is asked for must not cover the list. Not while a menu may reach out of it.
     //
     // A floating window is on whole pixels of the screen. Slint puts images there, but not
     // rectangles: at a fractional scale factor there would be a gap between the client's part of
@@ -442,7 +505,7 @@ component ClientWindow inherits Rectangle {
     height: root.fill ? root.area-height
         : root.transitioning ? root.float-height + self.bar-height : surface.height + self.bar-height;
     animate x, y, width, height { duration: root.move-duration; easing: ease-in-out; }
-    clip: root.fill || root.transitioning;
+    clip: (root.fill && !root.menu-reaches-out) || root.transitioning;
     // Below the content only while that may not cover the frame. Afterwards the window covers all
     // of it, and small GPUs are slow at filling; translucent parts of the client then show what is
     // behind the window.
@@ -513,6 +576,7 @@ component ClientWindow inherits Rectangle {
     }
     changed fill => {
         root.lift = 0;
+        root.lift-below-menu = 0;
         root.reveal-cursor();
         root.settled-fill = root.fill;
         // Right after the last switch the client may not have drawn in the size it was asked
@@ -524,6 +588,25 @@ component ClientWindow inherits Rectangle {
         root.settling = true;
         settle.restart();
         root.apply-mode();
+    }
+    // In full screen mode a client that leaves full screen, by a button of its own or a key, would
+    // only get its title bar back, below the tabs. One that insists gets its way: there are three
+    // tries, and again three after it was quiet for ten seconds.
+    property <bool> client-fullscreen: toplevel.fullscreen;
+    property <int> returns;
+    changed client-fullscreen => {
+        if root.fill-mode && !root.client-fullscreen && root.returns < 3 {
+            root.returns += 1;
+            quiet.restart();
+            WaylandCompositor.set-fullscreen(toplevel.id, true);
+        }
+    }
+    quiet := Timer {
+        interval: 10s;
+        running: root.returns > 0;
+        triggered => {
+            root.returns = 0;
+        }
     }
     changed bar-height => {
         if root.fill {
@@ -554,7 +637,7 @@ component ClientWindow inherits Rectangle {
     if root.bar-height > 0: Rectangle {
         // Above the content of the client while that is moved up. Otherwise below it, where the
         // client's popups may reach.
-        z: root.fill-lift > 0px ? 1 : 0;
+        z: root.fill-lift > 0px && !root.menu-reaches-out ? 1 : 0;
         y: 0;
         height: root.bar-height;
         background: toplevel.activated ? Palette.accent-background : Style.card;
@@ -571,6 +654,8 @@ component ClientWindow inherits Rectangle {
             }
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
+                    // First, as activating leaves the menus of this window open.
+                    Presses.begin();
                     surface.activate();
                     root.raise();
                 }
@@ -623,6 +708,8 @@ component ClientWindow inherits Rectangle {
         TouchArea {
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
+                    // First, as activating leaves the menus of this window open.
+                    Presses.begin();
                     surface.activate();
                     root.raise();
                 }
@@ -685,7 +772,7 @@ component ModeSwitch inherits Rectangle {
                 color: (index == 1) == root.fill ? Palette.accent-foreground : Palette.foreground;
             }
 
-            touch := TouchArea {
+            touch := TapArea {
                 mouse-cursor: pointer;
                 clicked => {
                     ListKeys.in-use = false;
@@ -742,7 +829,7 @@ component WindowTab inherits Rectangle {
     animate background { duration: 150ms; }
 
     // Ends where the close button begins.
-    touch := TouchArea {
+    touch := TapArea {
         x: 0;
         width: parent.width - 48px;
         clicked => {
@@ -799,7 +886,7 @@ component MinimizedEntry inherits Rectangle {
             : touch.has-hover ? Palette.background.mix(Palette.foreground, 0.82)
             : Style.card).with-alpha(0.9);
 
-        touch := TouchArea {
+        touch := TapArea {
             mouse-cursor: pointer;
             clicked => {
                 ListKeys.in-use = false;
@@ -944,7 +1031,7 @@ export component LauncherWindow inherits Window {
             reject
         }
 
-        TouchArea {
+        TapArea {
             clicked => {
                 root.background-tapped();
             }
@@ -986,6 +1073,20 @@ export component LauncherWindow inherits Window {
         for toplevel in WaylandCompositor.toplevels: Rectangle {
             height: toplevel.activated && !toplevel.minimized && !toplevel.input-method ? toplevel.id * 1px : 0px;
         }
+    }
+    // A pixel for every window with a menu.
+    menu-windows := VerticalLayout {
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.views[toplevel.views.length - 1].popup ? 1px : 0px;
+        }
+    }
+    property <bool> menu-open: menu-windows.preferred-height > 0;
+    changed menu-open => {
+        Menus.open = root.menu-open;
     }
     property <bool> no-keyboard-window: keyboard-windows.preferred-height == 0;
     changed no-keyboard-window => {
@@ -1065,6 +1166,10 @@ export component LauncherWindow inherits Window {
             // tabs are that. It is here, beside the windows, to cover none of them, and
             // scrolls rather than pushing the demos out of the list.
             if !root.fill-mode: Flickable {
+                flicked => {
+                    Presses.begin();
+                }
+
                 // Half a row more than three, to show that there are others.
                 // On a low screen less, but never less than one and a half.
                 height: min(minimized-list.preferred-height, 3.5 * 48px, max(1.5 * 48px, root.height - root.beside-minimized));
@@ -1081,6 +1186,10 @@ export component LauncherWindow inherits Window {
 
         flick := Flickable {
             vertical-stretch: 1;
+            // No entry is told about a finger that scrolls.
+            flicked => {
+                Presses.begin();
+            }
 
             VerticalLayout {
                 // Small GPUs are slow at blending all the entries and their text in every frame.
@@ -1131,7 +1240,7 @@ export component LauncherWindow inherits Window {
         height: root.area-bottom;
 
         // Below the tabs, as `tabs` only scrolls by a wheel that goes sideways.
-        TouchArea {
+        TapArea {
             x: 0;
             y: 0;
             height: root.tab-height;
@@ -1152,6 +1261,9 @@ export component LauncherWindow inherits Window {
             height: root.tab-height;
             visible: !root.tabs-covered;
             content-width: max(self.width, tab-row.preferred-width);
+            flicked => {
+                Presses.begin();
+            }
 
             // Of a tab that is wider than the row the beginning, which has the name.
             function reveal(left: length, right: length) {
@@ -1229,6 +1341,7 @@ export component LauncherWindow inherits Window {
             area-height: root.area-bottom - self.area-y;
             full-height: root.height - self.area-y;
             typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
+            keyboard-put-away: keyboard.put-away-by-user;
             typed-by-keys: keyboard.by-keys && keyboard.toplevel == toplevel.id;
             screen-width: root.width;
             screen-height: root.height;

@@ -295,6 +295,26 @@ impl Fixture {
         assert_eq!(self.take(), [PointerButton(true), PointerButton(false)], "the tap did not reach the window");
     }
 
+    /// Where the content of a toplevel is in the window.
+    fn place(&self, id: i32) -> (f32, f32) {
+        self.positions.borrow()[&id]
+    }
+
+    /// The model of what a toplevel shows.
+    fn views(&self, id: i32) -> ModelRc<WaylandView> {
+        self.toplevels.iter().find(|toplevel| toplevel.id == id).unwrap().views
+    }
+
+    /// Opens a menu of a toplevel, or another popup.
+    fn open_popup(&self, id: i32) {
+        let popup = WaylandView { y: 250.0, width: 200.0, height: 100.0, popup: true, ..Default::default() };
+        self.views(id).as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().push(popup);
+    }
+
+    fn close_popup(&self, id: i32) {
+        self.views(id).as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().remove(1);
+    }
+
     fn touch(&self, finger: i32, phase: TouchPhase, position: LogicalPosition) {
         self.send(WindowEvent::internal(InternalEvent::Touch {
             id: finger,
@@ -709,6 +729,108 @@ fn floating_window_shows_its_cursor() {
     assert_eq!(fixture.size_asked_for(1), None);
 }
 
+/// The launcher with a window that floats or fills the area, and where that window is.
+fn window_to_move_up(fill: bool) -> (Fixture, (f32, f32)) {
+    let fixture = Fixture::new();
+    if fill {
+        // So low that the window is not made as low as what the keyboard leaves.
+        fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+        fixture.full_screen();
+    }
+    let place = fixture.place(1);
+    (fixture, place)
+}
+
+/// Where the text cursor is behind the keyboard.
+fn low_cursor(fill: bool) -> f32 {
+    if fill {
+        300.0
+    } else {
+        650.0
+    }
+}
+
+/// A menu takes the keyboard from the text field. It was put where there was room for it, and must
+/// not move away with its window under the finger, whether that floats or fills the area.
+fn window_stays_while_it_has_a_menu() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_move_up(fill);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        let lifted = fixture.place(1);
+        assert!(lifted.1 < place.1, "not moved up: {lifted:?}");
+
+        fixture.open_popup(1);
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "the keyboard is still there");
+        assert_eq!(fixture.place(1), lifted, "full screen mode: {fill}");
+
+        fixture.close_popup(1);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "full screen mode: {fill}");
+    }
+}
+
+/// A popup need not take the keyboard from the text field: the field can be in it, or it lists
+/// completions. The window moves up as it does without one.
+fn window_with_a_popup_shows_its_cursor() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_move_up(fill);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        let lifted = fixture.place(1);
+        assert!(lifted.1 < place.1, "not moved up: {lifted:?}");
+
+        // The text field is in the popup.
+        let (fixture, place) = window_to_move_up(fill);
+        fixture.open_popup(1);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), lifted, "field in a popup, full screen mode: {fill}");
+        fixture.leave_field();
+        fixture.close_popup(1);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "after the popup, full screen mode: {fill}");
+
+        // The cursor moves down while the popup is open.
+        let (fixture, place) = window_to_move_up(fill);
+        fixture.move_cursor(20.0);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "moved up for nothing, full screen mode: {fill}");
+        fixture.open_popup(1);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), lifted, "cursor that moves, full screen mode: {fill}");
+    }
+}
+
+/// Then no menu has taken it, and what is open does not keep the window where it is.
+fn window_with_a_popup_goes_back_without_the_keyboard() {
+    for fill in [false, true] {
+        for other_window in [false, true] {
+            let (fixture, place) = window_to_move_up(fill);
+            fixture.move_cursor(low_cursor(fill));
+            fixture.enter_field(1, "normal");
+            fixture.open_popup(1);
+            fixture.wait(A_WHILE);
+            assert!(fixture.place(1).1 < place.1, "not moved up");
+            if other_window {
+                fixture.go_to(2, None);
+            } else {
+                fixture.tap("Hide");
+            }
+            fixture.wait(A_WHILE);
+            assert!(!fixture.shown(), "the keyboard is still there");
+            assert_eq!(fixture.place(1), place, "full screen mode: {fill}, other window: {other_window}");
+        }
+    }
+}
+
 /// The next finger lands before the last one is lifted, as when typing with two thumbs.
 fn overlapping_taps() {
     let fixture = Fixture::with_keyboard();
@@ -839,7 +961,7 @@ fn second_finger_beside_the_keyboard() {
         assert_eq!(calls, [text(letter), PointerButton(true), PointerButton(false)]);
     }
 
-    // On the background of the launcher, which does not tell the keyboard about it.
+    // On the background of the launcher.
     let fixture = Fixture::with_keyboard();
     fixture.down(0, "a");
     fixture.touch(1, TouchPhase::Started, LogicalPosition::new(5.0, 5.0));
@@ -848,6 +970,47 @@ fn second_finger_beside_the_keyboard() {
     fixture.down(0, "k");
     fixture.up(0);
     assert_eq!(fixture.typed(), "ak");
+}
+
+/// The same key again after the second finger was on something of the launcher.
+fn second_finger_on_the_launcher() {
+    let fixture = Fixture::with_keyboard();
+    let entry = LauncherEntry { title: "Entry".into(), description: Default::default() };
+    fixture.ui.global::<Launcher>().set_entries(ModelRc::new(VecModel::from(vec![entry; 20])));
+    fixture.wait(A_WHILE);
+    let entry = fixture.position_of("Entry");
+    let switch = fixture.find_as(AccessibleRole::Text, "Windows").unwrap();
+    // The last one scrolls the list, which no entry is told about.
+    for (what, position, scroll) in [
+        ("background", LogicalPosition::new(5.0, 5.0), 0.0),
+        ("mode switch", switch, 0.0),
+        ("list", entry, 0.0),
+        ("scrolled list", entry, -60.0),
+    ] {
+        fixture.down(0, "a");
+        fixture.touch(1, TouchPhase::Started, position);
+        fixture.up(0);
+        let end = LogicalPosition::new(position.x, position.y + scroll);
+        if scroll != 0.0 {
+            for step in 1..=6 {
+                let y = position.y + scroll * step as f32 / 6.0;
+                fixture.touch(1, TouchPhase::Moved, LogicalPosition::new(position.x, y));
+            }
+        }
+        fixture.touch(1, TouchPhase::Ended, end);
+        fixture.down(0, "a");
+        fixture.up(0);
+        assert_eq!(fixture.typed(), "aa", "{what}");
+    }
+}
+
+/// Unlike one on a text field.
+fn tap_on_the_launcher_does_not_end_hiding() {
+    let fixture = put_away();
+    fixture.click_at(LogicalPosition::new(5.0, 5.0));
+    fixture.move_cursor(200.0);
+    fixture.wait(A_WHILE);
+    assert!(!fixture.shown(), "the keyboard is back");
 }
 
 /// What is below Hide must not get the rest of the touch, and neither what is below the button
@@ -1414,12 +1577,17 @@ const TESTS: &[(&str, fn())] = &[
     ("other_changes_do_not_end_hiding", other_changes_do_not_end_hiding),
     ("full_screen_windows_make_room", full_screen_windows_make_room),
     ("floating_window_shows_its_cursor", floating_window_shows_its_cursor),
+    ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
+    ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
+    ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),
     ("overlapping_taps", overlapping_taps),
     ("two_keys_at_once", two_keys_at_once),
     ("held_key_types_once", held_key_types_once),
     ("held_shift", held_shift),
     ("three_fingers", three_fingers),
     ("second_finger_beside_the_keyboard", second_finger_beside_the_keyboard),
+    ("second_finger_on_the_launcher", second_finger_on_the_launcher),
+    ("tap_on_the_launcher_does_not_end_hiding", tap_on_the_launcher_does_not_end_hiding),
     ("hide_and_back_with_a_finger", hide_and_back_with_a_finger),
     ("held_backspace_is_down_until_the_finger_is_lifted", held_backspace_is_down_until_the_finger_is_lifted),
     ("other_keys_do_not_repeat", other_keys_do_not_repeat),
