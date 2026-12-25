@@ -157,6 +157,12 @@ struct ToplevelEntry {
     /// The size to ask the client for is one [`ToplevelEntry::keep_filled`] put there, not one
     /// of the UI.
     filled_in: bool,
+    /// The size the toplevel had when its client asked to be maximized or fullscreen, which the UI
+    /// is still told for a moment, and whether the timer has seen it. A client can commit a size
+    /// of its own along with the request, and a UI saves the size it is told with the new state to
+    /// go back to it. As with `ResizeSettling`, that is in a `changed` callback, so it takes two
+    /// ticks of the timer. An answer of the UI does not end it: another callback may not have run.
+    size_before_filling: Option<(Size<i32, Logical>, bool)>,
     /// The edges (values of `xdg_toplevel.resize_edge`) that follow the pointer, and after
     /// that until the client has caught up with the last size it was asked for.
     resize_edges: u32,
@@ -242,6 +248,9 @@ impl ToplevelEntry {
 
     /// The size the UI is told.
     fn told_size(&self) -> Size<i32, Logical> {
+        if let Some((size, _)) = self.size_before_filling {
+            return size;
+        }
         match &self.resize_settling {
             Some(last) if last.reached => last.size,
             _ => self.window.geometry().size,
@@ -1602,7 +1611,8 @@ impl State {
             entry.frame.note(callbacks, now);
             add(entry.frame.due_in(now, follows, entry.minimized));
             let pending = entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
-            add((entry.resize_settling.is_some() || pending).then_some(Duration::ZERO));
+            let holding = entry.resize_settling.is_some() || entry.size_before_filling.is_some();
+            add((holding || pending).then_some(Duration::ZERO));
         }
         let callbacks = matches!(&self.cursor, CursorImageStatus::Surface(surface) if has_callbacks(surface));
         self.cursor_frame.note(callbacks, now);
@@ -1642,6 +1652,12 @@ impl State {
                     self.dirty.insert(entry.id);
                 } else {
                     last.over = last.reached || time >= last.deadline;
+                }
+            }
+            if let (Occasion::Timer, Some((_, seen))) = (occasion, &mut entry.size_before_filling) {
+                if std::mem::replace(seen, true) {
+                    entry.size_before_filling = None;
+                    self.dirty.insert(entry.id);
                 }
             }
         }
@@ -2500,6 +2516,7 @@ impl State {
         let surface = entry.surface().clone();
         (entry.moving, entry.maximized, entry.fullscreen, entry.minimized) = (false, false, false, false);
         (entry.resize_edges, entry.resize_settling) = (0, None);
+        entry.size_before_filling = None;
         // No size is asked for anymore, so none was answered or filled in either.
         (entry.answered, entry.filled_in) = (None, false);
         // It is configured again when the client asks for that with its next commit, and not
@@ -2600,10 +2617,18 @@ impl State {
     fn set_toplevel_state(&mut self, id: u32, which: xdg_toplevel::State, on: bool, send: bool) {
         let output_size = self.output_size;
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
+        // Only a request of a client is not sent right away. Before it is announced, the UI has no
+        // size to save.
+        if on && !send && entry.announced && !entry.maximized && !entry.fullscreen {
+            entry.size_before_filling = Some((entry.told_size(), false));
+        }
         match which {
             xdg_toplevel::State::Fullscreen => entry.fullscreen = on,
             xdg_toplevel::State::Maximized => entry.maximized = on,
             _ => {}
+        }
+        if send || !(entry.maximized || entry.fullscreen) {
+            entry.size_before_filling = None;
         }
         let waiting = entry.toplevel().has_pending_changes();
         entry
@@ -2916,6 +2941,7 @@ impl XdgShellHandler for State {
             fullscreen: false,
             minimized: false,
             filled_in: false,
+            size_before_filling: None,
             resize_edges: 0,
             resize_settling: None,
             drawn: Size::default(),

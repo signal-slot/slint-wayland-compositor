@@ -1,5 +1,7 @@
 //! A window that is maximized or fills the screen is never told to be of size zero.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use wayland_client::{Connection, Dispatch};
@@ -171,4 +173,45 @@ pub fn no_size_of_the_ui_is_not_zero() {
     wait_to_be_told(&fixture, &client, (640, 480, true, false));
     compositor.set_maximized(toplevel.id, false);
     wait_to_be_told(&fixture, &client, (0, 0, false, false));
+}
+
+/// A client can commit a size of its own along with the request, like Weston without the frame it
+/// is about to drop. A UI saves the size it is told with the new state to go back to it, so that
+/// has to be the one from before.
+pub fn size_from_before_the_request_is_told_with_it() {
+    for (fullscreen, answer) in [(false, true), (false, false), (true, true), (true, false)] {
+        let fixture = Fixture::new();
+        let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+        // Every time the UI is told: the size, and whether the window is to fill anything.
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let log = told.clone();
+        fixture.compositor.set_event_handler(move |event| {
+            if let Event::ToplevelChanged(t) = event {
+                log.borrow_mut().push((t.width, t.height, t.maximized || t.fullscreen));
+            }
+        });
+        fixture.settle();
+        told.borrow_mut().clear();
+        let before = (200.0, 100.0, true);
+        let after = (180.0, 80.0, true);
+
+        fixture.run_at_once(&client, move |state, _| {
+            if fullscreen {
+                state.toplevel().set_fullscreen(None);
+            } else {
+                state.toplevel().set_maximized();
+            }
+            state.set_window_geometry(0, 0, 180, 80);
+        });
+        fixture.wait("the state", || told.borrow().iter().any(|t| t.2));
+        assert_eq!(told.borrow().iter().find(|t| t.2), Some(&before));
+        if answer {
+            fixture.compositor.resize(toplevel.id, 640.0, 480.0);
+            assert_eq!(told.borrow().last(), Some(&before));
+        }
+        // What the client has made of it follows.
+        fixture.wait("the size of the client", || told.borrow().last() == Some(&after));
+        fixture.settle();
+        assert_eq!(told.borrow().last(), Some(&after));
+    }
 }

@@ -3602,6 +3602,7 @@ const TESTS: &[(&str, fn())] = &[
         "fill_states_before_the_first_size_come_with_that_of_the_output",
         fill_size::states_before_the_first_size_come_with_that_of_the_output,
     ),
+    ("fill_size_from_before_the_request_is_told_with_it", fill_size::size_from_before_the_request_is_told_with_it),
     ("fill_size_of_the_ui_wins", fill_size::size_of_the_ui_wins),
     ("fill_no_size_of_the_ui_is_not_zero", fill_size::no_size_of_the_ui_is_not_zero),
     ("clients_draw_for_the_scale_of_the_output", clients_draw_for_the_scale_of_the_output),
