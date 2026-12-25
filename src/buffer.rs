@@ -105,22 +105,18 @@ pub fn shm_layout(surface: &RendererSurfaceState) -> Option<ShmLayout> {
     .ok()
 }
 
-/// The most rectangles of an opaque region that are added up. smithay cuts those of the client
-/// into ones that do not overlap, which can be far more than the client sent, and this is asked
-/// with every commit. A window whose region comes to more is taken for one that is not opaque.
-const MAX_OPAQUE_RECTANGLES: usize = 4096;
-
 /// Whether the opaque region of a surface covers all of it, so that whatever alpha its pixels
 /// have is not to be seen.
 ///
 /// A region that covers only a part, like that of a window with rounded corners or with a shadow,
-/// leaves the alpha alone everywhere, also within the region.
+/// leaves the alpha alone everywhere, also within the region. A region of very many rectangles
+/// may have lost some on the way here, see `crate::opaque`, and then covers only a part, too.
 fn is_opaque_all_over(surface: &RendererSurfaceState) -> bool {
     let (Some(view), Some(rects)) = (surface.view(), surface.opaque_regions()) else { return false };
     // smithay has them within the surface and apart from each other, so their areas add up to
     // that of the surface only if nothing of it is left out.
     let area = |size: Size<i32, Logical>| i64::from(size.w) * i64::from(size.h);
-    rects.len() <= MAX_OPAQUE_RECTANGLES && rects.iter().map(|rect| area(rect.size)).sum::<i64>() == area(view.dst)
+    rects.iter().map(|rect| area(rect.size)).sum::<i64>() == area(view.dst)
 }
 
 /// The opaque region a surface had when smithay last looked at it, as a hash of it.

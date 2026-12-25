@@ -23,6 +23,7 @@ mod hostile_files;
 mod hostile_limits;
 mod hostile_moves;
 mod hostile_objects;
+mod hostile_opaque;
 mod hostile_popups;
 mod hostile_receive;
 mod hostile_requests;
@@ -3311,6 +3312,9 @@ const TESTS: &[(&str, fn())] = &[
         opaque::opaque_region_of_a_subsurface_counts_with_the_commit_of_its_parent,
     ),
     ("opaque_region_of_the_most_rectangles_is_looked_at", opaque::opaque_region_of_the_most_rectangles_is_looked_at),
+    ("hostile_opaque_region_does_not_block_other_clients", hostile_opaque::region_does_not_block_other_clients),
+    ("hostile_opaque_region_keeps_what_was_subtracted", hostile_opaque::region_keeps_what_was_subtracted),
+    ("hostile_opaque_region_is_whole_for_input", hostile_opaque::region_is_whole_for_input),
     ("late_handler_gets_the_last_frame_of_each_toplevel", late_handler::gets_the_last_frame_of_each_toplevel),
     ("late_handler_gets_nothing_of_a_toplevel_that_is_gone", late_handler::gets_nothing_of_a_toplevel_that_is_gone),
     ("late_handler_gets_how_things_are_and_not_how_they_were", late_handler::gets_how_things_are_and_not_how_they_were),

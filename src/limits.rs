@@ -20,6 +20,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::shell::xdg::{XdgPopupSurfaceData, XdgToplevelSurfaceData};
 
+use crate::opaque::OpaquePieces;
 use crate::state::State;
 
 /// How many subsurfaces can be nested in each other. Toolkits use two or three levels.
@@ -259,20 +260,40 @@ pub fn count_configures(surface: &WlSurface) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The number of rectangles the regions that exist are made of. smithay only hands out copies of
-/// all of them.
+/// What is known about a region besides its rectangles, of which smithay only hands out copies.
 #[derive(Default)]
-pub struct Regions(HashMap<ObjectId, usize>);
+struct Region {
+    /// How many rectangles it is made of.
+    rectangles: usize,
+    /// It cut apart, if it was made the opaque region of a surface.
+    opaque: OpaquePieces,
+}
+
+/// The regions that exist and have rectangles.
+#[derive(Default)]
+pub struct Regions(HashMap<ObjectId, Region>);
 
 impl Regions {
     /// Counts another rectangle of a region.
     pub fn count_rectangle(&mut self, region: &WlRegion) -> Result<(), &'static str> {
-        let rectangles = self.0.entry(region.id()).or_default();
+        let rectangles = &mut self.0.entry(region.id()).or_default().rectangles;
         *rectangles += 1;
         if *rectangles > MAX_REGION_RECTANGLES {
             return Err("too many rectangles in a region");
         }
         Ok(())
+    }
+
+    /// Makes the opaque region that a surface was just given small enough for smithay. The next
+    /// commit takes it along.
+    pub fn bound_opaque_region(&mut self, region: &WlRegion, surface: &WlSurface) {
+        // Without an entry it has no rectangles.
+        let Some(known) = self.0.get_mut(&region.id()) else { return };
+        with_states(surface, |states| {
+            if let Some(region) = &mut states.cached_state.get::<SurfaceAttributes>().pending().opaque_region {
+                known.opaque.replace(region);
+            }
+        });
     }
 
     /// Forgets a region that is gone.
