@@ -192,6 +192,7 @@ system on Slint's linuxkms backend, see its README.
 - Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
+  Programs that only know the older text-input-v1, like those of Qt 6.4 to 6.6, are served as well.
 - The same from an on-screen keyboard that is a client (input-method-v2). As an input method learns
   what is typed and can type anything, only clients the application chose may be one: a program
   started with `Compositor::spawn_input_method()`, or a connection handed to
