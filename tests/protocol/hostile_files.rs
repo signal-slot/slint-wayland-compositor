@@ -20,7 +20,8 @@ pub const AS_FILESYSTEM: &str = "--as-filesystem";
 const SIZE: u32 = 40_000;
 
 /// Serves a directory with one file, `pool`, for five seconds. It answers no read, and does not
-/// answer the main thread of its parent, where the event loop is, when that closes the file.
+/// answer the main thread of its parent, where the event loop is, when that closes the file or asks
+/// for its attributes.
 pub fn filesystem() {
     // SAFETY: plain system calls.
     let (parent, uid, gid) = unsafe {
@@ -42,16 +43,16 @@ pub fn filesystem() {
             1 if &request[40..length] == b"pool\0" => {
                 Some([vec![2, 0, 0, 0, 0, 0, 0, 0, 0, 0], attributes(2)].concat())
             }
-            // GETATTR
-            3 => Some([vec![0; 4], attributes(number(16))].concat()),
+            // GETATTR, which stat() and the like ask for
+            3 if number(32) != parent => Some([vec![0; 4], attributes(number(16))].concat()),
             // OPEN
             14 => Some(vec![1, 0, 0, 0]),
             // INIT
             26 => Some(vec![7, 31, 0, 0, 0, 1 << 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             // FLUSH, by the thread that closes the file
             25 if number(32) != parent => Some(vec![]),
-            // FORGET, which has no answer, READ, FLUSH and BATCH_FORGET, which has none either
-            2 | 15 | 25 | 42 => continue,
+            // FORGET, which has no answer, GETATTR, READ, FLUSH and BATCH_FORGET, which has none either
+            2 | 3 | 15 | 25 | 42 => continue,
             _ => None,
         };
         let error = if answer.is_some() { 0 } else { -libc::ENOSYS };
@@ -150,6 +151,39 @@ pub fn that_are_not_read_end_only_the_client() {
 /// A file that cannot be mapped is closed right away, and that waits for the filesystem, too.
 pub fn that_are_not_closed_end_only_the_client() {
     expect_refusal(false);
+}
+
+/// The compositor looks whether smithay still has the files of pools that are gone, by their numbers,
+/// which such files can have by then. That they are files of the client here, which is the same
+/// process, makes no difference.
+#[cfg(target_pointer_width = "32")]
+pub fn with_the_number_of_a_pool_do_no_harm() {
+    use super::address_space::{sparse_files, sparse_pool};
+
+    let Some(filesystem) = Filesystem::new() else { return };
+    let file = File::options().read(true).write(true).open(filesystem.directory.join("pool")).unwrap();
+    let scene = Scene::new();
+    let started = Instant::now();
+    scene.send(move |state, qh, connection| {
+        let pools: Vec<_> = (0..20).map(|_| sparse_pool(state, qh, 4096)).collect();
+        hostile_limits::wait_until_handled(connection);
+        let numbers = sparse_files();
+        assert!(numbers.len() >= pools.len(), "{numbers:?}");
+        pools.iter().for_each(|pool| pool.destroy());
+        hostile_limits::wait_until_handled(connection);
+        while !sparse_files().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(2), "smithay keeps the files of pools");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // New files get the lowest numbers that are free.
+        let files: Vec<_> = (0..200).map(|_| file.try_clone().unwrap()).collect();
+        assert!(files.iter().any(|file| numbers.contains(&file.as_raw_fd())), "no number was used again");
+        // Has the compositor look.
+        sparse_pool(state, qh, 4096);
+        hostile_limits::wait_until_handled(connection);
+    });
+    scene.expect_not_disturbed();
+    assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
 }
 
 /// Programs without `memfd_create()` put their buffers into a file, wherever they may.

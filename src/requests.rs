@@ -35,7 +35,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
-use crate::limits::{self, end_client, identify, ShmPools};
+use crate::limits::{self, end_client, identify};
 use crate::objects;
 use crate::pool_files;
 use crate::state::{ClientState, State};
@@ -275,15 +275,6 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
     }
 }
 
-/// Does something with what is known about the pools of a client, if it is still there. All of
-/// that goes with the client.
-fn with_pools(resource: &impl Resource, client: ClientId, f: impl FnOnce(&mut ShmPools)) {
-    let data = resource.handle().upgrade().and_then(|handle| handle.get_client_data(client).ok());
-    if let Some(data) = data.as_ref().and_then(|data| (**data).downcast_ref::<ClientState>()) {
-        f(&mut data.shm_pools.lock().unwrap());
-    }
-}
-
 impl Dispatch<WlShm, ()> for State {
     fn request(
         state: &mut Self,
@@ -302,9 +293,8 @@ impl Dispatch<WlShm, ()> for State {
                     pool_files::close(fd);
                     return shm.post_error(wl_shm::Error::InvalidFd, "wl_shm takes no files of FUSE or unknown mounts");
                 }
-                let mut added = Ok(());
-                with_pools(shm, client.id(), |pools| added = pools.add_pool(pool));
-                if let Err(message) = added {
+                let sums = &client.get_data::<ClientState>().expect("clients are created with ClientState").shm_pools;
+                if let Err(message) = state.shm_pools.add_pool(sums, pool, fd.as_fd(), size) {
                     return end_client(display, shm, message);
                 }
                 Request::CreatePool { id, fd, size }
@@ -335,9 +325,15 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for State {
             Request::Resize { size: ..=0 } => {
                 return pool.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
             }
+            Request::Resize { size } => {
+                if let Err(message) = state.shm_pools.resize_pool(&pool.id(), size) {
+                    return end_client(display, pool, message);
+                }
+                Request::Resize { size }
+            }
             Request::CreateBuffer { id, offset, width, height, stride, format } => {
                 let (id, buffer) = identify(id, data_init);
-                with_pools(pool, client.id(), |pools| pools.add_buffer(buffer, &pool.id()));
+                state.shm_pools.add_buffer(buffer, &pool.id());
                 Request::CreateBuffer { id, offset, width, height, stride, format }
             }
             other => other,
@@ -346,7 +342,7 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, pool: &WlShmPool, data: &ShmPoolUserData) {
-        with_pools(pool, client.clone(), |pools| pools.pool_destroyed(&pool.id()));
+        state.shm_pools.pool_destroyed(&pool.id());
         <ShmState as Dispatch<_, _, Self>>::destroyed(state, client, pool, data);
     }
 }
@@ -365,7 +361,7 @@ impl Dispatch<WlBuffer, ShmBufferUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, buffer: &WlBuffer, data: &ShmBufferUserData) {
-        with_pools(buffer, client.clone(), |pools| pools.buffer_destroyed(buffer));
+        state.shm_pools.buffer_destroyed(buffer);
         <ShmState as Dispatch<_, _, Self>>::destroyed(state, client, buffer, data);
     }
 }

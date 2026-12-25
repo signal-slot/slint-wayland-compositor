@@ -6,14 +6,14 @@
 //! thread that waits for it, which here is that of the event loop, for good.
 
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Mutex;
 
 /// Whether no client can keep the compositor waiting with this file. Nothing here asks the
-/// filesystem, as `fstat()`, `fstatfs()` and `lseek()` do.
-pub fn is_safe(file: BorrowedFd) -> bool {
+/// filesystem, as `fstat()`, `fstatfs()` and `lseek()` do. A number that is not open is not safe.
+pub fn is_safe(file: impl AsRawFd) -> bool {
     // Only files in memory have seals: those of `memfd_create()`, and those in a tmpfs.
-    // SAFETY: a plain system call on a descriptor that is open.
+    // SAFETY: a plain system call that changes nothing, and fails for a descriptor that is closed.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) } >= 0 {
         return true;
     }

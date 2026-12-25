@@ -74,7 +74,7 @@ use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
-use crate::limits::{newly_applied_commits, Regions, SelectionDevices, ShmPools};
+use crate::limits::{newly_applied_commits, PoolSums, Regions, SelectionDevices, ShmPools};
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
@@ -93,8 +93,8 @@ pub struct ClientState {
     input_method: bool,
     /// The process, where asking the connection for it would not tell.
     pid: Option<u32>,
-    /// Its pools of shared memory, see `crate::limits`.
-    pub shm_pools: Mutex<ShmPools>,
+    /// How much shared memory it has, see `crate::limits`.
+    pub shm_pools: Arc<PoolSums>,
     /// The planes of its dmabufs, see `crate::dmabuf_requests`.
     pub dmabuf_planes: Mutex<DmabufPlanes>,
     /// How many objects it has that smithay keeps in lists.
@@ -369,6 +369,8 @@ pub struct State {
     pub idle: IdleInhibit,
     primary_selection_state: PrimarySelectionState,
     shm_state: ShmState,
+    /// The pools of shared memory of the clients, see `crate::limits`.
+    pub shm_pools: ShmPools,
     seat_state: SeatState<State>,
     data_device_state: DataDeviceState,
     /// What the sources of selections and drags offer, see `crate::selection`.
@@ -584,6 +586,7 @@ impl State {
             idle: IdleInhibit::new(dh),
             primary_selection_state,
             shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
+            shm_pools: ShmPools::default(),
             data_device_state,
             selection_sources: Default::default(),
             gone_devices: Default::default(),
@@ -1312,6 +1315,7 @@ impl State {
     pub fn add_client(&mut self, stream: UnixStream, data: ClientState) -> std::io::Result<()> {
         let handle = self.display_handle.backend_handle();
         self.clients.retain(|client| handle.get_client_data(client.clone()).is_ok());
+        self.shm_pools.drop_released();
         let client = self.display_handle.insert_client(stream, Arc::new(data))?;
         self.clients.push(client.id());
         Ok(())
