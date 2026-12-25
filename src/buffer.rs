@@ -199,13 +199,13 @@ fn point_in_buffer(x: f64, y: f64, transform: Transform, size: Size<f64, BufferC
     .into()
 }
 
-/// Has a new transform or opaque region take effect that a client committed without a new buffer,
-/// for the surfaces smithay is about to look at because of the commit.
+/// Has a new scale, transform or opaque region take effect that a client committed without a new
+/// buffer, for the surfaces smithay is about to look at because of the commit.
 ///
-/// smithay 0.7.0 looks at the transform of a surface only together with a new buffer, and at its
-/// opaque region only with a new buffer or view, while the protocol has both count from the commit
-/// on. So smithay is given the buffer it has once more, which
-/// it neither releases nor takes for damaged. Buffers on the GPU are left alone.
+/// smithay 0.7.0 looks at scale and transform of a surface only together with a new buffer, and at
+/// its opaque region only with a new buffer or view, while the protocol has all of them count from
+/// the commit on. So smithay is given the buffer it has once more, which it neither releases nor
+/// takes for damaged. Buffers on the GPU are left alone.
 pub fn note_transforms(surface: &WlSurface) {
     if is_sync_subsurface(surface) {
         return;
@@ -224,8 +224,9 @@ pub fn note_transforms(surface: &WlSurface) {
             let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
             let data = data.lock().unwrap();
             let turned = data.buffer_transform() != attributes.buffer_transform.into();
-            if attributes.buffer.is_none() && (turned || region_changed) {
-                let shown = data.buffer().filter(|buffer| is_shm(buffer));
+            let scaled = data.buffer_scale() != attributes.buffer_scale;
+            if attributes.buffer.is_none() && (turned || scaled || region_changed) {
+                let shown = data.buffer().filter(|buffer| is_shm(buffer) || get_single_pixel_buffer(buffer).is_ok());
                 attributes.buffer = shown.map(|buffer| BufferAssignment::NewBuffer(WlBuffer::clone(buffer)));
             }
         },

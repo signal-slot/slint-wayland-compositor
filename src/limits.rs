@@ -9,6 +9,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use smithay::reexports::wayland_server::backend::protocol::Message;
@@ -16,7 +17,7 @@ use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, 
 use smithay::reexports::wayland_server::protocol::{wl_region::WlRegion, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{DataInit, DisplayHandle, New, Resource};
 use smithay::wayland::compositor::{
-    get_parent, with_states, with_surface_tree_upward, Cacheable, SurfaceAttributes, TraversalAction,
+    get_parent, with_states, with_surface_tree_upward, Cacheable, SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::shell::xdg::{XdgPopupSurfaceData, XdgToplevelSurfaceData};
 
@@ -215,6 +216,21 @@ pub fn count_commit(surface: &WlSurface) -> Result<(), &'static str> {
             Ok(())
         }
     })
+}
+
+/// The commits of a surface that were applied when it was last asked for them, see
+/// [`newly_applied_commits`].
+#[derive(Default)]
+struct SeenCommits(AtomicU64);
+
+/// How many commits of a surface have been applied since this was last asked. It is more than one
+/// at once only if they waited for the parent of a subsurface.
+///
+/// smithay commits a synchronized subsurface once more with its parent, which does not count.
+pub fn newly_applied_commits(states: &SurfaceData) -> u64 {
+    let applied = states.cached_state.get::<Sent>().current().commits;
+    let seen = states.data_map.get_or_insert_threadsafe(SeenCommits::default);
+    applied.saturating_sub(seen.0.swap(applied, Ordering::Relaxed))
 }
 
 /// Counts a frame callback that was added to a surface.

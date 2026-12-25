@@ -808,7 +808,7 @@ impl State {
     }
 
     /// A buffer of one pixel of one color (0xAARRGGBB, premultiplied).
-    fn single_pixel_buffer(&self, qh: &QueueHandle<Self>, color: u32) -> wl_buffer::WlBuffer {
+    pub fn single_pixel_buffer(&self, qh: &QueueHandle<Self>, color: u32) -> wl_buffer::WlBuffer {
         let manager = self.single_pixel_manager.as_ref().expect("wp_single_pixel_buffer_manager_v1");
         // Every byte repeated over the 32 bits of a channel.
         let [a, r, g, b] = color.to_be_bytes().map(|channel| u32::from(channel) * 0x0101_0101);
@@ -953,7 +953,7 @@ impl State {
         self.buffer_of(qh, width, height, wl_shm::Format::Argb8888, pixels)
     }
 
-    fn buffer_of(
+    pub fn buffer_of(
         &self,
         qh: &QueueHandle<Self>,
         width: i32,

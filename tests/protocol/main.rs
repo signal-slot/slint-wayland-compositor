@@ -4149,6 +4149,25 @@ const TESTS: &[(&str, fn())] = &[
         "viewport_preparing_a_larger_buffer_for_a_subsurface_is_no_error",
         viewport::preparing_a_larger_buffer_for_a_subsurface_is_no_error,
     ),
+    ("viewport_scale_changes_without_a_new_buffer", viewport::scale_changes_without_a_new_buffer),
+    ("viewport_scale_and_source_change_without_a_new_buffer", viewport::scale_and_source_change_without_a_new_buffer),
+    (
+        "viewport_scale_and_source_of_a_single_pixel_change_without_a_new_buffer",
+        viewport::scale_and_source_of_a_single_pixel_change_without_a_new_buffer,
+    ),
+    ("viewport_scale_of_a_subsurface_changes_with_the_parent", viewport::scale_of_a_subsurface_changes_with_the_parent),
+    (
+        "viewport_damage_of_commits_that_waited_is_not_misplaced",
+        viewport::damage_of_commits_that_waited_is_not_misplaced,
+    ),
+    (
+        "viewport_source_that_changes_back_while_it_waits_leaves_nothing_stale",
+        viewport::source_that_changes_back_while_it_waits_leaves_nothing_stale,
+    ),
+    (
+        "viewport_one_commit_that_waited_is_converted_by_its_damage",
+        viewport::one_commit_that_waited_is_converted_by_its_damage,
+    ),
     ("viewport_cursor_shows_its_source", viewport::cursor_shows_its_source),
     (
         "viewport_only_the_source_counts_towards_the_memory_limit",
