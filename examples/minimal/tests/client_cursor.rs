@@ -42,6 +42,9 @@ const NOWHERE: (f32, f32) = (20.0, 20.0);
 /// Which cursor the client wants depends on the half of its window.
 const TEXT: (f32, f32) = (ITEM.0 + 30.0, ITEM.1 + 40.0);
 const CROSSHAIR: (f32, f32) = (ITEM.0 + 150.0, ITEM.1 + 40.0);
+/// How long to wait for what is to happen. A wait ends as soon as it has happened, so this is
+/// only spent on failures, and it is far more than a machine that is busy with other things needs.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// What the client got and is to do, for both threads.
 #[derive(Default)]
@@ -230,12 +233,20 @@ fn run_event_loop_for(duration: Duration) {
     slint::run_event_loop_until_quit().unwrap();
 }
 
-fn wait(what: &str, condition: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// Runs the event loop until the condition holds. False if it did not within [`PATIENCE`].
+fn holds_in_time(condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + PATIENCE;
     while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        if Instant::now() >= deadline {
+            return false;
+        }
         run_event_loop_for(Duration::from_millis(5));
     }
+    true
+}
+
+fn wait(what: &str, condition: impl Fn() -> bool) {
+    assert!(holds_in_time(condition), "timed out waiting for {what}");
 }
 
 /// A window that shows the toplevels of the compositor.
@@ -262,7 +273,13 @@ fn cursor(ui: &TestWindow) -> MouseCursorInner {
 
 fn wait_for_cursor(ui: &TestWindow, expected: BuiltInMouseCursor) {
     let expected = MouseCursorInner::BuiltIn(expected);
-    wait(&format!("{expected:?}"), || cursor(ui) == expected);
+    // The name tells whether the cursor of the client did not arrive or Slint did not apply it.
+    assert!(
+        holds_in_time(|| cursor(ui) == expected),
+        "timed out waiting for {expected:?}: the window has {:?}, the UI was told {:?}",
+        cursor(ui),
+        ui.global::<WaylandCompositor>().get_cursor_name(),
+    );
 }
 
 fn cursor_follows_the_client() {
