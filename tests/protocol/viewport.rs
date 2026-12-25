@@ -387,3 +387,170 @@ pub fn preparing_a_larger_buffer_for_a_subsurface_is_no_error() {
     let toplevel = window.fixture.toplevel("two").unwrap();
     assert_subsurface_shows(toplevel, (20.0, 10.0), (20, 10), drawing_from(2, (100, 80)));
 }
+
+/// Waits until the window has a title, or its client was disconnected, which must not be.
+#[track_caller]
+fn titled(window: &DamagedWindow, title: &str) -> Toplevel {
+    let error = || window.client.connection.protocol_error();
+    window.fixture.wait("the commit", || window.fixture.toplevel(title).is_some() || error().is_some());
+    assert!(error().is_none(), "{:?}", error());
+    window.fixture.toplevel(title).unwrap()
+}
+
+fn size_of_window(toplevel: &Toplevel) -> (f32, f32) {
+    assert_eq!((toplevel.views[0].width, toplevel.views[0].height), (toplevel.width, toplevel.height));
+    (toplevel.width, toplevel.height)
+}
+
+pub fn scale_changes_without_a_new_buffer() {
+    let window = DamagedWindow::new();
+    let image = window.fixture.toplevel("one").unwrap().views[0].image.clone();
+    for (scale, title, size) in [(2, "two", (50.0, 30.0)), (4, "four", (25.0, 15.0)), (1, "again", (100.0, 60.0))] {
+        window.client.run(move |state, _| {
+            state.surface().set_buffer_scale(scale);
+            // This commits.
+            state.set_title(title);
+        });
+        let toplevel = titled(&window, title);
+        assert_eq!(size_of_window(&toplevel), size);
+        assert!(toplevel.views[0].image == image, "there is nothing to convert");
+    }
+}
+
+/// With the scale from before, the source would be outside of the buffer.
+pub fn scale_and_source_change_without_a_new_buffer() {
+    let window = DamagedWindow::new();
+    window.client.run(|state, _| state.surface().set_buffer_scale(2));
+    assert_eq!(size_of_window(&window.paint(2, vec![EVERYTHING])), (50.0, 30.0));
+    window.client.run(|state, qh| {
+        state.surface().set_buffer_scale(1);
+        state.window_viewport(qh).set_source(60.0, 40.0, 40.0, 20.0);
+        state.set_title("one to one");
+    });
+    let toplevel = titled(&window, "one to one");
+    assert_eq!(size_of_window(&toplevel), (40.0, 20.0));
+    assert_shows(&toplevel, (40, 20), drawing_from(2, (60, 40)));
+
+    window.client.run(|state, qh| {
+        state.surface().set_buffer_scale(2);
+        state.window_viewport(qh).set_source(30.0, 20.0, 20.0, 10.0);
+        state.set_title("two to one");
+    });
+    let toplevel = titled(&window, "two to one");
+    assert_eq!(size_of_window(&toplevel), (20.0, 10.0));
+    assert_shows(&toplevel, (40, 20), drawing_from(2, (60, 40)));
+}
+
+pub fn scale_and_source_of_a_single_pixel_change_without_a_new_buffer() {
+    let window = DamagedWindow::new();
+    window.client.run(|state, qh| {
+        state.surface().set_buffer_scale(2);
+        state.window_viewport(qh).set_destination(80, 60);
+        state.surface().attach(Some(&state.single_pixel_buffer(qh, BLUE)), 0, 0);
+        state.set_title("pixel");
+    });
+    assert_eq!(size_of_window(&titled(&window, "pixel")), (80.0, 60.0));
+    window.client.run(|state, qh| {
+        state.surface().set_buffer_scale(1);
+        state.window_viewport(qh).set_source(0.0, 0.0, 1.0, 1.0);
+        state.set_title("all of it");
+    });
+    let toplevel = titled(&window, "all of it");
+    assert_eq!(size_of_window(&toplevel), (80.0, 60.0));
+    assert_shows(&toplevel, (1, 1), |_, _| BLUE);
+}
+
+pub fn scale_of_a_subsurface_changes_with_the_parent() {
+    let (window, surface, _) = window_with_subsurface();
+    window.client.run(move |state, _| {
+        surface.set_buffer_scale(2);
+        state.set_title("pending");
+        // Waits for the next commit of the window.
+        surface.commit();
+    });
+    let toplevel = titled(&window, "pending");
+    window.fixture.settle();
+    assert_subsurface_shows(toplevel, (40.0, 30.0), (40, 30), drawing(1));
+    window.client.run(|state, _| state.set_title("two"));
+    assert_subsurface_shows(titled(&window, "two"), (20.0, 15.0), (40, 30), drawing(1));
+}
+
+/// Attaches a drawing of 40 by 30 pixels to the subsurface, with damage that need not be true.
+fn attach(state: &client::State, qh: &QueueHandle<client::State>, to: &WlSurface, number: u32, damage: &[Damage]) {
+    let pixels = (0..40 * 30).flat_map(|i| drawing(number)(i % 40, i / 40).to_le_bytes()).collect();
+    to.attach(Some(&state.buffer_of(qh, 40, 30, Format::Argb8888, pixels)), 0, 0);
+    for damage in damage {
+        match *damage {
+            Damage::Buffer(x, y, width, height) => to.damage_buffer(x, y, width, height),
+            Damage::Surface(x, y, width, height) => to.damage(x, y, width, height),
+        }
+    }
+}
+
+/// smithay takes the damage of all commits that waited for that of the last one. All damage here
+/// is true, in the coordinates of its own commit.
+pub fn damage_of_commits_that_waited_is_not_misplaced() {
+    let (window, surface, viewport) = window_with_subsurface();
+    let changed = surface.clone();
+    window.client.run(move |state, qh| {
+        attach(state, qh, &changed, 2, &[Damage::Surface(0, 0, 40, 30)]);
+        changed.commit();
+        viewport.set_destination(400, 300);
+        changed.commit();
+        state.set_title("viewport");
+    });
+    assert_subsurface_shows(titled(&window, "viewport"), (400.0, 300.0), (40, 30), drawing(2));
+
+    // Two buffers, the last with little damage of its own.
+    let (window, surface, _) = window_with_subsurface();
+    window.client.run(move |state, qh| {
+        surface.set_buffer_scale(2);
+        attach(state, qh, &surface, 2, &[Damage::Surface(0, 0, 20, 15)]);
+        surface.commit();
+        surface.set_buffer_scale(1);
+        attach(state, qh, &surface, 2, &[Damage::Surface(0, 0, 1, 1)]);
+        surface.commit();
+        state.set_title("scale");
+    });
+    assert_subsurface_shows(titled(&window, "scale"), (40.0, 30.0), (40, 30), drawing(2));
+}
+
+pub fn source_that_changes_back_while_it_waits_leaves_nothing_stale() {
+    let (window, surface, viewport) = window_with_subsurface();
+    // All that is on the surface is damaged, which leaves out what is not in the source.
+    for (number, damage) in [(2, Some(Damage::Surface(0, 0, 10, 10))), (3, None)] {
+        let (surface, viewport) = (surface.clone(), viewport.clone());
+        window.client.run(move |state, qh| {
+            viewport.set_source(0.0, 0.0, 10.0, 10.0);
+            attach(state, qh, &surface, number, damage.as_slice());
+            surface.commit();
+            viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+            surface.commit();
+            state.set_title(&format!("drawing {number}"));
+        });
+        let toplevel = titled(&window, &format!("drawing {number}"));
+        assert_subsurface_shows(toplevel, (40.0, 30.0), (40, 30), drawing(number));
+    }
+}
+
+/// Like a video. The damage is not true, so that it shows what is read from the buffer.
+pub fn one_commit_that_waited_is_converted_by_its_damage() {
+    let (window, surface, _) = window_with_subsurface();
+    // The columns that were damaged so far, by the number of their drawing.
+    let mut columns = [1; 40];
+    for (step, number) in [2, 3, 4, 2, 3].into_iter().enumerate() {
+        let (surface, title, left) = (surface.clone(), format!("frame {step}"), step as i32 * 5);
+        let told = title.clone();
+        window.client.run(move |state, qh| {
+            attach(state, qh, &surface, number, &[Damage::Buffer(left, 0, 5, 30)]);
+            surface.commit();
+            state.set_title(&told);
+            // smithay commits the subsurface again with each of these.
+            state.commit();
+            state.commit();
+        });
+        columns[left as usize..][..5].fill(number);
+        let toplevel = titled(&window, &title);
+        assert_subsurface_shows(toplevel, (40.0, 30.0), (40, 30), |x, y| drawing(columns[x as usize])(x, y));
+    }
+}

@@ -70,7 +70,7 @@ use crate::frames::{has_callbacks, FrameWait, Occasion};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
-use crate::limits::{Regions, SelectionDevices, ShmPools};
+use crate::limits::{newly_applied_commits, Regions, SelectionDevices, ShmPools};
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
@@ -1294,12 +1294,17 @@ impl State {
                 let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
                 let data = data.lock().unwrap();
                 let id = surface.id();
+                let waited = newly_applied_commits(states) > 1;
                 if let Some((seen, _)) = images.get_mut(&id) {
                     // Damage says what differs from the image as long as all buffers since have
                     // had the same layout. This has to be looked at with every commit: the last
                     // one can have the layout of the image again, and smithay does not advance
                     // its counter for a buffer without damage, whatever its size or format.
-                    if seen.shm != shm_layout(&data) {
+                    //
+                    // Commits that waited for the parent are applied as one, so those in between
+                    // are not seen here, and smithay takes the damage of all of them for that of
+                    // the last, in its coordinates.
+                    if seen.shm != shm_layout(&data) || (waited && seen.shm.is_some()) {
                         seen.commit = None;
                     }
                 }
