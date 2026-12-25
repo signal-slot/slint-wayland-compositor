@@ -104,6 +104,9 @@ pub struct Log {
     pub targets: Vec<Option<String>>,
     /// The MIME types of the clipboards and drags of others, in the order they were told.
     pub offered_types: Vec<String>,
+    /// What this client was told became of what it dragged: "cancelled", "performed" for
+    /// `dnd_drop_performed` and "finished" for `dnd_finished`.
+    pub drag_ends: Vec<&'static str>,
     /// What happened to this client as the target of a drag: "enter x y", "motion x y",
     /// "leave" and "drop".
     pub drag: Vec<String>,
@@ -1725,6 +1728,13 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let end = match &event {
+            wl_data_source::Event::Cancelled => Some("cancelled"),
+            wl_data_source::Event::DndDropPerformed => Some("performed"),
+            wl_data_source::Event::DndFinished => Some("finished"),
+            _ => None,
+        };
+        state.log.lock().unwrap().drag_ends.extend(end);
         if let wl_data_source::Event::Target { mime_type } = &event {
             state.log.lock().unwrap().targets.push(mime_type.clone());
         }

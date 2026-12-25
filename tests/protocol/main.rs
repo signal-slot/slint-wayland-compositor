@@ -13,6 +13,7 @@ mod brackets;
 mod client;
 mod client_size;
 mod cursor_scale;
+mod drag_escape;
 mod dropping;
 mod fill_size;
 mod from_ui;
@@ -3573,6 +3574,10 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_move_of_a_window_without_the_press", hostile_moves::hostile_move_of_a_window_without_the_press),
     ("hostile_checks_let_subsurfaces_and_popups_move", hostile_moves::hostile_checks_let_subsurfaces_and_popups_move),
     ("hostile_minimum_size_does_no_harm", hostile_moves::hostile_minimum_size_does_no_harm),
+    ("drag_escape_gives_up_a_drag", drag_escape::gives_up_a_drag),
+    ("drag_escape_is_kept_from_clients_until_it_is_up", drag_escape::is_kept_from_clients_until_it_is_up),
+    ("drag_escape_gives_up_a_drag_without_a_source", drag_escape::gives_up_a_drag_without_a_source),
+    ("drag_escape_is_a_key_without_a_drag", drag_escape::is_a_key_without_a_drag),
     ("hostile_drags_with_the_press_of_another_client", hostile_drags::with_the_press_of_another_client),
     ("hostile_drags_during_the_drag_of_another_client", hostile_drags::during_the_drag_of_another_client),
     ("hostile_drags_twice_with_one_press", hostile_drags::twice_with_one_press),
