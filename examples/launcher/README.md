@@ -13,7 +13,8 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 
 `scripts/slint-demos.sh --bevy` also builds the examples of Slint that combine it with Bevy.
 They render with wgpu and need a compositor that takes dmabufs, which the launcher is when
-Slint renders with OpenGL ES on EGL (see `Compositor::gpu_buffers_unavailable_reason()`).
+Slint renders with OpenGL ES on EGL (see `Compositor::gpu_buffers_unavailable_reason()`) and the
+driver names its device, which that of the STM32MP257F-DK does not.
 
 Arguments name demos to start right away, `--fill` starts in full screen mode:
 
@@ -59,6 +60,9 @@ a monitor on HDMI), and a udev rule that rotates the touches to match. The unit 
 `SLINT_SCALE_FACTOR=1.5` and `--fill`, so that controls are large enough for a finger on the
 5 inch panel and windows take the size that is left beside the list. The binaries go to
 `/opt/slint-demo`.
+
+`deploy/stm32mp257f-dk/` and `deploy/rpi5/` have such a unit for the STM32MP257F-DK, in place of
+Weston, and for the Raspberry Pi 5, each with a README of its own.
 
 ## Assets
 

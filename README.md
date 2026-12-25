@@ -195,7 +195,8 @@ system on Slint's linuxkms backend, see its README.
   below 60 Hz.
 - presentation-time: clients learn which of their commits were shown and which were not. The time
   is when Slint had rendered the frame, see below. The protocol tests cover which commits are
-  discarded; what is reported as shown was not checked on a real GPU or board.
+  discarded; what is reported as shown was seen on the STM32MP257F-DK, where every commit got one
+  answer.
 - What a client can pile up on its surfaces is limited: how deep and how large trees of subsurfaces
   are, the commits of subsurfaces that wait for the parent, the rectangles of regions, frame
   callbacks, presentation feedback and pools of shared memory. The limits are far above what
@@ -212,15 +213,15 @@ windowing system on:
 
 | Board | GPU | Result |
 |---|---|---|
-| Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1920x1080 for the launcher and a Slint demo as client, with FemtoVG and with Skia |
-| STM32MP257F-DK | Vivante | Skia at 1280x720: 60 fps for the launcher alone; in full screen mode, 39 to 46 with a Slint demo animating with Skia, 29 to 30 with FemtoVG |
+| Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1280x720 and 1920x1080 for the launcher alone and with a Slint demo as client, with FemtoVG and with Skia |
+| STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; 42 with a Slint demo animating with Skia in a window, 39 to 46 in full screen mode, 29 to 30 with that demo on FemtoVG. 1920x1080: 30 alone and with the Skia demo in a window, 22 in full screen mode |
 | reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel): 60 fps with the launcher on Skia and a Slint demo as client; with the launcher on FemtoVG and a demo redrawing every frame, 40 to 45 in full screen mode and 59 in a window; with touch; can be set up to boot into the launcher |
 
-The figures of the Raspberry Pi 5 are from before clients were paced by the frames of Slint, and
-were not measured again. The other frame rates were measured with Slint 1.19.0 on 2026-12-24, those
-of the reTerminal with an HDMI display driven as well. Only the 60 fps of the launcher alone on the
-STM32MP257F-DK are older: from 2026-12-23 by its clock, before the launcher stopped drawing an
-invisible shadow.
+All with Slint 1.19.0. Raspberry Pi 5: 2026-12-25, commit 79af26a, nine demos in the launcher's
+list, the demo in full screen mode. STM32MP257F-DK: 2026-12-24 by its clock, commit 883f064, ten
+entries in the list, except for the full screen rates at 1280x720, which are of commit 8d50ed8 with
+only the two measured demos built, before the launcher's shadows became gradients. reTerminal:
+2026-12-24, with an HDMI display driven as well.
 
 ## What does not
 
@@ -264,8 +265,15 @@ invisible shadow.
   was activated last.
 - What presentation-time tells is not when a frame reached the display, as Slint does not say:
   the time is taken before the frame is handed to the display, without refresh rate, counter and
-  the flags that would promise more. With renderers of Slint that do not tell when they have
+  the flags that would promise more. On the STM32MP257F-DK it was a median of 12 to 27 ms before
+  the picture could be on the screen. With renderers of Slint that do not tell when they have
   rendered, no commit is ever said to have been shown.
+- No video formats, like NV12 or other YUV: buffers of clients have to be RGB (ARGB8888 and
+  XRGB8888 in shared memory, those two, ABGR8888 and XBGR8888 as dmabufs). On the STM32MP257F-DK
+  linux-dmabuf is not offered at all, as the driver does not name its device: GStreamer's `waylandsink` fails there with the
+  hardware decoder, and with `videoconvert` in between it plays at 1 to 4 fps, as slowly as under
+  Weston. `glimagesink`, with `GST_GL_WINDOW=wayland GST_GL_PLATFORM=egl GST_GL_API=gles2`, played
+  720p at 28 to 30 fps (2026-12-25, commit 033f585).
 - No layer-shell, no XWayland, one output.
 - Client buffers go through the GPU. Showing them on hardware planes needs support in Slint's
   linuxkms backend that does not exist yet.
