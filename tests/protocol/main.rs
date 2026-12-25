@@ -38,6 +38,7 @@ mod menu_focus;
 mod menu_other_window;
 mod menu_pointer;
 mod menu_switch;
+mod minimized_use;
 mod old_drags;
 mod opaque;
 mod refusals;
@@ -3943,6 +3944,26 @@ const TESTS: &[(&str, fn())] = &[
         "menu_switch_minimized_window_that_is_not_active_gets_no_keys",
         menu_switch::minimized_window_that_is_not_active_gets_no_keys,
     ),
+    ("minimized_window_ends_a_press", minimized_use::ends_a_press),
+    ("minimized_window_ends_a_move", minimized_use::ends_a_move),
+    ("minimized_window_ends_a_resize", minimized_use::ends_a_resize),
+    ("minimized_window_is_not_scrolled", minimized_use::is_not_scrolled),
+    ("minimized_window_leaves_its_drag_going", minimized_use::leaves_its_drag_going),
+    ("minimized_window_gets_no_pointer_after_a_drag_over_it", minimized_use::gets_no_pointer_after_a_drag_over_it),
+    (
+        "refused_window_gets_no_pointer_after_a_drag_over_it",
+        minimized_use::refused_gets_no_pointer_after_a_drag_over_it,
+    ),
+    ("minimized_window_opens_no_menu", minimized_use::opens_no_menu),
+    (
+        "minimized_window_opens_no_menu_while_another_window_of_its_client_is_active",
+        minimized_use::opens_no_menu_while_another_window_of_its_client_is_active,
+    ),
+    ("menu_without_content_gives_the_keyboard_back", minimized_use::menu_without_content_gives_the_keyboard_back),
+    (
+        "submenu_without_content_leaves_the_keyboard_to_its_menu",
+        minimized_use::submenu_without_content_leaves_the_keyboard_to_its_menu,
+    ),
     ("menu_switch_closed_window_hands_on_the_keys", menu_switch::closed_window_hands_on_the_keys),
     (
         "menu_switch_closed_window_that_leaves_its_menu_hands_on_the_keys",
@@ -4279,8 +4300,8 @@ const TESTS: &[(&str, fn())] = &[
     ("busy_client_catches_up_with_a_drag", busy_client::catches_up_with_a_drag),
     ("busy_client_has_a_menu_open", busy_client::has_a_menu_open),
     (
-        "busy_client_starts_a_drag_from_a_menu_of_a_minimized_window",
-        busy_client::starts_a_drag_from_a_menu_of_a_minimized_window,
+        "busy_client_starts_a_drag_from_a_menu_of_a_window_that_was_never_active",
+        busy_client::starts_a_drag_from_a_menu_of_a_window_that_was_never_active,
     ),
     ("busy_client_is_resized_by_its_edge", busy_client::is_resized_by_its_edge),
     ("busy_client_window_goes_with_a_client_that_is_ended", busy_client::window_goes_with_a_client_that_is_ended),
