@@ -290,6 +290,21 @@ pub fn offset_is_of_the_surface() {
     assert_eq!(child.shown().unwrap().place, moved);
 }
 
+/// The same for the offset of a cursor, which is subtracted from its hotspot.
+pub fn hotspot_offset_is_of_the_surface() {
+    let child = Child::new(Kind::Cursor);
+    child.change(|state, qh, surfaces| {
+        surfaces.surface.set_buffer_scale(2);
+        state.attach_pixels(qh, &surfaces.surface, (96, 64), drawing(2), (3, -2));
+        set(surfaces, SOURCE, (36, 42));
+    });
+    let moved = (HOTSPOT.0 as f32 - 3.0, HOTSPOT.1 as f32 + 2.0);
+    assert_eq!(child.shown().unwrap().place, moved);
+    // It is not applied again by a commit that changes the source.
+    child.crop((3.0, 5.0, 12.0, 14.0), (36, 42));
+    assert_eq!(child.shown().unwrap().place, moved);
+}
+
 macro_rules! cases {
     ($name:ident, $kind:expr) => {
         pub mod $name {
