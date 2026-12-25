@@ -62,8 +62,8 @@ use smithay::wayland::viewporter::ViewporterState;
 use crate::activation::Activation;
 use crate::backlog::{is_behind, Backlog, HeldPointer, MAX_SCROLLED};
 use crate::buffer::{
-    image_from_buffer, image_from_single_pixel, is_showable, note_transforms, shm_layout, shows_source, Previous,
-    ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
+    attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, note_transforms,
+    shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::drag_targets::can_take_drags;
 use crate::frames::{has_callbacks, FrameWait, Occasion};
@@ -130,8 +130,19 @@ struct Source {
     commit: Option<CommitCounter>,
     /// If that was a wl_shm buffer.
     shm: Option<ShmLayout>,
-    /// The buffer if that was one on the GPU, whose texture the image borrows.
+    /// The buffer if that was one on the GPU, whose texture the image borrows, unless it is a copy.
     gpu: Option<ObjectId>,
+    /// If the image is a copy of a part of that buffer, or upright unlike the buffer: what was
+    /// drawn, and what [`attached_buffers`] told then.
+    drawn: Option<(GpuPart, usize)>,
+}
+
+impl Source {
+    /// Whether an image made of this is what the source of a viewport names, if that is not all of
+    /// the buffer.
+    fn is_part(&self) -> bool {
+        self.shm.is_some() || self.drawn.is_some()
+    }
 }
 
 struct ToplevelEntry {
@@ -367,7 +378,7 @@ pub struct State {
     pub gpu_unavailable: Option<String>,
     /// The OpenGL context of Slint is current, as it is while Slint renders.
     rendering: bool,
-    /// Surfaces showing a buffer on the GPU that has no texture yet.
+    /// Surfaces showing a buffer on the GPU that has no texture yet, or that has to be drawn.
     pending_imports: Vec<WlSurface>,
     /// The buffer on the GPU that each surface shows, or will once it has a texture.
     gpu_buffers: HashMap<ObjectId, ObjectId>,
@@ -468,6 +479,8 @@ pub struct State {
     shm_freed: bool,
     /// How much memory the buffers on the GPU may take, at four bytes per pixel.
     gpu_memory_limit: usize,
+    /// There is more room for copies of buffers on the GPU than there was.
+    gpu_freed: bool,
     /// Toplevels the UI has to be updated about.
     dirty: HashSet<u32>,
     /// Events waiting to be delivered to the UI, filled by [`State::queue`].
@@ -598,6 +611,7 @@ impl State {
             refused: HashMap::new(),
             shm_freed: false,
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
+            gpu_freed: false,
             dirty: HashSet::new(),
             events: Vec::new(),
             has_handler: false,
@@ -854,7 +868,7 @@ impl State {
             CursorImageStatus::Hidden => Cursor::Hidden,
             CursorImageStatus::Named(icon) => Cursor::Named(icon.name()),
             CursorImageStatus::Surface(surface) => {
-                let Some((_, image)) = self.images.get(&surface.id()) else {
+                let Some(shown @ (_, image)) = self.images.get(&surface.id()) else {
                     // A picture that is not shown must not take the pointer away.
                     let refused = self.refused.contains_key(&surface.id());
                     return if refused { Cursor::Named("default") } else { Cursor::Hidden };
@@ -865,7 +879,7 @@ impl State {
                         .get::<CursorImageSurfaceData>()
                         .map(|data| data.lock().unwrap().hotspot)
                         .unwrap_or_default();
-                    let (width, height) = self.surface_shown_size(states, image).unwrap_or_default();
+                    let (width, height) = self.surface_shown_size(states, shown).unwrap_or_default();
                     Cursor::Image {
                         image: image.clone(),
                         hotspot_x: hotspot.x as f32,
@@ -886,8 +900,8 @@ impl State {
     /// no buffer, or one that is not shown.
     fn describe_drag_icon(&self) -> Option<DragIcon> {
         let (surface, offset) = self.drag_icon.as_ref()?;
-        let (_, image) = self.images.get(&surface.id())?;
-        let (width, height) = with_states(surface, |states| self.surface_shown_size(states, image))?;
+        let shown @ (_, image) = self.images.get(&surface.id())?;
+        let (width, height) = with_states(surface, |states| self.surface_shown_size(states, shown))?;
         Some(DragIcon { image: image.clone(), offset_x: offset.x as f32, offset_y: offset.y as f32, width, height })
     }
 
@@ -933,7 +947,7 @@ impl State {
         self.convert_committed();
         self.follow_pointer();
         self.follow_activation();
-        if std::mem::take(&mut self.shm_freed) {
+        if std::mem::take(&mut self.shm_freed) | std::mem::take(&mut self.gpu_freed) {
             self.retry_refused();
         }
         // Before the cursor is told, which changes when the pointer is taken from a window.
@@ -1160,16 +1174,21 @@ impl State {
     }
 
     /// [`State::shown_size()`] of what a surface shows, if it shows anything.
-    fn surface_shown_size(&self, states: &SurfaceData, image: &slint::Image) -> Option<(f32, f32)> {
+    fn surface_shown_size(&self, states: &SurfaceData, shown: &(Source, Image)) -> Option<(f32, f32)> {
         let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
         let view = data.view()?;
-        Some(self.shown_size(&data, &view, image))
+        Some(self.shown_size(&data, &view, shown))
     }
 
     /// The size to show the image of a surface in, in logical pixels. A client that draws for
     /// a fractional scale rounds its buffer to whole pixels. Those are shown one to one then,
     /// as fitting them into the logical size would resample and blur all of them.
-    fn shown_size(&self, surface: &RendererSurfaceState, view: &SurfaceView, image: &slint::Image) -> (f32, f32) {
+    fn shown_size(
+        &self,
+        surface: &RendererSurfaceState,
+        view: &SurfaceView,
+        (source, image): &(Source, Image),
+    ) -> (f32, f32) {
         let logical = (view.dst.w as f32, view.dst.h as f32);
         let pixels = image.size();
         // The scale can come from an f32 and be a little less than what the client was told:
@@ -1177,7 +1196,7 @@ impl State {
         let drawn = |length: i32| (length as f64 * self.scale + 0.001).round();
         if surface.buffer_scale() != 1
             // The size is that of a part the client shows with a viewport, which the image is not.
-            || !shows_source(surface)
+            || !source.is_part() && !has_whole_source(surface)
             || (pixels.width as f32, pixels.height as f32) == logical
             || (pixels.width as f64, pixels.height as f64) != (drawn(view.dst.w), drawn(view.dst.h))
         {
@@ -1205,14 +1224,14 @@ impl State {
                 None => TraversalAction::SkipChildren,
             },
             |surface, states, location| {
-                let (Some(view), Some((_, image))) = (view_of(states), self.images.get(&surface.id())) else {
+                let (Some(view), Some(shown @ (_, image))) = (view_of(states), self.images.get(&surface.id())) else {
                     return;
                 };
                 let location = *location + view.offset;
                 let (width, height) = states
                     .data_map
                     .get::<RendererSurfaceStateUserData>()
-                    .map(|data| self.shown_size(&data.lock().unwrap(), &view, image))
+                    .map(|data| self.shown_size(&data.lock().unwrap(), &view, shown))
                     .unwrap_or_default();
                 let view =
                     View { x: location.x as f32, y: location.y as f32, width, height, image: image.clone(), popup };
@@ -1267,6 +1286,7 @@ impl State {
 
     /// Sets how much the buffers on the GPU may take. Buffers that exist stay.
     pub fn set_gpu_memory_limit(&mut self, bytes: usize) {
+        self.gpu_freed |= bytes > self.gpu_memory_limit;
         self.gpu_memory_limit = bytes;
         if let Some(importer) = &mut self.importer {
             importer.set_memory_limit(bytes);
@@ -1387,10 +1407,11 @@ impl State {
             let on_gpu = !matches!(kind, Some(BufferType::Shm | BufferType::SinglePixel));
             // Not the buffer itself if that stands in for one that was destroyed while it waited.
             let content = importer.as_ref().map_or_else(|| buffer.id(), |importer| importer.content_of(buffer.id()));
-            let source = Source {
+            let mut source = Source {
                 commit: Some(data.current_commit()),
                 shm: shm_layout(&data),
                 gpu: on_gpu.then(|| content.clone()),
+                drawn: None,
             };
             if matches!(kind, Some(BufferType::SinglePixel)) {
                 // One pixel that says it all: nothing to import, and too small to
@@ -1408,37 +1429,56 @@ impl State {
                 // A buffer on the GPU. Its texture shows what the client draws without
                 // further ado. A buffer that comes back is the same image to Slint
                 // though, so it has to be told.
-                let image = match importer {
+                let mut image = match importer {
                     Some(importer) if *rendering => {
                         let image = importer.import(buffer);
                         if image.is_some() {
-                            gpu_buffers.insert(id.clone(), content);
+                            gpu_buffers.insert(id.clone(), content.clone());
                         }
                         image
                     }
                     Some(importer) => {
                         *needs_redraw = true;
-                        let image = importer.image(&content);
-                        gpu_buffers.insert(id.clone(), content);
-                        if image.is_none() {
-                            // Textures can only be created while Slint renders. Until
-                            // then the surface keeps showing what it showed. It is the
-                            // surface that waits, not this buffer: what gets imported
-                            // is what the surface shows when Slint renders, and commits
-                            // that were replaced before that are never shown.
-                            if !pending_imports.contains(surface) {
-                                pending_imports.push(surface.clone());
-                            }
-                            // Damage of a later shm buffer is relative to this one.
-                            if let Some((seen, _)) = images.get_mut(&id) {
-                                seen.shm = None;
-                            }
-                            return None;
-                        }
-                        image
+                        gpu_buffers.insert(id.clone(), content.clone());
+                        importer.image(&content)
                     }
                     None => None,
                 };
+                if let Some(importer) = importer {
+                    // Only of a surface that does not show all of its buffer the way it is.
+                    let part = importer.part_to_draw(&content, &data);
+                    source.drawn = part.map(|part| (part, attached_buffers(states)));
+                    if source.drawn.is_some() && images.get(&id).is_some_and(|(seen, _)| *seen == source) {
+                        return None;
+                    }
+                    if !*rendering && (image.is_none() || part.is_some()) {
+                        // Textures can only be created and drawn into while Slint renders. Until
+                        // then the surface keeps showing what it showed. It is the surface that
+                        // waits, not this buffer: what gets imported is what the surface shows
+                        // when Slint renders, and commits that were replaced before that are
+                        // never shown.
+                        if !pending_imports.contains(surface) {
+                            pending_imports.push(surface.clone());
+                        }
+                        // Damage of a later shm buffer is relative to this one.
+                        if let Some((seen, _)) = images.get_mut(&id) {
+                            seen.shm = None;
+                        }
+                        return None;
+                    }
+                    if let Some(part) = part {
+                        match importer.draw_copy(&id, &content, &part) {
+                            Ok(copy) => image = Some(copy),
+                            Err(Some(reason)) => {
+                                *shm_freed |= shm_memory.remove(surface);
+                                images.remove(&id);
+                                return Some(Err(reason));
+                            }
+                            // Shown whole and the way it is, which is better than nothing.
+                            Err(None) => source.drawn = None,
+                        }
+                    }
+                }
                 *shm_freed |= shm_memory.remove(surface);
                 match image {
                     Some(image) => images.insert(id, (source, image)),
@@ -1482,6 +1522,16 @@ impl State {
                 self.refused.remove(&surface.id());
             }
             None => {}
+        }
+        self.forget_unused_copies(&surface.id());
+    }
+
+    /// Lets go of the copies of a surface whose image is none of them, or that has no image. They
+    /// are freed after the next frame, as the UI may still have an image of one until then.
+    fn forget_unused_copies(&mut self, surface: &ObjectId) {
+        let uses_copies = self.images.get(surface).is_some_and(|(source, _)| source.drawn.is_some());
+        if let Some(importer) = self.importer.as_mut().filter(|_| !uses_copies) {
+            self.needs_redraw |= importer.forget_copies(surface);
         }
     }
 
@@ -1540,12 +1590,12 @@ impl State {
         self.rendering = false;
     }
 
-    /// Frees the destroyed buffers that no surface shows anymore. This is for when Slint has
-    /// rendered a frame: the UI was told before it what the surfaces show instead.
+    /// Frees the destroyed buffers and the copies that no surface shows anymore. This is for when
+    /// Slint has rendered a frame: the UI was told before it what the surfaces show instead.
     pub fn free_dead_buffers(&mut self) {
         let Some(importer) = &mut self.importer else { return };
         let borrowed = self.images.values().filter_map(|(source, _)| source.gpu.as_ref());
-        importer.forget_unshown(&mut self.dead_buffers, &self.gpu_buffers, borrowed);
+        self.gpu_freed |= importer.forget_unshown(&mut self.dead_buffers, &self.gpu_buffers, borrowed);
     }
 
     /// Does for buffers of the driver's own protocol what `buffer_destroyed()` does for
@@ -2995,6 +3045,7 @@ impl CompositorHandler for State {
         self.output.leave(surface);
         self.images.remove(&surface.id());
         self.needs_redraw |= self.gpu_buffers.remove(&surface.id()).is_some() && !self.dead_buffers.is_empty();
+        self.forget_unused_copies(&surface.id());
         self.committed.1.remove(&surface.id());
         self.shm_freed |= self.shm_memory.remove(surface);
         self.refused.remove(&surface.id());
@@ -3427,6 +3478,10 @@ smithay::delegate_fractional_scale!(State);
 smithay::delegate_viewporter!(State);
 smithay::delegate_single_pixel_buffer!(State);
 
+#[cfg(test)]
+#[path = "gpu_part_tests.rs"]
+mod gpu_part_tests;
+
 /// What only shows in here: no client and no UI can tell that the image of a surface that is gone
 /// is kept, as it does not count towards the memory limit anymore.
 #[cfg(test)]
@@ -3445,7 +3500,7 @@ mod tests {
     use super::*;
 
     /// The client of the test below, which has nothing to do with what it is told.
-    struct Picture;
+    pub struct Picture;
 
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Picture {
         fn event(
@@ -3466,7 +3521,7 @@ mod tests {
     delegate_noop!(Picture: ignore wl_buffer::WlBuffer);
 
     /// Makes a surface that shows a buffer in shared memory.
-    fn show(stream: UnixStream) -> (EventQueue<Picture>, wl_surface::WlSurface) {
+    pub fn show(stream: UnixStream) -> (EventQueue<Picture>, wl_surface::WlSurface) {
         let connection = Connection::from_socket(stream).unwrap();
         let (globals, mut queue) = registry_queue_init::<Picture>(&connection).unwrap();
         let qh = queue.handle();
@@ -3488,7 +3543,7 @@ mod tests {
     }
 
     /// Answers a client until its thread is done.
-    fn serve<T>(display: &mut Display<State>, state: &mut State, client: JoinHandle<T>) -> T {
+    pub fn serve<T>(display: &mut Display<State>, state: &mut State, client: JoinHandle<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !client.is_finished() {
             assert!(Instant::now() < deadline, "the client is not done");

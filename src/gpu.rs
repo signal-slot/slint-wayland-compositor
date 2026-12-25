@@ -1,4 +1,4 @@
-//! Showing client buffers that live on the GPU, without copying them.
+//! Showing client buffers that live on the GPU, without copying them where that can be avoided.
 //!
 //! Such a buffer is turned into an `EGLImage`, that into a texture in the OpenGL context Slint
 //! renders with, and Slint is given the texture as an image. This needs Slint to render with
@@ -10,7 +10,12 @@
 //! - as dmabufs, with the linux-dmabuf protocol, which is what Mesa does,
 //! - with a protocol private to the driver, which the EGL of the compositor has to provide
 //!   (`EGL_WL_bind_wayland_display`). The drivers of Vivante GPUs work only this way.
+//!
+//! Slint shows a texture whole and the way it is. For a surface that shows a part of its buffer,
+//! or one that is turned or flipped, what is to be seen is drawn into a texture of our own, see
+//! [`GpuImporter::draw_copy`].
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
 use std::fs::File;
@@ -33,6 +38,8 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 
+use crate::buffer::GpuPart;
+use crate::gpu_pass::{self, Pass, Targets};
 use crate::RefusalReason;
 
 pub type EglImage = egl_ffi::egl::types::EGLImage;
@@ -139,6 +146,10 @@ fn has_memory(dmabuf: &Dmabuf) -> bool {
 struct Texture {
     id: NonZeroU32,
     image: Image,
+    size: (u32, u32),
+    y_inverted: bool,
+    /// Its alpha means nothing.
+    opaque: bool,
 }
 
 pub struct GpuImporter {
@@ -150,6 +161,11 @@ pub struct GpuImporter {
     dmabuf_images: HashMap<ObjectId, EglImage>,
     textures: HashMap<ObjectId, Texture>,
     count: BufferCount,
+    copies: Copies<Targets>,
+    /// What draws the copies, made when the first is needed, or why there is nothing that does.
+    pass: OnceCell<Result<Pass, String>>,
+    /// It was reported that a copy could not be drawn.
+    failure_reported: bool,
     #[cfg(feature = "bind-wayland-display")]
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
     #[cfg(feature = "bind-wayland-display")]
@@ -161,6 +177,8 @@ pub struct GpuImporter {
 struct BufferCount {
     /// The number of pixels of every buffer that is kept, dmabuf or not.
     pixels: HashMap<ObjectId, usize>,
+    /// The number of pixels of all [`Copies`].
+    copied: usize,
     pixel_limit: usize,
 }
 
@@ -170,11 +188,16 @@ impl BufferCount {
         if width > crate::buffer::MAX_DIMENSION || height > crate::buffer::MAX_DIMENSION {
             return Err(RefusalReason::TooLarge);
         }
-        let held: usize = self.pixels.values().sum();
-        if self.pixels.len() >= MAX_GPU_BUFFERS || held.saturating_add(width * height) > self.pixel_limit {
+        if self.pixels.len() >= MAX_GPU_BUFFERS || !self.has_room(width * height) {
             return Err(RefusalReason::MemoryLimit);
         }
         Ok(())
+    }
+
+    /// Whether this many pixels more are within the limit.
+    fn has_room(&self, pixels: usize) -> bool {
+        let held: usize = self.pixels.values().sum();
+        held.saturating_add(self.copied).saturating_add(pixels) <= self.pixel_limit
     }
 
     /// What can be said about a dmabuf without the GPU. Errors are those of
@@ -226,6 +249,71 @@ impl BufferCount {
             self.pixels.remove(buffer);
         }
         unshown
+    }
+}
+
+/// The copies of the surfaces that do not show a buffer whole and the way it is, and what they take
+/// of the limit. `T` is what a surface has them in: [`Targets`], except in tests.
+#[derive(Default)]
+struct Copies<T> {
+    /// By the id of the surface.
+    current: HashMap<ObjectId, SurfaceCopies<T>>,
+    /// Those that no surface needs anymore, with the pixels that still count. The frame before may
+    /// have shown them, so they are freed after the next.
+    dead: Vec<(T, usize)>,
+    /// Some take less than they did, or are gone.
+    made_room: bool,
+}
+
+/// Two textures that are drawn into in turn.
+struct SurfaceCopies<T> {
+    targets: T,
+    /// What was drawn last has this many pixels.
+    drawn: usize,
+    counted: usize,
+}
+
+impl<T: Default> Copies<T> {
+    /// What to draw the next copy for a surface into, which has this many pixels. Counts it, if
+    /// there is room.
+    ///
+    /// Of the two textures, one is replaced if its size is another, and the other one stays as it
+    /// is until the next copy. The limit can have been lowered: what takes no more than before may
+    /// go on.
+    fn reserve(&mut self, count: &mut BufferCount, surface: &ObjectId, pixels: usize) -> Result<&mut T, RefusalReason> {
+        let (drawn, counted) = self.current.get(surface).map_or((0, 0), |copies| (copies.drawn, copies.counted));
+        let needed = pixels.saturating_add(pixels.max(drawn));
+        if needed > counted && !count.has_room(needed - counted) {
+            return Err(RefusalReason::MemoryLimit);
+        }
+        count.copied = count.copied - counted + needed;
+        self.made_room |= needed < counted;
+        let new = || SurfaceCopies { targets: T::default(), drawn: 0, counted: 0 };
+        let copies = self.current.entry(surface.clone()).or_insert_with(new);
+        (copies.drawn, copies.counted) = (pixels, needed);
+        Ok(&mut copies.targets)
+    }
+
+    /// The surface shows something else from the next frame on. Tells whether it had copies.
+    fn forget(&mut self, surface: &ObjectId) -> bool {
+        let copies = self.current.remove(surface);
+        let had_copies = copies.is_some();
+        self.dead.extend(copies.map(|copies| (copies.targets, copies.counted)));
+        had_copies
+    }
+
+    /// Stops to count those that go after the frame.
+    fn make_room(&mut self, count: &mut BufferCount) {
+        for (_, counted) in &mut self.dead {
+            count.copied -= std::mem::take(counted);
+        }
+    }
+
+    /// Those that nothing shows anymore, once there was a frame.
+    fn take_dead(&mut self, count: &mut BufferCount) -> Vec<T> {
+        self.make_room(count);
+        self.made_room |= !self.dead.is_empty();
+        self.dead.drain(..).map(|(targets, _)| targets).collect()
     }
 }
 
@@ -451,7 +539,10 @@ impl GpuImporter {
             gl,
             dmabuf_images: HashMap::new(),
             textures: HashMap::new(),
-            count: BufferCount { pixels: HashMap::new(), pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4 },
+            count: BufferCount { pixels: HashMap::new(), copied: 0, pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4 },
+            copies: Copies::default(),
+            pass: OnceCell::new(),
+            failure_reported: false,
             #[cfg(feature = "bind-wayland-display")]
             reader: None,
             #[cfg(feature = "bind-wayland-display")]
@@ -506,7 +597,7 @@ impl GpuImporter {
         self.egl.create_image_from_dmabuf(dmabuf).map_err(|_| None)
     }
 
-    /// Sets how much memory the buffers may take, at four bytes per pixel.
+    /// Sets how much memory the buffers and the copies may take, at four bytes per pixel.
     pub fn set_memory_limit(&mut self, bytes: usize) {
         self.count.pixel_limit = bytes / 4;
     }
@@ -598,8 +689,9 @@ impl GpuImporter {
             let egl_image = *self.dmabuf_images.get(&id)?;
             let size = dmabuf.size();
             let opaque = matches!(dmabuf.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888);
-            let (texture, image) = self.texture(egl_image, size.w, size.h, dmabuf.y_inverted(), opaque)?;
-            self.textures.insert(id, Texture { id: texture, image: image.clone() });
+            let texture = self.texture(egl_image, size.w, size.h, dmabuf.y_inverted(), opaque)?;
+            let image = texture.image.clone();
+            self.textures.insert(id, texture);
             return Some(image);
         }
 
@@ -611,8 +703,9 @@ impl GpuImporter {
             let contents = if stands_in { self.driver_buffers.held.get(&id)? } else { self.driver_contents(buffer)? };
             let (egl_image, size) = (contents.image(0)?, contents.size);
             let (y_inverted, opaque) = (contents.y_inverted, contents.format == Format::RGB);
-            let (texture, image) = self.texture(egl_image, size.w, size.h, y_inverted, opaque)?;
-            self.textures.insert(id, Texture { id: texture, image: image.clone() });
+            let texture = self.texture(egl_image, size.w, size.h, y_inverted, opaque)?;
+            let image = texture.image.clone();
+            self.textures.insert(id, texture);
             Some(image)
         }
 
@@ -623,14 +716,7 @@ impl GpuImporter {
     /// `opaque` is for formats without alpha. What their fourth byte holds is undefined, and
     /// some drivers hand it out as alpha: Vulkan of the Raspberry Pi 4 leaves it at zero,
     /// which made the window transparent.
-    fn texture(
-        &self,
-        egl_image: EglImage,
-        width: i32,
-        height: i32,
-        y_inverted: bool,
-        opaque: bool,
-    ) -> Option<(NonZeroU32, Image)> {
+    fn texture(&self, egl_image: EglImage, width: i32, height: i32, y_inverted: bool, opaque: bool) -> Option<Texture> {
         let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
 
         // SAFETY: the context is current, and the binding Slint relies on is put back.
@@ -671,7 +757,69 @@ impl GpuImporter {
         let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
             .origin(origin)
             .build();
-        Some((id, image))
+        Some(Texture { id, image, size: (width, height), y_inverted, opaque })
+    }
+
+    /// What is to be drawn of a buffer that has a texture, for a surface that shows it. `None` if
+    /// the image of the buffer is right for the surface.
+    pub fn part_to_draw(
+        &self,
+        buffer: &ObjectId,
+        surface: &smithay::backend::renderer::utils::RendererSurfaceState,
+    ) -> Option<GpuPart> {
+        GpuPart::of(surface, self.textures.get(buffer)?.size)
+    }
+
+    /// Draws what a surface shows of a buffer into a texture of the surface, and returns the image
+    /// of that. The OpenGL context has to be current, and the buffer has to have a texture. The
+    /// image from before is good until the next call for the surface: this is to be called once
+    /// for a frame, and the UI has to get the new image before that is rendered.
+    ///
+    /// An error with a reason means that there is no room, one without that it cannot be drawn,
+    /// which is reported once. The surface is then not to have copies anymore.
+    pub fn draw_copy(
+        &mut self,
+        surface: &ObjectId,
+        buffer: &ObjectId,
+        part: &GpuPart,
+    ) -> Result<Image, Option<RefusalReason>> {
+        let Self { gl, textures, count, copies, pass, .. } = self;
+        let texture = textures.get(buffer).ok_or(None)?;
+        let (width, height) = part.size();
+        // SAFETY: the context is current, and `drop()` leaves the pass alone if it is not then.
+        let drawn = match pass.get_or_init(|| unsafe { Pass::new(gl.clone()) }) {
+            Ok(pass) => {
+                let targets = copies.reserve(count, surface, width as usize * height as usize).map_err(Some)?;
+                let source = gpu_pass::Source { texture: texture.id, size: texture.size, opaque: texture.opaque };
+                // SAFETY: the context is current, `texture()` made the texture in it, and all
+                // targets are of this pass.
+                unsafe { pass.draw(&source, &part.corners(texture.y_inverted), targets, (width, height)) }
+            }
+            Err(error) => Err(error.clone()),
+        };
+        match drawn {
+            // SAFETY: the texture is in the context Slint renders with. It exists until it is
+            // drawn into or replaced in the second call from now on, or a frame was rendered after
+            // `forget_copies()`: the UI was told about another image before either.
+            Ok(id) => Ok(unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
+                .origin(BorrowedOpenGLTextureOrigin::TopLeft)
+                .build()),
+            Err(error) => {
+                if !std::mem::replace(&mut self.failure_reported, true) {
+                    eprintln!(
+                        "slint-wayland-compositor: buffers on the GPU are shown whole and the way they are, also \
+                         where clients crop, rotate or flip them: {error}"
+                    );
+                }
+                Err(None)
+            }
+        }
+    }
+
+    /// The image of a surface is not one of [`Self::draw_copy`] anymore. Tells whether there is
+    /// anything for [`Self::forget_unshown`] to free after the next frame.
+    pub fn forget_copies(&mut self, surface: &ObjectId) -> bool {
+        self.copies.forget(surface)
     }
 
     /// The buffers of the driver's protocol that are gone since this was last asked, for
@@ -692,20 +840,35 @@ impl GpuImporter {
     #[allow(clippy::mutable_key_type)] // see `BufferCount::make_room()`
     pub fn make_room(&mut self, dead: &[ObjectId], shown: &HashMap<ObjectId, ObjectId>) {
         self.count.make_room(dead, shown);
+        self.copies.make_room(&mut self.count);
     }
 
     /// Frees what belongs to those of the destroyed buffers that no surface shows, and takes
     /// them out of `dead`. `shown` has the buffer on the GPU of each surface that shows one,
-    /// `borrowed` those the images of the surfaces were made of.
+    /// `borrowed` those the images of the surfaces were made of. Frees the copies that no surface
+    /// shows as well. Tells whether there is more room than when this was last called.
     #[allow(clippy::mutable_key_type)] // see `BufferCount::make_room()`
     pub fn forget_unshown<'a>(
         &mut self,
         dead: &mut Vec<ObjectId>,
         shown: &'a HashMap<ObjectId, ObjectId>,
         borrowed: impl Iterator<Item = &'a ObjectId>,
-    ) {
-        for buffer in self.count.take_unshown(dead, shown, borrowed) {
-            self.forget(&buffer);
+    ) -> bool {
+        let unshown = self.count.take_unshown(dead, shown, borrowed);
+        for buffer in &unshown {
+            self.forget(buffer);
+        }
+        let copies = self.copies.take_dead(&mut self.count);
+        self.delete_copies(copies);
+        std::mem::take(&mut self.copies.made_room) || !unshown.is_empty()
+    }
+
+    /// Like the textures of buffers, they stay until their context ends if that is not current.
+    fn delete_copies(&self, copies: Vec<Targets>) {
+        let Some(Ok(pass)) = self.pass.get().filter(|_| !copies.is_empty() && self.is_current()) else { return };
+        for mut targets in copies {
+            // SAFETY: the context is current, and nothing shows these anymore.
+            unsafe { targets.delete(pass) };
         }
     }
 
@@ -734,6 +897,36 @@ impl GpuImporter {
     }
 }
 
+/// For tests without a dmabuf, which takes a driver: an ordinary texture is as good to OpenGL.
+#[cfg(test)]
+impl GpuImporter {
+    pub fn add_texture(&mut self, buffer: ObjectId, id: NonZeroU32, size: (u32, u32), y_inverted: bool, opaque: bool) {
+        // SAFETY: nothing draws the image in these tests.
+        let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, size.into()) }.build();
+        self.count.pixels.insert(buffer.clone(), (size.0 * size.1) as usize);
+        self.textures.insert(buffer, Texture { id, image, size, y_inverted, opaque });
+    }
+
+    pub fn has_pass(&self) -> bool {
+        self.pass.get().is_some()
+    }
+
+    /// Has the pass fail from now on.
+    pub fn break_pass(&mut self) {
+        self.pass = OnceCell::from(Err("broken by a test".to_string()));
+    }
+
+    /// The textures of the copies of a surface, the one that was drawn last first.
+    pub fn copies_of(&self, surface: &ObjectId) -> Vec<NonZeroU32> {
+        self.copies.current.get(surface).map_or(Vec::new(), |copies| copies.targets.ids())
+    }
+
+    /// The pixels that count for copies, and for buffers.
+    pub fn counted(&self) -> (usize, usize) {
+        (self.count.copied, self.count.pixels.values().sum())
+    }
+}
+
 impl Drop for GpuImporter {
     fn drop(&mut self) {
         let buffers = self.dmabuf_images.keys().chain(self.textures.keys());
@@ -743,6 +936,13 @@ impl Drop for GpuImporter {
         let buffers: Vec<ObjectId> = buffers.cloned().collect();
         for buffer in buffers {
             self.forget(&buffer);
+        }
+        let copies = std::mem::take(&mut self.copies);
+        let current = copies.current.into_values().map(|copies| copies.targets);
+        self.delete_copies(current.chain(copies.dead.into_iter().map(|(targets, _)| targets)).collect());
+        if !self.is_current() {
+            // Dropping it would delete what has the same names in another context.
+            std::mem::forget(self.pass.take());
         }
     }
 }
@@ -783,7 +983,8 @@ mod memory_tests {
     }
 
     fn admit(dmabuf: &Dmabuf) -> Result<(), Option<RefusalReason>> {
-        BufferCount { pixels: HashMap::new(), pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4 }.admit_dmabuf(dmabuf)
+        BufferCount { pixels: HashMap::new(), copied: 0, pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4 }
+            .admit_dmabuf(dmabuf)
     }
 
     #[test]
@@ -940,7 +1141,9 @@ mod tests {
     fn held<'a>(ids: impl IntoIterator<Item = &'a ObjectId>) -> DriverBuffers<()> {
         let mut buffers = DriverBuffers::new();
         for id in ids {
-            buffers.hold(&mut BufferCount { pixels: HashMap::new(), pixel_limit: 1 }, id, || Some((1, 1, ()))).unwrap();
+            buffers
+                .hold(&mut BufferCount { pixels: HashMap::new(), copied: 0, pixel_limit: 1 }, id, || Some((1, 1, ())))
+                .unwrap();
         }
         buffers
     }
@@ -1168,7 +1371,7 @@ mod hold_tests {
             display.handle().insert_client(stream, Arc::new(ServerClient::default())).unwrap();
             let server = Server {
                 compositor_state: CompositorState::new::<Server>(&display.handle()),
-                count: BufferCount { pixels: HashMap::new(), pixel_limit: room },
+                count: BufferCount { pixels: HashMap::new(), copied: 0, pixel_limit: room },
                 buffers: DriverBuffers::new(),
                 content: Rc::new(()),
                 shown: HashMap::new(),
@@ -1526,7 +1729,7 @@ mod count_tests {
     }
 
     /// Ids of different objects. Any will do for the surfaces as well.
-    fn ids<const COUNT: usize>() -> [ObjectId; COUNT] {
+    pub fn ids<const COUNT: usize>() -> [ObjectId; COUNT] {
         let display = Display::<Server>::new().unwrap();
         let (_client, stream) = UnixStream::pair().unwrap();
         let mut handle = display.handle();
@@ -1536,7 +1739,7 @@ mod count_tests {
 
     /// The buffers have one pixel each.
     fn count_of(buffers: &[&ObjectId], pixel_limit: usize) -> BufferCount {
-        BufferCount { pixels: buffers.iter().map(|buffer| ((*buffer).clone(), 1)).collect(), pixel_limit }
+        BufferCount { pixels: buffers.iter().map(|buffer| ((*buffer).clone(), 1)).collect(), copied: 0, pixel_limit }
     }
 
     #[test]
@@ -1627,6 +1830,136 @@ mod count_tests {
         shown.clear();
         assert_eq!(count.take_unshown(&mut dead, &shown, empty()).len(), LIMIT);
         assert!(count.pixels.is_empty());
+    }
+}
+
+/// What the copies of the surfaces count, which takes no OpenGL to find out either.
+#[cfg(test)]
+mod copies_tests {
+    use super::count_tests::ids;
+    use super::*;
+
+    /// Stands in for the textures: the sizes of the two, and which one is drawn into next.
+    #[derive(Debug, Default)]
+    struct Sizes([usize; 2], usize);
+
+    struct Fixture {
+        count: BufferCount,
+        copies: Copies<Sizes>,
+    }
+
+    impl Fixture {
+        fn new(pixel_limit: usize) -> Self {
+            Self { count: BufferCount { pixels: HashMap::new(), copied: 0, pixel_limit }, copies: Copies::default() }
+        }
+
+        fn draw(&mut self, surface: &ObjectId, pixels: usize) -> Result<(), RefusalReason> {
+            let Sizes(sizes, next) = self.copies.reserve(&mut self.count, surface, pixels)?;
+            sizes[*next] = pixels;
+            *next = 1 - *next;
+            self.check();
+            Ok(())
+        }
+
+        /// What there is must not be more than what counts.
+        fn check(&self) {
+            let current = self.copies.current.values().map(|copies| {
+                assert!(copies.targets.0.iter().sum::<usize>() <= copies.counted);
+                copies.counted
+            });
+            let dead = self.copies.dead.iter().map(|(_, counted)| counted);
+            assert_eq!(self.count.copied, current.sum::<usize>() + dead.sum::<usize>());
+        }
+
+        /// The end of a frame. Tells how many were freed, and whether there is more room.
+        fn free(&mut self) -> (usize, bool) {
+            let freed = self.copies.take_dead(&mut self.count).len();
+            self.check();
+            (freed, std::mem::take(&mut self.copies.made_room))
+        }
+    }
+
+    #[test]
+    fn both_textures_count_from_the_first_copy_on() {
+        let [first, second] = ids();
+        let mut f = Fixture::new(50);
+        for _ in 0..3 {
+            assert_eq!(f.draw(&first, 10), Ok(()));
+            assert_eq!(f.count.copied, 20);
+        }
+        assert_eq!(f.draw(&second, 16), Err(RefusalReason::MemoryLimit));
+        assert_eq!(f.count.copied, 20, "what is refused does not count");
+        assert_eq!(f.draw(&second, 15), Ok(()));
+        assert_eq!(f.count.copied, 50);
+        assert_eq!(f.free(), (0, false));
+    }
+
+    #[test]
+    fn copies_and_buffers_share_the_limit() {
+        let [buffer, surface] = ids();
+        let mut f = Fixture::new(100);
+        assert_eq!(f.draw(&surface, 20), Ok(()));
+        assert_eq!(f.count.admit(6, 10), Ok(()));
+        assert_eq!(f.count.admit(61, 1), Err(RefusalReason::MemoryLimit));
+        f.count.pixels.insert(buffer, 60);
+        assert_eq!(f.draw(&surface, 21), Err(RefusalReason::MemoryLimit));
+        assert_eq!(f.draw(&surface, 20), Ok(()));
+    }
+
+    #[test]
+    fn the_texture_that_still_has_the_old_size_counts() {
+        let [surface] = ids();
+        let mut f = Fixture::new(100);
+        f.draw(&surface, 40).unwrap();
+        f.draw(&surface, 40).unwrap();
+        f.draw(&surface, 10).unwrap();
+        assert_eq!(f.count.copied, 50);
+        assert_eq!(f.free(), (0, true), "less than before");
+        f.draw(&surface, 10).unwrap();
+        assert_eq!(f.count.copied, 20);
+        assert_eq!(f.free(), (0, true));
+        // Larger again: the other one is replaced with the copy after.
+        f.draw(&surface, 40).unwrap();
+        assert_eq!(f.count.copied, 80);
+        assert_eq!(f.free(), (0, false));
+    }
+
+    #[test]
+    fn a_surface_that_stops_needing_copies_gives_them_back_after_the_frame() {
+        let [first, second] = ids();
+        let mut f = Fixture::new(20);
+        f.draw(&first, 10).unwrap();
+        assert!(!f.copies.forget(&second), "it has none");
+        assert!(f.copies.forget(&first));
+        f.check();
+        assert_eq!(f.draw(&second, 10), Err(RefusalReason::MemoryLimit), "still there and counted");
+
+        // Before the next frame they make room, and go after it.
+        f.copies.make_room(&mut f.count);
+        f.check();
+        assert_eq!(f.draw(&second, 10), Ok(()));
+        assert_eq!(f.free(), (1, true));
+        assert_eq!(f.free(), (0, false), "once");
+        assert_eq!(f.count.copied, 20);
+
+        // Nothing is left when it needs them again, and nothing in the end.
+        assert!(f.copies.forget(&second));
+        assert_eq!(f.free(), (1, true));
+        assert_eq!(f.draw(&first, 10), Ok(()));
+        f.copies.forget(&first);
+        assert_eq!(f.free(), (1, true));
+        assert_eq!((f.count.copied, f.copies.current.len()), (0, 0));
+    }
+
+    #[test]
+    fn copies_go_on_when_the_limit_is_lowered() {
+        let [surface] = ids();
+        let mut f = Fixture::new(20);
+        f.draw(&surface, 10).unwrap();
+        f.count.pixel_limit = 5;
+        assert_eq!(f.draw(&surface, 10), Ok(()));
+        assert_eq!(f.draw(&surface, 4), Ok(()));
+        assert_eq!(f.draw(&surface, 10), Err(RefusalReason::MemoryLimit), "more than before");
     }
 }
 

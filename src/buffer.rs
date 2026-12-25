@@ -1,9 +1,11 @@
 //! Conversion of client buffers into `slint::Image`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use smithay::backend::renderer::buffer_dimensions;
 use smithay::backend::renderer::utils::{RendererSurfaceState, RendererSurfaceStateUserData};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface};
@@ -11,7 +13,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Buffer as BufferCoord, Logical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::{
     is_sync_subsurface, with_surface_tree_upward, BufferAssignment, RectangleKind, RegionAttributes, SurfaceAttributes,
-    TraversalAction,
+    SurfaceData, TraversalAction,
 };
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
@@ -139,15 +141,9 @@ fn is_shm(buffer: &WlBuffer) -> bool {
 }
 
 /// Whether the viewport of a surface leaves the buffer whole.
-fn has_whole_source(surface: &RendererSurfaceState) -> bool {
+pub fn has_whole_source(surface: &RendererSurfaceState) -> bool {
     let size = surface.buffer_size();
     size.zip(surface.view()).is_some_and(|(size, view)| view.src == Rectangle::from_size(size.to_f64()))
-}
-
-/// Whether the image of a surface is what the source of its viewport names, and nothing else of
-/// the buffer. If not, the image is that of the whole buffer: Slint gets buffers on the GPU whole.
-pub fn shows_source(surface: &RendererSurfaceState) -> bool {
-    has_whole_source(surface) || surface.buffer().is_some_and(|buffer| is_shm(buffer))
 }
 
 /// The source of the viewport of a surface in pixels of its buffer, or `None` for all of it.
@@ -155,10 +151,20 @@ fn source_in_buffer(surface: &RendererSurfaceState, size: (i32, i32)) -> Option<
     if has_whole_source(surface) {
         return None;
     }
-    let [start, _, _, end] =
-        corners_in_buffer(surface.view()?.src, surface.buffer_scale(), surface.buffer_transform(), size.into());
+    let source = surface.view()?.src;
+    Some(rectangle_in_buffer(source, surface.buffer_scale(), surface.buffer_transform(), size.into()))
+}
+
+/// What [`corners_in_buffer`] are the corners of.
+fn rectangle_in_buffer(
+    source: Rectangle<f64, Logical>,
+    scale: i32,
+    transform: Transform,
+    size: Size<i32, BufferCoord>,
+) -> Rectangle<f64, BufferCoord> {
+    let [start, _, _, end] = corners_in_buffer(source, scale, transform, size);
     let size = Size::from(((end.x - start.x).abs(), (end.y - start.y).abs()));
-    Some(Rectangle::new((start.x.min(end.x), start.y.min(end.y)).into(), size))
+    Rectangle::new((start.x.min(end.x), start.y.min(end.y)).into(), size)
 }
 
 /// Where the corners of what a surface shows are in its buffer, in pixels of the buffer and not
@@ -199,13 +205,88 @@ fn point_in_buffer(x: f64, y: f64, transform: Transform, size: Size<f64, BufferC
     .into()
 }
 
+/// Whether width and height are swapped by a transform.
+fn is_turned(transform: Transform) -> bool {
+    matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270)
+}
+
+/// What a surface shows of a buffer on the GPU, if that is not all of it the way it is: Slint can
+/// only show such a buffer whole, so this is drawn into a texture of our own (`crate::gpu_pass`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuPart {
+    /// The width and height of the buffer.
+    buffer: (u32, u32),
+    /// The same pixels that would be shown of a wl_shm buffer.
+    part: Area,
+    transform: Transform,
+}
+
+impl GpuPart {
+    /// `size` is that of the buffer. `None` if the buffer is to be shown whole and the way it is.
+    pub fn of(surface: &RendererSurfaceState, size: (u32, u32)) -> Option<Self> {
+        let in_buffer = |size| source_in_buffer(surface, size);
+        let source = in_buffer((i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?));
+        Self::new(source, surface.buffer_transform(), size)
+    }
+
+    fn new(source: Option<Rectangle<f64, BufferCoord>>, transform: Transform, size: (u32, u32)) -> Option<Self> {
+        let (width, height) = (i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?);
+        let part = shown_part(width, height, source);
+        let is_whole = part == shown_part(width, height, None);
+        let is_empty = part.width() == 0 || part.height() == 0;
+        (!is_empty && (!is_whole || transform != Transform::Normal)).then_some(Self { buffer: size, part, transform })
+    }
+
+    /// The width and height of what is shown, upright, in pixels of the buffer.
+    pub fn size(&self) -> (u32, u32) {
+        // Not more than those of the buffer.
+        let (width, height) = (self.part.width() as u32, self.part.height() as u32);
+        if is_turned(self.transform) {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// Which points of the buffer are the corners of what is shown: top left, top right, bottom
+    /// left and bottom right, as fractions of the width and height of the buffer. They count from
+    /// the first row in memory, which is the bottom of a buffer that is `y_inverted`.
+    pub fn corners(&self, y_inverted: bool) -> [(f64, f64); 4] {
+        let Self { buffer, part, transform } = self;
+        [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| {
+            // In a part of one by one.
+            let point = point_in_buffer(x, y, *transform, (1.0, 1.0).into());
+            let x = (part.left as f64 + point.x * part.width() as f64) / f64::from(buffer.0);
+            let y = (part.top as f64 + point.y * part.height() as f64) / f64::from(buffer.1);
+            (x, if y_inverted { 1.0 - y } else { y })
+        })
+    }
+}
+
+/// How often a buffer was attached to a surface, for commits that were applied.
+#[derive(Default)]
+struct AttachedBuffers(AtomicUsize);
+
+/// Tells whether a surface got a buffer since this was last asked, be it the same one: a client
+/// can have drawn into that again. The damage does not say so. There may be none, and with a
+/// transform smithay 0.7.0 looks for it in the wrong place, which can be outside of the buffer.
+pub fn attached_buffers(states: &SurfaceData) -> usize {
+    states.data_map.get::<AttachedBuffers>().map_or(0, |AttachedBuffers(count)| count.load(Ordering::Relaxed))
+}
+
 /// Has a new scale, transform or opaque region take effect that a client committed without a new
 /// buffer, for the surfaces smithay is about to look at because of the commit.
 ///
 /// smithay 0.7.0 looks at scale and transform of a surface only together with a new buffer, and at
 /// its opaque region only with a new buffer or view, while the protocol has all of them count from
 /// the commit on. So smithay is given the buffer it has once more, which it neither releases nor
-/// takes for damaged. Buffers on the GPU are left alone.
+/// takes for damaged.
+///
+/// It would show nothing if it could not tell the size of the buffer anymore, which is the case for
+/// one of the driver's own protocol that was destroyed. Such a surface stays as it is until it gets
+/// another buffer. The opaque region is not looked at for buffers on the GPU.
+///
+/// This also counts what [`attached_buffers`] tells.
 pub fn note_transforms(surface: &WlSurface) {
     if is_sync_subsurface(surface) {
         return;
@@ -217,6 +298,11 @@ pub fn note_transforms(surface: &WlSurface) {
         |_, states, _| {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let attributes = attributes.current();
+            if let Some(BufferAssignment::NewBuffer(_)) = &attributes.buffer {
+                states.data_map.insert_if_missing_threadsafe(AttachedBuffers::default);
+                let AttachedBuffers(count) = states.data_map.get().expect("inserted above");
+                count.fetch_add(1, Ordering::Relaxed);
+            }
             let region = attributes.opaque_region.as_ref().map(region_hash);
             states.data_map.insert_if_missing_threadsafe(SeenOpaqueRegion::default);
             let seen = states.data_map.get::<SeenOpaqueRegion>().expect("inserted above");
@@ -226,7 +312,10 @@ pub fn note_transforms(surface: &WlSurface) {
             let turned = data.buffer_transform() != attributes.buffer_transform.into();
             let scaled = data.buffer_scale() != attributes.buffer_scale;
             if attributes.buffer.is_none() && (turned || scaled || region_changed) {
-                let shown = data.buffer().filter(|buffer| is_shm(buffer) || get_single_pixel_buffer(buffer).is_ok());
+                let shown = data.buffer().filter(|buffer| {
+                    let on_gpu = !is_shm(buffer) && get_single_pixel_buffer(buffer).is_err();
+                    !on_gpu || (turned || scaled) && buffer_dimensions(buffer).is_some()
+                });
                 attributes.buffer = shown.map(|buffer| BufferAssignment::NewBuffer(WlBuffer::clone(buffer)));
             }
         },
@@ -446,7 +535,7 @@ fn upright_pixels(src: &[u8], extent: &Extent, part: Area, transform: Transform)
         let y = if from_bottom { part.bottom - 1 - y } else { part.top + y };
         &src[offset + y * stride..][part.left * 4..part.right * 4]
     };
-    let turned = matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270);
+    let turned = is_turned(transform);
     let (width, height) = if turned { (part.height(), part.width()) } else { (part.width(), part.height()) };
     let mut pixels = to_be_overwritten(src, extent, part, width, height);
     let out = pixels.make_mut_slice();
@@ -598,6 +687,91 @@ mod tests {
         }
     }
 
+    fn gpu_part(source: Option<(f64, f64, f64, f64)>, scale: i32, transform: Transform) -> Option<GpuPart> {
+        let source = source.map(|(x, y, width, height)| {
+            let source = Rectangle::new((x, y).into(), (width, height).into());
+            rectangle_in_buffer(source, scale, transform, (100, 60).into())
+        });
+        GpuPart::new(source, transform, (100, 60))
+    }
+
+    #[test]
+    fn only_a_part_or_a_transform_is_drawn_for_a_buffer_on_the_gpu() {
+        assert_eq!(gpu_part(None, 1, Transform::Normal), None);
+        assert_eq!(gpu_part(Some((0.0, 0.0, 100.0, 60.0)), 1, Transform::Normal), None);
+        assert_eq!(gpu_part(Some((0.0, 0.0, 50.0, 30.0)), 2, Transform::Normal), None);
+        // What is left out is less than half a pixel, so all of them are shown.
+        assert_eq!(gpu_part(Some((0.25, 0.0, 99.5, 59.75)), 1, Transform::Normal), None);
+
+        assert!(gpu_part(Some((0.0, 0.0, 99.0, 60.0)), 1, Transform::Normal).is_some());
+        assert!(gpu_part(Some((0.0, 1.0, 100.0, 59.0)), 1, Transform::Normal).is_some());
+        for transform in &TRANSFORMS[1..] {
+            assert!(gpu_part(None, 1, *transform).is_some(), "{transform:?}");
+        }
+        // There are no such buffers, and no textures for them.
+        assert_eq!(GpuPart::new(None, Transform::_90, (0, 60)), None);
+        assert_eq!(GpuPart::new(None, Transform::_90, (u32::MAX, 60)), None);
+    }
+
+    /// A source of 6.5 to 27.5 by 11 to 25.5 pixels, as above, of which 6 to 28 by 11 to 26 is
+    /// shown without a transform.
+    #[test]
+    fn corners_of_what_is_drawn_for_every_transform() {
+        for (transform, size, corners) in [
+            (Transform::Normal, (22, 15), [(6, 11), (28, 11), (6, 26), (28, 26)]),
+            (Transform::_90, (22, 15), [(11, 54), (11, 32), (26, 54), (26, 32)]),
+            (Transform::_180, (22, 15), [(94, 49), (72, 49), (94, 34), (72, 34)]),
+            (Transform::_270, (22, 15), [(89, 6), (89, 28), (74, 6), (74, 28)]),
+            (Transform::Flipped, (22, 15), [(94, 11), (72, 11), (94, 26), (72, 26)]),
+            (Transform::Flipped90, (22, 15), [(11, 6), (11, 28), (26, 6), (26, 28)]),
+            (Transform::Flipped180, (22, 15), [(6, 49), (28, 49), (6, 34), (28, 34)]),
+            (Transform::Flipped270, (22, 15), [(89, 54), (89, 32), (74, 54), (74, 32)]),
+        ] {
+            let part = gpu_part(Some((3.25, 5.5, 10.5, 7.25)), 2, transform).unwrap();
+            assert_eq!(part.size(), size, "{transform:?}");
+            for y_inverted in [false, true] {
+                for ((x, y), expected) in part.corners(y_inverted).into_iter().zip(corners) {
+                    let expected = (expected.0, if y_inverted { 60 - expected.1 } else { expected.1 });
+                    let found = (x * 100.0, y * 60.0);
+                    let off = (found.0 - f64::from(expected.0)).abs() + (found.1 - f64::from(expected.1)).abs();
+                    assert!(off < 1e-9, "{transform:?} {y_inverted}: {found:?} instead of {expected:?}");
+                }
+            }
+        }
+    }
+
+    /// Takes the pixels from where the corners say, and compares them with what the conversion of
+    /// a wl_shm buffer makes of the same part.
+    #[test]
+    fn what_is_drawn_has_the_pixels_of_a_converted_buffer() {
+        let (width, height) = (100, 60);
+        let src: Vec<u8> = (0..width * height * 4).map(|i| (i % 251) as u8).collect();
+        let format = wl_shm::Format::Argb8888;
+        let data = BufferData { offset: 0, width: 100, height: 60, stride: 400, format };
+        let extent = extent(src.len(), &data).unwrap();
+        for transform in TRANSFORMS {
+            for source in [None, Some((3.25, 5.5, 10.5, 7.25)), Some((10.1, 0.3, 0.2, 20.0))] {
+                let Some(drawn) = gpu_part(source, 2, transform) else { continue };
+                let pixels = converted(&src, &extent, drawn.part, transform, None);
+                assert_eq!((pixels.width(), pixels.height()), drawn.size(), "{transform:?} {source:?}");
+                for y_inverted in [false, true] {
+                    let [start, right, bottom, _] = drawn.corners(y_inverted);
+                    for (i, pixel) in pixels.as_slice().iter().enumerate() {
+                        let u = ((i as u32 % pixels.width()) as f64 + 0.5) / f64::from(pixels.width());
+                        let v = ((i as u32 / pixels.width()) as f64 + 0.5) / f64::from(pixels.height());
+                        let x = start.0 + u * (right.0 - start.0) + v * (bottom.0 - start.0);
+                        let y = start.1 + u * (right.1 - start.1) + v * (bottom.1 - start.1);
+                        let row = (y * height as f64) as usize;
+                        let row = if y_inverted { height - 1 - row } else { row };
+                        let start = (row * width + (x * width as f64) as usize) * 4;
+                        let [b, g, r, a] = src[start..start + 4].try_into().unwrap();
+                        assert_eq!(*pixel, Rgba8Pixel { r, g, b, a }, "{transform:?} {source:?} {y_inverted} {i}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn damage_is_relative_to_the_part() {
         let part = area(10, 20, 50, 50);
@@ -649,11 +823,8 @@ mod tests {
             let extent = extent(len, &data).expect("a buffer that is shown");
             for transform in TRANSFORMS {
                 let pixels = converted(&src, &extent, part, transform, None);
-                let turned = matches!(
-                    transform,
-                    Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
-                );
-                let size = if turned { (part.height(), part.width()) } else { (part.width(), part.height()) };
+                let size =
+                    if is_turned(transform) { (part.height(), part.width()) } else { (part.width(), part.height()) };
                 assert_eq!((pixels.width() as usize, pixels.height() as usize), size, "{transform:?}");
                 let part_size = Size::from((part.width() as f64, part.height() as f64));
                 for (i, pixel) in pixels.as_slice().iter().enumerate() {

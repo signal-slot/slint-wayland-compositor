@@ -1,15 +1,14 @@
 # Cropping, rotating and flipping buffers on the GPU
 
-For the owner, to decide from before 0.1.0. Nothing described here is implemented.
-
-**In short:** implement option (b), a pass on the GPU by this crate, now. It needs no change of the
-public API, so nothing has to be decided about `View` or `WaylandView` for this before 0.1.0. A
-Raspberry Pi 5 has to confirm it.
+Option (b), a pass on the GPU by this crate, is implemented. It needed no change of the public API, so
+nothing has to be decided about `View` or `WaylandView` for this before 0.1.0. A Raspberry Pi 5 still has
+to confirm it. The rest of this document is how that was chosen; [As built](#as-built) has what is
+different from it.
 
 **The problem.** A client can show a part of its buffer (`wp_viewport.set_source`, in surface
 coordinates, in steps of 1/256) and say that the content is turned or flipped
-(`wl_surface.set_buffer_transform`, eight values). For buffers on the GPU both are ignored:
-`src/gpu.rs` hands Slint the whole texture. Few clients are affected: in the survey of plan #748 (with
+(`wl_surface.set_buffer_transform`, eight values). For buffers on the GPU both were ignored:
+`src/gpu.rs` handed Slint the whole texture. Few clients are affected: in the survey of plan #748 (with
 shared memory), GStreamer's `waylandsink` flipped or turned by 180°, and only `weston-scaler` cropped.
 
 **What *tried* means.** A scratch program outside of the repository, with borrowed textures, Slint 1.19.0
@@ -53,11 +52,13 @@ one of our own, which Slint gets. Only surfaces with a partial source or a trans
 
 - **Right?** The corners of the source, mapped into the buffer, are the texture coordinates. All eight
   transforms were right with a whole and with a fractional source (tried). Slint cannot mix in pixels
-  from outside, as the texture ends there. A fractional source is resampled once more than in (a).
-- **Texture:** per surface, as two can show one buffer differently. Its size is that of the source in
-  buffer pixels, cut to the buffer and rounded up, turned with the transform. RGBA8, without blending:
+  from outside, as the texture ends there. A fractional source is rounded to whole pixels of the buffer
+  like for shared memory (half a pixel outwards, at least the one in the middle), so both kinds of buffer
+  look alike and nothing is resampled in the pass.
+- **Texture:** per surface, as two can show one buffer differently. Its size is that of the rounded
+  source in buffer pixels, turned with the transform. RGBA8, without blending:
   premultiplied colours stay as they are, and are not to be corrected here.
-- **Drawn** once for each commit that is shown, as clients draw into the same buffer again, and when
+- **Drawn** once for each commit with a buffer that is shown, as clients draw into the same buffer again, and when
   only source or transform changed.
 - **Two textures, used in turn.** Slint compares borrowed textures by id, size and origin (core,
   `graphics/image.rs`). One that is drawn again is the same image, and cached layers keep the old
@@ -87,7 +88,7 @@ touched only there.
 **What can go wrong.** A driver refuses the shader or the framebuffer: show the buffer as today and say so
 once. A later Slint relies on more state: look at the pictures again with each update.
 
-**API.** None. The documentation of `set_gpu_memory_limit()` has to mention the copies.
+**API.** None. The documentation of `set_gpu_memory_limit()` mentions the copies.
 
 ## (c) Only the origin of the borrowed texture
 
@@ -102,7 +103,7 @@ request has an answer for "not supported", and a dmabuf is created before it is 
 Without `wp_viewporter`, clients would lose the destination size too, which fractional scales need. What is
 left is a sentence in the README.
 
-## Recommendation: (b), now
+## Recommendation: (b)
 
 It is right for all that the protocols allow, costs other clients nothing, and every application gets upright
 images, also with an item of its own. (a) is cheaper for the GPU but leaves the work to applications. If a
@@ -110,20 +111,22 @@ board shows (b) to be too slow, (a) can follow; with Q1 and Q5 done as proposed,
 source rectangle and a transform in Slint's `BorrowedOpenGLTextureBuilder` would make the pass unnecessary:
 worth a proposal to Slint.
 
-**Outline**, after `shm-transforms`, which changes `src/state.rs` too:
+## As built
 
-- `src/geometry.rs`, or what the items for shared memory leave: size of the result and corners in the buffer,
-  from source, buffer size, scale and transform. Both kinds of buffers have to use the same mapping.
-- `src/gpu_pass.rs`: `Pass` (program, vertex buffer, framebuffer; made when first needed) with
-  `draw(source, target, corners)`, and `SavedState`, which puts the state back when dropped.
-- `src/gpu.rs`: `GpuImporter` has the two textures of each surface, `show(surface, buffer, geometry)` and
-  `forget_surface()`. `admit()` counts their pixels, but not towards `MAX_GPU_BUFFERS`.
-- `src/state.rs`: `Source` gets the geometry. `update_image()` sends a buffer that needs the pass through
-  `pending_imports` even if it has a texture. `destroyed()` queues the textures. `retry_refused()` also runs
-  when memory on the GPU was freed or its limit raised.
-- Tests without a GPU: unit tests of the mapping (transforms, scale, fractions, a source beyond the buffer)
-  and of the limit. Slint's testing backend has no OpenGL, so the protocol tests cannot reach the pass; a
-  program under Xvfb can give `Pass` a plain texture and compare pixels.
+- `src/buffer.rs`: `GpuPart` has what is to be drawn: the part, rounded by the function shared memory
+  uses, the size of the copy and the corners, for `y_inverted` buffers as well. `GpuPart::of()` is `None`
+  for a surface that needs no pass.
+- `src/gpu_pass.rs`: `Pass` draws and puts the state of OpenGL back, `Targets` are the two textures.
+- `src/gpu.rs`: `GpuImporter::draw_copy()` and `forget_copies()`, and `Copies` with what they count. Both
+  textures count from the first copy on, but not towards `MAX_GPU_BUFFERS`.
+- `src/state.rs`: `Source::drawn` has what was drawn. `update_image()` sends a surface that needs the pass
+  through `pending_imports` even if its buffer has a texture. `retry_refused()` also runs when something on
+  the GPU was freed or its limit raised.
+- A transform or buffer scale that is committed without a buffer now counts at once for buffers on the GPU,
+  too, except for a destroyed buffer of a driver's own protocol, whose size smithay cannot tell anymore.
+- `BottomLeft` of (c) is not used as a shortcut for `Flipped180`.
+- Tests: the mapping and the counting without OpenGL, and `src/gpu_part_tests.rs` from the commit to the
+  pixels with Mesa's software rasterizer, with an ordinary texture in place of a dmabuf.
 
 **The Raspberry Pi 5 has to confirm**, with FemtoVG and Skia and a client whose dmabuf has four different
 corners:
