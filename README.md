@@ -118,6 +118,8 @@ cursor).
 
 Programs the compositor starts run with its user and groups. Where it runs as root, or in the groups
 `video`, `render` and `input` for the linuxkms backend, so do they, and they can open those devices.
+They inherit its environment as well, with `WAYLAND_DISPLAY` set to its socket and without
+`WAYLAND_SOCKET`.
 
 The names on other distributions:
 
@@ -176,7 +178,7 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 
 [`examples/minimal`](examples/minimal) shows a small on-screen keyboard while a text field of a client
 has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all there is to it. It stays
-away while an input method client is connected, which brings a keyboard of its own:
+away while an input method client is connected, which is expected to bring a keyboard of its own:
 `--input-method <command>` starts one.
 
 [`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
@@ -193,7 +195,12 @@ system on Slint's linuxkms backend, see its README.
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
   Programs that only know the older text-input-v1, like those of Qt 6.4 to 6.6, are served as well.
-- The same from an on-screen keyboard that is a client (input-method-v2). As an input method learns
+  GTK 3 and GTK 4 use text-input-v3 by default, and Qt from 6.7 on (6.12.1 was run, 6.4.2 does not
+  have it). A client whose `GTK_IM_MODULE` or `QT_IM_MODULE` selects another input method may use
+  neither, and programs the compositor starts inherit these variables from it.
+- The same from a client that is an input method (input-method-v2) and needs no other protocol for
+  it, such as an on-screen keyboard in an ordinary window. The input methods tried from Ubuntu 24.04
+  (fcitx5, phosh-osk-stub, Maliit, ibus-wayland) do not work this way. As an input method learns
   what is typed and can type anything, only clients the application chose may be one: a program
   started with `Compositor::spawn_input_method()`, or a connection handed to
   `Compositor::add_input_method()`. The first of them to ask is the input method. Its windows are
@@ -276,9 +283,13 @@ only the two measured demos built, before the launcher's shadows became gradient
   second ends without a click, and so does a tap when the second finger is on something that is not
   the window of a client. If the first finger is still down when the second lifts after that half
   second, it counts as a new press. This was checked with simulated touches only, not on a touch screen.
-- Popups of input methods (`zwp_input_popup_surface_v2`), like lists of candidates, are not shown,
-  and an input method that grabs the keyboard gets no keys: they go on to the focused client. So
-  input methods that compose text from the keys of a keyboard do not work, on-screen keyboards do.
+- Input methods that compose text from the keys of a keyboard, such as fcitx5 and IBus, do not work
+  over input-method-v2: their popups (`zwp_input_popup_surface_v2`), like lists of candidates, are
+  not shown, a keyboard grab gets no keys (they go on to the focused client), and there is no
+  virtual-keyboard protocol, without which fcitx5 does not ask to be the input method. fcitx5 does
+  work through its GTK and Qt modules, which talk to it over D-Bus: run it as an ordinary client in
+  a D-Bus session and set `GTK_IM_MODULE=fcitx` or `QT_IM_MODULE=fcitx` for the other clients. Their
+  text fields then do not use text input, so a keyboard of the user interface does not appear.
 - While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
 - A menu of a client stays open, and keeps the keyboard, when the user interface is clicked outside
@@ -287,7 +298,20 @@ only the two measured demos built, before the launcher's shadows became gradient
   `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
   a click of the left button (272) on nothing.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
-- During a drag the cursor does not show whether a drop would be accepted.
+- Drag and drop needs clients that use version 3 of `wl_data_device_manager`: a drag passes over the
+  windows of a client with an older version as if they were not there. Of the programs tried on
+  Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind version 1, and their clipboard works.
+  Dragging to an EFL 1.27 test program did not work either.
+- Popups, like menus, are kept within the window of the user interface when they open or their client
+  places them again, if the client allows it and the user interface tells where the windows are, as
+  `ShellSurfaceItem` does. They do not follow a window that moves, and they are not kept within what
+  the user interface leaves free, so a task bar can cover the end of a menu.
+- Scrolling with a touchpad moves clients a quarter as far as it should, because Slint does not say
+  whether a wheel scrolled.
+- Which window a dialog belongs to (`xdg_toplevel.set_parent`) is not told to the user interface, so
+  the dialog is neither placed over that window nor kept above it.
+- There is no pointer-constraints or relative-pointer: the pointer cannot be locked, and browsers
+  tell the page that it is.
 - A cursor that a client draws itself is part of its `ShellSurfaceItem`, so what the user interface
   puts above that window covers it.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
