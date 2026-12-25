@@ -1,7 +1,7 @@
 //! The part of a buffer in shared memory that the source of a viewport names is all that is
 //! shown of it, and all that is copied.
 
-use wayland_client::protocol::wl_shm::Format;
+use wayland_client::protocol::{wl_output::Transform, wl_shm::Format, wl_surface::WlSurface};
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 
 use crate::client::{Damage, Extra};
@@ -280,4 +280,110 @@ pub fn hostile_sources_end_only_the_client() {
         state.paint_pixels(qh, (100, 60), Format::Argb8888, drawing(1), &[EVERYTHING]);
     });
     scene.expect_error("wp_viewport", outside);
+}
+
+/// A synchronized subsurface of 40 by 30 pixels with the first drawing, and its viewport.
+fn window_with_subsurface() -> (DamagedWindow, WlSurface, wp_viewport::WpViewport) {
+    let window = DamagedWindow::new();
+    let (sender, receiver) = channel();
+    window.client.run(move |state, qh| {
+        let (surface, _) = state.subsurface_in(qh, state.surface(), (5, 6));
+        state.attach_pixels(qh, &surface, (40, 30), drawing(1), (0, 0));
+        let viewport = state.new_viewport(qh, &surface);
+        surface.commit();
+        state.commit();
+        sender.send((surface, viewport)).unwrap();
+    });
+    window.fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    let (surface, viewport) = receiver.recv().unwrap();
+    (window, surface, viewport)
+}
+
+/// Checks what the subsurface shows, and in which size.
+#[track_caller]
+fn assert_subsurface_shows(
+    mut toplevel: Toplevel,
+    size: (f32, f32),
+    pixels: (i32, i32),
+    expected: impl Fn(i32, i32) -> u32,
+) {
+    toplevel.views.remove(0);
+    assert_eq!((toplevel.views[0].width, toplevel.views[0].height), size);
+    assert_shows(&toplevel, pixels, expected);
+}
+
+/// smithay commits what is pending on a synchronized subsurface when the window commits.
+pub fn uncommitted_state_of_a_subsurface_waits_for_its_commit() {
+    let (window, surface, viewport) = window_with_subsurface();
+    let fixture = &window.fixture;
+    let shown = |title| fixture.wait_for_toplevel(title, |_| true);
+
+    window.client.run(move |state, _| {
+        viewport.set_source(12.0, 3.0, 5.0, 6.0);
+        state.set_title("source");
+        state.commit();
+    });
+    assert_subsurface_shows(shown("source"), (40.0, 30.0), (40, 30), drawing(1));
+
+    let changed = surface.clone();
+    window.client.run(move |state, qh| {
+        state.attach_pixels(qh, &changed, (100, 60), drawing(2), (0, 0));
+        state.set_title("buffer");
+        state.commit();
+    });
+    assert_subsurface_shows(shown("buffer"), (40.0, 30.0), (40, 30), drawing(1));
+
+    // All of it counts once it is committed.
+    let changed = surface.clone();
+    window.client.run(move |state, _| {
+        changed.commit();
+        state.set_title("committed");
+        state.commit();
+    });
+    assert_subsurface_shows(shown("committed"), (5.0, 6.0), (5, 6), drawing_from(2, (12, 3)));
+}
+
+/// The scale counts together with a buffer, so there is one that is committed, but not with it.
+pub fn uncommitted_scale_of_a_subsurface_waits_for_its_commit() {
+    let (window, surface, _) = window_with_subsurface();
+    let changed = surface.clone();
+    window.client.run(move |state, qh| {
+        state.attach_pixels(qh, &changed, (100, 60), drawing(2), (0, 0));
+        changed.commit();
+        changed.set_buffer_scale(2);
+        changed.set_buffer_transform(Transform::_90);
+        state.set_title("two");
+        state.commit();
+    });
+    let toplevel = window.fixture.wait_for_toplevel("two", |_| true);
+    assert_subsurface_shows(toplevel, (100.0, 60.0), (100, 60), drawing(2));
+
+    window.client.run(move |state, qh| {
+        state.attach_pixels(qh, &surface, (100, 60), drawing(3), (0, 0));
+        surface.commit();
+        state.set_title("three");
+        state.commit();
+    });
+    let toplevel = window.fixture.wait_for_toplevel("three", |_| true);
+    assert_eq!((toplevel.views[1].width, toplevel.views[1].height), (30.0, 50.0));
+}
+
+/// The source is outside of the buffer that is shown, and inside of the one that is to come.
+pub fn preparing_a_larger_buffer_for_a_subsurface_is_no_error() {
+    let (window, surface, viewport) = window_with_subsurface();
+    window.client.run(move |state, qh| {
+        viewport.set_source(100.0, 80.0, 20.0, 10.0);
+        state.commit();
+        state.attach_pixels(qh, &surface, (120, 90), drawing(2), (0, 0));
+        state.commit();
+        surface.commit();
+        state.set_title("two");
+        state.commit();
+    });
+    window.fixture.wait("the end of the commits", || {
+        window.fixture.toplevel("two").is_some() || window.client.connection.protocol_error().is_some()
+    });
+    assert!(window.client.connection.protocol_error().is_none(), "{:?}", window.client.connection.protocol_error());
+    let toplevel = window.fixture.toplevel("two").unwrap();
+    assert_subsurface_shows(toplevel, (20.0, 10.0), (20, 10), drawing_from(2, (100, 80)));
 }

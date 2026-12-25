@@ -36,6 +36,7 @@ use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 use crate::limits::{self, end_client, identify, ShmPools};
 use crate::objects;
 use crate::state::{ClientState, State};
+use crate::uncommitted::keep_during_commit;
 
 /// Where damage and regions end, in both directions. No surface gets anywhere near it, and what
 /// is within it can still be multiplied by a buffer scale of up to 127 without overflowing.
@@ -119,7 +120,17 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
             }
         }
         let is_callback = matches!(request, Request::Frame { .. });
-        <CompositorState as Dispatch<_, _, Self>>::request(state, client, surface, request, data, display, data_init);
+        let is_commit = matches!(request, Request::Commit);
+        let forward = || {
+            <CompositorState as Dispatch<_, _, Self>>::request(
+                state, client, surface, request, data, display, data_init,
+            )
+        };
+        if is_commit {
+            keep_during_commit(surface, display, forward);
+        } else {
+            forward();
+        }
         // Not before, as smithay is what initializes the callback.
         if is_callback {
             note_callback(surface);
