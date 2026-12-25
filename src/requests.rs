@@ -37,6 +37,7 @@ use crate::limits::{self, end_client, identify, ShmPools};
 use crate::objects;
 use crate::state::{ClientState, State};
 use crate::uncommitted::keep_during_commit;
+use crate::MAX_SIZE;
 
 /// Where damage and regions end, in both directions. No surface gets anywhere near it, and what
 /// is within it can still be multiplied by a buffer scale of up to 127 without overflowing.
@@ -217,12 +218,17 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         state: &mut Self,
         client: &Client,
         subsurface: &WlSubsurface,
-        request: wl_subsurface::Request,
+        mut request: wl_subsurface::Request,
         data: &SubsurfaceUserData,
         display: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         use wl_subsurface::Request;
+        // smithay adds positions up without overflowing, so that one far away makes a window of
+        // some two billion pixels. From here on, the sum of all of them down a tree fits, too.
+        if let Request::SetPosition { x, y } = &mut request {
+            (*x, *y) = ((*x).clamp(-MAX_SIZE, MAX_SIZE), (*y).clamp(-MAX_SIZE, MAX_SIZE));
+        }
         // smithay takes the surface out of the list of siblings and then looks for its place
         // relative to itself, which can be beyond the end of the list.
         if let Request::PlaceAbove { sibling } | Request::PlaceBelow { sibling } = &request {

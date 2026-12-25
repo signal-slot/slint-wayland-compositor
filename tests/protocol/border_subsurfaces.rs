@@ -149,10 +149,12 @@ pub fn far_away() {
     let (outer, _) = border(&fixture, &client, None, [i32::MAX, 0, 10, 10], None);
     border(&fixture, &client, Some(&outer), [i32::MAX, 0, 10, 10], None);
     fixture.wait_for_toplevel("one", |t| t.views.len() == 5);
-    assert_eq!(input_area(&fixture.toplevel("one").unwrap()), WINDOW);
+    // The one up and to the left is brought to -65535 and counts from there. The others begin
+    // where the area ends, or beyond.
+    assert_eq!(input_area(&fixture.toplevel("one").unwrap()), (-65535.0, -65535.0, 65735.0, 65635.0));
 
     border(&fixture, &client, None, [65530, 0, 10, 10], None);
-    wait_for_input_area(&fixture, (0.0, 0.0, 65535.0, 100.0));
+    wait_for_input_area(&fixture, (-65535.0, -65535.0, 131070.0, 65635.0));
     assert!(client.is_connected());
 }
 

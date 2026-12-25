@@ -1127,6 +1127,31 @@ impl State {
         self.subcompositor.as_ref().expect("wl_subcompositor").get_subsurface(surface, parent, qh, ());
     }
 
+    /// A chain of subsurfaces below a surface, each at this position in the one above it and
+    /// with a square of one color. The surface is committed, too.
+    pub fn nest_subsurfaces_at(
+        &self,
+        qh: &QueueHandle<Self>,
+        root: &wl_surface::WlSurface,
+        levels: usize,
+        position: (i32, i32),
+        color: u32,
+    ) {
+        let subcompositor = self.subcompositor.as_ref().expect("wl_subcompositor");
+        let mut surfaces = vec![root.clone()];
+        for _ in 0..levels {
+            let surface = self.compositor().create_surface(qh, ());
+            let subsurface = subcompositor.get_subsurface(&surface, surfaces.last().unwrap(), qh, ());
+            subsurface.set_position(position.0, position.1);
+            surface.attach(Some(&self.buffer(qh, 10, 10, color)), 0, 0);
+            surfaces.push(surface);
+        }
+        // What a commit of a subsurface has waits for its parent, so from the leaf up.
+        for surface in surfaces.iter().rev() {
+            surface.commit();
+        }
+    }
+
     /// Creates a pool of shared memory and says it has another size now.
     pub fn resize_pool(&self, qh: &QueueHandle<Self>, size: i32) {
         self.pool(qh).resize(size);
