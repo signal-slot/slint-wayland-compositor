@@ -39,6 +39,7 @@ mod menu_switch;
 mod old_drags;
 mod opaque;
 mod refusals;
+mod refused_use;
 mod scale;
 mod submenu;
 mod subsurface_moves;
@@ -4065,6 +4066,13 @@ const TESTS: &[(&str, fn())] = &[
         "refused_the_menu_of_a_window_that_is_refused_is_closed",
         refusals::the_menu_of_a_window_that_is_refused_is_closed,
     ),
+    ("refused_window_releases_the_button_of_its_press", refused_use::releases_the_button_of_its_press),
+    ("refused_window_takes_its_cursor_along", refused_use::takes_its_cursor_along),
+    ("refused_window_ends_a_move_and_a_resize", refused_use::ends_a_move_and_a_resize),
+    ("refused_window_leaves_its_drag_going", refused_use::leaves_its_drag_going),
+    ("refused_window_is_not_activated", refused_use::is_not_activated),
+    ("refused_windows_in_turn_without_an_answer_to_configures", refused_use::in_turn_without_an_answer),
+    ("refused_windows_shown_by_freed_memory_without_an_answer", refused_use::shown_by_freed_memory_without_an_answer),
     ("buffer_damage_is_all_that_is_converted", buffer_damage_is_all_that_is_converted),
     ("surface_damage_is_scaled_with_the_buffer", surface_damage_is_scaled_with_the_buffer),
     ("surface_damage_goes_through_the_viewport", surface_damage_goes_through_the_viewport),

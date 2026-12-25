@@ -147,6 +147,9 @@ struct ToplevelEntry {
     mapped: bool,
     /// The UI has been told about this toplevel, which happens once it has content.
     announced: bool,
+    /// The toplevel was left because its buffer is refused, and its client was not looked at for
+    /// that since, see `leave_what_is_refused()`.
+    left_refused: bool,
     /// The client asked for an interactive move that lasts until the button is released.
     moving: bool,
     /// What the client or the UI want the toplevel to be. Giving it the size that goes
@@ -925,13 +928,14 @@ impl State {
         if std::mem::take(&mut self.shm_freed) {
             self.retry_refused();
         }
+        // Before the cursor is told, which changes when the pointer is taken from a window.
+        self.leave_what_is_refused();
         if std::mem::take(&mut self.cursor_changed) {
             self.queue(Event::CursorChanged(self.describe_cursor()));
         }
         if std::mem::take(&mut self.drag_changed) {
             self.queue(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
         }
-        self.leave_what_is_refused();
         let mut dirty: Vec<u32> = self.dirty.drain().collect();
         dirty.sort_unstable();
         for id in dirty {
@@ -962,8 +966,12 @@ impl State {
         self.note_gone_driver_buffers();
     }
 
-    /// Keys must not go on into what cannot be seen, because its buffer is refused: a window
-    /// hands the focus on, like one that is minimized, and a menu is closed.
+    /// Keys and the pointer must not go on into what cannot be seen, because its buffer is
+    /// refused: a window hands the focus on, like one that is minimized, and a menu is closed. A
+    /// press, move or resize ends with the item that got it.
+    ///
+    /// Handing on the focus configures windows, and a client can have that again and again. It
+    /// cannot be ended here, see [`State::limit_configures_of_client`]: its next commit is.
     fn leave_what_is_refused(&mut self) {
         let gone: Vec<u32> = self
             .toplevels
@@ -971,10 +979,16 @@ impl State {
             .filter(|entry| entry.announced && self.refused.contains_key(&entry.surface().id()))
             .map(|entry| entry.id)
             .collect();
-        for id in gone {
+        for entry in self.toplevels.iter_mut().filter(|entry| gone.contains(&entry.id)) {
+            entry.left_refused = true;
+        }
+        for &id in &gone {
             self.deactivate(id);
         }
         self.close_refused_menu();
+        for id in gone {
+            self.end_pointer_use(id);
+        }
     }
 
     /// Closes the menu that has a grab if it cannot be seen, or what it is a menu of.
@@ -2378,8 +2392,10 @@ impl State {
     /// input method only comes back from being minimized: the focus stays in the text field
     /// it types into.
     pub fn activate(&mut self, id: u32) {
-        // An id of a toplevel that is gone or hidden must not take the focus from the one that has it.
-        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id && t.mapped) else { return };
+        // An id of a toplevel that is gone, hidden or refused must not take the focus from the one
+        // that has it.
+        let can_be_seen = |t: &ToplevelEntry| t.mapped && !self.refused.contains_key(&t.surface().id());
+        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id && can_be_seen(t)) else { return };
         let for_typing = entry.input_method;
         if for_typing && std::mem::take(&mut entry.minimized) {
             self.dirty.insert(id);
@@ -2597,9 +2613,21 @@ impl State {
         self.end_pointer_use(id);
     }
 
-    /// Takes the pointer from a toplevel that is hidden or gone, and ends the press that was given
-    /// to it: the item that got it is gone as well, so the UI may never tell that the button is up,
-    /// and the next press would be taken for this one. If it does tell, that changes nothing.
+    /// Looks at the configures of a client that had a toplevel refused since it was last looked at.
+    fn limit_configures_of_refused(&mut self, object: &ObjectId) {
+        let mut left = false;
+        for entry in self.toplevels.iter_mut().filter(|t| t.left_refused && t.surface().id().same_client_as(object)) {
+            entry.left_refused = false;
+            left = true;
+        }
+        if left {
+            self.limit_configures_of_client(object);
+        }
+    }
+
+    /// Takes the pointer from a toplevel that is hidden, refused or gone, and ends the press that was
+    /// given to it: the item that got it is gone as well, so the UI may never tell that the button is
+    /// up, and the next press would be taken for this one. If it does tell, that changes nothing.
     ///
     /// A drag that began with the press goes on, and needs its release.
     fn end_pointer_use(&mut self, id: u32) {
@@ -2850,6 +2878,7 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.limit_configures_of_refused(&surface.id());
         self.presentation.commit(surface);
         move_subsurfaces(surface);
         note_transforms(surface);
@@ -2985,6 +3014,7 @@ impl XdgShellHandler for State {
             input_method,
             mapped: false,
             announced: false,
+            left_refused: false,
             moving: false,
             maximized: false,
             fullscreen: false,
