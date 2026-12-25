@@ -1,9 +1,11 @@
-//! Drags that a client has no business starting, and those the checks must leave alone.
+//! Drags that a client has no business starting, targets that keep changing what they would do with
+//! what is dragged, and what the checks must leave alone.
 
 use std::cell::RefCell;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Sender};
 
 use slint_wayland_compositor::Toplevel;
+use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::QueueHandle;
 
@@ -184,4 +186,155 @@ pub fn checks_let_the_pointer_leave_first() {
     client.run(|state, qh| state.start_drag(qh, "dragged"));
     fixture.wait("the drag", || fixture.drag.borrow().active);
     drop_it(&fixture);
+}
+
+/// How many events a client gets that it has not read (`MAX_REQUESTS` in `src/receive.rs`).
+const MAX_UNREAD: usize = 256;
+/// How often the target changes from copying to moving: 20000 changes, of which a connection holds
+/// much less.
+const CHANGES: usize = 10_000;
+/// What the source is told about them.
+const COPY: &str = "action 1";
+const MOVE: &str = "action 2";
+
+/// Something that can be copied and moved is dragged from the first of two windows over the second,
+/// which copies it. Returns the source, the target and the window of the source.
+fn drag_over_second(fixture: &Fixture) -> (Client, Client, Toplevel) {
+    let (source, one) = fixture.client_with_window("one", 200, 100, RED);
+    let (target, two) = fixture.client_with_window("two", 200, 100, BLUE);
+    fixture.compositor.set_item_position(one.id, 0.0, 0.0);
+    fixture.compositor.set_item_position(two.id, 300.0, 0.0);
+    press_at(fixture, &source, &one, 10.0, 10.0);
+    source.run(|state, qh| {
+        state.drag_actions = DndAction::Copy | DndAction::Move;
+        state.start_drag(qh, "dragged");
+    });
+    fixture.wait("the drag", || fixture.drag.borrow().active);
+    fixture.compositor.pointer_motion(one.id, 350.0, 60.0);
+    fixture.wait("the action", || told(&source) == [COPY]);
+    (source, target, one)
+}
+
+/// What the source of a drag was told, but for the types.
+fn told(source: &Client) -> Vec<String> {
+    source.log(|log| log.source.clone())
+}
+
+/// Keeps a client from reading until the sender is dropped.
+fn keep_busy(fixture: &Fixture, client: &Client) -> Sender<()> {
+    let (go, wait) = channel::<()>();
+    let (busy, is_busy) = channel();
+    client.run(move |_, _| {
+        busy.send(()).unwrap();
+        let _ = wait.recv();
+    });
+    fixture.wait("the client to be busy", || is_busy.try_recv().is_ok());
+    go
+}
+
+/// The source is not ended, and is told the last action once it reads, without another request.
+pub fn actions_to_a_busy_source() {
+    let fixture = Fixture::new();
+    let (source, target, _) = drag_over_second(&fixture);
+    let busy = keep_busy(&fixture, &source);
+    // It ends with moving.
+    ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
+    drop(busy);
+    fixture.wait("the source to read", || told(&source).len() >= MAX_UNREAD || !source.is_connected());
+    fixture.settle();
+    assert!(source.is_connected(), "the source of the drag is disconnected");
+    let events = told(&source);
+    assert_eq!(events.last().unwrap(), MOVE);
+    assert!(events.len() <= MAX_UNREAD + 2, "{} events", events.len());
+
+    // Whatever comes now is told again, and the drop works.
+    target.run(|state, _| state.set_drag_action(DndAction::Copy));
+    fixture.wait("another action", || told(&source).last().unwrap() == COPY);
+    drop_it(&fixture);
+    fixture.wait("the drop", || target.log(|log| log.dropped == ["dragged"]));
+    fixture.wait("the end", || told(&source).last().unwrap() == "finished");
+    assert!(target.is_connected());
+}
+
+/// The same with a source that only reads after the drop.
+pub fn last_action_before_the_drop() {
+    let fixture = Fixture::new();
+    let (source, target, _) = drag_over_second(&fixture);
+    let busy = keep_busy(&fixture, &source);
+    ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
+    drop_it(&fixture);
+    // The compositor has the end of it before the source reads.
+    fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
+    fixture.settle();
+    drop(busy);
+    fixture.wait("the end", || told(&source).last().unwrap() == "finished" || !source.is_connected());
+    assert!(source.is_connected(), "the source of the drag is disconnected");
+    let events = told(&source);
+    assert_eq!(events[events.len() - 3..], [MOVE, "drop performed", "finished"]);
+    // The target has used up what the source can be sent, so it was not asked for the text.
+    fixture.wait("the answer", || target.log(|log| log.dropped == [""]));
+    assert!(target.is_connected());
+}
+
+/// A target can still choose after the drop, as long as it has not finished.
+pub fn actions_after_the_drop() {
+    let fixture = Fixture::new();
+    let (source, target, _) = drag_over_second(&fixture);
+    ask(&fixture, &target, |state, _| state.actions_on_drop = CHANGES);
+    let busy = keep_busy(&fixture, &source);
+    drop_it(&fixture);
+    fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
+    ask(&fixture, &target, |_, _| ());
+    fixture.settle();
+    drop(busy);
+    fixture.wait("the end", || told(&source).last().unwrap() == "finished" || !source.is_connected());
+    assert!(source.is_connected(), "the source of the drag is disconnected");
+    let events = told(&source);
+    assert_eq!(events[..2], [COPY, "drop performed"]);
+    assert_eq!(events[events.len() - 2..], [MOVE, "finished"]);
+    assert!(target.is_connected());
+}
+
+/// What a client said last while the drag was over it is not told once it is over another.
+pub fn actions_of_a_window_that_is_left() {
+    let fixture = Fixture::new();
+    let (source, target, one) = drag_over_second(&fixture);
+    let busy = keep_busy(&fixture, &source);
+    ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
+    // Over the window of the source, which copies.
+    fixture.compositor.pointer_motion(one.id, 30.0, 40.0);
+    drop(busy);
+    fixture.wait("the drag over its own window", || {
+        source.log(|log| log.drag.iter().any(|event| event.starts_with("enter 30"))) || !source.is_connected()
+    });
+    fixture.settle();
+    assert!(source.is_connected(), "the source of the drag is disconnected");
+    assert_eq!(told(&source).last().unwrap(), COPY);
+    drop_it(&fixture);
+    fixture.wait("the drop", || source.log(|log| log.dropped == ["dragged"]));
+    assert!(target.log(|log| log.dropped.is_empty()));
+}
+
+/// Someone presses and releases a modifier, which some clients answer with every motion.
+pub fn checks_let_the_action_change() {
+    let fixture = Fixture::new();
+    let (source, target, _) = drag_over_second(&fixture);
+    // More often than what may be unread, but the source reads.
+    let mut expected = vec![COPY];
+    for _ in 0..MAX_UNREAD {
+        for (action, event) in [(DndAction::Move, MOVE), (DndAction::Copy, COPY)] {
+            target.run(move |state, _| (0..3).for_each(|_| state.set_drag_action(action)));
+            expected.push(event);
+            fixture.wait("the action", || told(&source).len() >= expected.len());
+        }
+    }
+    target.run(|state, _| state.set_drag_action(DndAction::None));
+    target.run(|state, _| state.set_drag_action(DndAction::Move));
+    expected.extend(["action 0", MOVE]);
+    fixture.wait("the action", || told(&source).len() >= expected.len());
+    drop_it(&fixture);
+    expected.extend(["drop performed", "finished"]);
+    fixture.wait("the end", || told(&source).len() >= expected.len());
+    assert_eq!(told(&source), expected);
+    fixture.wait("the text", || target.log(|log| log.dropped == ["dragged"]));
 }
