@@ -2,10 +2,13 @@
 //!
 //! [`TextInputs`] knows which text field is typed into and what the client says about it, and
 //! sends it text with [`TextInputs::edit`]. It does not care where the text comes from.
+//! Programs that only know the older text-input-v1 are served in `crate::text_input_v1`, which
+//! feeds the same [`TextInputs`].
 //!
 //! smithay has this protocol too, but only as a companion of its input-method-v2: it ignores
 //! what clients say while no input method client runs, while here the UI types as well.
 
+use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::zwp_text_input_v1::ZwpTextInputV1;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::{
     zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
     zwp_text_input_v3::{self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3},
@@ -22,6 +25,7 @@ use smithay::utils::{Logical, Point};
 
 use crate::input_method::{InputMethod, Typed};
 use crate::state::State;
+use crate::text_input_v1::{self, OldTextInputs};
 
 /// The text field of a client that is typed into, see [`Event::TextInputChanged`].
 ///
@@ -185,13 +189,13 @@ impl TextInput {
 }
 
 /// The protocol limits strings to this many bytes, as messages have a maximum length.
-const MAX_TEXT: usize = 4000;
+pub const MAX_TEXT: usize = 4000;
 /// How many text inputs of a client are served. Toolkits have one per seat or window; those
 /// beyond never get the focus.
-const MAX_TEXT_INPUTS: usize = 64;
+pub const MAX_TEXT_INPUTS: usize = 64;
 
 /// The largest index up to `index` that does not cut a character in two.
-fn char_boundary(text: &str, index: usize) -> usize {
+pub fn char_boundary(text: &str, index: usize) -> usize {
     let mut index = index.min(text.len());
     while !text.is_char_boundary(index) {
         index -= 1;
@@ -200,7 +204,7 @@ fn char_boundary(text: &str, index: usize) -> usize {
 }
 
 /// Cuts a text into pieces that fit into a message.
-fn pieces(mut text: &str) -> impl Iterator<Item = &str> {
+pub fn pieces(mut text: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         let (piece, rest) = text.split_at(char_boundary(text, MAX_TEXT));
         text = rest;
@@ -212,20 +216,20 @@ fn pieces(mut text: &str) -> impl Iterator<Item = &str> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SurroundingText {
     text: String,
-    cursor: usize,
+    pub cursor: usize,
     /// The other end of the selection, the same as the cursor if nothing is selected.
     anchor: usize,
 }
 
 impl SurroundingText {
     /// What a client sent, unless it makes no sense.
-    fn new(text: String, cursor: i32, anchor: i32) -> Option<Self> {
+    pub fn new(text: String, cursor: i32, anchor: i32) -> Option<Self> {
         let position = |index: i32| usize::try_from(index).ok().filter(|index| text.is_char_boundary(*index));
         let (cursor, anchor) = (position(cursor)?, position(anchor)?);
         (text.len() <= MAX_TEXT).then_some(Self { text, cursor, anchor })
     }
 
-    fn selection(&self) -> (usize, usize) {
+    pub fn selection(&self) -> (usize, usize) {
         (self.cursor.min(self.anchor), self.cursor.max(self.anchor))
     }
 
@@ -289,13 +293,13 @@ impl SurroundingText {
 
 /// What a client has requested and not committed yet.
 #[derive(Default)]
-struct Pending {
-    enable: Option<bool>,
+pub struct Pending {
+    pub enable: Option<bool>,
     /// Text that makes no sense is no text, which replaces what was known.
-    surrounding: Option<Option<SurroundingText>>,
-    cause: Option<ChangeCause>,
-    content_type: Option<(ContentHint, ContentPurpose)>,
-    rectangle: Option<(Point<i32, Logical>, i32, i32)>,
+    pub surrounding: Option<Option<SurroundingText>>,
+    pub cause: Option<ChangeCause>,
+    pub content_type: Option<(ContentHint, ContentPurpose)>,
+    pub rectangle: Option<(Point<i32, Logical>, i32, i32)>,
 }
 
 /// A `zwp_text_input_v3` of a client.
@@ -306,9 +310,16 @@ struct Instance {
     pending: Pending,
 }
 
+/// The object of a client that stands for a text input, of either protocol.
+#[derive(Clone, PartialEq)]
+pub enum TextInputObject {
+    V3(ZwpTextInputV3),
+    V1(ZwpTextInputV1),
+}
+
 /// The text input that is enabled and what its client has committed.
 pub struct ActiveTextInput {
-    object: ZwpTextInputV3,
+    pub object: TextInputObject,
     /// Tells it from every other one, also of the same object.
     pub session: u64,
     /// `None` if the client does not tell.
@@ -319,6 +330,19 @@ pub struct ActiveTextInput {
     pub purpose: ContentPurpose,
     /// Position relative to the surface, width and height.
     rectangle: Option<(Point<i32, Logical>, i32, i32)>,
+}
+
+impl ActiveTextInput {
+    /// The client is going to tell how the text looks now. Until it does, this is what the
+    /// next change refers to: a key can be faster than the client.
+    fn expect(&mut self, edit: &Edit) {
+        if let Some(surrounding) = &mut self.surrounding {
+            surrounding.delete(edit.delete_before, edit.delete_after);
+            if edit.replaces_selection() {
+                surrounding.insert(edit.commit);
+            }
+        }
+    }
 }
 
 /// Preedit text: what is being composed and shown at the cursor, but not part of the text yet.
@@ -338,12 +362,21 @@ pub struct Edit<'a> {
     pub preedit: Option<Preedit<'a>>,
 }
 
+impl Edit<'_> {
+    /// Preedit text takes the place of the selection as well.
+    pub fn replaces_selection(&self) -> bool {
+        !self.commit.is_empty() || self.preedit.as_ref().is_some_and(|preedit| !preedit.text.is_empty())
+    }
+}
+
 /// The text inputs of all clients, of which at most one is active.
 pub struct TextInputs {
     /// The surface with the keyboard focus.
-    focus: Option<WlSurface>,
+    pub focus: Option<WlSurface>,
     instances: Vec<Instance>,
-    active: Option<ActiveTextInput>,
+    pub active: Option<ActiveTextInput>,
+    /// Those of the older protocol.
+    pub old: OldTextInputs,
     /// How many text inputs have been active so far.
     sessions: u64,
     /// What the UI knows.
@@ -356,11 +389,14 @@ impl TextInputs {
     pub fn new(display: &DisplayHandle) -> Self {
         // Version 2 has requests for the input panel and actions nobody here would act on.
         display.create_global::<State, ZwpTextInputManagerV3, _>(1, ());
+        // After version 3: Qt 6.7 has both and would bind this one, too, if it came first.
+        text_input_v1::create_global(display);
         display.create_global::<State, ZwpInputMethodManagerV2, _>(1, ());
         Self {
             focus: None,
             instances: Vec::new(),
             active: None,
+            old: OldTextInputs::default(),
             sessions: 0,
             told: TextInput::default(),
             input_method: InputMethod::default(),
@@ -385,18 +421,56 @@ impl TextInputs {
             instance.object.enter(new);
         }
         self.focus = Some(new.clone());
+        self.resume_old();
     }
 
     pub fn surface_destroyed(&mut self, surface: &WlSurface) {
+        self.old.surface_destroyed(surface);
         if self.focus.as_ref() == Some(surface) {
             self.focus = None;
-            self.deactivate();
+            if let Some(ActiveTextInput { object: TextInputObject::V1(object), .. }) = &self.active {
+                self.old.leave_later(object);
+            }
+            self.end();
         }
     }
 
-    fn deactivate(&mut self) {
+    /// Nothing is typed into anymore. A text input of the older protocol is told.
+    pub fn deactivate(&mut self) {
+        if let Some(ActiveTextInput { object: TextInputObject::V1(object), .. }) = &self.active {
+            object.leave();
+        }
+        self.end();
+    }
+
+    /// The same without a word to the client of the text input, whose objects may be about to go.
+    pub fn end(&mut self) {
         self.active = None;
+        self.old.forget_pending();
         self.input_method.update(None, false);
+    }
+
+    /// Makes a text input the active one, about which nothing is known yet.
+    pub fn start(&mut self, object: TextInputObject) {
+        self.sessions += 1;
+        self.active = Some(ActiveTextInput {
+            object,
+            session: self.sessions,
+            surrounding: None,
+            cause: ChangeCause::InputMethod,
+            hint: ContentHint::empty(),
+            purpose: ContentPurpose::Normal,
+            rectangle: None,
+        });
+    }
+
+    /// The text field starts anew with what is known about it: what was being typed is void.
+    pub fn restart(&mut self) {
+        if let Some(active) = &mut self.active {
+            self.sessions += 1;
+            active.session = self.sessions;
+            self.input_method.update(self.active.as_ref(), true);
+        }
     }
 
     /// A client offers to type, and learns about the text input that is active.
@@ -417,6 +491,7 @@ impl TextInputs {
     /// What the UI has to be told, if that changed since the last call. `place` is the
     /// toplevel the active text input is in and the position of its surface relative to it.
     pub fn changes(&mut self, place: Option<(u32, Point<i32, Logical>)>) -> Option<TextInput> {
+        self.settle_old();
         let now = match (&self.active, place) {
             (Some(active), Some((toplevel, origin))) => TextInput {
                 enabled: true,
@@ -442,8 +517,14 @@ impl TextInputs {
     /// Changes the text of the active text input. Without one, this does nothing.
     pub fn edit(&mut self, edit: Edit) {
         let Some(active) = &mut self.active else { return };
-        let Some(instance) = self.instances.iter().find(|i| i.object == active.object) else { return };
-        let object = &active.object;
+        let object = match &active.object {
+            TextInputObject::V3(object) => object,
+            TextInputObject::V1(object) => {
+                let edit = text_input_v1::send(object, edit, active.surrounding.as_ref());
+                return active.expect(&edit);
+            }
+        };
+        let Some(instance) = self.instances.iter().find(|i| i.object == *object) else { return };
         let done = || object.done(instance.commits);
 
         if (edit.delete_before, edit.delete_after) != (0, 0) {
@@ -467,16 +548,7 @@ impl TextInputs {
             object.preedit_string(Some(text.into()), begin, end);
         }
         done();
-
-        // The client is going to tell how the text looks now. Until it does, this is what
-        // the next change refers to: a key can be faster than the client.
-        if let Some(surrounding) = &mut active.surrounding {
-            surrounding.delete(edit.delete_before, edit.delete_after);
-            // Preedit text takes the place of the selection as well.
-            if !edit.commit.is_empty() || edit.preedit.is_some_and(|preedit| !preedit.text.is_empty()) {
-                surrounding.insert(edit.commit);
-            }
-        }
+        active.expect(&edit);
     }
 
     /// Does what an input method has committed. It counts in bytes as the client does, but may
@@ -533,7 +605,7 @@ impl TextInputs {
 
     fn destroyed(&mut self, object: &ZwpTextInputV3) {
         self.instances.retain(|instance| instance.object != *object);
-        if self.active.as_ref().is_some_and(|active| active.object == *object) {
+        if self.active.as_ref().is_some_and(|active| active.object == TextInputObject::V3(object.clone())) {
             self.deactivate();
         }
     }
@@ -581,25 +653,23 @@ impl TextInputs {
 
     fn apply(&mut self, object: &ZwpTextInputV3, pending: Pending) {
         // As long as one text input is active, others are none of anybody's business.
-        if self.active.as_ref().is_some_and(|active| active.object != *object) {
-            return;
+        match self.active.as_ref().map(|active| &active.object) {
+            Some(TextInputObject::V3(active)) if active != object => return,
+            // Except for those of the older protocol, which make way.
+            Some(TextInputObject::V1(_)) if pending.enable != Some(true) => return,
+            Some(TextInputObject::V1(_)) => self.drop_old(),
+            _ => {}
         }
         match pending.enable {
-            Some(true) => {
-                self.sessions += 1;
-                self.active = Some(ActiveTextInput {
-                    object: object.clone(),
-                    session: self.sessions,
-                    surrounding: None,
-                    cause: ChangeCause::InputMethod,
-                    hint: ContentHint::empty(),
-                    purpose: ContentPurpose::Normal,
-                    rectangle: None,
-                });
-            }
+            Some(true) => self.start(TextInputObject::V3(object.clone())),
             Some(false) => self.deactivate(),
             None => {}
         }
+        self.update(pending);
+    }
+
+    /// Takes what the client of the active text input says about it now.
+    pub fn update(&mut self, pending: Pending) {
         let Some(active) = &mut self.active else { return };
         active.cause = pending.cause.unwrap_or(ChangeCause::InputMethod);
         if let Some(surrounding) = pending.surrounding {
