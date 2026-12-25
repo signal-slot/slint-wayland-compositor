@@ -345,48 +345,84 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
         let mut extent = extent(len, &data)?;
         extent.opaque |= layout.opaque;
-        let Extent { offset, stride, row, opaque, .. } = extent;
         if part.right > extent.width || part.bottom > extent.height {
             return None;
         }
-        let (width, height) = (part.width(), part.height());
         // SAFETY: smithay keeps the pool mapped for the duration of the callback and the
         // range was checked against `len` by `extent()`.
         let src = unsafe { std::slice::from_raw_parts(ptr, len) };
-        if layout.transform != Transform::Normal {
-            return Some(Image::from_rgba8_premultiplied(upright_pixels(src, &extent, part, layout.transform)));
-        }
-
-        let base = previous.and_then(|previous| {
-            let areas = damaged_areas(previous.damage, part)?;
-            let pixels = previous.image.to_rgba8_premultiplied()?;
-            ((pixels.width() as usize, pixels.height() as usize) == (width, height)).then_some((pixels, areas))
-        });
-        let (mut pixels, areas) = match base {
-            // Copying the bytes is several times faster than what `make_mut_slice()` does
-            // with pixels that are shared, which is to clone them one by one.
-            Some((before, areas)) => {
-                (SharedPixelBuffer::clone_from_slice(before.as_bytes(), width as u32, height as u32), areas)
-            }
-            None => (
-                SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32),
-                vec![Area { left: 0, top: 0, right: width, bottom: height }],
-            ),
-        };
-        let out = pixels.make_mut_slice();
-        for Area { left, top, right, bottom } in areas {
-            for y in top..bottom {
-                let line = &src[offset + (part.top + y) * stride..][..row];
-                let line = &line[(part.left + left) * 4..(part.left + right) * 4];
-                for (dst, bgra) in out[y * width..][left..right].iter_mut().zip(line.as_chunks::<4>().0) {
-                    *dst = rgba(bgra, opaque);
-                }
-            }
-        }
-        Some(Image::from_rgba8_premultiplied(pixels))
+        Some(Image::from_rgba8_premultiplied(converted(src, &extent, part, layout.transform, previous)))
     })
     .ok()
     .flatten()
+}
+
+/// The pixels of the image that [`image_from_buffer`] makes. `src` is the pool, and the part has
+/// to be within the buffer.
+fn converted(
+    src: &[u8],
+    extent: &Extent,
+    part: Area,
+    transform: Transform,
+    previous: Option<Previous>,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    if transform != Transform::Normal {
+        return upright_pixels(src, extent, part, transform);
+    }
+    let Extent { offset, stride, row, opaque, .. } = *extent;
+    let (width, height) = (part.width(), part.height());
+    let base = previous.and_then(|previous| {
+        let areas = damaged_areas(previous.damage, part)?;
+        let pixels = previous.image.to_rgba8_premultiplied()?;
+        ((pixels.width() as usize, pixels.height() as usize) == (width, height)).then_some((pixels, areas))
+    });
+    let (mut pixels, areas) = match base {
+        // Copying the bytes is several times faster than what `make_mut_slice()` does
+        // with pixels that are shared, which is to clone them one by one.
+        Some((before, areas)) => {
+            (SharedPixelBuffer::clone_from_slice(before.as_bytes(), width as u32, height as u32), areas)
+        }
+        None => (
+            to_be_overwritten(src, extent, part, width, height),
+            vec![Area { left: 0, top: 0, right: width, bottom: height }],
+        ),
+    };
+    let out = pixels.make_mut_slice();
+    for Area { left, top, right, bottom } in areas {
+        for y in top..bottom {
+            let line = &src[offset + (part.top + y) * stride..][..row];
+            let line = &line[(part.left + left) * 4..(part.left + right) * 4];
+            for (dst, bgra) in out[y * width..][left..right].iter_mut().zip(line.as_chunks::<4>().0) {
+                *dst = rgba(bgra, opaque);
+            }
+        }
+    }
+    pixels
+}
+
+/// An image of `width` by `height` pixels, which are as many as the part has, for a conversion
+/// that writes every one of them: until then it has bytes of the buffer that are not to be shown.
+///
+/// Copying as many bytes as the image takes, from the first pixel of the part on, is several
+/// times faster than [`SharedPixelBuffer::new()`], which writes its pixels one by one. A stride is
+/// at least a row, so these bytes end before the part does.
+fn to_be_overwritten(
+    src: &[u8],
+    extent: &Extent,
+    part: Area,
+    width: usize,
+    height: usize,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let bytes = || {
+        let start = part.top.checked_mul(extent.stride)?.checked_add(part.left.checked_mul(4)?)?;
+        let start = start.checked_add(extent.offset)?;
+        let length = width.checked_mul(height)?.checked_mul(4)?;
+        src.get(start..start.checked_add(length)?)
+    };
+    match bytes() {
+        Some(bytes) => SharedPixelBuffer::clone_from_slice(bytes, width as u32, height as u32),
+        None => SharedPixelBuffer::new(width as u32, height as u32),
+    }
 }
 
 /// Both formats are little endian 32 bit words, so B, G, R, A in memory. Wayland colors are
@@ -415,7 +451,7 @@ fn upright_pixels(src: &[u8], extent: &Extent, part: Area, transform: Transform)
     };
     let turned = matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270);
     let (width, height) = if turned { (part.height(), part.width()) } else { (part.width(), part.height()) };
-    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32);
+    let mut pixels = to_be_overwritten(src, extent, part, width, height);
     let out = pixels.make_mut_slice();
 
     if !turned {
@@ -585,5 +621,83 @@ mod tests {
         assert_eq!(damaged_areas(&[rect; 4], part).map(|areas| areas.len()), Some(4));
         assert_eq!(damaged_areas(&[rect; 5], part), None);
         assert_eq!(damaged_areas(&[rect; 5], area(0, 0, 100, 60)).map(|areas| areas.len()), Some(5));
+    }
+
+    const TRANSFORMS: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    /// Converts a part of a buffer with every transform, in a pool that ends with the last row of
+    /// the buffer, and compares every pixel. All bytes differ from their neighbours, also those of
+    /// the padding, so whatever was copied and not written over shows.
+    fn every_pixel_is_converted((width, height): (usize, usize), offset: usize, padding: usize, part: Area) {
+        let stride = width * 4 + padding;
+        let len = offset + stride * (height - 1) + width * 4;
+        let src: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        for format in SHM_FORMATS {
+            let data = BufferData {
+                offset: offset as i32,
+                width: width as i32,
+                height: height as i32,
+                stride: stride as i32,
+                format,
+            };
+            let extent = extent(len, &data).expect("a buffer that is shown");
+            for transform in TRANSFORMS {
+                let pixels = converted(&src, &extent, part, transform, None);
+                let turned = matches!(
+                    transform,
+                    Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+                );
+                let size = if turned { (part.height(), part.width()) } else { (part.width(), part.height()) };
+                assert_eq!((pixels.width() as usize, pixels.height() as usize), size, "{transform:?}");
+                let part_size = Size::from((part.width() as f64, part.height() as f64));
+                for (i, pixel) in pixels.as_slice().iter().enumerate() {
+                    // Where the middle of the pixel is in the part.
+                    let (x, y) = ((i % size.0) as f64 + 0.5, (i / size.0) as f64 + 0.5);
+                    let at = point_in_buffer(x, y, transform, part_size);
+                    let start = offset + (part.top + at.y as usize) * stride + (part.left + at.x as usize) * 4;
+                    let bgra = src[start..start + 4].try_into().unwrap();
+                    assert_eq!(*pixel, rgba(bgra, extent.opaque), "{width}x{height} {part:?} {transform:?} {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_pixel_of_the_smallest_buffers_is_converted() {
+        for size in [(1, 1), (2, 1), (1, 2), (2, 2), (3, 2)] {
+            for (offset, padding) in [(0, 0), (0, 1), (5, 12)] {
+                every_pixel_is_converted(size, offset, padding, area(0, 0, size.0, size.1));
+            }
+        }
+    }
+
+    #[test]
+    fn every_pixel_is_converted_with_a_stride_larger_than_a_row() {
+        // Larger than a turned piece in one direction.
+        for padding in [1, 4, 4000] {
+            every_pixel_is_converted((TURNED_PIECE + 3, 5), 8, padding, area(0, 0, TURNED_PIECE + 3, 5));
+            every_pixel_is_converted((5, TURNED_PIECE + 3), 8, padding, area(1, 2, 4, TURNED_PIECE + 3));
+        }
+    }
+
+    #[test]
+    fn every_pixel_of_a_part_in_the_last_row_is_converted() {
+        for (offset, padding) in [(0, 0), (3, 0), (0, 8), (3, 8)] {
+            // A part of the last row, its last pixel, and all of the last column.
+            every_pixel_is_converted((7, 5), offset, padding, area(2, 4, 6, 5));
+            every_pixel_is_converted((7, 5), offset, padding, area(6, 4, 7, 5));
+            every_pixel_is_converted((7, 5), offset, padding, area(6, 0, 7, 5));
+            // One that ends in the last row.
+            every_pixel_is_converted((7, 5), offset, padding, area(3, 1, 7, 5));
+        }
     }
 }
