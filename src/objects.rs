@@ -76,10 +76,28 @@ impl Dispatch<WlSeat, SeatUserData<State>> for State {
         use wl_seat::Request;
         let makes_object =
             matches!(request, Request::GetPointer { .. } | Request::GetKeyboard { .. } | Request::GetTouch { .. });
+        let mut new_pointer = None;
+        let request = match request {
+            Request::GetPointer { id } => {
+                state.release_pointer_of(client);
+                let (id, pointer) = identify(id, data_init);
+                new_pointer = Some(pointer);
+                Request::GetPointer { id }
+            }
+            other => other,
+        };
         <SeatState<State> as Dispatch<_, _, Self>>::request(state, client, seat, request, data, display, data_init);
         // Not before, as smithay is what initializes the object.
         if makes_object {
             count(display, client, seat.id());
+        }
+        // smithay tells a new keyboard that it has the focus, but not a new pointer.
+        let pointer = new_pointer.and_then(|id| WlPointer::from_id(display, id).ok());
+        if let (Some(pointer), Some((surface, position, serial))) = (pointer, state.pointer_on(client)) {
+            pointer.enter(serial.into(), &surface, position.x, position.y);
+            if pointer.version() >= wl_pointer::EVT_FRAME_SINCE {
+                pointer.frame();
+            }
         }
     }
 

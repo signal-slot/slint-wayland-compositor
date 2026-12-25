@@ -29,6 +29,7 @@ mod input_region;
 mod key_levels;
 mod keypad_release;
 mod late_handler;
+mod late_pointer;
 mod lost_source;
 mod menu_focus;
 mod menu_pointer;
@@ -3578,6 +3579,18 @@ const TESTS: &[(&str, fn())] = &[
     ("cursor_scale_fractional_drag_icon_is_one_to_one", cursor_scale::fractional_drag_icon_is_shown_one_to_one),
     ("cursor_scale_change_tells_both_again", cursor_scale::change_of_the_scale_tells_both_again),
     ("cursor_scale_whole_scale_keeps_the_logical_size", cursor_scale::whole_scale_keeps_the_logical_size),
+    ("late_pointer_enters_once_where_the_pointer_is", late_pointer::enters_once_where_the_pointer_is),
+    ("late_pointer_enters_a_subsurface", late_pointer::enters_a_subsurface),
+    ("late_pointer_old_one_enters_without_a_frame", late_pointer::old_one_enters_without_a_frame),
+    ("late_pointer_of_another_client_is_told_nothing", late_pointer::of_another_client_is_told_nothing),
+    ("late_pointer_enters_outside_of_the_window_with_a_press", late_pointer::enters_outside_of_the_window_with_a_press),
+    ("late_pointer_enters_after_a_drag", late_pointer::enters_after_a_drag),
+    (
+        "late_pointer_of_a_busy_client_enters_at_the_last_position",
+        late_pointer::of_a_busy_client_enters_at_the_last_position,
+    ),
+    ("late_pointer_offset_moves_the_hotspot", late_pointer::offset_moves_the_hotspot),
+    ("late_pointer_offset_of_a_buffer_moves_the_hotspot", late_pointer::offset_of_a_buffer_moves_the_hotspot),
     ("primary_selection_goes_from_client_to_client", primary_selection_goes_from_client_to_client),
     (
         "hostile_clipboard_leaves_the_next_client_connected",

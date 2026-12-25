@@ -406,6 +406,10 @@ pub struct State {
     /// The toplevel the pointer was last reported to and where on it, until it leaves or is
     /// taken away for a move or resize.
     pointer_over: Option<(u32, f32, f32)>,
+    /// What the pointer was on after it moved last, and where that is, as smithay does not tell
+    /// the latter: the surface that has the pointer, and the one that is given it when a drag
+    /// ends without another motion. Only `pointer_on()` is to ask this.
+    pointer_origins: [Option<(WlSurface, Point<f64, Logical>)>; 2],
     /// A popup is gone: what is under the pointer has to be looked up again.
     look_under_pointer: bool,
     /// The buttons that are down. A set, so that a press or release that is reported twice
@@ -554,6 +558,7 @@ impl State {
             drag_changed: false,
             pointer_position: None,
             pointer_over: None,
+            pointer_origins: [None, None],
             look_under_pointer: false,
             buttons_down: HashSet::new(),
             pressed_toplevel: None,
@@ -858,6 +863,22 @@ impl State {
 
     fn is_drag_icon(&self, surface: &WlSurface) -> bool {
         self.drag_icon.as_ref().is_some_and(|(icon, _)| icon == surface)
+    }
+
+    /// Moves the hotspot of the cursor by the offset the client gave with its last commit.
+    fn commit_cursor(&mut self, surface: &WlSurface) {
+        if !self.is_cursor(surface) {
+            return;
+        }
+        self.cursor_changed = true;
+        with_states(surface, |states| {
+            let delta = states.cached_state.get::<SurfaceAttributes>().current().buffer_delta.take();
+            if let (Some(delta), Some(data)) = (delta, states.data_map.get::<CursorImageSurfaceData>()) {
+                let hotspot = &mut data.lock().unwrap().hotspot;
+                hotspot.x = hotspot.x.saturating_sub(delta.x);
+                hotspot.y = hotspot.y.saturating_sub(delta.y);
+            }
+        });
     }
 
     /// Moves the icon of a drag by what the client asked for with its last commit.
@@ -1847,7 +1868,12 @@ impl State {
         let Some(pointer) = self.seat.get_pointer() else { return };
         let event = MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
         let surface = focus.as_ref().map(|(surface, _)| surface.clone());
-        pointer.motion(self, focus, &event);
+        pointer.motion(self, focus.clone(), &event);
+        // While a button is down, the pointer stays with what got the press, and where that was.
+        let pressed = pointer.with_grab(|_, grab| {
+            grab.downcast_ref::<ClickGrab<Self>>().map(|grab| PointerGrab::<Self>::start_data(grab).focus.clone())
+        });
+        self.pointer_origins = [pressed.flatten().unwrap_or_else(|| focus.clone()), focus];
         self.used_with_pointer.moved(&pointer);
         pointer.frame(self);
         // Not `dragging`, which goes by the last drag that ended or began.
@@ -1855,6 +1881,22 @@ impl State {
             self.offers.drag_moved(&self.display_handle.backend_handle(), surface.as_ref());
             self.drag_over = surface;
         }
+    }
+
+    /// Tells a client what is held back about the pointer before it gets another `wl_pointer`,
+    /// which would otherwise enter at a position that is not the last.
+    pub fn release_pointer_of(&mut self, client: &Client) {
+        if self.held_pointer.as_ref().is_some_and(|held| held.surface.client().as_ref() == Some(client)) {
+            self.release_pointer();
+        }
+    }
+
+    /// The surface of this client the pointer is on, where on it, and the serial it entered with.
+    pub fn pointer_on(&self, client: &Client) -> Option<(WlSurface, Point<f64, Logical>, Serial)> {
+        let pointer = self.seat.get_pointer()?;
+        let surface = pointer.current_focus().filter(|surface| surface.client().as_ref() == Some(client))?;
+        let (_, origin) = self.pointer_origins.iter().flatten().find(|(known, _)| *known == surface)?;
+        Some((surface, pointer.current_location() - *origin, pointer.last_enter()?))
     }
 
     /// Ends the drag and the selections whose source was destroyed, by its client, which is how
@@ -2692,7 +2734,7 @@ impl CompositorHandler for State {
         self.popups.commit(surface);
         let unmapped = self.follow_mapping(surface);
         self.send_scale(surface);
-        self.cursor_changed |= self.is_cursor(surface);
+        self.commit_cursor(surface);
         self.commit_drag_icon(surface);
 
         if let Some(entry) = self.toplevels.iter_mut().find(|t| t.surface() == surface) {
