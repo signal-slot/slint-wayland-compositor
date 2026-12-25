@@ -1,16 +1,20 @@
 //! Tests that `ShellSurfaceItem` shows the cursor a client asks for without another movement of
 //! the pointer: a compositor bound to a window on Slint's testing backend, which tells what
 //! cursor Slint gave it, and a real Wayland client that names its cursor in answer to motions.
+//! `resting_pointer/` has tests of what such a client hears of the pointer when windows change
+//! under it, which takes the same.
 //!
 //! `cargo test -p minimal --test client_cursor` runs all of them, with `-- <part of a name>`
 //! only those whose name contains the argument.
+
+mod resting_pointer;
 
 use std::any::Any;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,9 +26,10 @@ use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model};
 use slint_wayland_compositor::Compositor;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_pointer, wl_registry, wl_seat,
+    wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -46,6 +51,25 @@ const CROSSHAIR: (f32, f32) = (ITEM.0 + 150.0, ITEM.1 + 40.0);
 /// only spent on failures, and it is far more than a machine that is busy with other things needs.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// What the client is told about the pointer, with the position on its surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Heard {
+    Enter(f64, f64),
+    Motion(f64, f64),
+    Leave,
+    Button(bool),
+    DragEnter,
+    DragMotion,
+    DragLeave,
+}
+
+/// What the client asks for with the next press.
+#[derive(Clone, Copy)]
+enum Grab {
+    Drag,
+    Resize,
+}
+
 /// What the client got and is to do, for both threads.
 #[derive(Default)]
 struct Shared {
@@ -57,6 +81,12 @@ struct Shared {
     alternate: Mutex<bool>,
     /// Name this one now.
     now: Mutex<Option<Shape>>,
+    heard: Mutex<Vec<Heard>>,
+    /// Draw in this size now.
+    size: Mutex<Option<(i32, i32)>>,
+    grab: Mutex<Option<Grab>>,
+    /// Have the window begin elsewhere on the surface after every motion.
+    evasive: AtomicBool,
 }
 
 struct Client {
@@ -68,7 +98,12 @@ struct Client {
     shapes: Option<WpCursorShapeManagerV1>,
     device: Option<WpCursorShapeDeviceV1>,
     surface: Option<wl_surface::WlSurface>,
+    xdg_surface: Option<xdg_surface::XdgSurface>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    drags: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
     serial: u32,
+    size: (i32, i32),
 }
 
 impl Client {
@@ -86,7 +121,12 @@ impl Client {
             shapes: None,
             device: None,
             surface: None,
+            xdg_surface: None,
+            toplevel: None,
+            drags: None,
+            data_device: None,
             serial: 0,
+            size: (WIDTH, HEIGHT),
         };
         std::thread::spawn(move || {
             let mut queue = connection.new_event_queue::<Self>();
@@ -100,12 +140,20 @@ impl Client {
             let toplevel = xdg_surface.get_toplevel(&qh, ());
             toplevel.set_title("cursor".into());
             surface.commit();
-            client.surface = Some(surface);
+            (client.surface, client.xdg_surface, client.toplevel) = (Some(surface), Some(xdg_surface), Some(toplevel));
+            let seat = client.seat.as_ref().expect("wl_seat");
+            let drags = client.drags.as_ref().expect("wl_data_device_manager");
+            client.data_device = Some(drags.get_data_device(seat, &qh, ()));
             let pointer = client.seat.as_ref().expect("wl_seat").get_pointer(&qh, ());
             client.device = Some(client.shapes.as_ref().expect("cursor shapes").get_pointer(&pointer, &qh, ()));
             while queue.roundtrip(&mut client).is_ok() {
                 if let Some(shape) = client.shared.now.lock().unwrap().take() {
                     client.name(shape);
+                }
+                let size = client.shared.size.lock().unwrap().take();
+                if let Some(size) = size {
+                    client.size = size;
+                    client.draw(&qh);
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -118,6 +166,16 @@ impl Client {
         self.shared.answers.fetch_add(1, SeqCst);
     }
 
+    fn hears(&self, heard: Heard) {
+        self.shared.heard.lock().unwrap().push(heard);
+        if self.shared.evasive.load(SeqCst) && matches!(heard, Heard::Motion(..)) {
+            let inset = self.shared.heard.lock().unwrap().len() as i32 % 2 * 10;
+            let (width, height) = self.size;
+            self.xdg_surface.as_ref().expect("a window").set_window_geometry(inset, 0, width - inset, height);
+            self.surface.as_ref().expect("a window").commit();
+        }
+    }
+
     fn answer(&self, x: f64) {
         let left = if *self.shared.alternate.lock().unwrap() {
             self.shared.answers.load(SeqCst) & 1 == 0
@@ -128,15 +186,16 @@ impl Client {
     }
 
     fn draw(&self, qh: &QueueHandle<Self>) {
+        let (width, height) = self.size;
         let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("pixels");
         let mut file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        file.write_all(&vec![0xff; (WIDTH * HEIGHT * 4) as usize]).unwrap();
-        let pool = self.shm.as_ref().expect("wl_shm").create_pool(file.as_fd(), WIDTH * HEIGHT * 4, qh, ());
-        let buffer = pool.create_buffer(0, WIDTH, HEIGHT, WIDTH * 4, wl_shm::Format::Xrgb8888, qh, ());
+        file.write_all(&vec![0xff; (width * height * 4) as usize]).unwrap();
+        let pool = self.shm.as_ref().expect("wl_shm").create_pool(file.as_fd(), width * height * 4, qh, ());
+        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, qh, ());
         let surface = self.surface.as_ref().expect("a window");
         surface.attach(Some(&buffer), 0, 0);
-        surface.damage(0, 0, WIDTH, HEIGHT);
+        surface.damage(0, 0, width, height);
         surface.commit();
     }
 }
@@ -156,6 +215,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
             "wl_shm" => client.shm = Some(registry.bind(name, 1, qh, ())),
             "xdg_wm_base" => client.wm_base = Some(registry.bind(name, 1, qh, ())),
             "wl_seat" => client.seat = Some(registry.bind(name, 5, qh, ())),
+            "wl_data_device_manager" => client.drags = Some(registry.bind(name, 3, qh, ())),
             "wp_cursor_shape_manager_v1" => client.shapes = Some(registry.bind(name, 1, qh, ())),
             _ => {}
         }
@@ -203,14 +263,73 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { serial, surface_x, .. } => {
+            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+                client.hears(Heard::Enter(surface_x, surface_y));
                 client.serial = serial;
                 client.shared.enters.fetch_add(1, SeqCst);
                 client.answer(surface_x);
             }
-            wl_pointer::Event::Motion { surface_x, .. } => {
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                client.hears(Heard::Motion(surface_x, surface_y));
                 client.shared.motions.fetch_add(1, SeqCst);
                 client.answer(surface_x);
+            }
+            wl_pointer::Event::Leave { .. } => client.hears(Heard::Leave),
+            wl_pointer::Event::Button { serial, state, .. } => {
+                let pressed = state == WEnum::Value(wl_pointer::ButtonState::Pressed);
+                client.hears(Heard::Button(pressed));
+                let grab = client.shared.grab.lock().unwrap().take();
+                match grab {
+                    Some(Grab::Drag) => {
+                        let surface = client.surface.as_ref().expect("a window");
+                        client.data_device.as_ref().unwrap().start_drag(None, surface, None, serial);
+                    }
+                    Some(Grab::Resize) => {
+                        let seat = client.seat.as_ref().expect("wl_seat");
+                        client.toplevel.as_ref().unwrap().resize(seat, serial, xdg_toplevel::ResizeEdge::Right);
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::Enter { .. } => client.hears(Heard::DragEnter),
+            wl_data_device::Event::Motion { .. } => client.hears(Heard::DragMotion),
+            wl_data_device::Event::Leave => client.hears(Heard::DragLeave),
+            _ => {}
+        }
+    }
+
+    event_created_child!(Self, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+    fn event(
+        client: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
+                client.size = (width, height);
             }
             _ => {}
         }
@@ -225,7 +344,8 @@ delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_seat::WlSeat);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
 delegate_noop!(Client: ignore wl_buffer::WlBuffer);
-delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(Client: wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(Client: ignore wl_data_offer::WlDataOffer);
 
 fn run_event_loop_for(duration: Duration) {
     let timer = slint::Timer::default();
@@ -361,6 +481,17 @@ const TESTS: &[(&str, fn())] = &[
     ("cursor_follows_while_a_button_is_down", cursor_follows_while_a_button_is_down),
     ("alternating_client_comes_to_rest", alternating_client_comes_to_rest),
     ("only_the_window_bound_last_is_moved_in", only_the_window_bound_last_is_moved_in),
+    ("window_that_moves_under_the_pointer", resting_pointer::window_that_moves_under_the_pointer),
+    ("window_that_shrinks_under_the_pointer", resting_pointer::window_that_shrinks_under_the_pointer),
+    ("another_window_comes_under_the_pointer", resting_pointer::another_window_comes_under_the_pointer),
+    ("nothing_while_a_button_is_down", resting_pointer::nothing_while_a_button_is_down),
+    ("nothing_during_a_drag", resting_pointer::nothing_during_a_drag),
+    ("nothing_during_a_resize", resting_pointer::nothing_during_a_resize),
+    (
+        "client_that_moves_away_from_the_pointer_comes_to_rest",
+        resting_pointer::client_that_moves_away_from_the_pointer_comes_to_rest,
+    ),
+    ("another_window_comes_after_too_many_changes", resting_pointer::another_window_comes_after_too_many_changes),
 ];
 
 fn main() {

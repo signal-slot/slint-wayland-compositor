@@ -4126,6 +4126,11 @@ const TESTS: &[(&str, fn())] = &[
     ("look_under_pointer_when_a_subsurface_moves_below_it", look_under::when_a_subsurface_moves_below_it),
     ("look_under_pointer_when_the_content_is_taken_away", look_under::when_the_content_is_taken_away),
     ("look_under_pointer_when_the_geometry_changes", look_under::when_the_geometry_changes),
+    ("look_under_pointer_when_the_geometry_changes_too_often", look_under::when_the_geometry_changes_too_often),
+    (
+        "look_under_pointer_when_the_geometry_changes_with_the_wheel",
+        look_under::when_the_geometry_changes_with_the_wheel,
+    ),
     ("look_under_pointer_after_a_press", look_under::after_a_press),
     ("look_under_pointer_repeats_nothing", look_under::repeats_nothing),
     ("look_under_pointer_repeats_nothing_in_a_menu", look_under::repeats_nothing_in_a_menu),
