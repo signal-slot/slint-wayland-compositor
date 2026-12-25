@@ -241,3 +241,22 @@ pub fn window_enters_the_output_with_its_content() {
     fixture.settle();
     expect_presence(&fixture, &client, &[true]);
 }
+
+pub fn window_enters_the_output_with_a_single_pixel_at_scale_2() {
+    let fixture = Fixture::new();
+    fixture.compositor.set_output_scale(2.0);
+    let client = fixture.client();
+    client.run(|state, qh| {
+        state.single_pixel = true;
+        state.show(qh, "one", 200, 100, RED);
+        state.withhold_content();
+    });
+    fixture.wait("the first configure", || client.log(|log| !log.configures.is_empty()));
+    client.run(|state, _| state.surface().commit());
+    fixture.settle();
+    expect_presence(&fixture, &client, &[]);
+
+    client.run(|state, qh| state.paint(qh, 200, 100, RED));
+    fixture.wait_for_toplevel("one", |t| !t.views.is_empty());
+    expect_presence(&fixture, &client, &[true]);
+}

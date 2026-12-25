@@ -3768,6 +3768,10 @@ const TESTS: &[(&str, fn())] = &[
     ("scale_change_is_followed_without_a_commit", scale::change_is_followed_without_a_commit),
     ("scale_output_geometry_is_told_once", scale::geometry_is_told_once),
     ("scale_window_enters_the_output_with_its_content", scale::window_enters_the_output_with_its_content),
+    (
+        "scale_window_enters_the_output_with_a_single_pixel_at_scale_2",
+        scale::window_enters_the_output_with_a_single_pixel_at_scale_2,
+    ),
     ("scale_popup_and_subsurface_enter_the_output", scale::popup_and_subsurface_enter_the_output),
     ("scale_popup_without_its_role_leaves_the_output", scale::popup_without_its_role_leaves_the_output),
     ("scale_drag_icon_leaves_the_output", scale::drag_icon_leaves_the_output),
