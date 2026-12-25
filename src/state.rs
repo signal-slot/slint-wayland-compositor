@@ -70,6 +70,7 @@ use crate::buffer::{
     shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::dmabuf_requests::DmabufPlanes;
+use crate::drag_press::DragPress;
 use crate::drag_targets::can_take_drags;
 use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::GpuImporter;
@@ -504,6 +505,8 @@ pub struct State {
     unflushed: bool,
     /// The surface that was last told about the drag that is going on.
     drag_over: Option<WlSurface>,
+    /// The client that started the last drag.
+    drag_client: Option<ClientId>,
     /// A drag was given up while a button was down, see [`State::give_up_drag()`]. Until all
     /// buttons are up, no client gets the pointer.
     drag_given_up: bool,
@@ -665,6 +668,7 @@ impl State {
             held_pointer: None,
             unflushed: false,
             drag_over: None,
+            drag_client: None,
             drag_given_up: false,
             escape_kept: false,
             scrolled: (None, [0.0; 2]),
@@ -2307,7 +2311,7 @@ impl State {
     /// some cancel a drag, or with it. Nothing is dropped, and the client that has the keyboard is
     /// told that there is nothing to paste anymore.
     fn end_what_lost_its_source(&mut self) {
-        if self.offers.has_lost_drag() {
+        if self.offers.has_lost_drag() || self.has_lost_drag_client() {
             self.give_up_drag();
         }
         if self.offers.take_lost_selection(SelectionTarget::Clipboard) {
@@ -2316,6 +2320,12 @@ impl State {
         if self.offers.take_lost_selection(SelectionTarget::Primary) {
             clear_primary_selection(&self.display_handle, &self.seat);
         }
+    }
+
+    /// Whether the client that drags something is gone. Without a source, nothing else tells.
+    fn has_lost_drag_client(&self) -> bool {
+        let handle = self.display_handle.backend_handle();
+        self.dragging && self.drag_client.clone().is_some_and(|client| handle.get_client_data(client).is_err())
     }
 
     /// Ends the drag that is going on without a drop, and tells whether there was one. Its target
@@ -2453,6 +2463,11 @@ impl State {
 
     pub fn pointer_button(&mut self, button: u32, pressed: bool) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        // The button of a drag goes down again whose window is gone, with the item that would have
+        // told that it was up: this must not have the next click end in a drop.
+        if pressed && self.pressed_toplevel.is_none() && self.buttons_down.contains(&button) {
+            self.give_up_drag();
+        }
         // Clients are only told about changes.
         let changed = if pressed { self.buttons_down.insert(button) } else { self.buttons_down.remove(&button) };
         if !changed {
@@ -3137,8 +3152,13 @@ impl State {
     /// The serial of the request is not looked at: smithay only compares it with that of the
     /// grab, which is another one while a popup has the grab and gone after a move.
     fn has_press(&self, toplevel: &ToplevelSurface) -> bool {
-        // The press of a drag that was given up is over, though its button is still down.
-        !self.drag_given_up && self.pressed_toplevel.is_some() && self.pressed_toplevel == self.id_of(toplevel)
+        // The press of a drag that was given up is over, though its button is still down. That of one
+        // that goes on is the drag's: a move or resize would take the pointer from it, which smithay
+        // takes for a drop.
+        !self.drag_given_up
+            && !self.has_drag_grab()
+            && self.pressed_toplevel.is_some()
+            && self.pressed_toplevel == self.id_of(toplevel)
     }
 
     /// Whether a client can start a drag from this surface of its own: only with the press that is
@@ -3154,6 +3174,16 @@ impl State {
         let own = pressed.is_some_and(|entry| entry.surface().id().same_client_as(&origin.id()));
         // Not with the press of a drag that was given up either.
         own && !self.drag_given_up && !self.has_drag_grab()
+    }
+
+    /// Has the press that is going on forget its surface, which a client is about to start a drag
+    /// with, see `crate::drag_press`. With the wrong serial it is left alone, as smithay does not
+    /// start the drag then.
+    pub fn detach_press(&mut self, origin: &WlSurface, serial: Serial) {
+        let Some(pointer) = self.seat.get_pointer().filter(|pointer| pointer.has_grab(serial)) else { return };
+        let Some(press) = pointer.grab_start_data() else { return };
+        pointer.set_grab(self, DragPress::new(press), serial, Focus::Keep);
+        self.drag_client = origin.client().map(|client| client.id());
     }
 
     /// Whether the pointer is that of a drag.
@@ -3532,6 +3562,10 @@ impl XdgShellHandler for State {
         // Nothing can be opened in a menu that is closed, or its client could go on with it, and
         // take the keyboard from the window that the user has turned to.
         if crate::popups::is_in_closed(&self.popups, surface.wl_surface()) {
+            return surface.send_popup_done();
+        }
+        // It would take the pointer from the drag, which smithay takes for a drop.
+        if self.has_drag_grab() {
             return surface.send_popup_done();
         }
         // Which window is active counts below.
