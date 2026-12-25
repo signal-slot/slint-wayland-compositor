@@ -655,6 +655,13 @@ impl Compositor {
     /// keyboard. Without one no surface has the keyboard focus, so there are also no text
     /// fields to type into and no clipboard, and clients cannot hand over the focus.
     pub fn new() -> Result<Self, Error> {
+        let io_error = |e: std::io::Error| Error::Display(e.to_string());
+        // With `bind-wayland-display`, creating the display loads libwayland-server and lets it
+        // open descriptors. Without enough of them wayland-sys remembers for good that the
+        // library cannot be loaded, and wayland-backend panics. Fail here instead: these two
+        // pairs are four descriptors.
+        let spare = (UnixStream::pair().map_err(io_error)?, UnixStream::pair().map_err(io_error)?);
+        drop(spare);
         let mut display = Display::<State>::new().map_err(|e| Error::Display(e.to_string()))?;
         let socket = ListeningSocket::bind_auto("wayland", 0..33).map_err(socket_error)?;
         let socket_name = socket
@@ -662,7 +669,6 @@ impl Compositor {
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or_else(|| Error::Socket("the socket has no name".into()))?;
 
-        let io_error = |e: std::io::Error| Error::Display(e.to_string());
         // async-io panics if it cannot get the descriptors for its reactor, which it sets up
         // when it is first used. Fail here instead if there are not enough left for that and
         // for the two below.
