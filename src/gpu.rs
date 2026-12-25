@@ -13,7 +13,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CStr};
+use std::fs::File;
+use std::io::{Seek, SeekFrom};
+use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use slint::{BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin, Image};
 use smithay::backend::allocator::dmabuf::Dmabuf;
@@ -29,7 +33,8 @@ use crate::RefusalReason;
 
 pub type EglImage = egl_ffi::egl::types::EGLImage;
 
-/// The dmabuf formats a texture with red, green, blue and alpha can show.
+/// The dmabuf formats a texture with red, green, blue and alpha can show. All of them have one
+/// plane with four bytes per pixel, which [`has_memory`] relies on.
 const FORMATS: [Fourcc; 4] = [Fourcc::Argb8888, Fourcc::Xrgb8888, Fourcc::Abgr8888, Fourcc::Xbgr8888];
 
 /// How many buffers on the GPU of all clients together are taken. A client needs a handful
@@ -53,6 +58,34 @@ fn load_egl() -> Result<(), String> {
         let error = if error.is_null() { "libEGL.so.1".into() } else { CStr::from_ptr(error).to_string_lossy() };
         Err(format!("EGL cannot be loaded: {error}"))
     }
+}
+
+/// Whether there is as much memory behind a dmabuf as its size needs. With less, the GPU would
+/// read past the end of it. smithay 0.7.0 compares the stride times the height with it, but only
+/// for a plane the client numbered 0. It does not ask for one, and EGL gets the plane the client
+/// added first as plane 0, whatever its number. For a tiled buffer a client can also say a stride
+/// that is too small.
+///
+/// This is about [`FORMATS`], which have one plane with four bytes per pixel: with another
+/// format, this has to change. Tiling only adds to that, and so do further planes, which some
+/// modifiers have for data of their own: they are not looked at.
+fn has_memory(dmabuf: &Dmabuf) -> bool {
+    let (Some(fd), Some(offset), Some(stride)) =
+        (dmabuf.handles().next(), dmabuf.offsets().next(), dmabuf.strides().next())
+    else {
+        return false;
+    };
+    // SAFETY: the descriptor is open for as long as `dmabuf` is borrowed, and never closed here.
+    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd.as_raw_fd()) });
+    // Left to EGL if the kernel does not tell.
+    let Ok(size) = (&*file).seek(SeekFrom::End(0)) else { return true };
+    // The client has the same position. smithay puts it back to the start as well.
+    let _ = (&*file).seek(SeekFrom::Start(0));
+    let needed = u64::from(dmabuf.width())
+        .checked_mul(4)
+        .and_then(|row| row.max(stride.into()).checked_mul(dmabuf.height().into()))
+        .and_then(|bytes| bytes.checked_add(offset.into()));
+    needed.is_some_and(|needed| needed <= size)
 }
 
 struct Texture {
@@ -96,6 +129,20 @@ impl BufferCount {
             return Err(RefusalReason::MemoryLimit);
         }
         Ok(())
+    }
+
+    /// What can be said about a dmabuf without the GPU. Errors are those of
+    /// [`GpuImporter::check_dmabuf`].
+    fn admit_dmabuf(&self, dmabuf: &Dmabuf) -> Result<(), Option<RefusalReason>> {
+        if !FORMATS.contains(&dmabuf.format().code) {
+            return Err(None);
+        }
+        self.admit(dmabuf.width() as usize, dmabuf.height() as usize).map_err(Some)?;
+        if has_memory(dmabuf) {
+            Ok(())
+        } else {
+            Err(None)
+        }
     }
 
     /// Takes the destroyed buffers out of the count that no surface is going to show, while
@@ -262,10 +309,7 @@ impl GpuImporter {
     /// An error with a reason means that the buffer is one too many or too large, one
     /// without that it is nothing the GPU can show.
     pub fn check_dmabuf(&self, dmabuf: &Dmabuf) -> Result<EglImage, Option<RefusalReason>> {
-        if !FORMATS.contains(&dmabuf.format().code) {
-            return Err(None);
-        }
-        self.count.admit(dmabuf.width() as usize, dmabuf.height() as usize).map_err(Some)?;
+        self.count.admit_dmabuf(dmabuf)?;
         self.egl.create_image_from_dmabuf(dmabuf).map_err(|_| None)
     }
 
@@ -460,6 +504,107 @@ impl Drop for GpuImporter {
         for buffer in buffers {
             self.forget(&buffer);
         }
+    }
+}
+
+/// Dmabufs that have as much memory as they need, or not. A memfd stands in for the memory,
+/// so no GPU is involved.
+#[cfg(test)]
+mod memory_tests {
+    use std::os::fd::OwnedFd;
+
+    use smithay::backend::allocator::{dmabuf::DmabufFlags, Modifier};
+
+    use super::*;
+    use crate::buffer::MAX_DIMENSION;
+
+    /// Memory of this size. Nothing is written to it, so it takes none.
+    fn memory(size: u64) -> File {
+        // SAFETY: the name ends with a NUL byte, and the new descriptor belongs to nobody else.
+        let file = unsafe {
+            let fd = libc::memfd_create(c"dmabuf".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            File::from_raw_fd(fd)
+        };
+        file.set_len(size).unwrap();
+        file
+    }
+
+    /// A tiled buffer, with a stride so small that smithay finds nothing wrong with it.
+    fn dmabuf(memory: impl Into<OwnedFd>, width: i32, height: i32, offset: u32) -> Dmabuf {
+        dmabuf_with_stride(memory, width, height, offset, 1)
+    }
+
+    fn dmabuf_with_stride(memory: impl Into<OwnedFd>, width: i32, height: i32, offset: u32, stride: u32) -> Dmabuf {
+        let modifier = Modifier::Broadcom_vc4_t_tiled;
+        let mut builder = Dmabuf::builder((width, height), Fourcc::Xrgb8888, modifier, DmabufFlags::empty());
+        assert!(builder.add_plane(memory.into(), 0, offset, stride));
+        builder.build().unwrap()
+    }
+
+    fn admit(dmabuf: &Dmabuf) -> Result<(), Option<RefusalReason>> {
+        BufferCount { pixels: HashMap::new(), pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4 }.admit_dmabuf(dmabuf)
+    }
+
+    #[test]
+    fn dmabuf_with_exactly_enough_memory_is_taken() {
+        assert_eq!(admit(&dmabuf(memory(64 * 32 * 4), 64, 32, 0)), Ok(()));
+    }
+
+    #[test]
+    fn dmabuf_that_lacks_a_byte_is_refused() {
+        assert_eq!(admit(&dmabuf(memory(64 * 32 * 4 - 1), 64, 32, 0)), Err(None));
+    }
+
+    #[test]
+    fn offset_of_a_dmabuf_counts() {
+        assert_eq!(admit(&dmabuf(memory(4096 + 64 * 32 * 4), 64, 32, 4096)), Ok(()));
+        assert_eq!(admit(&dmabuf(memory(4096 + 64 * 32 * 4 - 1), 64, 32, 4096)), Err(None));
+        assert_eq!(admit(&dmabuf(memory(64 * 32 * 4), 64, 32, u32::MAX)), Err(None));
+    }
+
+    #[test]
+    fn stride_of_a_dmabuf_counts() {
+        let stride = 64 * 4 + 256;
+        let admit_with = |size, offset| admit(&dmabuf_with_stride(memory(size), 64, 32, offset, stride));
+        let needed = u64::from(stride) * 32;
+        assert_eq!(admit_with(64 * 32 * 4, 0), Err(None));
+        assert_eq!(admit_with(needed - 1, 0), Err(None));
+        assert_eq!(admit_with(needed, 0), Ok(()));
+        assert_eq!(admit_with(needed + 4095, 4096), Err(None));
+        assert_eq!(admit_with(needed + 4096, 4096), Ok(()));
+
+        // What smithay lets through for a single plane with the number 1: a gigabyte of rows in
+        // a megabyte of memory.
+        assert_eq!(admit(&dmabuf_with_stride(memory(1 << 20), 64, 1024, 0, 1 << 20)), Err(None));
+    }
+
+    #[test]
+    fn dmabuf_whose_size_is_not_told_is_left_to_the_gpu() {
+        // A pipe has no size and no position.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        assert_eq!(admit(&dmabuf(reader, 64, 32, 0)), Ok(()));
+    }
+
+    #[test]
+    fn largest_dmabufs() {
+        let (side, bytes) = (MAX_DIMENSION as i32, (MAX_DIMENSION * MAX_DIMENSION * 4) as u64);
+        assert_eq!(admit(&dmabuf(memory(bytes), side, side, 0)), Ok(()));
+        assert_eq!(admit(&dmabuf(memory(bytes - 1), side, side, 0)), Err(None));
+        assert_eq!(admit(&dmabuf(memory(bytes), side + 1, 1, 0)), Err(Some(RefusalReason::TooLarge)));
+
+        // Far beyond what is admitted: nothing overflows.
+        assert!(!has_memory(&dmabuf(memory(bytes), i32::MAX, i32::MAX, u32::MAX)));
+        assert!(!has_memory(&dmabuf_with_stride(memory(bytes), i32::MAX, i32::MAX, u32::MAX, u32::MAX)));
+    }
+
+    #[test]
+    fn position_in_the_memory_is_at_the_start_afterwards() {
+        let mut file = memory(64 * 32 * 4);
+        let buffer = dmabuf(file.try_clone().unwrap(), 64, 32, 0);
+        file.seek(SeekFrom::Start(5)).unwrap();
+        assert_eq!(admit(&buffer), Ok(()));
+        assert_eq!(file.stream_position().unwrap(), 0);
     }
 }
 
