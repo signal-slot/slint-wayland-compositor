@@ -41,6 +41,8 @@ enum Call {
     CommitText(String),
     Key(String, bool),
     PointerButton(bool),
+    /// Only recorded by the test of what is dragged.
+    PointerLeft,
     Resize(i32, f32, f32),
 }
 
@@ -1561,6 +1563,62 @@ fn accessible_action_does_not_hold() {
     assert_eq!(fixture.take(), key(Key::Backspace));
 }
 
+/// The compositor does not know that the keyboard, or the button that brings it back, covers a
+/// window: each movement there has to take what is dragged from that window.
+fn drags_do_not_go_through_the_keyboard() {
+    let fixture = Fixture::with_keyboard();
+    let calls = fixture.calls.clone();
+    fixture.compositor().on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+    let drag_to = |position: LogicalPosition| {
+        fixture.compositor().set_drag_x(position.x);
+        fixture.compositor().set_drag_y(position.y);
+        fixture.take()
+    };
+    let moved = |position: LogicalPosition, x, y| LogicalPosition::new(position.x + x, position.y + y);
+    let kept_off = |calls: &[Call]| !calls.is_empty() && calls.iter().all(|call| *call == PointerLeft);
+
+    let (key, hide) = (fixture.position_of("q"), fixture.position_of("Hide"));
+    let above = moved(key, 0.0, -60.0);
+    drag_to(key);
+    assert_eq!(fixture.take(), [], "without a drag");
+    drag_to(above);
+    fixture.compositor().set_drag_active(true);
+    assert_eq!(fixture.take(), [], "above the keyboard");
+    // Onto a key, along the keys and down, and to what is between the keys.
+    for position in [key, moved(key, 5.0, 0.0), moved(key, 5.0, 5.0), moved(key, 5.0, 27.0), hide] {
+        assert!(kept_off(&drag_to(position)), "at {position:?}");
+    }
+    assert_eq!(drag_to(above), []);
+
+    // It goes from below the pointer, and the button is there.
+    drag_to(key);
+    fixture.compositor().set_drag_active(false);
+    fixture.tap("Hide");
+    let button = fixture.position_of("Keyboard");
+    fixture.compositor().set_drag_active(true);
+    fixture.take();
+    assert_eq!(drag_to(moved(key, 1.0, 0.0)), [], "where the keyboard was");
+    for position in [button, moved(button, 50.0, 0.0), moved(button, 50.0, 20.0)] {
+        assert!(kept_off(&drag_to(position)), "at {position:?}");
+    }
+    for (x, y) in [(70.0, 0.0), (-70.0, 0.0), (0.0, 30.0), (0.0, -30.0)] {
+        assert_eq!(drag_to(moved(button, x, y)), [], "beside the button");
+    }
+
+    // The keyboard comes to where the pointer is.
+    drag_to(key);
+    fixture.compositor().set_drag_active(false);
+    fixture.tap("Keyboard");
+    fixture.tap("Hide");
+    fixture.compositor().set_drag_active(true);
+    assert_eq!(fixture.take(), []);
+    fixture.leave_field();
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown());
+    assert!(fixture.take().contains(&PointerLeft));
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
@@ -1615,6 +1673,7 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("special_keys_arrive_as_themselves", special_keys_arrive_as_themselves),
     ("ctrl_is_for_one_key", ctrl_is_for_one_key),
+    ("drags_do_not_go_through_the_keyboard", drags_do_not_go_through_the_keyboard),
 ];
 
 fn main() {

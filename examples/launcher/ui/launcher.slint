@@ -75,6 +75,71 @@ global Presses {
     }
 }
 
+// Something that a client drags. The compositor only knows where the windows are, and not what the
+// launcher has beside and above them.
+global Drags {
+    // Where it was when a window or the keyboard was there, above everything else.
+    property <length> covered-x;
+    property <length> covered-y;
+    out property <bool> covered: WaylandCompositor.drag-x == root.covered-x && WaylandCompositor.drag-y == root.covered-y;
+    public function cover() {
+        root.covered-x = WaylandCompositor.drag-x;
+        root.covered-y = WaylandCompositor.drag-y;
+    }
+}
+
+// Tells whether something that is dragged is in this area. Draws nothing and takes no input.
+component DragArea inherits Rectangle {
+    in property <bool> enabled: true;
+    out property <bool> over: root.enabled && WaylandCompositor.drag-active
+        && WaylandCompositor.drag-x >= root.absolute-position.x && WaylandCompositor.drag-x < root.absolute-position.x + root.width
+        && WaylandCompositor.drag-y >= root.absolute-position.y && WaylandCompositor.drag-y < root.absolute-position.y + root.height;
+}
+
+// The area of something that covers the list and the tabs.
+component DragCover inherits DragArea {
+    // For every movement in the area, and when the area comes to where the pointer is.
+    callback covers();
+    property <length> drag-x: WaylandCompositor.drag-x;
+    property <length> drag-y: WaylandCompositor.drag-y;
+    function tell() {
+        if root.over {
+            Drags.cover();
+            root.covers();
+        }
+    }
+    changed over => {
+        root.tell();
+    }
+    changed drag-x => {
+        root.tell();
+    }
+    changed drag-y => {
+        root.tell();
+    }
+}
+
+// Keeps what is dragged from the window behind this area.
+component DragShield inherits DragCover {
+    covers => {
+        WaylandCompositor.pointer-left();
+    }
+}
+
+// Opens a window that is not to be seen when something that is dragged rests here: it is meant for
+// that window.
+component DragOpener inherits DragArea {
+    callback open();
+
+    Timer {
+        interval: 700ms;
+        running: root.over && !Drags.covered;
+        triggered => {
+            root.open();
+        }
+    }
+}
+
 // For everything of the launcher that can be tapped. What handles `pointer-event` by itself has to
 // call `Presses.begin()` as well.
 component TapArea inherits TouchArea {
@@ -552,6 +617,19 @@ component ClientWindow inherits Rectangle {
     }
     // A binding, as a `changed` handler would let a frame without any window through.
     visible: !toplevel.minimized && (!root.fill-mode || toplevel.activated || root.covering == toplevel.id);
+    // Something that is dragged goes where the items are, whether they are to be seen or not: that of
+    // a window that is only a tab is out of the way meanwhile. A new window is not the active one
+    // yet, and its item has to begin where it is to be seen: the compositor is not told about a
+    // position that changes before the `changed` handlers have run once.
+    property <bool> fresh: true;
+    Timer {
+        interval: 1ms;
+        running: root.fresh;
+        triggered => {
+            root.fresh = false;
+        }
+    }
+    property <bool> out-of-the-way: root.fill-mode && !root.visible && !root.fresh && WaylandCompositor.drag-active;
     // A floating window with a title bar of ours has a shadow. `WindowShadow` is outside of the
     // window, where the frame clips it during a transition: a drop shadow stands in for it then.
     property <bool> casts-shadow: toplevel.server-decorated && !root.fill;
@@ -750,7 +828,7 @@ component ClientWindow inherits Rectangle {
     }
 
     surface := ShellSurfaceItem {
-        x: 0;
+        x: root.out-of-the-way ? -100000px : 0;
         y: root.bar-height - root.fill-lift;
         toplevel: root.toplevel;
         stacking: root.stacking;
@@ -778,6 +856,23 @@ component ClientWindow inherits Rectangle {
     // What is still to be seen of this window beside a new one that is smaller than the area is
     // not to be used anymore.
     if root.fill-mode && !toplevel.activated: TapArea { }
+
+    DragCover {
+        enabled: root.visible;
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+
+    // The menus that reach out of the window.
+    DragCover {
+        enabled: root.visible && root.menu-reaches-out;
+        x: surface.x + toplevel.input-x;
+        y: surface.y + toplevel.input-y;
+        width: toplevel.input-width;
+        height: toplevel.input-height;
+    }
 }
 
 // Selects between two ways to show the windows.
@@ -822,6 +917,8 @@ component ModeSwitch inherits Rectangle {
 // Names a window that fills the area, or one that is minimized, to switch to it or to close it.
 component WindowTab inherits Rectangle {
     in property <WaylandToplevel> toplevel;
+    // Something that is dragged is where the row of tabs is to be seen.
+    in property <bool> drag-in-row;
 
     property <bool> active: toplevel.activated;
     property <length> mark-width: toplevel.minimized ? 16px : 0px;
@@ -896,12 +993,27 @@ component WindowTab inherits Rectangle {
             WaylandCompositor.close(toplevel.id);
         }
     }
+
+    DragOpener {
+        // The window of an input method is only a tab while it is minimized.
+        enabled: root.drag-in-row && (toplevel.minimized || (!root.active && !toplevel.input-method));
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open => {
+            WaylandCompositor.activate(toplevel.id);
+        }
+    }
 }
 
 // Brings back a minimized window. It takes no space while its window is not minimized, so
 // that there can be one for every window.
 component MinimizedEntry inherits Rectangle {
     in property <WaylandToplevel> toplevel;
+    // Something that is dragged is where the list is to be seen, and may bring back a window.
+    in property <bool> drag-in-list;
+    callback opened-by-drag();
 
     height: toplevel.minimized ? 48px : 0px;
     visible: toplevel.minimized;
@@ -949,6 +1061,18 @@ component MinimizedEntry inherits Rectangle {
             font-size: 0.82rem;
             font-weight: 500;
             text: Launcher.window-name(root.toplevel.title, root.toplevel.app-id);
+        }
+    }
+
+    DragOpener {
+        enabled: root.drag-in-list && toplevel.minimized;
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        open => {
+            root.bring-back();
+            root.opened-by-drag();
         }
     }
 }
@@ -1208,20 +1332,37 @@ export component LauncherWindow inherits Window {
             // The way back for minimized windows while they float; in full screen mode the
             // tabs are that. It is here, beside the windows, to cover none of them, and
             // scrolls rather than pushing the demos out of the list.
-            if !root.fill-mode: Flickable {
-                flicked => {
-                    Presses.begin();
-                }
-
+            if !root.fill-mode: Rectangle {
                 // Half a row more than three, to show that there are others.
                 // On a low screen less, but never less than one and a half.
                 height: min(minimized-list.preferred-height, 3.5 * 48px, max(1.5 * 48px, root.height - root.beside-minimized));
 
-                minimized-list := VerticalLayout {
-                    alignment: start;
+                Flickable {
+                    flicked => {
+                        Presses.begin();
+                    }
 
-                    for toplevel in WaylandCompositor.toplevels: MinimizedEntry {
-                        toplevel: toplevel;
+                    minimized-list := VerticalLayout {
+                        alignment: start;
+
+                        for toplevel in WaylandCompositor.toplevels: MinimizedEntry {
+                            toplevel: toplevel;
+                            drag-in-list: minimized-area.over && !minimized-area.opened;
+                            opened-by-drag => {
+                                minimized-area.opened = true;
+                            }
+                        }
+                    }
+                }
+
+                minimized-area := DragArea {
+                    // The entries below the one of a window that came back move up, to where the
+                    // pointer is: no other window comes back until it was out of the list.
+                    property <bool> opened;
+                    changed over => {
+                        if !self.over {
+                            self.opened = false;
+                        }
                     }
                 }
             }
@@ -1339,6 +1480,7 @@ export component LauncherWindow inherits Window {
                         x: 0;
                         visible: parent.needed;
                         toplevel: toplevel;
+                        drag-in-row: tab-area.over;
                         row-x: parent.x;
                         row-width: tabs.width;
                         reveal(left, right) => {
@@ -1347,6 +1489,14 @@ export component LauncherWindow inherits Window {
                     }
                 }
             }
+        }
+
+        tab-area := DragArea {
+            enabled: tabs.visible;
+            x: 0;
+            y: 0;
+            width: tabs.width;
+            height: tabs.height;
         }
     }
 
@@ -1410,6 +1560,14 @@ export component LauncherWindow inherits Window {
         // Over the list where the space beside it is narrow, but not beyond a narrow screen.
         width: min(root.width, max(560px, root.width - root.area-x));
         active-toplevel: round(active-window.preferred-height / 1px);
+
+        DragShield {
+            enabled: keyboard.shown;
+            x: 0;
+            y: 0;
+            width: keyboard.width;
+            height: keyboard.height;
+        }
     }
 
     // Brings the keyboard back that was put away, or up for a client that does not tell about
@@ -1423,6 +1581,13 @@ export component LauncherWindow inherits Window {
         on-release: true;
         tapped => {
             keyboard.bring-back();
+        }
+
+        DragShield {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
         }
     }
 
