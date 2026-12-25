@@ -80,6 +80,7 @@ mod popup_order;
 mod program_start;
 mod rebind;
 mod resize_drift;
+mod scrolling;
 mod selection_told;
 mod several_windows;
 mod shell_answers;
@@ -4108,6 +4109,11 @@ const TESTS: &[(&str, fn())] = &[
     ("busy_client_is_resized_by_its_edge", busy_client::is_resized_by_its_edge),
     ("busy_client_window_goes_with_a_client_that_is_ended", busy_client::window_goes_with_a_client_that_is_ended),
     ("programs_are_started_without_a_shell", programs_are_started_without_a_shell),
+    ("scrolling_by_extreme_distances_does_no_harm", scrolling::extreme_distances_do_no_harm),
+    ("scrolling_kept_for_a_busy_client_stays_in_bounds", scrolling::what_is_kept_for_a_busy_client_stays_in_bounds),
+    ("scrolling_in_small_steps_adds_up_to_whole_notches", scrolling::small_steps_add_up_to_whole_notches),
+    ("scrolling_leaves_nothing_over_for_the_next_client", scrolling::what_is_left_over_is_not_for_the_next_client),
+    ("scrolling_by_nothing_sends_nothing", scrolling::scrolling_by_nothing_sends_nothing),
     ("bound_ui_rows_are_updated_in_place", bound_ui::rows_are_updated_in_place),
     ("bound_ui_row_goes_with_its_window", bound_ui::row_goes_with_its_window),
     ("bound_ui_rows_tell_what_the_window_is_like", bound_ui::rows_tell_what_the_window_is_like),

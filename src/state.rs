@@ -60,7 +60,7 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
-use crate::backlog::{is_behind, Backlog, HeldPointer};
+use crate::backlog::{is_behind, Backlog, HeldPointer, MAX_SCROLLED};
 use crate::buffer::{
     image_from_buffer, image_from_single_pixel, is_showable, note_transforms, shm_layout, shows_source, Previous,
     ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
@@ -429,6 +429,9 @@ pub struct State {
     unflushed: bool,
     /// The surface that was last told about the drag that is going on.
     drag_over: Option<WlSurface>,
+    /// The client that was scrolled last, and what is left in either direction of what it was to
+    /// be told in 120ths of a notch, which are whole.
+    scrolled: (Option<ClientId>, [f32; 2]),
 
     toplevels: Vec<ToplevelEntry>,
     next_id: u32,
@@ -567,6 +570,7 @@ impl State {
             held_pointer: None,
             unflushed: false,
             drag_over: None,
+            scrolled: (None, [0.0; 2]),
             toplevels: Vec::new(),
             next_id: 1,
             images: HashMap::new(),
@@ -2128,11 +2132,15 @@ impl State {
 
     /// Scrolls by a distance in logical pixels, in the direction Slint reports it.
     pub fn pointer_axis(&mut self, delta_x: f32, delta_y: f32) {
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return;
+        }
         // Without a surface that has the pointer, as during a drag, nobody is told.
         let Some(surface) = self.seat.get_pointer().and_then(|pointer| pointer.current_focus()) else { return };
         if is_behind(&surface) {
             let scrolled = &mut self.hold_pointer(surface).scrolled;
-            *scrolled = (scrolled.0 + delta_x, scrolled.1 + delta_y);
+            let add = |sum: f32, delta: f32| (sum + delta).clamp(-MAX_SCROLLED, MAX_SCROLLED);
+            *scrolled = (add(scrolled.0, delta_x), add(scrolled.1, delta_y));
             return;
         }
         self.release_pointer();
@@ -2141,12 +2149,22 @@ impl State {
 
     fn send_axis(&mut self, delta_x: f32, delta_y: f32) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        // What is left over of one client's scrolling is none of another's.
+        let client = pointer.current_focus().and_then(|surface| surface.client()).map(|client| client.id());
+        if self.scrolled.0 != client {
+            self.scrolled = (client, [0.0; 2]);
+        }
         // Slint reports 60 pixels per wheel notch and how far the content moves.
         // Wayland wants 15 units per notch and how far the view moves.
         let mut frame = AxisFrame::new(self.time()).source(AxisSource::Wheel);
-        for (axis, delta) in [(Axis::Horizontal, delta_x), (Axis::Vertical, delta_y)] {
+        let axes = [(Axis::Horizontal, delta_x), (Axis::Vertical, delta_y)];
+        for ((axis, delta), rest) in axes.into_iter().zip(&mut self.scrolled.1) {
             if delta != 0.0 {
-                frame = frame.value(axis, -delta as f64 / 4.0).v120(axis, (-delta * 2.0) as i32);
+                // Many small steps have to add up to whole notches.
+                *rest += -delta * 2.0;
+                let v120 = rest.round();
+                *rest -= v120;
+                frame = frame.value(axis, -delta as f64 / 4.0).v120(axis, v120 as i32);
             }
         }
         pointer.axis(self, frame);
