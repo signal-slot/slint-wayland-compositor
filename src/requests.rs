@@ -121,6 +121,10 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
         }
         let is_callback = matches!(request, Request::Frame { .. });
         let is_commit = matches!(request, Request::Commit);
+        let opaque_region = match &request {
+            Request::SetOpaqueRegion { region } => region.clone(),
+            _ => None,
+        };
         let forward = || {
             <CompositorState as Dispatch<_, _, Self>>::request(
                 state, client, surface, request, data, display, data_init,
@@ -130,6 +134,10 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
             keep_during_commit(surface, display, forward);
         } else {
             forward();
+        }
+        // Not before, as smithay is what copies the region.
+        if let Some(region) = opaque_region {
+            state.regions.bound_opaque_region(&region, surface);
         }
         // Not before, as smithay is what initializes the callback.
         if is_callback {
