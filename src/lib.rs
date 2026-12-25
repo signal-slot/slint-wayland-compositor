@@ -414,6 +414,8 @@ struct Inner {
     /// Events taken from the state that no handler has received yet. They are older than those
     /// in the state, and not kept by the one who delivers them, as the handler may be replaced.
     undelivered: RefCell<VecDeque<Event>>,
+    /// How many calls of `deliver_events()` are on the stack, one within another.
+    deliveries: std::cell::Cell<usize>,
     /// Events went to the handler since this was last reset.
     delivered: std::cell::Cell<bool>,
     /// Makes the window the compositor is bound to render again.
@@ -538,17 +540,38 @@ impl Inner {
 
     /// Hands pending events to the handler, which is free to call back into the compositor.
     /// While it runs, nothing is borrowed and `handler` is empty, unless it set another one.
+    ///
+    /// Setting one calls this again, within the call of the handler that did. That handler may
+    /// have been set the same way, and a client decides how many events there are, so only
+    /// [`MAX_NESTED_DELIVERIES`] of these calls nest. A further one returns right away, and
+    /// the one below it goes on with the new handler.
     fn deliver_events(&self) {
-        let Some(mut handler) = self.handler.take() else { return };
-        while let Some(event) = self.next_event() {
-            self.delivered.set(true);
-            handler(event);
-            // The handler was replaced, and `set_event_handler()` gave the rest to the new one.
-            if self.handler.borrow().is_some() {
-                return;
+        struct Nested<'a>(&'a std::cell::Cell<usize>);
+        impl Drop for Nested<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
             }
         }
-        self.handler.replace(Some(handler));
+        if self.deliveries.get() >= MAX_NESTED_DELIVERIES {
+            return;
+        }
+        self.deliveries.set(self.deliveries.get() + 1);
+        let _nested = Nested(&self.deliveries);
+        while let Some(mut handler) = self.handler.take() {
+            loop {
+                let Some(event) = self.next_event() else {
+                    self.handler.replace(Some(handler));
+                    return;
+                };
+                self.delivered.set(true);
+                handler(event);
+                // The handler was replaced. What `set_event_handler()` has not given to the
+                // new one is for that one.
+                if self.handler.borrow().is_some() {
+                    break;
+                }
+            }
+        }
     }
 
     /// Takes the oldest event that no handler has received yet.
@@ -560,6 +583,9 @@ impl Inner {
         undelivered.pop_front()
     }
 }
+
+/// How many event handlers can run one within another, each set by the one before.
+const MAX_NESTED_DELIVERIES: usize = 16;
 
 /// Waits until there is something to read, for a task that does not keep the compositor alive.
 /// `None` ends the task. When the compositor is dropped while the task waits, nothing wakes
@@ -696,6 +722,7 @@ impl Compositor {
             core: RefCell::new(Core { display, state }),
             handler: RefCell::new(None),
             undelivered: RefCell::new(VecDeque::new()),
+            deliveries: std::cell::Cell::new(0),
             delivered: std::cell::Cell::new(false),
             redraw: RefCell::new(None),
             socket_name,
@@ -967,6 +994,10 @@ impl Compositor {
     /// A handler set after `bind()` is also called while Slint renders the window. It must not
     /// show or hide a window then, which can make Slint panic. Do that from a
     /// [`slint::Timer::single_shot`] with a duration of zero.
+    ///
+    /// When one handler sets the next while it runs, and that one does the same, and so on,
+    /// only 16 of them run one within another. From there on, a new handler gets the events
+    /// that are left once the one that set it has returned.
     pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static) {
         self.inner.handler.replace(Some(Box::new(handler)));
         self.inner.core.borrow_mut().state.has_handler = true;
@@ -1712,6 +1743,14 @@ impl Compositor {
         })));
 
         let toplevels = Rc::downgrade(&model.toplevels);
+        // Called from a handler, there may be events left of which that one got a part. About
+        // toplevels, `tell_everything()` says all there is, and the model gets them in order.
+        // What no handler ever took is complete and in order already, and stays.
+        if self.inner.core.borrow().state.has_handler {
+            let keep = |event: &Event| !matches!(event, Event::ToplevelChanged(_) | Event::ToplevelRemoved(_));
+            self.inner.undelivered.borrow_mut().retain(keep);
+            self.inner.core.borrow_mut().state.events.retain(keep);
+        }
         self.set_event_handler(move |event| model.handle(event));
         // Nothing updates the UI bound before from now on: it would show its windows for good.
         if let Some(previous) = self.inner.bound_toplevels.replace(toplevels).upgrade() {
