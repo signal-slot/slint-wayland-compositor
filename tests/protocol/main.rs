@@ -44,6 +44,7 @@ mod opaque;
 mod refusals;
 mod refused_use;
 mod scale;
+mod shm_formats;
 mod submenu;
 mod subsurface_moves;
 mod text_input_old;
@@ -4258,6 +4259,18 @@ const TESTS: &[(&str, fn())] = &[
         "buffer_with_a_transform_is_shown_whole_whatever_its_damage",
         buffer_with_a_transform_is_shown_whole_whatever_its_damage,
     ),
+    (
+        "shm_formats_colors_and_alpha_are_where_the_format_has_them",
+        shm_formats::colors_and_alpha_are_where_the_format_has_them,
+    ),
+    ("shm_formats_only_the_damage_is_converted", shm_formats::only_the_damage_is_converted),
+    ("shm_formats_only_the_source_of_a_viewport_is_shown", shm_formats::only_the_source_of_a_viewport_is_shown),
+    ("shm_formats_transform_is_undone", shm_formats::transform_is_undone),
+    (
+        "shm_formats_another_format_is_converted_whole_whatever_its_damage",
+        shm_formats::another_format_is_converted_whole_whatever_its_damage,
+    ),
+    ("shm_formats_opaque_region_hides_the_alpha", shm_formats::opaque_region_hides_the_alpha),
     ("every_transform_is_undone", transforms::every_transform_is_undone),
     ("every_transform_with_a_buffer_scale", transforms::every_transform_with_a_buffer_scale),
     ("every_transform_with_a_viewport_source", transforms::every_transform_with_a_viewport_source),
