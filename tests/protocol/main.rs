@@ -44,6 +44,7 @@ mod scale;
 mod submenu;
 mod subsurface_moves;
 mod transforms;
+mod uncommitted;
 mod unmap;
 mod viewport;
 mod viewport_children;
@@ -3336,6 +3337,31 @@ const TESTS: &[(&str, fn())] = &[
     ("idle_timers_sleep_ends_early_for_another_client", idle_timers::sleep_ends_early_for_another_client),
     ("idle_timers_sleep_is_not_put_off_by_other_things", idle_timers::sleep_is_not_put_off_by_other_things),
     ("idle_timers_window_is_followed_after_binding_twice", idle_timers::window_is_followed_after_binding_twice),
+    (
+        "uncommitted_state_of_a_nested_subsurface_waits_for_its_commit",
+        uncommitted::state_of_a_nested_subsurface_waits_for_its_commit,
+    ),
+    ("uncommitted_state_waits_in_a_desynchronized_subsurface", uncommitted::state_waits_in_a_desynchronized_subsurface),
+    (
+        "uncommitted_state_waits_when_a_subsurface_becomes_synchronized",
+        uncommitted::state_waits_when_a_subsurface_becomes_synchronized,
+    ),
+    (
+        "uncommitted_state_waits_when_a_subsurface_becomes_desynchronized",
+        uncommitted::state_waits_when_a_subsurface_becomes_desynchronized,
+    ),
+    (
+        "uncommitted_content_of_a_new_subsurface_waits_for_its_commit",
+        uncommitted::content_of_a_new_subsurface_waits_for_its_commit,
+    ),
+    ("uncommitted_regions_wait_for_their_commit", uncommitted::regions_wait_for_their_commit),
+    ("uncommitted_position_goes_with_the_parent", uncommitted::position_goes_with_the_parent),
+    ("uncommitted_frame_callback_waits_for_its_commit", uncommitted::frame_callback_waits_for_its_commit),
+    ("uncommitted_feedback_waits_for_its_commit", uncommitted::feedback_waits_for_its_commit),
+    (
+        "uncommitted_frame_callbacks_count_although_the_parent_commits",
+        uncommitted::frame_callbacks_count_although_the_parent_commits,
+    ),
     ("frame_callbacks_go_with_a_surface", frame_callbacks::go_with_a_surface),
     ("frame_callbacks_go_with_a_synchronized_subsurface", frame_callbacks::go_with_a_synchronized_subsurface),
     ("frame_callbacks_go_with_a_client", frame_callbacks::go_with_a_client),
@@ -4095,6 +4121,18 @@ const TESTS: &[(&str, fn())] = &[
         viewport::part_with_a_pixel_for_each_of_the_output_is_shown_one_to_one,
     ),
     ("viewport_subsurface_shows_its_source", viewport::subsurface_shows_its_source),
+    (
+        "viewport_uncommitted_state_of_a_subsurface_waits_for_its_commit",
+        viewport::uncommitted_state_of_a_subsurface_waits_for_its_commit,
+    ),
+    (
+        "viewport_uncommitted_scale_of_a_subsurface_waits_for_its_commit",
+        viewport::uncommitted_scale_of_a_subsurface_waits_for_its_commit,
+    ),
+    (
+        "viewport_preparing_a_larger_buffer_for_a_subsurface_is_no_error",
+        viewport::preparing_a_larger_buffer_for_a_subsurface_is_no_error,
+    ),
     ("viewport_cursor_shows_its_source", viewport::cursor_shows_its_source),
     (
         "viewport_only_the_source_counts_towards_the_memory_limit",

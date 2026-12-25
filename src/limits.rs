@@ -172,7 +172,7 @@ fn measure_tree(surface: &WlSurface) -> (usize, usize) {
 /// same queue as they do, so the difference between what is pending and what is current is what
 /// waits.
 #[derive(Clone, Copy, Default)]
-struct Sent {
+pub struct Sent {
     commits: u64,
     /// In the regions of the commits.
     rectangles: u64,
