@@ -409,8 +409,8 @@ fn check_offers<Offer: Resource>(
 /// Has smithay take the offers of a drag for not accepted, as if their client had said so. The end
 /// of the drag is no drop then.
 ///
-/// To move the drag away from its target is not enough: when the surface it began in is gone,
-/// smithay ends it as soon as the pointer is asked for anything, with a drop where it was last.
+/// Moving the drag away from its target first has the same effect, as long as smithay looks for the
+/// target then and does not end the drag instead, which it did before there was `crate::drag_press`.
 pub fn refuse_drag(handle: &Handle, state: &mut State, offers: Vec<ObjectId>) {
     for id in offers {
         // The client may be gone, or done with it.

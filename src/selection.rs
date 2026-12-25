@@ -314,12 +314,13 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
         display: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_data_device::Request::StartDrag { origin, .. } = &request {
+        if let wl_data_device::Request::StartDrag { origin, serial, .. } = &request {
             // Ignored like smithay ignores a drag with the wrong serial: the icon gets no role, and
             // the source is told nothing.
             if !state.can_start_drag(origin) {
                 return;
             }
+            state.detach_press(origin, (*serial).into());
         }
         let is_selection = matches!(request, wl_data_device::Request::SetSelection { .. });
         if let wl_data_device::Request::SetSelection { source, .. } = &request {

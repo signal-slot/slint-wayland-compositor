@@ -16,6 +16,7 @@ mod client_size;
 mod cursor_scale;
 mod drag_escape;
 mod drag_feedback;
+mod drag_goes_on;
 mod dropping;
 mod fill_size;
 mod from_ui;
@@ -3741,6 +3742,22 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_feedback_does_not_wait_for_a_busy_source", drag_feedback::does_not_wait_for_a_busy_source),
     ("drag_feedback_leaves_a_drag_without_a_source_alone", drag_feedback::leaves_a_drag_without_a_source_alone),
     ("drag_feedback_ends_with_the_drag", drag_feedback::ends_with_the_drag),
+    ("drag_goes_on_when_its_client_asks_for_a_move", drag_goes_on::when_its_client_asks_for_a_move),
+    ("drag_goes_on_when_its_client_asks_for_a_resize", drag_goes_on::when_its_client_asks_for_a_resize),
+    ("drag_goes_on_when_its_client_opens_a_menu", drag_goes_on::when_its_client_opens_a_menu),
+    ("drag_goes_on_when_its_window_closes", drag_goes_on::when_its_window_closes),
+    ("drag_goes_on_when_the_popup_it_is_from_closes", drag_goes_on::when_the_popup_it_is_from_closes),
+    (
+        "drag_goes_on_until_the_next_press_if_nobody_tells_of_the_release",
+        drag_goes_on::until_the_next_press_if_nobody_tells_of_the_release,
+    ),
+    (
+        "drag_goes_on_not_without_a_source_when_its_client_disconnects",
+        drag_goes_on::not_without_a_source_when_its_client_disconnects,
+    ),
+    ("drag_goes_on_without_a_source_until_the_release", drag_goes_on::without_a_source_until_the_release),
+    ("drag_goes_on_not_if_it_never_began", drag_goes_on::not_if_it_never_began),
+    ("drag_goes_on_not_with_the_wrong_serial", drag_goes_on::not_with_the_wrong_serial),
     ("hostile_drags_with_the_press_of_another_client", hostile_drags::with_the_press_of_another_client),
     ("hostile_drags_during_the_drag_of_another_client", hostile_drags::during_the_drag_of_another_client),
     ("hostile_drags_twice_with_one_press", hostile_drags::twice_with_one_press),
