@@ -20,14 +20,17 @@ use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, FromRawFd};
 
 use slint::{BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin, Image};
-use smithay::backend::allocator::dmabuf::Dmabuf;
-use smithay::backend::allocator::{Buffer, Format, Fourcc};
+use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags, WeakDmabuf};
+use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
 use smithay::backend::egl::{ffi as egl_ffi, EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::ffi as gl;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
-use smithay::reexports::wayland_server::{DisplayHandle, Resource};
-use smithay::wayland::compositor::{add_pre_commit_hook, with_states, BufferAssignment, SurfaceAttributes};
+use smithay::reexports::wayland_server::{Dispatch, DisplayHandle, Resource};
+use smithay::wayland::compositor::{
+    add_pre_commit_hook, is_sync_subsurface, with_states, with_surface_tree_upward, BufferAssignment,
+    SurfaceAttributes, TraversalAction,
+};
 use smithay::wayland::dmabuf::get_dmabuf;
 
 use crate::RefusalReason;
@@ -107,6 +110,7 @@ pub struct GpuImporter {
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
     #[cfg(feature = "bind-wayland-display")]
     driver_buffers: DriverBuffers<smithay::backend::egl::EGLBuffer>,
+    stand_ins: StandIns,
 }
 
 /// What the buffers that something is kept for take of the limits.
@@ -245,6 +249,108 @@ pub fn hold_committed_buffers<D: 'static>(surface: &WlSurface, hold: fn(&mut D, 
     });
 }
 
+/// How many buffers can stand in for destroyed ones at a time. Each has a file descriptor, and
+/// clients have no reason to destroy what they are about to show.
+pub const MAX_STAND_INS: usize = 256;
+
+/// The buffers of our own that smithay has in place of destroyed buffers of the driver's protocol,
+/// see [`stand_in_for_destroyed`].
+#[derive(Default)]
+pub struct StandIns {
+    /// By the id of the stand-in: the buffer whose content it shows, and what tells whether
+    /// anything still has the stand-in.
+    contents: HashMap<ObjectId, (ObjectId, WeakDmabuf)>,
+}
+
+impl StandIns {
+    /// The buffer whose content this one shows: itself, unless it stands in for another.
+    pub fn content_of(&self, buffer: ObjectId) -> ObjectId {
+        self.contents.get(&buffer).map_or(buffer, |(content, _)| content.clone())
+    }
+
+    /// How many there are. Those that no surface has anymore are gone by themselves.
+    pub fn len(&mut self) -> usize {
+        self.contents.retain(|_, (_, stand_in)| !stand_in.is_gone());
+        self.contents.len()
+    }
+
+    /// Nothing is kept for this buffer anymore, so nothing can show its content.
+    fn forget(&mut self, content: &ObjectId) {
+        self.contents.retain(|_, (other, stand_in)| other != content && !stand_in.is_gone());
+    }
+
+    /// A buffer that smithay takes for one of this size, for a surface that is to show the content
+    /// of `buffer`. `None` if there are too many, or without a free file descriptor.
+    fn create<D>(
+        &mut self,
+        display: &DisplayHandle,
+        surface: &WlSurface,
+        buffer: &WlBuffer,
+        (width, height): (i32, i32),
+    ) -> Option<WlBuffer>
+    where
+        D: Dispatch<WlBuffer, Dmabuf> + 'static,
+    {
+        if width <= 0 || height <= 0 || self.len() >= MAX_STAND_INS {
+            return None;
+        }
+        // smithay asks a dmabuf for its size, and nothing else is asked of this one: its content
+        // is that of `buffer`, which the importer has. It wants a file descriptor all the same.
+        let nothing = File::open("/dev/null").ok()?;
+        let mut dmabuf = Dmabuf::builder((width, height), Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
+        dmabuf.add_plane(nothing.into(), 0, 0, (width as u32).saturating_mul(4));
+        let dmabuf = dmabuf.build()?;
+        let weak = dmabuf.weak();
+        // The client is never told about this object, and it is destroyed before anything can be
+        // sent for it, like the release when the surface shows something else. What a `WlBuffer`
+        // was created with stays with it, so smithay still finds the dmabuf.
+        let client = surface.client()?;
+        let stand_in = client.create_resource::<WlBuffer, Dmabuf, D>(display, 1, dmabuf).ok()?;
+        display.backend_handle().destroy_object::<D>(&stand_in.id()).ok()?;
+        self.contents.insert(stand_in.id(), (buffer.id(), weak));
+        Some(stand_in)
+    }
+}
+
+/// Puts buffers of our own in place of the destroyed buffers that are about to become what the
+/// surfaces of this tree show. To be called for a commit before `on_commit_buffer_handler()`.
+///
+/// A commit of a synchronized subsurface is applied when its parent commits, and the client may
+/// have destroyed the buffer by then. smithay 0.7.0 cannot ask the driver for the size of a
+/// destroyed buffer of its protocol anymore, and takes everything from the surface instead.
+/// `size_of` tells the width and height of such a buffer if its content is held; the surface then
+/// gets a buffer that only says this size, with everything else of the commit as it is.
+pub fn stand_in_for_destroyed<D>(
+    surface: &WlSurface,
+    display: &DisplayHandle,
+    stand_ins: &mut StandIns,
+    size_of: impl Fn(&ObjectId) -> Option<(i32, i32)>,
+) where
+    D: Dispatch<WlBuffer, Dmabuf> + 'static,
+{
+    // Nothing is applied by this commit.
+    if is_sync_subsurface(surface) {
+        return;
+    }
+    with_surface_tree_upward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |surface, states, _| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let Some(BufferAssignment::NewBuffer(buffer)) = &mut attributes.current().buffer else { return };
+            if buffer.is_alive() {
+                return;
+            }
+            let Some(size) = size_of(&buffer.id()) else { return };
+            if let Some(stand_in) = stand_ins.create::<D>(display, surface, buffer, size) {
+                *buffer = stand_in;
+            }
+        },
+        |_, _, _| true,
+    );
+}
+
 impl GpuImporter {
     /// Looks at the OpenGL context that is current.
     ///
@@ -306,6 +412,7 @@ impl GpuImporter {
             reader: None,
             #[cfg(feature = "bind-wayland-display")]
             driver_buffers: DriverBuffers::new(),
+            stand_ins: StandIns::default(),
         })
     }
 
@@ -398,6 +505,28 @@ impl GpuImporter {
         })
     }
 
+    /// See [`stand_in_for_destroyed`], which this is for the buffers whose content is held.
+    pub fn stand_in_for_destroyed<D>(&mut self, surface: &WlSurface, display: &DisplayHandle)
+    where
+        D: Dispatch<WlBuffer, Dmabuf> + 'static,
+    {
+        #[cfg(feature = "bind-wayland-display")]
+        let size_of = |buffer: &ObjectId| {
+            let contents = self.driver_buffers.held.get(buffer)?;
+            Some((contents.size.w, contents.size.h))
+        };
+        // No other buffer on the GPU needs to exist to be shown.
+        #[cfg(not(feature = "bind-wayland-display"))]
+        let size_of = |_: &ObjectId| None;
+        stand_in_for_destroyed::<D>(surface, display, &mut self.stand_ins, size_of);
+    }
+
+    /// The buffer whose content this one shows: itself, unless it stands in for a destroyed one.
+    /// What is kept and counted goes by the former.
+    pub fn content_of(&self, buffer: ObjectId) -> ObjectId {
+        self.stand_ins.content_of(buffer)
+    }
+
     /// Whether anything is kept for a buffer.
     pub fn knows(&self, buffer: &ObjectId) -> bool {
         #[cfg(feature = "bind-wayland-display")]
@@ -414,12 +543,14 @@ impl GpuImporter {
 
     /// Creates the texture and image of a buffer. The OpenGL context has to be current.
     pub fn import(&mut self, buffer: &WlBuffer) -> Option<Image> {
-        let id = buffer.id();
+        let id = self.content_of(buffer.id());
         if let Some(image) = self.image(&id) {
             return Some(image);
         }
+        // A stand-in is a dmabuf only to smithay.
+        let stands_in = id != buffer.id();
 
-        if let Ok(dmabuf) = get_dmabuf(buffer) {
+        if let Some(dmabuf) = get_dmabuf(buffer).ok().filter(|_| !stands_in) {
             let egl_image = *self.dmabuf_images.get(&id)?;
             let size = dmabuf.size();
             let opaque = matches!(dmabuf.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888);
@@ -433,7 +564,7 @@ impl GpuImporter {
             use smithay::backend::egl::Format;
             // Held since the commit, unless there was no room then. If this fails below, it stays
             // held and counted until the buffer is destroyed, like a dmabuf.
-            let contents = self.driver_contents(buffer)?;
+            let contents = if stands_in { self.driver_buffers.held.get(&id)? } else { self.driver_contents(buffer)? };
             let (egl_image, size) = (contents.image(0)?, contents.size);
             let (y_inverted, opaque) = (contents.y_inverted, contents.format == Format::RGB);
             let (texture, image) = self.texture(egl_image, size.w, size.h, y_inverted, opaque)?;
@@ -549,6 +680,7 @@ impl GpuImporter {
         // This destroys its `EGLImage`.
         #[cfg(feature = "bind-wayland-display")]
         self.driver_buffers.held.remove(buffer);
+        self.stand_ins.forget(buffer);
     }
 
     pub fn destroy_image(&self, image: EglImage) {
@@ -830,14 +962,17 @@ mod hold_tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
+    use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
     use smithay::delegate_compositor;
     use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
-    use smithay::reexports::wayland_server::{Client, Display};
+    use smithay::reexports::wayland_server::protocol::wl_buffer;
+    use smithay::reexports::wayland_server::{Client, DataInit, Display};
     use smithay::wayland::buffer::BufferHandler;
     use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
 
     use super::tests::create_buffer;
     use super::*;
+    use crate::waiting_buffers::{self, WaitingBuffers};
 
     // The numbers the client gives its objects.
     const REGISTRY: u32 = 2;
@@ -845,6 +980,13 @@ mod hold_tests {
     const SURFACE: u32 = 4;
     const FIRST: u32 = 5;
     const SECOND: u32 = 6;
+    // Only with `Fixture::with_child()`, where `SURFACE` is the parent.
+    const SUBCOMPOSITOR: u32 = 7;
+    const CHILD: u32 = 8;
+    const SUBSURFACE: u32 = 9;
+
+    /// The width and height the buffers have when smithay is to be told.
+    const SIZE: (i32, i32) = (3, 2);
 
     struct Server {
         compositor_state: CompositorState,
@@ -854,9 +996,15 @@ mod hold_tests {
         content: Rc<()>,
         /// The buffer the surface shows, by the id of the surface, like `State::gpu_buffers`.
         shown: HashMap<ObjectId, ObjectId>,
+        /// The surface the tests are about: the one that was created last.
         surface: Option<WlSurface>,
+        /// What the surfaces got with the commits that were applied, which may be a stand-in.
+        attached: HashMap<ObjectId, WlBuffer>,
         dead: Vec<ObjectId>,
         textures: HashSet<ObjectId>,
+        waiting: WaitingBuffers,
+        stand_ins: StandIns,
+        handle: DisplayHandle,
     }
 
     impl Server {
@@ -901,15 +1049,60 @@ mod hold_tests {
             hold_committed_buffers(surface, |server: &mut Self, buffer| {
                 server.contents(buffer);
             });
+            waiting_buffers::track_surface(surface, |server: &mut Self, buffer| {
+                server.buffers.held.contains_key(buffer).then_some(&mut server.waiting)
+            });
             self.surface = Some(surface.clone());
         }
 
         fn commit(&mut self, surface: &WlSurface) {
-            with_states(surface, |states| match &states.cached_state.get::<SurfaceAttributes>().current().buffer {
-                Some(BufferAssignment::NewBuffer(buffer)) => self.shown.insert(surface.id(), buffer.id()),
-                Some(BufferAssignment::Removed) => self.shown.remove(&surface.id()),
-                None => None,
+            let Self { buffers, stand_ins, shown, attached, .. } = self;
+            stand_in_for_destroyed::<Self>(surface, &self.handle, stand_ins, |buffer| {
+                buffers.held.contains_key(buffer).then_some(SIZE)
             });
+            if !is_sync_subsurface(surface) {
+                with_surface_tree_upward(
+                    surface,
+                    (),
+                    |_, _, _| TraversalAction::DoChildren(()),
+                    |surface, states, _| match &states.cached_state.get::<SurfaceAttributes>().current().buffer {
+                        Some(BufferAssignment::NewBuffer(buffer)) => {
+                            shown.insert(surface.id(), stand_ins.content_of(buffer.id()));
+                            attached.insert(surface.id(), buffer.clone());
+                        }
+                        Some(BufferAssignment::Removed) => {
+                            shown.remove(&surface.id());
+                            attached.remove(&surface.id());
+                        }
+                        None => {}
+                    },
+                    |_, _, _| true,
+                );
+            }
+            // Without EGL, smithay finds the size of no buffer of a driver, destroyed or not: of
+            // those, it only gets to show the ones that have a stand-in.
+            on_commit_buffer_handler::<Self>(surface);
+        }
+
+        fn destroyed(&mut self, surface: &WlSurface) {
+            self.shown.remove(&surface.id());
+            self.attached.remove(&surface.id());
+            self.waiting.forget(surface);
+        }
+    }
+
+    /// What a stand-in is to the server. Its client knows nothing of it and sends it nothing.
+    impl Dispatch<WlBuffer, Dmabuf> for Server {
+        fn request(
+            _: &mut Self,
+            _: &Client,
+            _: &WlBuffer,
+            _: wl_buffer::Request,
+            _: &Dmabuf,
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, Self>,
+        ) {
+            panic!("a request for a stand-in");
         }
     }
 
@@ -919,6 +1112,8 @@ mod hold_tests {
         display: Display<Server>,
         server: Server,
         client: UnixStream,
+        /// `FIRST` and `SECOND`.
+        ids: [ObjectId; 2],
     }
 
     impl Fixture {
@@ -934,23 +1129,47 @@ mod hold_tests {
                 content: Rc::new(()),
                 shown: HashMap::new(),
                 surface: None,
+                attached: HashMap::new(),
                 dead: Vec::new(),
                 textures: HashSet::new(),
+                waiting: WaitingBuffers::default(),
+                stand_ins: StandIns::default(),
+                handle: display.handle(),
             };
-            let mut fixture = Self { display, server, client };
+            let ids = [FIRST, SECOND].map(|_| ObjectId::null());
+            let mut fixture = Self { display, server, client, ids };
             const GET_REGISTRY: u16 = 1;
             fixture.send(1, GET_REGISTRY, &[REGISTRY]);
-            // `wl_registry.bind` of the first global, whose interface has 13 letters and a NUL.
-            let text = *b"wl_compositor\0\0\0";
-            let word = |at: usize| u32::from_ne_bytes(text[at..at + 4].try_into().unwrap());
-            fixture.send(REGISTRY, 0, &[1, 14, word(0), word(4), word(8), word(12), 1, COMPOSITOR]);
+            fixture.bind(1, b"wl_compositor", COMPOSITOR);
             fixture.send(COMPOSITOR, 0, &[SURFACE]);
             fixture.dispatch();
             assert!(fixture.server.surface.is_some());
-            for number in [FIRST, SECOND] {
-                create_buffer(&fixture.display.handle(), number);
-            }
+            fixture.ids = [FIRST, SECOND].map(|number| create_buffer(&fixture.display.handle(), number));
             fixture
+        }
+
+        /// With a synchronized subsurface of the surface as well, which is what the tests are
+        /// about then.
+        fn with_child(room: usize) -> Self {
+            let mut fixture = Self::new(room);
+            let parent = fixture.server.surface.clone();
+            fixture.bind(2, b"wl_subcompositor", SUBCOMPOSITOR);
+            fixture.send(COMPOSITOR, 0, &[CHILD]);
+            const GET_SUBSURFACE: u16 = 1;
+            fixture.send(SUBCOMPOSITOR, GET_SUBSURFACE, &[SUBSURFACE, CHILD, SURFACE]);
+            fixture.dispatch();
+            assert_ne!(fixture.server.surface, parent);
+            assert!(is_sync_subsurface(fixture.server.surface.as_ref().unwrap()));
+            fixture
+        }
+
+        /// `wl_registry.bind` of the global with this number.
+        fn bind(&mut self, global: u32, interface: &[u8], object: u32) {
+            let length = interface.len() as u32 + 1;
+            let mut text = interface.to_vec();
+            text.resize(length.next_multiple_of(4) as usize, 0);
+            let words = text.chunks(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
+            self.send(REGISTRY, 0, &[&[global, length][..], &words.collect::<Vec<_>>(), &[1, object]].concat());
         }
 
         fn send(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
@@ -961,8 +1180,26 @@ mod hold_tests {
 
         /// `wl_surface.attach` and `wl_surface.commit`.
         fn commit(&mut self, buffer: u32) {
-            self.send(SURFACE, 1, &[buffer, 0, 0]);
+            self.commit_to(SURFACE, buffer);
+        }
+
+        fn commit_to(&mut self, surface: u32, buffer: u32) {
+            self.send(surface, 1, &[buffer, 0, 0]);
+            self.send(surface, 6, &[]);
+        }
+
+        /// `wl_surface.commit` of the parent, with which what its child committed takes effect.
+        fn commit_parent(&mut self) {
             self.send(SURFACE, 6, &[]);
+        }
+
+        /// The size smithay has for the surface, if it shows anything there.
+        fn sized(&self) -> Option<(i32, i32)> {
+            with_renderer_surface_state(self.server.surface.as_ref().unwrap(), |state| {
+                state.buffer()?;
+                state.surface_size().map(|size| (size.w, size.h))
+            })
+            .flatten()
         }
 
         fn destroy(&mut self, buffer: u32) {
@@ -979,26 +1216,29 @@ mod hold_tests {
             self.dispatch();
             let server = &mut self.server;
             server.dead.extend(server.buffers.take_gone());
+            server.waiting.sort_out(&mut server.dead);
             server.count.make_room(&server.dead, &server.shown);
-            let surface = server.surface.clone().unwrap();
-            let buffer = with_states(&surface, |states| {
-                match &states.cached_state.get::<SurfaceAttributes>().current().buffer {
-                    Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer.clone()),
-                    _ => None,
-                }
-            });
-            let shows = buffer.is_some_and(|buffer| {
-                let shows = server.textures.contains(&buffer.id()) || server.contents(&buffer).is_some() && !fails;
-                if shows {
-                    server.textures.insert(buffer.id());
+            let mut shows = false;
+            for (surface, buffer) in server.attached.clone() {
+                // What a stand-in shows is held, or it would not be one.
+                let content = server.stand_ins.content_of(buffer.id());
+                let held = if content == buffer.id() {
+                    server.contents(&buffer).is_some()
                 } else {
-                    server.shown.remove(&surface.id());
+                    server.buffers.held.contains_key(&content)
+                };
+                let has_texture = server.textures.contains(&content) || held && !fails;
+                if has_texture {
+                    server.textures.insert(content);
+                } else {
+                    server.shown.remove(&surface);
                 }
-                shows
-            });
+                shows |= has_texture && server.surface.as_ref().is_some_and(|tested| tested.id() == surface);
+            }
             for buffer in server.count.take_unshown(&mut server.dead, &server.shown, std::iter::empty()) {
                 server.textures.remove(&buffer);
                 assert!(server.buffers.held.remove(&buffer).is_some(), "given back once");
+                server.stand_ins.forget(&buffer);
             }
             shows
         }
@@ -1098,6 +1338,117 @@ mod hold_tests {
         f.destroy(SECOND);
         assert!(!f.frame(true));
         assert_eq!(f.server.kept(), (0, 0));
+    }
+
+    #[test]
+    fn driver_buffer_destroyed_before_the_parent_commits_is_shown() {
+        let mut f = Fixture::with_child(1);
+        f.commit_to(CHILD, FIRST);
+        f.destroy(FIRST);
+        assert!(!f.frame(false), "the commit waits");
+        assert_eq!(f.server.kept(), (1, 1));
+        assert_eq!(f.sized(), None);
+
+        f.commit_parent();
+        assert!(f.frame(false));
+        assert_eq!(f.sized(), Some(SIZE), "smithay shows the surface");
+        assert_eq!(f.server.shown.values().collect::<Vec<_>>(), [&f.ids[0]], "with the content that is held");
+        assert_eq!((f.server.kept(), f.server.stand_ins.len()), ((1, 1), 1));
+        // It stays, however often the parent commits.
+        f.commit_parent();
+        assert!(f.frame(false));
+        assert_eq!(f.sized(), Some(SIZE));
+        assert_eq!((f.server.kept(), f.server.stand_ins.len()), ((1, 1), 1));
+
+        // The surface shows something else: nothing.
+        f.commit_to(CHILD, 0);
+        f.commit_parent();
+        assert!(!f.frame(false));
+        assert_eq!(f.sized(), None);
+        assert_eq!((f.server.kept(), f.server.stand_ins.len()), ((0, 0), 0));
+        assert!(f.server.dead.is_empty());
+    }
+
+    #[test]
+    fn driver_buffer_destroyed_before_the_parent_commits_replaces_what_was_shown() {
+        let mut f = Fixture::with_child(2);
+        f.commit_to(CHILD, SECOND);
+        f.commit_parent();
+        assert!(f.frame(false));
+        assert_eq!(f.server.stand_ins.len(), 0, "a buffer that exists needs none");
+
+        f.commit_to(CHILD, FIRST);
+        f.destroy(FIRST);
+        f.destroy(SECOND);
+        assert!(f.frame(false), "still the one before");
+        assert_eq!(f.server.shown.values().collect::<Vec<_>>(), [&f.ids[1]]);
+        assert_eq!(f.server.kept(), (2, 2));
+
+        f.commit_parent();
+        assert!(f.frame(false));
+        assert_eq!(f.sized(), Some(SIZE));
+        assert_eq!(f.server.shown.values().collect::<Vec<_>>(), [&f.ids[0]]);
+        assert_eq!((f.server.kept(), f.server.stand_ins.len()), ((1, 1), 1), "the one before is given back");
+        assert_eq!(f.server.textures.len(), 1);
+    }
+
+    /// The parent shows the buffer when its child commits it, too.
+    #[test]
+    fn driver_buffer_that_is_shown_elsewhere_and_destroyed_before_the_parent_commits_is_shown_twice() {
+        let mut f = Fixture::with_child(1);
+        f.commit(FIRST);
+        f.frame(false);
+        assert_eq!((f.server.kept(), f.server.textures.len()), ((1, 1), 1));
+        f.commit_to(CHILD, FIRST);
+        f.destroy(FIRST);
+        assert!(!f.frame(false));
+        assert_eq!(f.server.kept(), (1, 1));
+
+        f.commit_parent();
+        assert!(f.frame(false), "with the texture there was");
+        assert_eq!(f.sized(), Some(SIZE));
+        assert_eq!(f.server.shown.len(), 2);
+        assert_eq!((f.server.kept(), f.server.textures.len()), ((1, 1), 1), "counted once");
+        assert_eq!(f.server.stand_ins.len(), 1, "only the child needs one");
+
+        // The parent shows nothing anymore: the child goes on.
+        f.commit(0);
+        assert!(f.frame(false));
+        assert_eq!(f.sized(), Some(SIZE));
+        assert_eq!((f.server.kept(), f.server.textures.len()), ((1, 1), 1));
+
+        // The child is destroyed, as a subsurface and as a surface.
+        f.send(SUBSURFACE, 0, &[]);
+        f.send(CHILD, 0, &[]);
+        assert!(!f.frame(false));
+        assert_eq!((f.server.kept(), f.server.textures.len()), ((0, 0), 0));
+        assert_eq!(f.server.stand_ins.len(), 0);
+        assert!(f.server.dead.is_empty());
+    }
+
+    #[test]
+    fn driver_buffer_destroyed_before_the_parent_commits_is_given_back_with_the_client() {
+        let mut f = Fixture::with_child(1);
+        f.commit_to(CHILD, FIRST);
+        f.destroy(FIRST);
+        f.commit_parent();
+        assert!(f.frame(false));
+        assert_eq!((f.server.kept(), f.server.stand_ins.len()), ((1, 1), 1));
+        f.client.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(!f.frame(false));
+        assert_eq!((f.server.kept(), f.server.stand_ins.len()), ((0, 0), 0));
+    }
+
+    /// Nothing was held of it, as there was no room when it was committed.
+    #[test]
+    fn driver_buffer_that_found_no_room_gets_no_stand_in() {
+        let mut f = Fixture::with_child(0);
+        f.commit_to(CHILD, FIRST);
+        f.destroy(FIRST);
+        f.commit_parent();
+        assert!(!f.frame(false));
+        assert_eq!(f.sized(), None);
+        assert_eq!((f.server.kept(), f.server.stand_ins.len()), ((0, 0), 0));
     }
 }
 

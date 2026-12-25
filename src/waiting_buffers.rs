@@ -127,21 +127,25 @@ impl WaitingBuffers {
 mod tests {
     use std::os::unix::net::UnixStream;
 
+    use smithay::backend::allocator::dmabuf::Dmabuf;
     use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
     use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
     use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
-    use smithay::reexports::wayland_server::{Client, Display};
+    use smithay::reexports::wayland_server::{Client, DataInit, Display};
     use smithay::wayland::buffer::BufferHandler;
     use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
     use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
-    use smithay::{delegate_compositor, delegate_single_pixel_buffer};
+    use smithay::wayland::viewporter::ViewporterState;
+    use smithay::{delegate_compositor, delegate_single_pixel_buffer, delegate_viewporter};
     use wayland_client::protocol::{
-        wl_buffer, wl_compositor, wl_registry, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_buffer, wl_compositor, wl_output, wl_registry, wl_subcompositor, wl_subsurface, wl_surface,
     };
     use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
     use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+    use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
     use super::*;
+    use crate::gpu::{stand_in_for_destroyed, StandIns};
 
     /// Does with buffers what `State` does.
     struct Server {
@@ -150,6 +154,12 @@ mod tests {
         waiting: WaitingBuffers,
         dead: Vec<ObjectId>,
         freed: usize,
+        handle: DisplayHandle,
+        stand_ins: StandIns,
+        /// The size that the content of buffers is held with whose commit waits from now on, as
+        /// the importer does for those of a driver's protocol.
+        hold_as: Option<(i32, i32)>,
+        held: HashMap<ObjectId, (i32, i32)>,
     }
 
     #[derive(Default)]
@@ -170,11 +180,19 @@ mod tests {
         }
 
         fn new_surface(&mut self, surface: &WlSurface) {
-            track_surface(surface, |server: &mut Self, _| Some(&mut server.waiting));
+            track_surface(surface, |server: &mut Self, buffer| {
+                if let Some(size) = server.hold_as {
+                    server.held.insert(buffer.clone(), size);
+                }
+                Some(&mut server.waiting)
+            });
             self.surfaces.push(surface.clone());
         }
 
         fn commit(&mut self, surface: &WlSurface) {
+            stand_in_for_destroyed::<Self>(surface, &self.handle, &mut self.stand_ins, |buffer| {
+                self.held.get(buffer).copied()
+            });
             on_commit_buffer_handler::<Self>(surface);
         }
 
@@ -190,17 +208,51 @@ mod tests {
         }
     }
 
+    /// What a stand-in is to the server. Its client knows nothing of it and sends it nothing.
+    impl smithay::reexports::wayland_server::Dispatch<WlBuffer, Dmabuf> for Server {
+        fn request(
+            _: &mut Self,
+            _: &Client,
+            _: &WlBuffer,
+            _: smithay::reexports::wayland_server::protocol::wl_buffer::Request,
+            _: &Dmabuf,
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, Self>,
+        ) {
+            panic!("a request for a stand-in");
+        }
+    }
+
     delegate_compositor!(Server);
     delegate_single_pixel_buffer!(Server);
+    delegate_viewporter!(Server);
 
-    struct App;
+    /// Counts the buffers that the client was told are released.
+    #[derive(Default)]
+    struct App {
+        released: usize,
+    }
+
+    impl Dispatch<wl_buffer::WlBuffer, ()> for App {
+        fn event(
+            app: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            event: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            app.released += usize::from(matches!(event, wl_buffer::Event::Release));
+        }
+    }
 
     delegate_noop!(App: wl_compositor::WlCompositor);
     delegate_noop!(App: wl_subcompositor::WlSubcompositor);
     delegate_noop!(App: wl_subsurface::WlSubsurface);
     delegate_noop!(App: ignore wl_surface::WlSurface);
-    delegate_noop!(App: ignore wl_buffer::WlBuffer);
     delegate_noop!(App: WpSinglePixelBufferManagerV1);
+    delegate_noop!(App: WpViewporter);
+    delegate_noop!(App: WpViewport);
 
     /// The globals, by interface.
     #[derive(Default)]
@@ -229,8 +281,11 @@ mod tests {
         socket: UnixStream,
         connection: Connection,
         queue: EventQueue<App>,
+        app: App,
         compositor: wl_compositor::WlCompositor,
+        subcompositor: wl_subcompositor::WlSubcompositor,
         pixels: WpSinglePixelBufferManagerV1,
+        viewporter: WpViewporter,
         parent: wl_surface::WlSurface,
         child: wl_surface::WlSurface,
         subsurface: wl_subsurface::WlSubsurface,
@@ -246,8 +301,13 @@ mod tests {
                 waiting: WaitingBuffers::default(),
                 dead: Vec::new(),
                 freed: 0,
+                handle: handle.clone(),
+                stand_ins: StandIns::default(),
+                hold_as: None,
+                held: HashMap::new(),
             };
             SinglePixelBufferState::new::<Server>(&handle);
+            ViewporterState::new::<Server>(&handle);
             let (client, stream) = UnixStream::pair().unwrap();
             display.handle().insert_client(stream, Arc::new(ServerClient::default())).unwrap();
 
@@ -269,10 +329,26 @@ mod tests {
             let subcompositor: wl_subcompositor::WlSubcompositor =
                 registry.bind(name(wl_subcompositor::WlSubcompositor::interface().name), 1, &qh, ());
             let pixels = registry.bind(name(WpSinglePixelBufferManagerV1::interface().name), 1, &qh, ());
+            let viewporter = registry.bind(name(WpViewporter::interface().name), 1, &qh, ());
+            let app = App::default();
             let parent = compositor.create_surface(&qh, ());
             let child = compositor.create_surface(&qh, ());
             let subsurface = subcompositor.get_subsurface(&child, &parent, &qh, ());
-            Self { display, server, socket, connection, queue, compositor, pixels, parent, child, subsurface }
+            Self {
+                display,
+                server,
+                socket,
+                connection,
+                queue,
+                app,
+                compositor,
+                subcompositor,
+                pixels,
+                viewporter,
+                parent,
+                child,
+                subsurface,
+            }
         }
 
         fn buffer(&self) -> wl_buffer::WlBuffer {
@@ -300,11 +376,41 @@ mod tests {
                 .iter()
                 .filter_map(|surface| with_renderer_surface_state(surface, |state| state.buffer().map(|b| b.id())))
                 .flatten()
+                .map(|buffer| server.stand_ins.content_of(buffer))
                 .collect();
-            let before = server.dead.len();
-            server.dead.retain(|buffer| shown.contains(buffer));
-            server.freed += before - server.dead.len();
+            for freed in server.dead.extract_if(.., |buffer| !shown.contains(buffer)) {
+                server.held.remove(&freed);
+                server.freed += 1;
+            }
             server.freed
+        }
+
+        /// The size smithay has for the surface the server created as this one, counted from the
+        /// parent, and whether the buffer it has for it stands in for another.
+        fn shown(&self, surface: usize) -> Option<((i32, i32), bool)> {
+            let stand_ins = &self.server.stand_ins;
+            with_renderer_surface_state(&self.server.surfaces[surface], |state| {
+                let (size, buffer) = (state.surface_size()?, state.buffer()?.id());
+                Some(((size.w, size.h), stand_ins.content_of(buffer.clone()) != buffer))
+            })
+            .flatten()
+        }
+
+        /// Has the client read what it was sent, which must be nothing it cannot make sense of.
+        /// Returns how many buffers it was told are released since the beginning.
+        fn released(&mut self) -> usize {
+            self.display.flush_clients().unwrap();
+            if let Some(guard) = self.connection.prepare_read() {
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(wayland_client::backend::WaylandError::Io(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            self.queue.dispatch_pending(&mut self.app).unwrap();
+            assert!(self.connection.protocol_error().is_none());
+            self.app.released
         }
 
         /// How many destroyed buffers are kept because a commit waits.
@@ -440,5 +546,167 @@ mod tests {
             let remembered: usize = f.server.waiting.surfaces.values().map(|(_, buffers)| buffers.len()).sum();
             assert!(remembered <= 5, "{remembered} in round {round}");
         }
+    }
+
+    /// The child gets a buffer whose content is held with 6x4 pixels, like one of a driver's
+    /// protocol, and the client destroys it before the parent commits.
+    #[test]
+    fn destroyed_buffer_whose_content_is_held_keeps_its_place_on_the_surface() {
+        let mut f = Fixture::new();
+        f.server.hold_as = Some((6, 4));
+        f.child.set_buffer_scale(2);
+        f.child.set_buffer_transform(wl_output::Transform::_90);
+        f.commit_and_destroy(&f.child);
+        assert_eq!((f.frame(), f.kept()), (0, 1));
+        assert_eq!(f.shown(1), None, "the commit waits");
+
+        f.parent.commit();
+        assert_eq!((f.frame(), f.kept()), (0, 0));
+        assert_eq!(f.shown(1), Some(((2, 3), true)), "turned and at half the size");
+        assert_eq!(f.server.stand_ins.len(), 1);
+        // Another commit of the parent finds nothing to do.
+        f.parent.commit();
+        assert_eq!((f.frame(), f.kept()), (0, 0));
+        assert_eq!(f.shown(1), Some(((2, 3), true)));
+        assert_eq!(f.server.stand_ins.len(), 1);
+        assert_eq!(f.released(), 0, "the client has heard of nothing");
+
+        // The next buffer is an ordinary one, which smithay takes the size of by itself.
+        f.server.hold_as = None;
+        let next = f.buffer();
+        f.child.set_buffer_scale(1);
+        f.child.set_buffer_transform(wl_output::Transform::Normal);
+        f.child.attach(Some(&next), 0, 0);
+        f.child.commit();
+        f.parent.commit();
+        assert_eq!(f.frame(), 1, "what was held is given back");
+        assert_eq!(f.shown(1), Some(((1, 1), false)));
+        assert_eq!(f.server.stand_ins.len(), 0, "and the stand-in is gone");
+        assert!(f.server.held.is_empty());
+        assert_eq!(f.released(), 0, "nothing is released that the client does not know");
+
+        f.child.attach(None, 0, 0);
+        f.child.commit();
+        f.parent.commit();
+        f.frame();
+        assert_eq!(f.shown(1), None);
+        assert_eq!(f.released(), 1, "only the ordinary one");
+    }
+
+    #[test]
+    fn destroyed_buffer_whose_content_is_held_is_shown_as_its_viewport_says() {
+        let mut f = Fixture::new();
+        f.server.hold_as = Some((6, 4));
+        let viewport = f.viewporter.get_viewport(&f.child, &f.queue.handle(), ());
+        viewport.set_source(1.0, 1.0, 4.0, 2.0);
+        viewport.set_destination(40, 30);
+        f.commit_and_destroy(&f.child);
+        f.parent.commit();
+        f.frame();
+        assert_eq!(f.shown(1), Some(((40, 30), true)));
+        let source = with_renderer_surface_state(&f.server.surfaces[1], |state| state.view().unwrap().src).unwrap();
+        assert_eq!((source.loc.x, source.loc.y, source.size.w, source.size.h), (1.0, 1.0, 4.0, 2.0));
+        // A source that is not within the 6x4 pixels would have ended the client.
+        f.released();
+    }
+
+    #[test]
+    fn buffers_that_exist_or_have_nothing_held_get_no_stand_in() {
+        let mut f = Fixture::new();
+        // Nothing is held: smithay does with the destroyed buffer what it can.
+        f.commit_and_destroy(&f.child);
+        f.parent.commit();
+        f.frame();
+        assert_eq!(f.shown(1), Some(((1, 1), false)));
+
+        // Held, but still there when the parent commits.
+        f.server.hold_as = Some((6, 4));
+        let buffer = f.buffer();
+        f.child.attach(Some(&buffer), 0, 0);
+        f.child.commit();
+        f.parent.commit();
+        f.frame();
+        assert_eq!(f.shown(1), Some(((1, 1), false)));
+        buffer.destroy();
+        f.parent.commit();
+        f.frame();
+        assert_eq!(f.shown(1), Some(((1, 1), false)), "destroyed while it is shown");
+        assert_eq!(f.server.stand_ins.len(), 0);
+
+        // Destroyed before the commit of the surface itself, which nobody could hold.
+        let late = f.compositor.create_surface(&f.queue.handle(), ());
+        let buffer = f.buffer();
+        late.attach(Some(&buffer), 0, 0);
+        buffer.destroy();
+        late.commit();
+        f.frame();
+        assert_eq!(f.server.stand_ins.len(), 0);
+        f.released();
+    }
+
+    #[test]
+    fn stand_in_goes_with_its_surface() {
+        let mut f = Fixture::new();
+        f.server.hold_as = Some((6, 4));
+        f.commit_and_destroy(&f.child);
+        f.parent.commit();
+        assert_eq!(f.frame(), 0);
+        assert_eq!(f.server.stand_ins.len(), 1);
+        f.subsurface.destroy();
+        f.child.destroy();
+        assert_eq!(f.frame(), 1);
+        assert_eq!(f.server.stand_ins.len(), 0);
+        f.released();
+    }
+
+    #[test]
+    fn stand_ins_go_with_the_client() {
+        let mut f = Fixture::new();
+        f.server.hold_as = Some((6, 4));
+        f.commit_and_destroy(&f.child);
+        f.parent.commit();
+        assert_eq!(f.frame(), 0);
+        assert_eq!(f.server.stand_ins.len(), 1);
+        f.socket.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(f.frame(), 1);
+        assert_eq!(f.server.stand_ins.len(), 0);
+    }
+
+    /// Every stand-in has a file descriptor.
+    #[test]
+    fn no_more_stand_ins_are_made_than_there_is_room_for() {
+        let mut f = Fixture::new();
+        f.server.hold_as = Some((6, 4));
+        let qh = f.queue.handle();
+        let mut children = Vec::new();
+        for _ in 0..crate::gpu::MAX_STAND_INS + 1 {
+            let child = f.compositor.create_surface(&qh, ());
+            f.subcompositor.get_subsurface(&child, &f.parent, &qh, ());
+            f.commit_and_destroy(&child);
+            children.push(child);
+            // libwayland-server reads no more at a time than a few of these.
+            f.frame();
+        }
+        f.parent.commit();
+        f.frame();
+        // smithay knows the size of the buffers of this test by itself, of a driver's it does not.
+        let stands_in = |f: &Fixture, surface| f.shown(surface).is_some_and(|(_, stands_in)| stands_in);
+        let shown = |f: &Fixture| (2..children.len() + 2).filter(|surface| stands_in(f, *surface)).count();
+        assert_eq!(shown(&f), crate::gpu::MAX_STAND_INS, "one is left as it is");
+        assert_eq!(f.server.stand_ins.len(), crate::gpu::MAX_STAND_INS);
+
+        // Room again once one of them shows something else.
+        children[0].attach(None, 0, 0);
+        children[0].commit();
+        f.parent.commit();
+        f.frame();
+        assert_eq!(f.server.stand_ins.len(), crate::gpu::MAX_STAND_INS - 1);
+        f.commit_and_destroy(children.last().unwrap());
+        f.parent.commit();
+        f.frame();
+        assert_eq!(shown(&f), crate::gpu::MAX_STAND_INS);
+        assert_eq!(f.shown(2), None);
+        assert!(stands_in(&f, children.len() + 1));
+        f.released();
     }
 }
