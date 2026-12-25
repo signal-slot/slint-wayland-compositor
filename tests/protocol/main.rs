@@ -3318,6 +3318,10 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("late_handler_a_handler_gets_every_change_it_causes", late_handler::a_handler_gets_every_change_it_causes),
     ("event_handler_replaced_while_it_runs_gets_no_more", event_handler::replaced_while_it_runs_gets_no_more),
+    (
+        "event_handler_replaced_while_it_runs_leaves_the_rest_to_the_new_one",
+        event_handler::replaced_while_it_runs_leaves_the_rest_to_the_new_one,
+    ),
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
