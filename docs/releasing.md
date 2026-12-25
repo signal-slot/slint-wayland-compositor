@@ -129,8 +129,7 @@ cargo yank --version 0.1.0 slint-wayland-compositor
   0.1.0; and [Q20](api-review.md#q20-a-toplevel-whose-buffer-is-refused), what happens to a window
   whose buffer is refused. For [Q2](api-review.md#q2-bind-and-set_event_handler) you also have to decide what
   a later handler learns about existing windows: another `bind()` now shows them all, and the first
-  handler gets what is current, but a handler that replaces one is not told. Its remark that a
-  second `bind()` shows no window is out of date.
+  handler gets what is current, but a handler that replaces one is not told.
 - **The surface that gets frozen.** Since `9cd222c` (the move to Slint 1.19), work on text input,
   input methods, idle inhibition, stacking and drag icons added:
   - `Compositor`: `idle_inhibited`, `set_item_stacking`, `set_stacking_order`, `commit_text`,
@@ -146,9 +145,11 @@ cargo yank --version 0.1.0 slint-wayland-compositor
   - `impl Debug for Compositor`, `TextInput::is_sensitive`, `TextInputPurpose::name`, and `From`
     impls that make `TextInputHints` and `TextInputPurpose` from the protocol's types
     ([Q4](api-review.md#q4-from-for-protocol-types)).
-- **Removed:** the Rust type `ui::ShellSurfaceItem` is gone and `ui::DragIcon` is there instead:
-  Slint generates one only for the last exported component. Exporting another one after `DragIcon`
-  would change that again ([Q5](api-review.md#q5-the-module-ui)).
+- **Removed:** the Rust type `ui::ShellSurfaceItem` is gone, with its getters, setters, `on_` and
+  `invoke_` methods and `impl slint::Global<ui::ShellSurfaceItem> for ui::WaylandCompositor`.
+  `ui::DragIcon` is there instead: Slint generates such a type only for the last exported component.
+  Exporting another one after `DragIcon` would change that again
+  ([Q5](api-review.md#q5-the-module-ui)).
 - **The Slint requirement:** `"1.19"` (also allows 1.20 and later, which may break
   `experimental-module-builds`) or `"~1.19"` (for `slint`, `slint-build` and
   `i-slint-backend-testing`; `scripts/test-latest-slint.sh` then fails on purpose once 1.20 is

@@ -1,8 +1,10 @@
 # Review of the public API before 0.1.0
 
 For the owner, to decide from before publishing. The review changed no sources. Of what it
-proposes, only the fix of `set_item_position()` ([Q13](#q13-ids-of-toplevels-that-are-gone)) has
-been applied since.
+proposes, the fix of `set_item_position()` ([Q13](#q13-ids-of-toplevels-that-are-gone)) and that of
+`activate()` for a refused toplevel ([Q20](#q20-a-toplevel-whose-buffer-is-refused), `92d56e2`)
+have been applied since, and `bind()` shows the windows that exist
+([Q2](#q2-bind-and-set_event_handler), `aac0606`).
 
 It describes commit `e5a787f` with Slint 1.19.0; line numbers are those of that commit, except
 where another commit is named. The tests and `launcher.slint` have moved since: search them by
@@ -23,8 +25,7 @@ Most important first. The numbers lead to the details below.
 1. **Mark enums and structs `#[non_exhaustive]`** ([Q1](#q1-non_exhaustive)). Without it, every new
    event, field or error is a breaking release. Costs the examples nothing.
 2. **Let an application use `bind()` and get events too, and let `bind()` fail**
-   ([Q2](#q2-bind-and-set_event_handler)). Today it is one or the other, and a second `bind()`
-   silently shows no window until that window changes.
+   ([Q2](#q2-bind-and-set_event_handler)). Today it is one or the other.
 3. **A type for the id of a toplevel** ([Q3](#q3-raw-u32-ids)). Can only be introduced by breaking
    every signature that has one. Costs the examples one line.
 4. **Remove two `From` implementations on protocol types** ([Q4](#q4-from-for-protocol-types)). They
@@ -120,7 +121,7 @@ What Q1 to Q15 cost, each tried alone:
 | `set_output_size()` | Q10 |
 | `set_output_scale()` | keep |
 | `set_shm_memory_limit()`, `set_gpu_memory_limit()` | keep; getters can be added |
-| `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13; `activate()` of a refused toplevel: Q20 |
+| `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13 |
 | `resize_drag()` | Q3, Q7 |
 | `set_item_position()` | Q3, Q7, Q13 |
 | `set_item_stacking()` | Q3, Q7, Q9 |
@@ -243,9 +244,10 @@ still have `Default`. A `.slint` struct cannot have the attribute: with
   cannot get events. `BufferRefused` goes to standard error (949), and the hints of a text field
   other than "sensitive" go nowhere.
 - `set_event_handler()` after `bind()` stops the updates of the UI, without an error.
-- A handler that is set later does not learn about toplevels that exist. A second handler was told
-  about none, until the client drew again (tried). A second `bind()` starts with an empty model for
-  the same reason. No method lists the toplevels.
+- A handler that replaces another does not learn about toplevels that exist. A second handler was
+  told about none, until the client drew again (tried). The first handler does get what is current
+  (since `6caf248`), and another `bind()` shows all toplevels (since `aac0606`). No method lists the
+  toplevels.
 - `bind()` returns nothing. It drops the error of `set_rendering_notifier()` (1020), so an
   application with a notifier of its own is not told about the conflict. With FemtoVG its notifier is
   replaced, with Skia that of the compositor is refused, and clients get no buffers on the GPU (both
@@ -266,10 +268,9 @@ pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static);
 ```
 
 **To decide: windows that exist already.** As sketched, the handler is told "in addition" only of
-what happens from then on. Events are delivered once: under Xvfb with FemtoVG, a `bind()` after a
-handler had been told of a window showed no toplevel 2 s later, and a handler set after `bind()`
-was not told of the window that the UI had (tried). Either what exists is repeated, to
-`bind()` and to a later handler, or the order is documented.
+what happens from then on. Events are delivered once: a handler set after `bind()` was not told of
+the window that the UI had (tried). Either what exists is repeated to a later handler too, or the
+order is documented.
 
 **What the error cannot do.** `bind()` can return both errors (tried). With FemtoVG, finding out that
 the window has a notifier replaces it: after the failed `bind()`, that of the application was not
@@ -293,12 +294,12 @@ and complains itself. For telling `.slint` code, see Q12.
 - Its events must not be delivered during `BeforeRendering`, as they are now for any handler
   (`src/lib.rs:1168`). With FemtoVG, a handler set after `bind()` that hides the window then makes
   Slint panic (run). Today only an application that has given up the updates of the UI gets there.
-- `AlreadyBound` would rule out most of what goes wrong with a second `bind()`: the old component
-  keeps windows that are never updated, and the new one misses those of quiet clients (run).
-  Binding to another component after the first one is gone should stay allowed, and still needs
-  what exists to be repeated.
-- There is no `unbind()` and no shutdown: a bound compositor ends only when its component is hidden
-  and dropped, as the callbacks hold a `Compositor`. Either method can be added later.
+- Since `aac0606`, `bind()` can be called again: the new component shows all toplevels and the old
+  one none. `AlreadyBound`, sketched above, is not needed for that, and would refuse what the
+  documentation of `bind()` now allows.
+- There is no `unbind()` and no shutdown: a bound compositor ends only when its component, and each
+  one it was bound to before, is hidden and dropped, as their callbacks hold a `Compositor`. Either
+  method can be added later.
 
 **Before 0.1.0?** The `Result` of `bind()`, yes. Telling an application about refused buffers and
 failed launches, no: it can come later as a new method that takes a handler next to that of
@@ -621,9 +622,10 @@ whether a button is down. The item cannot get such a property later, and users c
 
 **Problem.** A menu of a client closes when a window of another client is pressed. The compositor
 does not learn of a press on the desktop, a task bar or a title bar that the UI draws, so the menu
-stays open and keeps the keyboard. The only way found to close it is to fake a press that hits
-nothing: `pointer-left()`, `pointer-button(272, true)`, `pointer-button(272, false)` (tried).
-`activate()` and `set_minimized()` do not close it (tried).
+stays open and keeps the keyboard. Since `eed9382`, `activate()` of another toplevel closes it, and
+so does `set_minimized()` of its own; `activate()` of its own toplevel leaves it open. The only way
+found to close it and leave the windows as they are is to fake a press that hits nothing:
+`pointer-left()`, `pointer-button(272, true)`, `pointer-button(272, false)` (tried).
 
 **Proposal.** `Compositor::dismiss_popups()` and `callback dismiss-popups();` in
 `WaylandCompositor`. The application calls it, as only it knows which presses count: one on an
@@ -693,10 +695,9 @@ take the pointer away too.
 
 **Problem.** Such a toplevel is alive, but the UI is told that it is gone.
 
-- `activate()` with its id gives it the keyboard, although the UI has no item for it: what is typed
-  goes into a window that cannot be seen. It takes the focus from whichever window had it.
-  `State::activate()` does not look at whether a toplevel is refused; only choosing the next one by
-  itself does.
+- It does not get the keyboard. If it was active, the focus is handed on in the same update (since
+  `8964411`), and `activate()` ignores its id (since `92d56e2`,
+  `tests/protocol/refused_use.rs`).
 - No state says that it is refused. With `bind()`, `ToplevelRemoved` takes it out of
   `WaylandCompositor.toplevels` and `BufferRefused` goes to standard error. The UI therefore cannot
   offer to close it, or to un-maximize it, which can be what makes it fit again. (An application
@@ -707,12 +708,10 @@ take the pointer away too.
 
 **Proposal.** Keep the toplevel in the model while its buffer is refused, with no views, the size
 last told, and `refused: bool` in `Toplevel` and `WaylandToplevel`. The item then lives on, with its
-position, and nothing takes the focus when the window is back. `activate()` should leave a refused
-toplevel without the keyboard, which needs no change of the API.
+position, and nothing takes the focus when the window is back.
 
 **Before 0.1.0?** Keeping it in the model, yes: it changes what `ToplevelRemoved` and `toplevels`
-promise. The field breaks nothing in `.slint` later, and in Rust neither once Q1 is done. The fix
-of `activate()` can come at any time.
+promise. The field breaks nothing in `.slint` later, and in Rust neither once Q1 is done.
 
 **Breaks.** Nothing in `examples/` would fail to compile. Their frames would stay, with nothing in
 them, until they show something for `refused`. Not tried.
@@ -721,12 +720,13 @@ them, until they show something for `refused`. Not tried.
 
 **Problem.** A UI cannot say which part of the window menus and other popups of clients have to stay
 in, for example the part above a task bar, or beside a panel. The compositor places a popup where
-its client asks. A change that keeps popups within the output has been prepared, but the output is
-the whole window of the UI, so a menu can still open over or under what the UI draws there.
+its client asks. Since `aa05e03` it keeps a popup within the output as far as the client allows, if
+it knows where the item of the toplevel is, but the output is the whole window of the UI, so a menu
+can still open over or under what the UI draws there.
 
 **Proposal.** `pub fn set_popup_area(&self, x: f32, y: f32, width: f32, height: f32)`, relative to
 the window of the UI, or four `length` properties of `WaylandCompositor` that the UI sets, unlike
-the others there. Without it, the whole output, as with that change. As the compositor has to know
+the others there. Without it, the whole output, as now. As the compositor has to know
 where the items are to apply it, it works where `set_item_position()` is told, which
 `ShellSurfaceItem` does by itself.
 
