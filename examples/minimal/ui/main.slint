@@ -216,7 +216,10 @@ export component MainWindow inherits Window {
         // A full screen window covers the task bar, which is at 1000000, while it is the
         // active one, and so the one on top: what is opened or raised is activated. Otherwise
         // it goes by age like all windows, or its dialogs would be behind it.
-        stacking: toplevel.fullscreen && toplevel.activated ? 2000000 + self.order : self.order;
+        // A window of an input method is never activated and is there to type into the others:
+        // it lies above them, full screen ones included.
+        stacking: toplevel.input-method ? 2100000 + self.order
+            : toplevel.fullscreen && toplevel.activated ? 2000000 + self.order : self.order;
         z: self.stacking;
         toplevel: toplevel;
         desk-width: root.width;
