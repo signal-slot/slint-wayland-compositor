@@ -2065,6 +2065,10 @@ impl State {
             return;
         }
         self.release_pointer();
+        if self.buttons_down.is_empty() {
+            // This drops what is dragged.
+            crate::receive::tell_last_action(&self.display_handle.backend_handle(), self);
+        }
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
         let event = ButtonEvent { button, state, serial: SERIAL_COUNTER.next_serial(), time: self.time() };
         pointer.button(self, &event);
@@ -2954,7 +2958,9 @@ impl XdgShellHandler for State {
     }
 
     fn client_pong(&mut self, client: ShellClient) {
-        crate::receive::answered(&self.display_handle.backend_handle(), &client);
+        let handle = self.display_handle.backend_handle();
+        crate::receive::answered(&handle, &client);
+        crate::receive::tell_held_action(&handle, self);
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {

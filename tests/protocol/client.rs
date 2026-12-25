@@ -102,6 +102,9 @@ pub struct Log {
     pub selections_and_keyboard: Vec<&'static str>,
     /// What this client was told about the types its drags are taken as.
     pub targets: Vec<Option<String>>,
+    /// What else this client was told about its drags: "action" with the bits of the action,
+    /// "drop performed", "finished" and "cancelled".
+    pub source: Vec<String>,
     /// The MIME types of the clipboards and drags of others, in the order they were told.
     pub offered_types: Vec<String>,
     /// What happened to this client as the target of a drag: "enter x y", "motion x y",
@@ -157,6 +160,8 @@ pub struct State {
     pub primary_sources: Vec<primary_source::ZwpPrimarySelectionSourceV1>,
     /// MIME types to offer in addition to that of the text.
     pub more_types: Vec<String>,
+    /// The actions this client allows for what it drags.
+    pub drag_actions: wl_data_device_manager::DndAction,
     /// File descriptors that have to live until the compositor got them.
     in_flight: Vec<OwnedFd>,
     /// Serial of the last button press, which is what a drag has to refer to.
@@ -170,6 +175,8 @@ pub struct State {
     primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
     /// How often to ask for what is dropped, before the usual once.
     pub requests_on_drop: usize,
+    /// How often to change the action of what is dropped, from copying to moving, before finishing.
+    pub actions_on_drop: usize,
     primary_manager: Option<primary_manager::ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<primary_device::ZwpPrimarySelectionDeviceV1>,
     text_input_manager: Option<text_input_manager::ZwpTextInputManagerV3>,
@@ -367,6 +374,16 @@ impl State {
         self.drag_offer.as_ref().expect("a drag").accept(0, mime_type.map(String::from));
     }
 
+    /// Says what this client would do with what is dragged over it, and nothing else.
+    pub fn set_drag_action(&self, action: wl_data_device_manager::DndAction) {
+        self.drag_offer.as_ref().expect("a drag").set_actions(action, action);
+    }
+
+    /// Changes that many times from copying what is dragged over this client to moving it.
+    pub fn change_drag_action(&self, times: usize) {
+        change_action_often(self.drag_offer.as_ref().expect("a drag"), times);
+    }
+
     /// Reads the clipboard once as each of these types.
     pub fn paste_as(&mut self, types: Vec<String>) {
         let offer = self.offer.as_ref().expect("a clipboard");
@@ -488,7 +505,7 @@ impl State {
         source.offer(TEXT.into());
         self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         if source.version() >= wl_data_source::REQ_SET_ACTIONS_SINCE {
-            source.set_actions(wl_data_device_manager::DndAction::Copy);
+            source.set_actions(self.drag_actions);
         }
         self.data_device.as_ref().expect("wl_data_device").start_drag(Some(&source), origin, icon, serial);
         self.selection = Some(text.into());
@@ -1184,6 +1201,7 @@ impl Client {
             sources: Vec::new(),
             primary_sources: Vec::new(),
             more_types: Vec::new(),
+            drag_actions: wl_data_device_manager::DndAction::Copy,
             in_flight: Vec::new(),
             button_serial: 0,
             drag_icon: None,
@@ -1191,6 +1209,7 @@ impl Client {
             offer: None,
             primary_offer: None,
             requests_on_drop: 0,
+            actions_on_drop: 0,
             primary_manager: None,
             primary_device: None,
             text_input_manager: None,
@@ -1709,6 +1728,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                     ask_often(&offer, state.requests_on_drop, |fd| offer.receive(TEXT.into(), fd));
                     let write = read_into(state.log.clone(), |log, text| log.dropped.push(text));
                     offer.receive(TEXT.into(), write.as_fd());
+                    change_action_often(&offer, state.actions_on_drop);
                     offer.finish();
                     state.in_flight.push(write);
                 }
@@ -1734,6 +1754,14 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         if let wl_data_source::Event::Target { mime_type } = &event {
             state.log.lock().unwrap().targets.push(mime_type.clone());
         }
+        let told = match &event {
+            wl_data_source::Event::Action { dnd_action } => Some(format!("action {}", u32::from(*dnd_action))),
+            wl_data_source::Event::DndDropPerformed => Some("drop performed".into()),
+            wl_data_source::Event::DndFinished => Some("finished".into()),
+            wl_data_source::Event::Cancelled => Some("cancelled".into()),
+            _ => None,
+        };
+        state.log.lock().unwrap().source.extend(told);
         if let wl_data_source::Event::Send { fd, .. } = event {
             state.log.lock().unwrap().asked += 1;
             let text = state.selection.clone().unwrap_or_default();
@@ -1827,6 +1855,19 @@ fn ask_often(offer: &impl Proxy, times: usize, receive: impl Fn(BorrowedFd)) {
         receive(nowhere.as_fd());
         // Neither the connection nor the system takes all of the file descriptors at once.
         if asked % 100 == 0 {
+            connection.roundtrip().expect("the compositor to read the requests");
+        }
+    }
+}
+
+/// Says first to copy and then to move what is offered, many times. The last one is to move it.
+fn change_action_often(offer: &wl_data_offer::WlDataOffer, times: usize) {
+    use wl_data_device_manager::DndAction;
+    let connection = Connection::from_backend(offer.backend().upgrade().expect("a connection"));
+    for changed in 1..=times {
+        offer.set_actions(DndAction::Copy, DndAction::Copy);
+        offer.set_actions(DndAction::Move, DndAction::Move);
+        if changed % 10 == 0 {
             connection.roundtrip().expect("the compositor to read the requests");
         }
     }

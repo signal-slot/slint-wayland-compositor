@@ -18,9 +18,13 @@
 //! Two more things about offers are done here because smithay does not: a device that is made while
 //! its client has the keyboard is told the selection, and the source of a drag is told which type
 //! the client below takes. The latter are events another client causes, too, and count like requests.
+//!
+//! So do the actions of a drag (`set_actions`), which smithay tells the source whenever the target
+//! chooses another one. What is too much is kept back in [`DragActions`], and only the last one: it
+//! is told when the source has read, and at the latest before the drop and before the target finishes.
 
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
     zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
@@ -30,12 +34,13 @@ use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
 use smithay::reexports::wayland_server::backend::protocol::{Argument, Message};
 use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice;
+use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
 use smithay::reexports::wayland_server::protocol::wl_data_offer::{self, WlDataOffer};
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::SERIAL_COUNTER;
-use smithay::wayland::selection::data_device::with_source_metadata;
+use smithay::wayland::selection::data_device::{with_source_metadata, DataDeviceHandler};
 use smithay::wayland::selection::{SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::ShellClient;
 
@@ -150,7 +155,7 @@ impl Source {
         let types = self.types.clone().filter(|_| !self.gone)?;
         let mime_types = types.mime_types();
         let offer = Arc::new(SelectionOffer { source: self.id.clone(), types });
-        let checked = Arc::new(CheckedOffer { offer, source: self.client.clone() });
+        let checked = Arc::new(CheckedOffer { offer, source: self.client.clone(), drag: None });
         let client = device.client()?.id();
         let id = display.backend_handle().create_object::<State>(client, Offer::interface(), device.version(), checked);
         Some((Offer::from_id(display, id.ok()?).ok()?, mime_types))
@@ -174,6 +179,8 @@ pub struct Offers {
     drag_over: Option<ObjectId>,
     /// What the client of that surface was offered for the drag.
     drag_offers: Vec<ObjectId>,
+    /// The action that client chose.
+    drag_actions: Option<Arc<DragActions>>,
 }
 
 impl Offers {
@@ -222,11 +229,12 @@ impl Offers {
     pub fn focus_changed(&mut self, handle: &Handle, client: Option<&Client>) {
         self.focused = client.map(|client| client.id());
         if let Some(client) = client {
-            check_offers::<WlDataOffer>(handle, client, self.clipboard.as_ref().map(|source| &source.client));
+            check_offers::<WlDataOffer>(handle, client, self.clipboard.as_ref().map(|source| &source.client), None);
             check_offers::<ZwpPrimarySelectionOfferV1>(
                 handle,
                 client,
                 self.primary.as_ref().map(|source| &source.client),
+                None,
             );
         }
     }
@@ -283,6 +291,7 @@ impl Offers {
         self.drag_target = None;
         self.drag_over = None;
         self.drag_offers.clear();
+        self.drag_actions = None;
     }
 
     /// It was dropped, or is over without that. What becomes of the source is up to its client then.
@@ -290,6 +299,8 @@ impl Offers {
         self.drag = None;
         self.dragged = None;
         self.drag_offers.clear();
+        // The offers still have it, as the target can choose until it finishes.
+        self.drag_actions = None;
     }
 
     /// Whether what was dragged last is offered to other clients. If not, only the client that
@@ -308,9 +319,13 @@ impl Offers {
         self.drag_over = over;
         self.drag_target = None;
         self.drag_offers.clear();
+        if let Some(actions) = self.drag_actions.take() {
+            actions.leave();
+        }
         if let Some(client) = surface.and_then(Resource::client) {
             let source = self.drag.as_ref().map(|source| &source.client);
-            self.drag_offers = check_offers::<WlDataOffer>(handle, &client, source);
+            self.drag_actions = self.dragged.clone().map(|source| Arc::new(DragActions::new(source)));
+            self.drag_offers = check_offers::<WlDataOffer>(handle, &client, source, self.drag_actions.as_ref());
         }
     }
 }
@@ -320,7 +335,12 @@ impl Offers {
 ///
 /// smithay does not say which ones those are. Of the others, only those of the client's own
 /// selection have no limit yet: they get one here, too, which does no harm. Returns all that got one.
-fn check_offers<Offer: Resource>(handle: &Handle, client: &Client, source: Option<&ClientId>) -> Vec<ObjectId> {
+fn check_offers<Offer: Resource>(
+    handle: &Handle,
+    client: &Client,
+    source: Option<&ClientId>,
+    drag: Option<&Arc<DragActions>>,
+) -> Vec<ObjectId> {
     let Some(source) = source else { return Vec::new() };
     let mut offers = Vec::new();
     let _ = handle.with_all_objects_for(client.id(), |object| {
@@ -333,7 +353,7 @@ fn check_offers<Offer: Resource>(handle: &Handle, client: &Client, source: Optio
         if offer.is::<CheckedOffer>() {
             return false;
         }
-        let checked = Arc::new(CheckedOffer { offer, source: source.clone() });
+        let checked = Arc::new(CheckedOffer { offer, source: source.clone(), drag: drag.cloned() });
         handle.set_object_data::<State>(id.clone(), checked).is_ok()
     });
     offers
@@ -368,6 +388,125 @@ fn can_be_sent(handle: &Handle, client: ClientId, length: usize) -> bool {
     // Without the client, nothing is sent.
     let Ok(data) = handle.get_client_data(client) else { return true };
     (*data).downcast_ref::<ClientState>().is_none_or(|data| data.unread.lock().unwrap().accept(bytes))
+}
+
+/// The action the target of a drag chose, which all of its offers for one stay of the drag share.
+struct DragActions {
+    source: WlDataSource,
+    chosen: Mutex<Chosen>,
+}
+
+struct Chosen {
+    /// What smithay knows, and has told the source and the target.
+    told: DndAction,
+    /// What the source is too far behind in reading to be told.
+    held: Option<HeldAction>,
+    /// The drag has left the client without a drop: what it says does not matter anymore.
+    left: bool,
+    finished: bool,
+}
+
+/// A request that smithay has not seen yet, and what is needed to pass it on.
+struct HeldAction {
+    action: DndAction,
+    offer: Arc<dyn ObjectData<State>>,
+    client: ClientId,
+    request: Message<ObjectId, OwnedFd>,
+}
+
+impl DragActions {
+    fn new(source: WlDataSource) -> Self {
+        let chosen = Chosen { told: DndAction::empty(), held: None, left: false, finished: false };
+        Self { source, chosen: Mutex::new(chosen) }
+    }
+
+    /// Whether the source can be told another action, for which it is counted.
+    fn can_be_told(&self, handle: &Handle) -> bool {
+        // An action takes as much as a string without anything in it.
+        self.source.client().is_none_or(|client| can_be_sent(handle, client.id(), 0))
+    }
+
+    /// Returns a `set_actions` if it is to be passed on, and otherwise holds it back if it changes
+    /// anything.
+    ///
+    /// What is chosen is worked out like smithay does. Nothing is passed on uncounted that could have
+    /// it tell the source: among the offers can be one of a selection, see [`check_offers`], for which
+    /// smithay takes no notice of actions, so that `told` is wrong. That client only fools itself.
+    fn choose(
+        &self,
+        handle: &Handle,
+        state: &mut State,
+        offer: &Arc<dyn ObjectData<State>>,
+        client: &ClientId,
+        request: Message<ObjectId, OwnedFd>,
+    ) -> Option<Message<ObjectId, OwnedFd>> {
+        let [Argument::Uint(actions), Argument::Uint(preferred)] = request.args[..] else { return Some(request) };
+        let [actions, preferred] =
+            [actions, preferred].map(|bits| DndAction::from_bits(bits).unwrap_or(DndAction::empty()));
+        if preferred.bits().count_ones() > 1 {
+            // An error of the client, which smithay tells it.
+            return Some(request);
+        }
+        let allowed = with_source_metadata(&self.source, |source| source.dnd_action).unwrap_or(DndAction::empty());
+        let action = state.action_choice(allowed & actions, preferred);
+        let mut chosen = self.chosen.lock().unwrap();
+        if chosen.left {
+            return None;
+        }
+        chosen.held = None;
+        if action == chosen.told {
+            return None;
+        }
+        if self.can_be_told(handle) {
+            chosen.told = action;
+            return Some(request);
+        }
+        chosen.held = Some(HeldAction { action, offer: offer.clone(), client: client.clone(), request });
+        None
+    }
+
+    /// Passes on what is held back.
+    fn tell_held(&self, handle: &Handle, state: &mut State) {
+        let held = {
+            let mut chosen = self.chosen.lock().unwrap();
+            let Some(held) = chosen.held.take() else { return };
+            chosen.told = held.action;
+            held
+        };
+        held.offer.request(handle, state, held.client, held.request);
+    }
+
+    /// To be called before smithay hears that the target has finished. The source has to know the
+    /// action by then, whether it reads or not. It is only once that this goes beyond the limit.
+    fn finish(&self, handle: &Handle, state: &mut State) {
+        if !std::mem::replace(&mut self.chosen.lock().unwrap().finished, true) {
+            self.tell_held(handle, state);
+        }
+    }
+
+    fn leave(&self) {
+        let mut chosen = self.chosen.lock().unwrap();
+        chosen.left = true;
+        chosen.held = None;
+    }
+}
+
+/// Tells the source of the drag the action that was held back, if it has read enough for that. To be
+/// called when a client has answered a ping.
+pub fn tell_held_action(handle: &Handle, state: &mut State) {
+    let Some(actions) = state.offers.drag_actions.clone() else { return };
+    let is_held = actions.chosen.lock().unwrap().held.is_some();
+    if is_held && actions.can_be_told(handle) {
+        actions.tell_held(handle, state);
+    }
+}
+
+/// The same whether it has read or not. To be called when the drag is about to be dropped, for which
+/// smithay has to know the action as well.
+pub fn tell_last_action(handle: &Handle, state: &mut State) {
+    if let Some(actions) = state.offers.drag_actions.clone() {
+        actions.tell_held(handle, state);
+    }
 }
 
 /// The data of an offer made by [`Source::offer_to`], which does what that of smithay does.
@@ -414,6 +553,8 @@ impl ObjectData<State> for SelectionOffer {
 struct CheckedOffer {
     offer: Arc<dyn ObjectData<State>>,
     source: ClientId,
+    /// If it was made for a drag.
+    drag: Option<Arc<DragActions>>,
 }
 
 impl CheckedOffer {
@@ -442,6 +583,16 @@ impl ObjectData<State> for CheckedOffer {
         if !self.accepts(handle, &request) {
             return None;
         }
+        let request = match (&self.drag, request.opcode) {
+            (Some(drag), wl_data_offer::REQ_SET_ACTIONS_OPCODE) => {
+                drag.choose(handle, state, &self.offer, &client, request)?
+            }
+            (Some(drag), wl_data_offer::REQ_FINISH_OPCODE) => {
+                drag.finish(handle, state);
+                request
+            }
+            _ => request,
+        };
         let is_answer = request.sender_id.interface().name == WlDataOffer::interface().name
             && request.opcode == wl_data_offer::REQ_ACCEPT_OPCODE;
         if let (true, Some(Argument::Str(mime_type))) = (is_answer, request.args.get(1)) {
