@@ -1,7 +1,9 @@
 //! The size buffers are shown in at a scale, and which surfaces are told that they are on the
 //! output, whose scale some clients go by.
 
+use wayland_client::protocol::wl_output::Transform;
 use wayland_client::protocol::wl_shm::Format;
+use wayland_client::WEnum;
 
 use crate::client::{Client, Damage};
 use crate::{drag_with_icon, Fixture, BLUE, BTN_LEFT, RED};
@@ -186,4 +188,56 @@ pub fn drag_icon_leaves_the_output() {
     client.run(|state, _| state.remove_drag_icon(false));
     fixture.settle();
     expect_presence(&fixture, &client, &[true, true, false]);
+}
+
+/// SDL 2.30 frees its `wl_output` when it is told the geometry a second time, and crashes.
+pub fn geometry_is_told_once() {
+    let fixture = Fixture::new();
+    let once = [(0, 0, WEnum::Value(Transform::Normal))];
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+    fixture.compositor.set_output_size(800, 600);
+    fixture.compositor.set_output_scale(2.0);
+    fixture.compositor.set_output_size(640, 480);
+    fixture.wait("the last size", || client.log(|log| log.output_sizes.last() == Some(&(1280, 960))));
+    assert_eq!(client.log(|log| log.output_geometries.clone()), once);
+
+    // Whoever comes later is told as well, and also once.
+    let (later, _) = fixture.client_with_window("two", 200, 100, BLUE);
+    fixture.compositor.set_output_scale(1.5);
+    fixture.wait("the last size", || later.log(|log| log.output_sizes.last() == Some(&(960, 720))));
+    assert_eq!(later.log(|log| log.output_geometries.clone()), once);
+}
+
+/// SDL 2 takes a window that enters before it has content for one that is full screen already.
+pub fn window_enters_the_output_with_its_content() {
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    client.run(|state, qh| {
+        state.show(qh, "one", 200, 100, RED);
+        state.withhold_content();
+    });
+    fixture.wait("the first configure", || client.log(|log| !log.configures.is_empty()));
+    // Neither a commit without content nor another scale brings it there.
+    client.run(|state, _| state.surface().commit());
+    fixture.compositor.set_output_scale(2.0);
+    fixture.settle();
+    expect_presence(&fixture, &client, &[]);
+
+    client.run(|state, qh| state.paint(qh, 200, 100, RED));
+    expect_presence(&fixture, &client, &[true]);
+
+    // A window that hides itself and comes back has been there, and is not told again.
+    client.run(|state, _| {
+        state.withhold_content();
+        state.surface().attach(None, 0, 0);
+        state.surface().commit();
+    });
+    fixture.wait("the window to be hidden", || fixture.toplevel("one").is_none());
+    let configured = client.log(|log| log.configures.len());
+    client.run(|state, _| state.surface().commit());
+    fixture.wait("another configure", || client.log(|log| log.configures.len() > configured));
+    client.run(|state, qh| state.paint(qh, 200, 100, BLUE));
+    fixture.wait_for_toplevel("one", |t| !t.views.is_empty());
+    fixture.settle();
+    expect_presence(&fixture, &client, &[true]);
 }

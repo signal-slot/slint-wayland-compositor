@@ -86,6 +86,8 @@ pub struct Log {
     pub repositioned: Vec<u32>,
     /// The scale the output was last said to have.
     pub output_scale: i32,
+    /// Every time the output told its geometry: its place and its transform.
+    pub output_geometries: Vec<(i32, i32, WEnum<wl_output::Transform>)>,
     /// Every size of the screen the client was told, in pixels.
     pub output_sizes: Vec<(i32, i32)>,
     /// How often a surface was told that it entered an output (`true`) or left it.
@@ -1674,6 +1676,9 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
     ) {
         match event {
             wl_output::Event::Scale { factor } => state.log.lock().unwrap().output_scale = factor,
+            wl_output::Event::Geometry { x, y, transform, .. } => {
+                state.log.lock().unwrap().output_geometries.push((x, y, transform));
+            }
             wl_output::Event::Mode { width, height, .. } => {
                 state.log.lock().unwrap().output_sizes.push((width, height));
             }

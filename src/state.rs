@@ -781,7 +781,9 @@ impl State {
         let scale =
             if self.scale.fract() == 0.0 { Scale::Integer(self.scale as i32) } else { Scale::Fractional(self.scale) };
         let previous = self.output.current_mode().filter(|previous| *previous != mode);
-        self.output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale), Some((0, 0).into()));
+        // No transform and no location: smithay would send wl_output.geometry again for them, over
+        // which SDL 2.30 crashes. The output starts with the ones it keeps.
+        self.output.change_current_state(Some(mode), None, Some(scale), None);
         self.output.set_preferred(mode);
         // There is one mode, the one of the window.
         if let Some(previous) = previous {
@@ -812,13 +814,19 @@ impl State {
         let scale = self.scale;
         // A surface that lost its role can still be committed, but is not on the output.
         let on_output = self.toplevel_of(surface).is_some() || self.is_cursor(surface) || self.is_drag_icon(surface);
+        // SDL 2 takes a window that enters before it has content for one that is full screen
+        // already, and does not ask for that.
+        let empty_window = Some(surface).filter(|surface| {
+            self.toplevels.iter().any(|entry| entry.surface() == *surface)
+                && !with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
+        });
         with_surface_tree_upward(
             surface,
             (),
             |_, _, _| TraversalAction::DoChildren(()),
             |surface, states, _| {
                 // Some clients go by the scale of the outputs each surface is on.
-                if on_output {
+                if on_output && empty_window != Some(surface) {
                     self.output.enter(surface);
                 }
                 send_surface_state(surface, states, scale.ceil() as i32, Transform::Normal);
@@ -3024,7 +3032,6 @@ impl XdgShellHandler for State {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        self.output.enter(surface.wl_surface());
         let id = self.next_id;
         self.next_id += 1;
         let client = self.display_handle.get_client(surface.wl_surface().id()).ok();
