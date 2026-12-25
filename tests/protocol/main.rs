@@ -4059,6 +4059,7 @@ const TESTS: &[(&str, fn())] = &[
     ("viewport_drag_icon_source_with_fractions", viewport_children::drag_icon::with_fractions),
     ("viewport_drag_icon_source_with_a_buffer_scale", viewport_children::drag_icon::with_a_buffer_scale),
     ("viewport_drag_icon_offset_is_of_the_surface", viewport_children::offset_is_of_the_surface),
+    ("viewport_cursor_offset_is_of_the_surface", viewport_children::hotspot_offset_is_of_the_surface),
     ("viewport_hostile_sources_end_only_the_client", viewport::hostile_sources_end_only_the_client),
     (
         "buffer_of_another_size_with_little_damage_is_shown_whole",
