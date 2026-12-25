@@ -12,6 +12,14 @@
 //! Arguments name demos to start right away, by their binary name, which is of use on
 //! devices without anything to click with. `--fill` starts in full screen mode.
 //!
+//! `--input-method <command>` starts a shell command line as a client that may be the input
+//! method, such as an on-screen keyboard that speaks input-method-v2:
+//! `cargo run -p launcher -- --input-method my-keyboard`. Such a client learns what is typed
+//! into text fields, passwords included. It gets its connection in `WAYLAND_SOCKET`, which only
+//! programs that connect through libwayland or look at that variable themselves use. The
+//! programs the command line starts inherit it until one of them connects. While an input
+//! method is connected, the keyboard of the launcher stays away.
+//!
 //! The demos run with `SLINT_BACKEND` set to the value of `SLINT_CLIENT_BACKEND`, or `winit`
 //! if that is not set, because what suits the launcher (like `linuxkms`) does not suit them.
 
@@ -392,6 +400,35 @@ impl Windows {
     }
 }
 
+/// What an argument asks for.
+enum Argument {
+    Fill,
+    InputMethod(String),
+    /// The binary name of a demo to start.
+    Demo(String),
+}
+
+fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Vec<Argument>, &'static str> {
+    let mut parsed = Vec::new();
+    while let Some(argument) = arguments.next() {
+        parsed.push(match argument.as_str() {
+            "--fill" => Argument::Fill,
+            "--input-method" => {
+                Argument::InputMethod(arguments.next().ok_or("--input-method needs a command to start")?)
+            }
+            _ => Argument::Demo(argument),
+        });
+    }
+    Ok(parsed)
+}
+
+/// What the command line asks to be started.
+enum Start {
+    /// A demo, by its place in the list.
+    Demo(i32),
+    InputMethod(String),
+}
+
 /// Calls `start` once the window has a size, which clients are then told is that of their
 /// screen. A program that connects earlier would choose its size for a screen of 1920x1080.
 ///
@@ -429,6 +466,12 @@ fn when_window_is_sized<C: slint::ComponentHandle + 'static>(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before the window opens: a mistake on the command line ends the program right away.
+    let arguments = parse_arguments(std::env::args().skip(1)).unwrap_or_else(|error| {
+        eprintln!("launcher: {error}");
+        std::process::exit(2);
+    });
+
     let mut search_dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         search_dirs.extend(exe.parent().map(PathBuf::from));
@@ -470,6 +513,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The process each entry was started as, to switch to it instead of starting another.
     let running = RefCell::new(HashMap::<&str, Process>::new());
     let starting = Rc::new(Starting::default());
+    let starting_input_method = starting.clone();
     let launch = {
         let ui = ui.as_weak();
         move |entry: &CatalogEntry, path: &std::path::Path| {
@@ -502,15 +546,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // The demos the command line names, by their place in the list.
-    let mut first = Vec::new();
-    for argument in std::env::args().skip(1) {
-        if argument == "--fill" {
-            ui.set_fill_mode(true);
-        } else if let Some(index) = installed.iter().position(|(entry, _)| entry.binary == argument) {
-            first.push(index as i32);
-        } else {
-            eprintln!("{argument} is not a demo that is installed");
+    let mut starts = Vec::new();
+    for argument in arguments {
+        match argument {
+            Argument::Fill => ui.set_fill_mode(true),
+            Argument::InputMethod(command) => starts.push(Start::InputMethod(command)),
+            Argument::Demo(name) => match installed.iter().position(|(entry, _)| entry.binary == name) {
+                Some(index) => starts.push(Start::Demo(index as i32)),
+                None => eprintln!("{name} is not a demo that is installed"),
+            },
         }
     }
 
@@ -521,10 +565,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let weak = ui.as_weak();
+    let spawner = output.clone();
     let _starting = when_window_is_sized(&ui, &output, move || {
         let Some(ui) = weak.upgrade() else { return };
-        for index in first {
-            ui.global::<Launcher>().invoke_launch(index);
+        for start in starts {
+            match start {
+                Start::Demo(index) => ui.global::<Launcher>().invoke_launch(index),
+                // The user's own command line: this is what running it in a shell is for.
+                Start::InputMethod(command) => {
+                    if let Err(error) = spawner.spawn_input_method("sh", ["-c", &command]) {
+                        let error = format!("Cannot start the input method: {error}");
+                        eprintln!("launcher: {error}");
+                        starting_input_method.fail(&ui, error);
+                    }
+                }
+            }
         }
     });
 
