@@ -303,8 +303,8 @@ only the two measured demos built, before the launcher's shadows became gradient
   the flags that would promise more. On the STM32MP257F-DK it was a median of 12 to 27 ms before
   the picture could be on the screen. With renderers of Slint that do not tell when they have
   rendered, no commit is ever said to have been shown.
-- No video formats, like NV12 or other YUV: buffers of clients have to be RGB (ARGB8888 and
-  XRGB8888 in shared memory, those two, ABGR8888 and XBGR8888 as dmabufs). On the STM32MP257F-DK
+- No video formats, like NV12 or other YUV: buffers of clients have to be RGB (ARGB8888, XRGB8888,
+  ABGR8888 and XBGR8888, in shared memory as well as dmabufs). On the STM32MP257F-DK
   linux-dmabuf is not offered at all, as the driver does not name its device: GStreamer's `waylandsink` fails there with the
   hardware decoder, and with `videoconvert` in between it plays at 1 to 4 fps, as slowly as under
   Weston. `glimagesink`, with `GST_GL_WINDOW=wayland GST_GL_PLATFORM=egl GST_GL_API=gles2`, played

@@ -17,7 +17,13 @@ use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
 /// The shm formats that [`image_from_buffer`] understands.
-pub const SHM_FORMATS: [wl_shm::Format; 2] = [wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888];
+///
+/// Do not add others without knowing what clients do with them. With Rgb565 or one of the
+/// 2101010 formats on offer, Mesa's EGL gives programs that ask for no sizes of their colors
+/// 16 or 10 bits of them. And smithay 0.7.0 disconnects a client that makes a buffer of a
+/// YUV format.
+pub const SHM_FORMATS: [wl_shm::Format; 4] =
+    [wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888, wl_shm::Format::Abgr8888, wl_shm::Format::Xbgr8888];
 
 /// The largest buffer that is shown, in either direction.
 pub const MAX_DIMENSION: usize = 16384;
@@ -284,6 +290,8 @@ struct Extent {
     /// The end of the last row.
     end: usize,
     opaque: bool,
+    /// Red is the first byte of a pixel in memory, not blue.
+    red_first: bool,
 }
 
 /// What [`image_from_buffer`] reads of a buffer in a pool of `len` bytes, or `None` if it does not
@@ -291,9 +299,11 @@ struct Extent {
 fn extent(len: usize, data: &BufferData) -> Option<Extent> {
     let (width, height) = (usize::try_from(data.width).ok()?, usize::try_from(data.height).ok()?);
     let (offset, stride) = (usize::try_from(data.offset).ok()?, usize::try_from(data.stride).ok()?);
-    let opaque = match data.format {
-        wl_shm::Format::Argb8888 => false,
-        wl_shm::Format::Xrgb8888 => true,
+    let (opaque, red_first) = match data.format {
+        wl_shm::Format::Argb8888 => (false, false),
+        wl_shm::Format::Xrgb8888 => (true, false),
+        wl_shm::Format::Abgr8888 => (false, true),
+        wl_shm::Format::Xbgr8888 => (true, true),
         _ => return None,
     };
     // Sizes come from the client: none of this may overflow, also where usize is 32 bit.
@@ -305,7 +315,7 @@ fn extent(len: usize, data: &BufferData) -> Option<Extent> {
         return None;
     }
     let end = stride.checked_mul(height - 1)?.checked_add(row)?.checked_add(offset)?;
-    (end <= len).then_some(Extent { width, height, offset, stride, row, end, opaque })
+    (end <= len).then_some(Extent { width, height, offset, stride, row, end, opaque, red_first })
 }
 
 /// Whether a wl_shm buffer would be shown if there was room for its copy: it is not too large,
@@ -356,6 +366,8 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
 
 /// The pixels of the image that [`image_from_buffer`] makes. `src` is the pool, and the part has
 /// to be within the buffer.
+///
+/// The order of the colors is chosen here, once and not for every pixel.
 fn converted(
     src: &[u8],
     extent: &Extent,
@@ -363,8 +375,23 @@ fn converted(
     transform: Transform,
     previous: Option<Previous>,
 ) -> SharedPixelBuffer<Rgba8Pixel> {
+    if extent.red_first {
+        converted_in_order::<true>(src, extent, part, transform, previous)
+    } else {
+        converted_in_order::<false>(src, extent, part, transform, previous)
+    }
+}
+
+/// [`converted`] for one order of the colors.
+fn converted_in_order<const RED_FIRST: bool>(
+    src: &[u8],
+    extent: &Extent,
+    part: Area,
+    transform: Transform,
+    previous: Option<Previous>,
+) -> SharedPixelBuffer<Rgba8Pixel> {
     if transform != Transform::Normal {
-        return upright_pixels(src, extent, part, transform);
+        return upright_pixels::<RED_FIRST>(src, extent, part, transform);
     }
     let Extent { offset, stride, row, opaque, .. } = *extent;
     let (width, height) = (part.width(), part.height());
@@ -389,8 +416,8 @@ fn converted(
         for y in top..bottom {
             let line = &src[offset + (part.top + y) * stride..][..row];
             let line = &line[(part.left + left) * 4..(part.left + right) * 4];
-            for (dst, bgra) in out[y * width..][left..right].iter_mut().zip(line.as_chunks::<4>().0) {
-                *dst = rgba(bgra, opaque);
+            for (dst, pixel) in out[y * width..][left..right].iter_mut().zip(line.as_chunks::<4>().0) {
+                *dst = rgba::<RED_FIRST>(pixel, opaque);
             }
         }
     }
@@ -422,11 +449,13 @@ fn to_be_overwritten(
     }
 }
 
-/// Both formats are little endian 32 bit words, so B, G, R, A in memory. Wayland colors are
-/// premultiplied, like the images made of them.
+/// The formats are little endian 32 bit words, so Argb8888 and Xrgb8888 are B, G, R, A in memory,
+/// and Abgr8888 and Xbgr8888 are R, G, B, A. Wayland colors are premultiplied, like the images
+/// made of them.
 #[inline(always)]
-fn rgba(bgra: &[u8; 4], opaque: bool) -> Rgba8Pixel {
-    Rgba8Pixel { r: bgra[2], g: bgra[1], b: bgra[0], a: if opaque { 255 } else { bgra[3] } }
+fn rgba<const RED_FIRST: bool>(pixel: &[u8; 4], opaque: bool) -> Rgba8Pixel {
+    let (r, b) = if RED_FIRST { (pixel[0], pixel[2]) } else { (pixel[2], pixel[0]) };
+    Rgba8Pixel { r, g: pixel[1], b, a: if opaque { 255 } else { pixel[3] } }
 }
 
 /// The width and height of the pieces a buffer is turned in by 90 degrees. Each pixel of a row
@@ -437,7 +466,12 @@ const TURNED_PIECE: usize = 128;
 
 /// The pixels of a part of a buffer, with what the client did to its content undone. The part has
 /// to be within the buffer.
-fn upright_pixels(src: &[u8], extent: &Extent, part: Area, transform: Transform) -> SharedPixelBuffer<Rgba8Pixel> {
+fn upright_pixels<const RED_FIRST: bool>(
+    src: &[u8],
+    extent: &Extent,
+    part: Area,
+    transform: Transform,
+) -> SharedPixelBuffer<Rgba8Pixel> {
     let Extent { offset, stride, opaque, .. } = *extent;
     // Where the first pixel is, in a buffer of one by one.
     let first = point_in_buffer(0.0, 0.0, transform, (1.0, 1.0).into());
@@ -455,9 +489,9 @@ fn upright_pixels(src: &[u8], extent: &Extent, part: Area, transform: Transform)
         for (y, out) in out.chunks_exact_mut(width).enumerate() {
             let line = row(y).as_chunks::<4>().0;
             if from_right {
-                out.iter_mut().zip(line.iter().rev()).for_each(|(dst, bgra)| *dst = rgba(bgra, opaque));
+                out.iter_mut().zip(line.iter().rev()).for_each(|(dst, pixel)| *dst = rgba::<RED_FIRST>(pixel, opaque));
             } else {
-                out.iter_mut().zip(line).for_each(|(dst, bgra)| *dst = rgba(bgra, opaque));
+                out.iter_mut().zip(line).for_each(|(dst, pixel)| *dst = rgba::<RED_FIRST>(pixel, opaque));
             }
         }
         return pixels;
@@ -469,7 +503,7 @@ fn upright_pixels(src: &[u8], extent: &Extent, part: Area, transform: Transform)
                 let line = row(x).as_chunks::<4>().0;
                 for y in top..(top + TURNED_PIECE).min(height) {
                     let column = if from_right { height - 1 - y } else { y };
-                    out[y * width + x] = rgba(&line[column], opaque);
+                    out[y * width + x] = rgba::<RED_FIRST>(&line[column], opaque);
                 }
             }
         }
@@ -661,8 +695,16 @@ mod tests {
                     let (x, y) = ((i % size.0) as f64 + 0.5, (i / size.0) as f64 + 0.5);
                     let at = point_in_buffer(x, y, transform, part_size);
                     let start = offset + (part.top + at.y as usize) * stride + (part.left + at.x as usize) * 4;
-                    let bgra = src[start..start + 4].try_into().unwrap();
-                    assert_eq!(*pixel, rgba(bgra, extent.opaque), "{width}x{height} {part:?} {transform:?} {i}");
+                    let &[first, g, third, last] = &src[start..start + 4] else { unreachable!() };
+                    let (r, b, a) = match format {
+                        wl_shm::Format::Argb8888 => (third, first, last),
+                        wl_shm::Format::Xrgb8888 => (third, first, 255),
+                        wl_shm::Format::Abgr8888 => (first, third, last),
+                        wl_shm::Format::Xbgr8888 => (first, third, 255),
+                        _ => unreachable!("{format:?}"),
+                    };
+                    let expected = Rgba8Pixel { r, g, b, a };
+                    assert_eq!(*pixel, expected, "{width}x{height} {format:?} {part:?} {transform:?} {i}");
                 }
             }
         }
