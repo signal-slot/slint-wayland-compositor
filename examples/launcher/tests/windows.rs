@@ -642,6 +642,150 @@ fn new_window_in_full_screen_mode() {
     assert!(fixture.shows(2) && !fixture.shows(1));
 }
 
+/// The toplevel of an input method that leaves its title bar to the launcher.
+fn input_method(id: i32) -> WaylandToplevel {
+    WaylandToplevel { input_method: true, server_decorated: true, ..toplevel(id) }
+}
+
+/// It floats above the window that fills the area, beside the list, and is never told a size.
+fn input_method_window_floats_in_full_screen_mode() {
+    // Opened before the mode is switched, and after.
+    for opened_first in [true, false] {
+        let fixture = Fixture::new(&[1]);
+        let mut calls = Vec::new();
+        if opened_first {
+            fixture.open(input_method(2));
+        }
+        calls.extend(fixture.click("Full screen"));
+        if !opened_first {
+            fixture.open(input_method(2));
+        }
+        calls.extend(fixture.take());
+        assert_fills(&fixture, &calls, 1);
+        assert!(!calls.iter().any(|call| matches!(call, Resize(2, ..) | SetFullscreen(2, _))), "{calls:?}");
+        assert!(fixture.shows(1) && fixture.shows(2));
+        fixture.assert_on_top(2);
+
+        // At the bottom, in the middle of what is beside the list.
+        let (start, end) = (fixture.at(2, 0.0, 0.0), fixture.at(2, SIZE.0, SIZE.1));
+        assert_eq!(end.y, SCREEN.1);
+        assert_eq!(start.x - fixture.at(1, 0.0, 0.0).x, SCREEN.0 - end.x);
+
+        // It takes the click, and the other window keeps the keyboard.
+        fixture.click_at(fixture.at(2, 20.0, 20.0));
+        let calls = fixture.take();
+        assert!(calls.contains(&PointerMoved(2)) && calls.contains(&PointerButton(true)), "{calls:?}");
+        fixture.assert_keys_go_to_a_window();
+    }
+}
+
+/// The title bar moves it in full screen mode, too.
+fn input_method_window_can_be_moved() {
+    let fixture = Fixture::new(&[1]);
+    fixture.click("Full screen");
+    fixture.open(input_method(2));
+    let start = fixture.at(2, 0.0, 0.0);
+    let button = PointerEventButton::Left;
+    let position = LogicalPosition::new(start.x + 10.0, start.y - 24.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerPressed { position, button });
+    let position = LogicalPosition::new(position.x + 50.0, position.y - 100.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerReleased { position, button });
+    fixture.settle();
+    assert_eq!(fixture.at(2, 0.0, 0.0), LogicalPosition::new(start.x + 50.0, start.y - 100.0));
+}
+
+/// Whatever the others do: be opened, activated, pressed or raised together.
+fn input_method_window_stays_on_top() {
+    for mode in ["Windows", "Full screen"] {
+        let fixture = Fixture::new(&[1, 2]);
+        fixture.click(mode);
+        fixture.open(input_method(3));
+        fixture.assert_on_top(3);
+        fixture.activate(1);
+        assert_eq!(fixture.stacked(), [2, 1, 3], "{mode}");
+        fixture.open(toplevel(4));
+        fixture.activate(4);
+        assert_eq!(fixture.stacked(), [2, 1, 4, 3], "{mode}");
+        fixture.click_at(fixture.at(4, 5.0, 5.0));
+        fixture.raise_all(&[1, 2]);
+        assert_eq!(fixture.stacked(), [4, 1, 2, 3], "{mode}");
+        // What is drawn goes by the same order: it gets the pointer where it covers the others.
+        fixture.take();
+        fixture.send(WindowEvent::PointerMoved { position: fixture.at(3, 5.0, 5.0) });
+        assert_eq!(fixture.take(), [PointerMoved(3)], "{mode}");
+    }
+}
+
+/// The way back is the list in windows mode, and a tab in full screen mode. There is neither while
+/// the window is to be seen: its title is on its title bar only.
+fn input_method_window_is_minimized_and_comes_back() {
+    let fixture = Fixture::new(&[1]);
+    // Draws its own title bar, so that its name is on nothing else.
+    fixture.open(WaylandToplevel { server_decorated: false, ..input_method(2) });
+    for mode in ["Windows", "Full screen"] {
+        fixture.click(mode);
+        assert_eq!(fixture.find(&title(2)), None, "{mode}");
+        assert!(fixture.shows(2));
+        let position = fixture.at(2, SIZE.0 / 2.0, SIZE.1 / 2.0);
+        fixture.change(2, |toplevel| toplevel.minimized = true);
+        assert!(!fixture.shows(2), "{mode}");
+        fixture.send(WindowEvent::PointerMoved { position });
+        assert!(!fixture.take().contains(&PointerMoved(2)), "{mode}");
+
+        assert_eq!(fixture.click(&title(2)), [Activate(2)], "{mode}");
+        // The compositor only ends its being minimized.
+        fixture.change(2, |toplevel| toplevel.minimized = false);
+        assert!(fixture.shows(2), "{mode}");
+        fixture.assert_on_top(2);
+        assert_eq!(fixture.find(&title(2)), None, "{mode}");
+        fixture.assert_keys_go_to_a_window();
+    }
+}
+
+/// Also when it is the only window: the tabs are there for it all the same.
+fn lonely_input_method_window_comes_back() {
+    let fixture = Fixture::new(&[]);
+    fixture.click("Full screen");
+    fixture.open(input_method(1));
+    assert!(fixture.shows(1));
+    assert_eq!(fixture.click("Minimize"), [SetMinimized(1, true)]);
+    fixture.change(1, |toplevel| toplevel.minimized = true);
+    assert_eq!(fixture.click(&title(1)), [Activate(1)]);
+}
+
+/// The tabs of the others are where they are without it.
+fn input_method_window_takes_no_place_among_the_tabs() {
+    let tabs = |ids: &[i32], input_method_first: bool| {
+        let fixture = Fixture::new(&[]);
+        if input_method_first {
+            fixture.open(WaylandToplevel { server_decorated: false, ..input_method(3) });
+        }
+        for id in ids {
+            fixture.open(toplevel(*id));
+            fixture.activate(*id);
+        }
+        fixture.click("Full screen");
+        ids.iter().map(|id| fixture.find(&title(*id)).unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(tabs(&[1, 2], true), tabs(&[1, 2], false));
+}
+
+/// Its client is told that it does not get the area, which would cover the window typed into.
+fn input_method_window_does_not_get_the_area() {
+    let fixture = Fixture::new(&[1]);
+    fixture.open(WaylandToplevel { fullscreen: true, ..input_method(2) });
+    let refused = [SetFullscreen(2, false), SetMaximized(2, false)];
+    assert_eq!(requests(fixture.take()), [&[Activate(2)], &refused[..]].concat());
+    fixture.change(2, |toplevel| toplevel.fullscreen = false);
+    assert_eq!(fixture.take(), []);
+    let start = fixture.at(2, 0.0, 0.0);
+    fixture.change(2, |toplevel| toplevel.maximized = true);
+    assert_eq!(fixture.take(), refused);
+    assert_eq!(fixture.at(2, 0.0, 0.0), start);
+}
+
 /// The size of the launcher's window on a screen of 1280x720 at a scale factor of 1.5.
 const LOW_SCREEN: (f32, f32) = (853.0, 480.0);
 
@@ -860,8 +1004,8 @@ fn windows_of_a_demo_are_raised_together() {
 /// does not change.
 fn covered_active_window_is_raised() {
     let fixture = Fixture::new(&[1]);
-    // An input method's window appears above the active one and is never activated itself.
-    fixture.open(WaylandToplevel { input_method: true, ..toplevel(2) });
+    // A window appears above the active one before the compositor activates it.
+    fixture.open(toplevel(2));
     assert_eq!(fixture.stacked(), [1, 2]);
     fixture.raise_all(&[1]);
     assert_eq!(fixture.stacked(), [2, 1]);
@@ -946,6 +1090,13 @@ const TESTS: &[(&str, fn())] = &[
     ("tabs", tabs),
     ("full_screen_mode_and_back", full_screen_mode_and_back),
     ("new_window_in_full_screen_mode", new_window_in_full_screen_mode),
+    ("input_method_window_floats_in_full_screen_mode", input_method_window_floats_in_full_screen_mode),
+    ("input_method_window_can_be_moved", input_method_window_can_be_moved),
+    ("input_method_window_stays_on_top", input_method_window_stays_on_top),
+    ("input_method_window_is_minimized_and_comes_back", input_method_window_is_minimized_and_comes_back),
+    ("lonely_input_method_window_comes_back", lonely_input_method_window_comes_back),
+    ("input_method_window_takes_no_place_among_the_tabs", input_method_window_takes_no_place_among_the_tabs),
+    ("input_method_window_does_not_get_the_area", input_method_window_does_not_get_the_area),
     ("keys_on_a_low_screen_cover_the_tabs", keys_on_a_low_screen_cover_the_tabs),
     ("tabs_are_back_after_hide", tabs_are_back_after_hide),
     ("tabs_are_back_for_a_text_field", tabs_are_back_for_a_text_field),
