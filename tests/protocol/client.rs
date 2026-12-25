@@ -97,6 +97,11 @@ pub struct Log {
     /// How often this client was told that there is no clipboard, and no primary selection.
     pub no_clipboard: usize,
     pub no_primary: usize,
+    /// Whenever this client was told a selection, be there one or not, or got the keyboard:
+    /// "clipboard", "primary" and "keyboard".
+    pub selections_and_keyboard: Vec<&'static str>,
+    /// What this client was told about the types its drags are taken as.
+    pub targets: Vec<Option<String>>,
     /// The MIME types of the clipboards and drags of others, in the order they were told.
     pub offered_types: Vec<String>,
     /// What happened to this client as the target of a drag: "enter x y", "motion x y",
@@ -355,6 +360,11 @@ impl State {
     pub fn ask_for_drag(&self, times: usize) {
         let offer = self.drag_offer.as_ref().expect("a drag");
         ask_often(offer, times, |fd| offer.receive(TEXT.into(), fd));
+    }
+
+    /// Says as which type this client takes what is dragged over it.
+    pub fn accept_drag(&self, mime_type: Option<&str>) {
+        self.drag_offer.as_ref().expect("a drag").accept(0, mime_type.map(String::from));
     }
 
     /// Reads the clipboard once as each of these types.
@@ -1431,6 +1441,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state.keyboard_serial = serial;
                 log.keyboard_entered.push(surface.id().protocol_id());
                 log.keyboard_focus = true;
+                log.selections_and_keyboard.push("keyboard");
             }
             wl_keyboard::Event::Leave { .. } => log.keyboard_focus = false,
             wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
@@ -1656,6 +1667,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         use wl_data_device_manager::DndAction;
+        if let wl_data_device::Event::Selection { .. } = event {
+            state.log.lock().unwrap().selections_and_keyboard.push("clipboard");
+        }
         match event {
             // Paste right away whatever becomes the selection.
             wl_data_device::Event::Selection { id: Some(offer) } => {
@@ -1711,6 +1725,9 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let wl_data_source::Event::Target { mime_type } = &event {
+            state.log.lock().unwrap().targets.push(mime_type.clone());
+        }
         if let wl_data_source::Event::Send { fd, .. } = event {
             state.log.lock().unwrap().asked += 1;
             let text = state.selection.clone().unwrap_or_default();
@@ -1835,6 +1852,9 @@ impl Dispatch<primary_device::ZwpPrimarySelectionDeviceV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let primary_device::Event::Selection { .. } = event {
+            state.log.lock().unwrap().selections_and_keyboard.push("primary");
+        }
         match event {
             primary_device::Event::Selection { id: Some(offer) } => {
                 let write = read_into(state.log.clone(), |log, text| log.primary.push(text));

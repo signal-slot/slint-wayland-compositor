@@ -17,6 +17,9 @@
 //! smithay does not notice when the source of a selection or a drag goes away. What came from it is
 //! noted in `crate::receive::Offers`, and ended by `State::end_what_lost_its_source()`.
 //!
+//! A device that is made while its client has the keyboard is told the selection, which smithay
+//! only tells those that are there when the client gets the keyboard.
+//!
 //! That is all this module adds to `delegate_data_device!` and `delegate_primary_selection!`,
 //! which it takes the place of.
 
@@ -218,17 +221,25 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
         data_init: &mut DataInit<'_, Self>,
     ) {
         use wl_data_device_manager::Request;
+        let mut made = None;
         let request = match request {
             Request::GetDataDevice { id, seat } => {
                 if let Err(message) = before_new_device(state, client, manager, display, data_init) {
                     let _ = identify(id, data_init);
                     return end_client(display, manager, message);
                 }
+                let (id, device) = identify(id, data_init);
+                made = Some(device);
                 Request::GetDataDevice { id, seat }
             }
             other => other,
         };
         <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, manager, request, data, display, data_init);
+        if let Some(device) = made.and_then(|id| WlDataDevice::from_id(display, id).ok()) {
+            if state.client_has_keyboard(&device) {
+                state.offers.tell_data_device(display, &device);
+            }
+        }
     }
 
     fn destroyed(state: &mut Self, client: ClientId, manager: &WlDataDeviceManager, data: &()) {
@@ -278,12 +289,15 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for State {
         data_init: &mut DataInit<'_, Self>,
     ) {
         use zwp_primary_selection_device_manager_v1::Request;
+        let mut made = None;
         let request = match request {
             Request::GetDevice { id, seat } => {
                 if let Err(message) = before_new_device(state, client, manager, display, data_init) {
                     let _ = identify(id, data_init);
                     return end_client(display, manager, message);
                 }
+                let (id, device) = identify(id, data_init);
+                made = Some(device);
                 Request::GetDevice { id, seat }
             }
             other => other,
@@ -291,6 +305,11 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for State {
         <PrimarySelectionState as Dispatch<_, _, Self>>::request(
             state, client, manager, request, data, display, data_init,
         );
+        if let Some(device) = made.and_then(|id| ZwpPrimarySelectionDeviceV1::from_id(display, id).ok()) {
+            if state.client_has_keyboard(&device) {
+                state.offers.tell_primary_device(display, &device);
+            }
+        }
     }
 
     fn destroyed(state: &mut Self, client: ClientId, manager: &ZwpPrimarySelectionDeviceManagerV1, data: &()) {
