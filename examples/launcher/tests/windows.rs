@@ -58,6 +58,9 @@ const SCREEN: (f32, f32) = (1280.0, 800.0);
 /// That of the clients' windows. Each covers a part of the one before it.
 const SIZE: (f32, f32) = (500.0, 400.0);
 
+/// Beside the list and the windows.
+const BACKGROUND: LogicalPosition = LogicalPosition { x: 365.0, y: 400.0 };
+
 fn title(id: i32) -> SharedString {
     format!("Client {id}").into()
 }
@@ -235,7 +238,7 @@ impl Fixture {
     /// Clicks beside everything, which gives the keys to the list and leaves the active window
     /// what it is.
     fn click_background(&self) {
-        self.click_at(LogicalPosition::new(365.0, 400.0));
+        self.click_at(BACKGROUND);
         self.settle();
         self.assert_keys_go_to_the_list();
     }
@@ -324,8 +327,9 @@ impl Fixture {
         self.take()
     }
 
-    /// Return starts the first demo, and goes to no client.
+    /// The first demo is marked and Return starts it. Neither key goes to a client.
     fn assert_keys_go_to_the_list(&self) {
+        assert_eq!(self.type_key(Key::UpArrow), []);
         assert_eq!(self.type_key(Key::Return), [Launch(0)]);
     }
 
@@ -637,6 +641,37 @@ fn keys_go_to_the_list_after_the_last_window() {
     fixture.assert_keys_go_to_the_list();
 }
 
+/// Somebody may still be typing when the last window goes.
+fn typing_after_the_last_window_starts_nothing() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.remove(2);
+    fixture.activate(1);
+    fixture.minimize(1);
+    assert_eq!(fixture.type_key(" "), []);
+    assert_eq!(fixture.type_key(Key::Return), []);
+
+    fixture.activate(1);
+    fixture.assert_keys_go_to_a_window();
+    fixture.remove(1);
+    assert_eq!(fixture.type_key(" "), []);
+    assert_eq!(fixture.type_key(Key::Return), []);
+    // The list has the keys all the same.
+    fixture.assert_keys_go_to_the_list();
+}
+
+/// Tab marks the first entry, and an arrow key the next one.
+fn keys_start_what_they_marked() {
+    for (mark, start, entry) in [(Key::Tab, Key::Return, 0), (Key::DownArrow, Key::Space, 1)] {
+        let fixture = Fixture::new(&[1]);
+        fixture.remove(1);
+        assert_eq!(fixture.type_key(mark), []);
+        assert_eq!(fixture.type_key(start), [Launch(entry)]);
+        // A tap takes the mark away.
+        fixture.click_at(BACKGROUND);
+        assert_eq!(fixture.type_key(start), []);
+    }
+}
+
 /// While another window can have the keys they start no demo, also before it is activated.
 fn keys_stay_with_the_windows_that_are_left() {
     let fixture = Fixture::new(&[1, 2]);
@@ -776,6 +811,8 @@ const TESTS: &[(&str, fn())] = &[
     ("tabs_are_back_after_a_change_of_the_window", tabs_are_back_after_a_change_of_the_window),
     ("keys_leave_the_tabs_alone_where_there_is_room", keys_leave_the_tabs_alone_where_there_is_room),
     ("keys_go_to_the_list_after_the_last_window", keys_go_to_the_list_after_the_last_window),
+    ("typing_after_the_last_window_starts_nothing", typing_after_the_last_window_starts_nothing),
+    ("keys_start_what_they_marked", keys_start_what_they_marked),
     ("keys_stay_with_the_windows_that_are_left", keys_stay_with_the_windows_that_are_left),
     ("keys_go_to_the_list_beside_windows_without_keys", keys_go_to_the_list_beside_windows_without_keys),
     ("active_window_gets_the_keys_by_its_tab", active_window_gets_the_keys_by_its_tab),
