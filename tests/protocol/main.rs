@@ -73,6 +73,7 @@ mod hostile_xdg;
 mod hover_menu;
 mod idle_timers;
 mod images_gone;
+mod pointer_order;
 mod popup_edges;
 mod popup_order;
 mod program_start;
@@ -3847,6 +3848,14 @@ const TESTS: &[(&str, fn())] = &[
         subsurface_moves::nested_in_a_synchronized_one_only_with_the_window,
     ),
     ("subsurface_moves_destroyed_leaves_at_once", subsurface_moves::destroyed_leaves_at_once),
+    ("pointer_order_subsurface_below_its_parent", pointer_order::subsurface_below_its_parent),
+    ("pointer_order_subsurface_above_its_parent", pointer_order::subsurface_above_its_parent),
+    ("pointer_order_two_that_overlap", pointer_order::two_that_overlap),
+    ("pointer_order_restacked", pointer_order::restacked),
+    ("pointer_order_nested", pointer_order::nested),
+    ("pointer_order_input_regions", pointer_order::input_regions),
+    ("pointer_order_popup_with_subsurfaces", pointer_order::popup_with_subsurfaces),
+    ("pointer_order_popup_without_a_geometry", pointer_order::popup_without_a_geometry),
     ("single_pixel_window_has_the_size_of_its_viewport", single_pixel_window_has_the_size_of_its_viewport),
     ("single_pixel_subsurface_stays_premultiplied", single_pixel_subsurface_stays_premultiplied),
     ("single_pixel_buffer_frees_shared_memory", single_pixel_buffer_frees_shared_memory),

@@ -1,13 +1,16 @@
-//! Which popup is above which.
+//! Which popup is above which, and which surface is on top at a position.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use smithay::desktop::utils::under_from_surface_tree;
-use smithay::desktop::{PopupKind, PopupManager, Window, WindowSurfaceType};
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
+use smithay::desktop::utils::bbox_from_surface_tree;
+use smithay::desktop::{PopupKind, PopupManager, Window};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
-use smithay::utils::{Logical, Point};
+use smithay::utils::{Logical, Point, Rectangle};
+use smithay::wayland::compositor::{with_surface_tree_downward, SurfaceAttributes, SurfaceData, TraversalAction};
 
 /// A popup, and where its window geometry is relative to that of its toplevel.
 type Placed = (PopupKind, Point<i32, Logical>);
@@ -45,15 +48,78 @@ pub fn bottom_to_top(toplevel: &WlSurface) -> Vec<Placed> {
     ordered
 }
 
+/// The window geometry of a popup. Without one it is what its surfaces cover.
+pub fn popup_geometry(popup: &PopupKind) -> Rectangle<i32, Logical> {
+    let geometry = popup.geometry();
+    if geometry.size.w > 0 && geometry.size.h > 0 {
+        return geometry;
+    }
+    bbox_from_surface_tree(popup.wl_surface(), (0, 0))
+}
+
 /// The surface of a window or its popups that takes the pointer at a position, and where that
-/// surface is, both relative to the main surface. Of popups that overlap it is the one on top.
+/// surface is, both relative to the main surface. Of those that overlap it is the one that is
+/// drawn on top, among popups as well as among subsurfaces.
 ///
-/// `Window::surface_under()` takes the lower one of two popups with the same parent.
+/// `Window::surface_under()` takes the lower one of two popups with the same parent, and a
+/// subsurface that is below its parent rather than the parent.
 pub fn surface_under(window: &Window, point: Point<f64, Logical>) -> Option<(WlSurface, Point<i32, Logical>)> {
     let toplevel = window.toplevel()?.wl_surface();
     let in_popup = bottom_to_top(toplevel).into_iter().rev().find_map(|(popup, location)| {
-        let origin = window.geometry().loc + location - popup.geometry().loc;
-        under_from_surface_tree(popup.wl_surface(), point, origin, WindowSurfaceType::ALL)
+        let origin = window.geometry().loc + location - popup_geometry(&popup).loc;
+        surface_in_tree(popup.wl_surface(), point, origin)
     });
-    in_popup.or_else(|| window.surface_under(point, WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE))
+    in_popup.or_else(|| surface_in_tree(toplevel, point, Point::default()))
+}
+
+/// The same for a surface at `origin` and its subsurfaces.
+///
+/// It goes through them from the top to the bottom and ends at the first that takes the pointer.
+/// This runs for every motion, and a tree can have as many surfaces as `crate::limits` allows.
+fn surface_in_tree(
+    root: &WlSurface,
+    point: Point<f64, Logical>,
+    origin: Point<i32, Logical>,
+) -> Option<(WlSurface, Point<i32, Logical>)> {
+    let found = RefCell::new(None);
+    with_surface_tree_downward(
+        root,
+        origin,
+        |_, states, location| {
+            // Smithay asks after a surface and all of its children whether to go on, but what is
+            // below a surface can be among its children.
+            if found.borrow().is_some() {
+                return TraversalAction::Break;
+            }
+            match shown_area(states, *location) {
+                Some(area) => TraversalAction::DoChildren(area.loc),
+                // Nothing that is in a surface without content is shown.
+                None => TraversalAction::SkipChildren,
+            }
+        },
+        |surface, states, location| {
+            if found.borrow().is_some() {
+                return;
+            }
+            let Some(area) = shown_area(states, *location) else { return };
+            if area.to_f64().contains(point) && takes_input(states, point - area.loc.to_f64()) {
+                *found.borrow_mut() = Some((surface.clone(), area.loc));
+            }
+        },
+        |_, _, _| found.borrow().is_none(),
+    );
+    found.into_inner()
+}
+
+/// Where a surface is, given where its parent is (or itself, if it has none), if it has content.
+fn shown_area(states: &SurfaceData, parent: Point<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+    let view = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap().view()?;
+    Some(Rectangle::new(parent + view.offset, view.dst))
+}
+
+/// Whether the input region of a surface has a position within it. Without a region all of it has.
+fn takes_input(states: &SurfaceData, point: Point<f64, Logical>) -> bool {
+    let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+    // Rounded down, as a region has the whole of its pixels: 9.6 is in one from 0 to 10.
+    attributes.current().input_region.as_ref().is_none_or(|region| region.contains(point.to_i32_floor::<i32>()))
 }
