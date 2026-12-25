@@ -17,6 +17,9 @@
 
 slint::include_modules!();
 
+#[path = "../src/window_name.rs"]
+mod window_name;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -143,6 +146,7 @@ impl Fixture {
             told.borrow_mut().insert(id, z);
         });
 
+        ui.global::<Launcher>().on_window_name(|title, app_id| window_name::window_name(&title, &app_id).into());
         let entry = |title: &str| LauncherEntry { title: title.into(), description: "A demo".into() };
         ui.global::<Launcher>().set_entries(ModelRc::new(VecModel::from(vec![entry("First"), entry("Second")])));
         global.set_toplevels(ModelRc::from(toplevels.clone()));
@@ -416,6 +420,111 @@ fn title_bar() {
     assert_eq!(fixture.click(&title(1)), [Activate(1)]);
     assert_eq!(fixture.click("Minimize"), [SetMinimized(1, true)]);
     assert_eq!(fixture.click("Close"), [Close(1)]);
+}
+
+/// Whatever a client calls its window, it has one line in the title bar, in the entry for it while
+/// it is minimized and in its tab.
+fn windows_have_a_name_of_one_line() {
+    for (title, app_id, name) in [
+        ("one\ntwo\r\n\tthree\u{2028}four\u{1b}", "id", "one two three four"),
+        ("", "org.example.App", "org.example.App"),
+        ("\n \u{7}", "org.example.App", "org.example.App"),
+        ("", "", "Untitled"),
+        (" ", "\n", "Untitled"),
+    ] {
+        let fixture = Fixture::new(&[]);
+        let (title, app_id) = (title.into(), app_id.into());
+        fixture.open(WaylandToplevel { server_decorated: true, title, app_id, ..toplevel(1) });
+        assert_eq!(fixture.click(name), [Activate(1)], "the title bar");
+        fixture.minimize(1);
+        assert_eq!(fixture.click(name), [Activate(1)], "the entry of the minimized window");
+        fixture.click("Full screen");
+        assert_eq!(fixture.click(name), [Activate(1)], "the tab");
+    }
+}
+
+/// Its title bar has room for the buttons and for something to drag it by.
+fn tiny_window_can_be_moved() {
+    let fixture = Fixture::new(&[]);
+    let size = 60.0;
+    let (width, height, input_width, input_height) = (size, size, size, size);
+    let server_decorated = true;
+    fixture.open(WaylandToplevel { server_decorated, width, height, input_width, input_height, ..toplevel(1) });
+    let start = fixture.at(1, 0.0, 0.0);
+    let (minimize, close) = (fixture.find("Minimize").unwrap(), fixture.find("Close").unwrap());
+    assert!(start.x < minimize.x - 24.0 && minimize.x < close.x, "{start:?} {minimize:?} {close:?}");
+
+    let mut position = LogicalPosition::new(start.x + 10.0, start.y - 24.0);
+    let button = PointerEventButton::Left;
+    // Also to the left edge, where a wider window can go beyond.
+    for (x, y) in [(200.0, 100.0), (-2000.0, 0.0)] {
+        fixture.send(WindowEvent::PointerMoved { position });
+        fixture.send(WindowEvent::PointerPressed { position, button });
+        (position.x, position.y) = (position.x + x, position.y + y);
+        fixture.send(WindowEvent::PointerMoved { position });
+        fixture.settle();
+        fixture.send(WindowEvent::PointerReleased { position, button });
+        fixture.settle();
+        let now = fixture.at(1, 0.0, 0.0);
+        let expected = LogicalPosition::new((start.x + 200.0 + x.min(0.0)).max(0.0), start.y + 100.0);
+        assert_eq!(now, expected);
+        position = LogicalPosition::new(now.x + 10.0, now.y - 24.0);
+    }
+    assert_eq!(fixture.click("Minimize"), [SetMinimized(1, true)]);
+    assert_eq!(fixture.click("Close"), [Close(1)]);
+}
+
+/// The pointer can leave the window of the launcher meanwhile.
+fn resized_window_stays_in_reach() {
+    let fixture = Fixture::new(&[1]);
+    let start = fixture.at(1, 0.0, 0.0);
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 1));
+    fixture.change(1, |toplevel| {
+        toplevel.height += 300.0;
+        toplevel.input_height += 300.0;
+    });
+    // The bottom edge stays where it is.
+    assert_eq!(fixture.at(1, 0.0, 0.0).y, start.y - 300.0);
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    assert_eq!((fixture.at(1, 0.0, 0.0).x, fixture.at(1, 0.0, 0.0).y), (start.x, 0.0));
+}
+
+/// The tab of the active window and its close button are inside of the row.
+fn assert_tab_in_row(fixture: &Fixture, id: i32, width: f32) {
+    let tab = fixture.find(&title(id)).unwrap_or_else(|| panic!("no tab of {id}"));
+    assert!(tab.x > 380.0 && tab.x < width, "the tab of {id} is at {}", tab.x);
+}
+
+fn active_tab_stays_in_sight() {
+    let ids = [1, 2, 3, 4, 5, 6];
+    let fixture = Fixture::new(&ids);
+    fixture.click("Full screen");
+    // At the last one the row is as wide as less than a tab.
+    for width in [800.0, 640.0, 470.0] {
+        fixture.ui.window().set_size(LogicalSize::new(width, SCREEN.1));
+        fixture.settle();
+        assert_tab_in_row(&fixture, 6, width);
+    }
+}
+
+/// A wheel that turns up and down is what most mice have.
+fn wheel_scrolls_the_tabs() {
+    let fixture = Fixture::new(&[1, 2, 3, 4, 5, 6]);
+    fixture.click("Full screen");
+    fixture.ui.window().set_size(LogicalSize::new(800.0, SCREEN.1));
+    fixture.settle();
+    assert_eq!(fixture.find(&title(1)), None, "all tabs fit");
+    let wheel = |delta_y| {
+        for _ in 0..20 {
+            let position = LogicalPosition::new(500.0, 25.0);
+            fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y });
+            fixture.settle();
+        }
+    };
+    wheel(60.0);
+    assert!(fixture.find(&title(1)).is_some() && fixture.find(&title(6)).is_none());
+    wheel(-60.0);
+    assert!(fixture.find(&title(6)).is_some() && fixture.find(&title(1)).is_none());
 }
 
 fn minimized_window_is_hidden() {
@@ -786,6 +895,11 @@ const TESTS: &[(&str, fn())] = &[
     ("press_activates_and_raises", press_activates_and_raises),
     ("activated_window_is_raised", activated_window_is_raised),
     ("title_bar", title_bar),
+    ("windows_have_a_name_of_one_line", windows_have_a_name_of_one_line),
+    ("tiny_window_can_be_moved", tiny_window_can_be_moved),
+    ("resized_window_stays_in_reach", resized_window_stays_in_reach),
+    ("active_tab_stays_in_sight", active_tab_stays_in_sight),
+    ("wheel_scrolls_the_tabs", wheel_scrolls_the_tabs),
     ("minimized_window_is_hidden", minimized_window_is_hidden),
     ("minimized_window_comes_back", minimized_window_comes_back),
     ("minimized_window_is_hidden_in_full_screen_mode", minimized_window_is_hidden_in_full_screen_mode),
