@@ -156,10 +156,19 @@ Xvfb -displayfd 3 -screen 0 800x600x24 -nolisten tcp 3>"$work/display" >"$work/x
 xvfb=$!
 tries=0
 until [ "$(wc -l <"$work/display")" -ge 1 ]; do
-    tries=$((tries + 1))
-    if [ "$tries" -gt 300 ] || ! kill -0 "$xvfb" 2>/dev/null; then
+    # The shell has reaped it by now if it is gone, as it does while it waits for sleep.
+    if ! kill -0 "$xvfb" 2>/dev/null; then
+        status=0
+        wait "$xvfb" || status=$?
+        # Its process ID is free again: the clean-up must not kill whoever has it then.
+        xvfb=
         cat "$work/xvfb.log" >&2
-        fail "Xvfb did not start"
+        fail "Xvfb exited with status $status before it was ready"
+    fi
+    tries=$((tries + 1))
+    if [ "$tries" -gt 300 ]; then
+        cat "$work/xvfb.log" >&2
+        fail "Xvfb was not ready after 30 s"
     fi
     sleep 0.1
 done
