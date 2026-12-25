@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use slint::Image;
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::Format;
 use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState};
 use smithay::backend::renderer::utils::{
     on_commit_buffer_handler, with_renderer_surface_state, CommitCounter, RendererSurfaceState,
@@ -38,7 +39,9 @@ use smithay::wayland::compositor::{
     SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
-use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
+use smithay::wayland::dmabuf::{
+    DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
+};
 use smithay::wayland::fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
@@ -65,6 +68,7 @@ use crate::buffer::{
     image_from_buffer, image_from_single_pixel, is_showable, note_transforms, shm_layout, shows_source, Previous,
     ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
+use crate::dmabuf_requests::DmabufPlanes;
 use crate::drag_targets::can_take_drags;
 use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::GpuImporter;
@@ -91,6 +95,8 @@ pub struct ClientState {
     pid: Option<u32>,
     /// Its pools of shared memory, see `crate::limits`.
     pub shm_pools: Mutex<ShmPools>,
+    /// The planes of its dmabufs, see `crate::dmabuf_requests`.
+    pub dmabuf_planes: Mutex<DmabufPlanes>,
     /// How many objects it has that smithay keeps in lists.
     pub objects: Objects,
     /// Its devices for the clipboard and the primary selection, see `crate::limits`.
@@ -373,6 +379,9 @@ pub struct State {
 
     dmabuf_state: DmabufState,
     dmabuf_global: Option<DmabufGlobal>,
+    /// What clients are told about the dmabufs that are taken. It outlives the global, as those
+    /// who have bound that may still ask.
+    pub dmabuf_feedback: Option<DmabufFeedback>,
     /// Present while Slint renders in a way that can show buffers on the GPU.
     importer: Option<GpuImporter>,
     /// Why clients cannot hand over buffers on the GPU.
@@ -570,6 +579,7 @@ impl State {
             resize: None,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
+            dmabuf_feedback: None,
             importer: None,
             gpu_unavailable: Some("Slint has not started to render".into()),
             rendering: false,
@@ -1580,13 +1590,7 @@ impl State {
             }
         };
 
-        let dmabuf = importer.dmabuf_support().and_then(|(device, formats)| {
-            let feedback = DmabufFeedbackBuilder::new(device, formats).build().map_err(|e| e.to_string())?;
-            let global =
-                self.dmabuf_state.create_global_with_default_feedback::<State>(&self.display_handle, &feedback);
-            self.dmabuf_global = Some(global);
-            Ok(())
-        });
+        let dmabuf = importer.dmabuf_support().and_then(|(device, formats)| self.offer_dmabufs(device, formats));
         let driver = importer.bind_wayland_display(&self.display_handle);
         self.gpu_unavailable = match (dmabuf, driver) {
             (Err(dmabuf), Err(driver)) => Some(format!("no dmabufs ({dmabuf}), no protocol of the driver ({driver})")),
@@ -1594,6 +1598,15 @@ impl State {
         };
         importer.set_memory_limit(self.gpu_memory_limit);
         self.importer = Some(importer);
+    }
+
+    /// Creates the global of linux-dmabuf.
+    pub fn offer_dmabufs(&mut self, device: libc::dev_t, formats: Vec<Format>) -> Result<(), String> {
+        let feedback = DmabufFeedbackBuilder::new(device, formats).build().map_err(|e| e.to_string())?;
+        let global = self.dmabuf_state.create_global_with_default_feedback::<State>(&self.display_handle, &feedback);
+        self.dmabuf_global = Some(global);
+        self.dmabuf_feedback = Some(feedback);
+        Ok(())
     }
 
     /// Does what had to wait for the OpenGL context of Slint to be current.
@@ -3147,6 +3160,11 @@ impl DmabufHandler for State {
                 return notifier.failed();
             }
         };
+        if let Some(client) = notifier.client() {
+            if let Some(data) = client.get_data::<ClientState>() {
+                data.dmabuf_planes.lock().unwrap().add_buffer(&dmabuf);
+            }
+        }
         match notifier.successful::<State>() {
             Ok(buffer) => importer.register_dmabuf(buffer.id(), image, &dmabuf),
             Err(_) => importer.destroy_image(image),
@@ -3526,8 +3544,7 @@ impl ClientDndGrabHandler for State {
 impl ServerDndGrabHandler for State {}
 impl OutputHandler for State {}
 
-// wl_compositor and wl_shm are in `crate::requests`.
-smithay::delegate_dmabuf!(State);
+// wl_compositor and wl_shm are in `crate::requests`, linux-dmabuf is in `crate::dmabuf_requests`.
 // xdg_shell and its decoration are in `crate::xdg_requests`.
 // wl_seat and what is made with it, and wl_output, are in `crate::objects`.
 smithay::delegate_cursor_shape!(State);

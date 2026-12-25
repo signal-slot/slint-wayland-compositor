@@ -50,6 +50,8 @@ mod xdg_requests;
 mod activation;
 mod backlog;
 mod buffer;
+// Stands in for `delegate_dmabuf!` of smithay.
+mod dmabuf_requests;
 mod drag_targets;
 mod frames;
 mod gpu;

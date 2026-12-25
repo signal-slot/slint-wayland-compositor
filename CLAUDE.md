@@ -142,6 +142,14 @@ smithay 0.7.0 panics over some values a client can send, and a panic in a reques
 - The tests are in `tests/protocol/hostile_requests.rs`, with `hostile` in their names.
 - smithay 0.7.0 drops a frame callback that was not answered without destroying its object, so the module notes the callbacks of each surface and destroys them with it (`tests/protocol/frame_callbacks.rs`).
 
+`src/dmabuf_requests.rs` does the same for linux-dmabuf. It takes the place of `delegate_dmabuf!`, which must not come back, and has to be compared with that macro when smithay is updated.
+
+- A width or height that is not positive is `invalid_dimensions`, for which smithay 0.7.0 posts the error but goes on, and debug builds panic. That also keeps its sum of offset and stride from overflowing, which happens only without a height. A missing plane is `incomplete`; smithay would number the others anew.
+- A plane that is no dmabuf is not passed on, as smithay asks the file for its size and one on a filesystem of the client (FUSE) may never answer. `is_dmabuf()` looks for the line `exp_name:` in `/proc/self/fdinfo` instead. `create` is then answered with `failed`, `create_immed` with `invalid_wl_buffer`. If that file cannot be read, as without `/proc`, the plane is passed on, but not if there is no free file descriptor to read it with.
+- `DmabufPlanes` (in `ClientState`) counts the planes of a client: those of parameters until smithay makes a buffer of them or they are destroyed, those of a buffer until smithay lets go of it (`WeakDmabuf`). In `destroyed()`, libwayland-server does not tell the client of the object (`Resource::client()`): go by the `ClientId`.
+- Feedback is sent once per object, from `State::dmabuf_feedback`. smithay would remember every object until its `destroy` request, also after its client is gone. If what is offered ever changes while the global exists, they have to be remembered here.
+- The unit tests in that file offer the global without a GPU (`State::offer_dmabufs()`) to a client that writes raw messages. Run them with `bind-wayland-display`, too.
+
 ### What a client can pile up on its surfaces (`src/limits.rs`)
 
 smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces recursively. `src/limits.rs` has the limits as constants; `src/requests.rs`, the `Dispatch` for `wp_presentation` in `src/presentation.rs` (which takes the place of `delegate_presentation!`), `src/objects.rs`, `src/selection.rs` and `src/xdg_requests.rs` ask it. A client that goes beyond one is disconnected. The tests are in `tests/protocol/hostile_limits.rs`, `hostile_objects.rs`, `hostile_devices.rs` and `hostile_configures.rs` and repeat the numbers.
@@ -156,6 +164,7 @@ smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces re
 | Frame callbacks of a surface | `MAX_FRAME_CALLBACKS` | 4096 | `wl_display.no_memory` |
 | Presentation feedback of a surface that is not applied | `MAX_FEEDBACK` | 4096 | `wl_display.no_memory` |
 | Pools of shared memory of a client | `MAX_SHM_POOLS` | 512 | `wl_display.no_memory` |
+| Planes of the dmabufs of a client, those of buffers included | `MAX_PLANES` (`src/dmabuf_requests.rs`) | 256 | `wl_display.no_memory` |
 | Surfaces, seats, pointers, keyboards, touches and outputs of a client, together | `MAX_LISTED_OBJECTS` | 4096 | `wl_display.no_memory` |
 | Devices of a client for the clipboard and the primary selection, together | `MAX_SELECTION_DEVICES` | 256 | `wl_display.no_memory` |
 | Configures of a toplevel or a popup without an answer | `MAX_CONFIGURES` | 4096 | `xdg_wm_base.unresponsive` |
