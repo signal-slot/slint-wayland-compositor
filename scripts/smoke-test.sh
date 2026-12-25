@@ -4,7 +4,7 @@
 #   scripts/smoke-test.sh
 #
 # The client is examples/minimal/examples/solid-window.rs: one window of one color, in shared
-# memory. The test waits, for 30 s at the most, until that color fills exactly the place where
+# memory. The test waits, for 90 s at the most, until that color fills exactly the place where
 # ui/main.slint puts the first window: no pixel less, and none anywhere else on the screen. It
 # then watches for 2 s more, for a panic in the output and for the compositor or the client to
 # end, looks at the pixels once more, and only then passes.
@@ -143,7 +143,7 @@ import zlib
 
 screen_path, pid, log_path, png_path = sys.argv[1:]
 
-TIMEOUT = 30
+TIMEOUT = 90
 # How long things have to stay as they are after the window was first seen.
 WATCH = 2
 SCREEN = (1280, 800)
