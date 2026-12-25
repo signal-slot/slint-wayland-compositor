@@ -1071,6 +1071,12 @@ impl State {
         registry.bind(*name, version, qh, ())
     }
 
+    /// Destroys the `xdg_wm_base` and binds another one. Whatever was made with it has to be gone.
+    pub fn replace_wm_base(&mut self, qh: &QueueHandle<Self>) {
+        self.wm_base.take().expect("xdg_wm_base").destroy();
+        self.wm_base = Some(self.bind_again(qh, 4));
+    }
+
     /// Draws a square in the window. The damage is up to the caller, sizes are in pixels.
     pub fn paint_with_damage(
         &mut self,

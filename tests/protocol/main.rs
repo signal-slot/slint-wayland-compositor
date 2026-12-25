@@ -69,6 +69,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 mod event_handler;
 mod frame_callbacks;
 mod gaps;
+mod gaps_more;
 mod gaps_text;
 mod gaps_windows;
 mod globals_order;
@@ -3323,6 +3324,10 @@ const TESTS: &[(&str, fn())] = &[
         event_handler::replaced_while_it_runs_leaves_the_rest_to_the_new_one,
     ),
     ("client_gets_frame_callbacks", client_gets_frame_callbacks),
+    ("output_size_beyond_the_largest_does_not_wrap_around", gaps_more::output_size_does_not_wrap_around),
+    ("accept_failure_is_reported_once_while_it_lasts", gaps_more::accept_failure_is_reported_once_while_it_lasts),
+    ("receive_after_the_shell_was_replaced", gaps_more::a_replaced_shell_can_still_be_pasted_from),
+    ("key_no_shift_is_faked_while_the_right_one_is_held", gaps_more::no_shift_is_faked_while_the_right_one_is_held),
     ("frame_callbacks_go_on_without_rendering", frame_callbacks_go_on_without_rendering),
     ("minimized_window_gets_few_frame_callbacks", minimized_window_gets_few_frame_callbacks),
     ("idle_timers_slow_client_gets_the_rest", idle_timers::slow_client_gets_the_rest),
