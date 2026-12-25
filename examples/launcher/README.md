@@ -23,7 +23,9 @@ cargo run --release -p launcher -- --fill printerdemo
 
 An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has a text field
 that takes text, for devices with only a touch screen. Windows make room for it, and it stays
-away while an input method client is connected.
+away while an input method client is connected. `--input-method <command>` starts a shell command
+line as such a client, which learns what is typed into text fields, passwords included:
+`cargo run --release -p launcher -- --input-method my-keyboard`.
 
 Its Hide key puts it away and gives the windows their space back, to reach what it covers. The
 text field stays in use. The Keyboard button at the bottom left brings the keyboard back, and it
