@@ -28,7 +28,8 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_to
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::{
-    wl_buffer::WlBuffer, wl_data_source::WlDataSource, wl_seat::WlSeat, wl_surface::WlSurface,
+    wl_buffer::WlBuffer, wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_seat::WlSeat,
+    wl_surface::WlSurface,
 };
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
@@ -386,6 +387,8 @@ pub struct State {
     cursor: CursorImageStatus,
     /// The UI has to be told about the cursor.
     cursor_changed: bool,
+    /// What the UI was told last that the pointer looks like because of a drag, if it does.
+    told_drag_cursor: Option<&'static str>,
     cursor_frame: FrameWait,
     /// Slint tells when it has rendered a frame, which is known once it did.
     follows_rendering: bool,
@@ -596,6 +599,7 @@ impl State {
             scale: 1.0,
             cursor: CursorImageStatus::default_named(),
             cursor_changed: false,
+            told_drag_cursor: None,
             cursor_frame: FrameWait::default(),
             follows_rendering: false,
             resize: None,
@@ -905,8 +909,23 @@ impl State {
         );
     }
 
-    /// What the pointer is to look like while it is over a toplevel.
+    /// What tells the user whether what is dragged can be dropped where it is. No client can show
+    /// that, as none has the pointer during a drag. A drag without a source is left to its client,
+    /// which alone knows where it can go.
+    fn drag_cursor(&self) -> Option<&'static str> {
+        let action = self.offers.drop_action()?;
+        Some(match action {
+            DndAction::Copy | DndAction::Ask => "copy",
+            DndAction::Move => "grabbing",
+            _ => "no-drop",
+        })
+    }
+
+    /// What the pointer is to look like while it is over a toplevel, or while something is dragged.
     fn describe_cursor(&self) -> Cursor {
+        if let Some(name) = self.drag_cursor() {
+            return Cursor::Named(name);
+        }
         match &self.cursor {
             CursorImageStatus::Hidden => Cursor::Hidden,
             CursorImageStatus::Named(icon) => Cursor::Named(icon.name()),
@@ -995,6 +1014,10 @@ impl State {
         }
         // Before the cursor is told, which changes when the pointer is taken from a window.
         self.leave_what_is_refused();
+        // Compared here, as much can change it: the target, its answers and the end of the drag,
+        // after which the cursor of the client under the pointer is back.
+        let drag_cursor = self.drag_cursor();
+        self.cursor_changed |= std::mem::replace(&mut self.told_drag_cursor, drag_cursor) != drag_cursor;
         if std::mem::take(&mut self.cursor_changed) {
             self.queue(Event::CursorChanged(self.describe_cursor()));
         }
@@ -2000,9 +2023,12 @@ impl State {
     }
 
     /// The toplevel that has the pointer, and where the pointer is in the window of the UI if
-    /// the UI told where the item is. Nothing while something is dragged, moved or resized.
+    /// the UI told where the item is. Nothing while something is moved or resized. During a drag,
+    /// and until the button is up after one that was given up, it is the toplevel the button went
+    /// down in, whose item the UI reports the pointer to: the cursor changes then, too.
     pub fn pointer_on_item(&self) -> Option<(u32, (f32, f32))> {
-        let (id, ..) = self.pointer_over.filter(|_| !self.dragging)?;
+        let in_drag = self.dragging || self.drag_given_up;
+        let id = if in_drag { self.pressed_toplevel? } else { self.pointer_over?.0 };
         Some((id, self.pointer_position?))
     }
 
