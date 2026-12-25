@@ -49,6 +49,8 @@ enum Call {
     Key(String, bool),
     /// An entry of the list of demos, by its index.
     Launch(i32),
+    /// The launcher saw a toplevel become the active one.
+    Activated(i32),
 }
 
 /// The size of the launcher's window.
@@ -124,6 +126,8 @@ impl Fixture {
         global.on_key(move |text, pressed| push(Key(text.into(), pressed)));
         let push = record();
         ui.global::<Launcher>().on_launch(move |index| push(Launch(index)));
+        let push = record();
+        ui.global::<Launcher>().on_activated(move |id| push(Activated(id)));
 
         let positions = Rc::new(RefCell::new(HashMap::new()));
         let told = positions.clone();
@@ -169,7 +173,14 @@ impl Fixture {
     /// What was called since the last time.
     fn take(&self) -> Vec<Call> {
         self.settle();
-        self.calls.take()
+        self.calls.take().into_iter().filter(|call| !matches!(call, Activated(_))).collect()
+    }
+
+    /// The toplevels the launcher saw become active since the last time anything was taken.
+    fn take_activated(&self) -> Vec<i32> {
+        self.settle();
+        let activated = |call| if let Activated(id) = call { Some(id) } else { None };
+        self.calls.take().into_iter().filter_map(activated).collect()
     }
 
     fn open(&self, toplevel: WaylandToplevel) {
@@ -202,6 +213,39 @@ impl Fixture {
             self.change(toplevel.id, |toplevel| toplevel.activated = false);
         }
         self.change(id, |toplevel| (toplevel.activated, toplevel.minimized) = (true, false));
+    }
+
+    /// Brings the windows of a demo to the front the way `main.rs` does, the last one on top. The
+    /// compositor answers at once, so that the launcher only gets to see the last become active.
+    fn raise_all(&self, ids: &[i32]) {
+        let place = |id| ids.iter().position(|other| *other == id).map_or(0, |place| place as i32 + 1);
+        let places: Vec<i32> = self.toplevels.iter().map(|toplevel| place(toplevel.id)).collect();
+        self.ui.invoke_raise_all(ModelRc::new(VecModel::from(places)));
+        let last = *ids.last().unwrap();
+        for row in 0..self.toplevels.row_count() {
+            let mut toplevel = self.toplevels.row_data(row).unwrap();
+            toplevel.activated = toplevel.id == last;
+            toplevel.minimized &= !ids.contains(&toplevel.id);
+            self.toplevels.set_row_data(row, toplevel);
+        }
+        self.ui.global::<Launcher>().invoke_give_keys(last);
+        self.settle();
+    }
+
+    /// Clicks beside everything, which gives the keys to the list and leaves the active window
+    /// what it is.
+    fn click_background(&self) {
+        self.click_at(LogicalPosition::new(365.0, 400.0));
+        self.settle();
+        self.assert_keys_go_to_the_list();
+    }
+
+    /// The toplevels from the lowest to the highest.
+    fn stacked(&self) -> Vec<i32> {
+        let stacking = self.stacking.borrow();
+        let mut ids: Vec<i32> = self.toplevels.iter().map(|toplevel| toplevel.id).collect();
+        ids.sort_by_key(|id| stacking[id]);
+        ids
     }
 
     /// The compositor minimizes a toplevel, without activating another one.
@@ -523,6 +567,93 @@ fn keys_go_to_the_list_beside_windows_without_keys() {
     fixture.assert_keys_go_to_the_list();
 }
 
+/// It is active already, so nothing about it changes when it is chosen.
+fn active_window_gets_the_keys_by_its_tab() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.click("Full screen");
+    fixture.click_background();
+    assert_eq!(fixture.click(&title(2)), [Activate(2)]);
+    fixture.assert_keys_go_to_a_window();
+}
+
+/// In both modes, and as often as it is chosen.
+fn active_window_gets_the_keys_from_the_list() {
+    let fixture = Fixture::new(&[1, 2]);
+    for mode in ["Windows", "Full screen"] {
+        fixture.click(mode);
+        for _ in 0..2 {
+            fixture.click_background();
+            fixture.raise_all(&[1, 2]);
+            fixture.assert_keys_go_to_a_window();
+        }
+    }
+}
+
+/// A choice is not kept for a window that is not there, and input methods never have the keys.
+fn keys_are_given_to_no_other_window() {
+    let fixture = Fixture::new(&[1]);
+    fixture.open(WaylandToplevel { input_method: true, ..toplevel(2) });
+    fixture.click_background();
+    for id in [2, 3] {
+        fixture.ui.global::<Launcher>().invoke_give_keys(id);
+        fixture.assert_keys_go_to_the_list();
+    }
+    // It starts out minimized, or it would take the keys by itself.
+    fixture.open(WaylandToplevel { minimized: true, ..toplevel(3) });
+    fixture.assert_keys_go_to_the_list();
+}
+
+fn windows_of_a_demo_are_raised_together() {
+    let fixture = Fixture::new(&[1, 2, 3, 4]);
+    fixture.raise_all(&[3, 1]);
+    assert_eq!(fixture.stacked(), [2, 4, 3, 1]);
+    // The top one is the active one already.
+    fixture.raise_all(&[2, 1]);
+    assert_eq!(fixture.stacked(), [4, 3, 2, 1]);
+    // What is raised by itself afterwards is above them.
+    fixture.activate(4);
+    assert_eq!(fixture.stacked(), [3, 2, 1, 4]);
+    fixture.open(toplevel(5));
+    assert_eq!(fixture.stacked(), [3, 2, 1, 4, 5]);
+    // The rows have moved.
+    fixture.remove(1);
+    fixture.raise_all(&[3, 2]);
+    assert_eq!(fixture.stacked(), [4, 5, 3, 2]);
+}
+
+fn minimized_windows_of_a_demo_come_back() {
+    let fixture = Fixture::new(&[1, 2, 3, 4]);
+    for id in [1, 2, 4] {
+        fixture.minimize(id);
+    }
+    fixture.activate(3);
+    fixture.raise_all(&[2, 1]);
+    assert!(fixture.shows(1) && fixture.shows(2) && fixture.shows(3) && !fixture.shows(4));
+    assert_eq!(fixture.stacked(), [4, 3, 2, 1]);
+    fixture.assert_keys_go_to_a_window();
+
+    // One at a time is to be seen in full screen mode.
+    fixture.click("Full screen");
+    fixture.minimize(1);
+    fixture.activate(3);
+    fixture.raise_all(&[2, 1]);
+    assert!(fixture.shows(1) && !fixture.shows(2) && !fixture.shows(3));
+    fixture.assert_keys_go_to_a_window();
+}
+
+/// `main.rs` goes by this to know which window was used last.
+fn activations_by_the_compositor_are_told() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.activate(1);
+    assert_eq!(fixture.take_activated(), [1]);
+    fixture.minimize(1);
+    fixture.activate(2);
+    assert_eq!(fixture.take_activated(), [2]);
+    // What does not change which one is active is none.
+    fixture.change(1, |toplevel| toplevel.title = "Other".into());
+    assert_eq!(fixture.take_activated(), []);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("new_window_is_activated", new_window_is_activated),
     ("new_minimized_window_is_not_activated", new_minimized_window_is_not_activated),
@@ -539,6 +670,12 @@ const TESTS: &[(&str, fn())] = &[
     ("keys_go_to_the_list_after_the_last_window", keys_go_to_the_list_after_the_last_window),
     ("keys_stay_with_the_windows_that_are_left", keys_stay_with_the_windows_that_are_left),
     ("keys_go_to_the_list_beside_windows_without_keys", keys_go_to_the_list_beside_windows_without_keys),
+    ("active_window_gets_the_keys_by_its_tab", active_window_gets_the_keys_by_its_tab),
+    ("active_window_gets_the_keys_from_the_list", active_window_gets_the_keys_from_the_list),
+    ("keys_are_given_to_no_other_window", keys_are_given_to_no_other_window),
+    ("windows_of_a_demo_are_raised_together", windows_of_a_demo_are_raised_together),
+    ("minimized_windows_of_a_demo_come_back", minimized_windows_of_a_demo_come_back),
+    ("activations_by_the_compositor_are_told", activations_by_the_compositor_are_told),
 ];
 
 fn main() {
