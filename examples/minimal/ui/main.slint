@@ -2,6 +2,10 @@ import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "
 import { Keyboard } from "keyboard.slint";
 export { WaylandCompositor }
 
+// A size a window had or was to have while it filled the screen, and by how much less than
+// that in width and height still counts as it.
+struct FilledSize { width: length, height: length, slack: length }
+
 // A window: the toplevel of a client, with a title bar unless the client draws its own.
 component Frame inherits Rectangle {
     in property <WaylandToplevel> toplevel;
@@ -27,10 +31,45 @@ component Frame inherits Rectangle {
     property <length> floating-y;
     property <length> floating-width;
     property <length> floating-height;
+    // The sizes of filling the screen of late, newest first. A client that is slow may still
+    // show one of them when the window fills the screen again, which is not one to go back to.
+    property <[FilledSize]> filled;
+    property <length> client-width: toplevel.width;
+    property <length> client-height: toplevel.height;
+    property <bool> resizing: toplevel.resizing;
+
+    function note-filled(size: FilledSize) {
+        if size != root.filled[0] {
+            root.filled = [size, root.filled[0], root.filled[1], root.filled[2], root.filled[3],
+                root.filled[4], root.filled[5], root.filled[6]];
+        }
+    }
+    pure function is-within(size: FilledSize, width: length, height: length) -> bool {
+        return width <= size.width && size.width - width < size.slack
+            && height <= size.height && size.height - height < size.slack;
+    }
+    pure function is-filled(width: length, height: length) -> bool {
+        return is-within(root.filled[0], width, height) || is-within(root.filled[1], width, height)
+            || is-within(root.filled[2], width, height) || is-within(root.filled[3], width, height)
+            || is-within(root.filled[4], width, height) || is-within(root.filled[5], width, height)
+            || is-within(root.filled[6], width, height) || is-within(root.filled[7], width, height);
+    }
+    // What the client makes of it may be anything, and only that size counts.
+    function note-drawn() {
+        if root.filling {
+            root.note-filled({ width: toplevel.width, height: toplevel.height, slack: 1px });
+        }
+    }
 
     function fill() {
         if root.filling {
-            WaylandCompositor.resize(toplevel.id, root.desk-width, root.fill-height - root.bar-height);
+            // Whole pixels, as the client is told them.
+            let width = round(root.desk-width / 1px) * 1px;
+            let height = round((root.fill-height - root.bar-height) / 1px) * 1px;
+            // A client with a grid of characters may stay a cell below what it is asked for,
+            // and it can be slow to do so, when the window floats again.
+            root.note-filled({ width: width, height: height, slack: 32px });
+            WaylandCompositor.resize(toplevel.id, width, height);
         } else {
             // Nothing to go back to leaves the size to the client.
             WaylandCompositor.resize(toplevel.id, root.floating-width, root.floating-height);
@@ -58,8 +97,11 @@ component Frame inherits Rectangle {
         if root.filling {
             root.floating-x = root.x;
             root.floating-y = root.y;
-            root.floating-width = toplevel.width;
-            root.floating-height = toplevel.height;
+            // Without a new size from the client, what was remembered before stays.
+            if !root.is-filled(toplevel.width, toplevel.height) {
+                root.floating-width = toplevel.width;
+                root.floating-height = toplevel.height;
+            }
             root.x = 0;
             root.y = 0;
         } else {
@@ -67,6 +109,18 @@ component Frame inherits Rectangle {
             root.y = root.floating-y;
         }
         root.fill();
+    }
+    changed client-width => {
+        root.note-drawn();
+    }
+    changed client-height => {
+        root.note-drawn();
+    }
+    // Who drags an edge of a floating window chooses its size, whatever it was before.
+    changed resizing => {
+        if root.resizing && !root.filling {
+            root.filled = [];
+        }
     }
     changed desk-width => {
         if root.filling {
