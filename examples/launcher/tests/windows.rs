@@ -529,6 +529,97 @@ fn new_window_in_full_screen_mode() {
     assert!(fixture.shows(2) && !fixture.shows(1));
 }
 
+/// The size of the launcher's window on a screen of 1280x720 at a scale factor of 1.5.
+const LOW_SCREEN: (f32, f32) = (853.0, 480.0);
+
+/// Two windows in full screen mode on a screen of this size, and the keyboard that was called up
+/// to type keys into the second one.
+fn typed_into_with_keys(screen: (f32, f32)) -> Fixture {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.ui.window().set_size(LogicalSize::new(screen.0, screen.1));
+    fixture.click("Full screen");
+    assert_tabs_in_sight(&fixture, 2);
+    fixture.click("Keyboard");
+    assert!(fixture.find("Esc").is_some(), "no keyboard that sends keys");
+    fixture
+}
+
+/// The tabs are to be seen, and the window begins below them.
+fn assert_tabs_in_sight(fixture: &Fixture, id: i32) {
+    let tab = fixture.find(&title(id)).expect("no tab");
+    let top = fixture.at(id, 0.0, 0.0).y;
+    assert!(top > tab.y, "{id} begins at {top}, its tab is at {}", tab.y);
+}
+
+/// A terminal does not get as low as what is left below the tabs, and has its prompt at the end.
+fn keys_on_a_low_screen_cover_the_tabs() {
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    assert_eq!(fixture.at(2, 0.0, 0.0).y, 0.0);
+    assert_eq!(fixture.find(&title(1)), None, "a tab is to be seen");
+    assert_eq!(fixture.find(&title(2)), None, "a tab is to be seen");
+    // Where a tab was, the window gets the click.
+    let calls = {
+        fixture.click_at(fixture.at(2, 20.0, 20.0));
+        fixture.take()
+    };
+    assert!(calls.contains(&PointerButton(true)) && !calls.contains(&Activate(1)), "{calls:?}");
+
+    // The whole height above the keyboard was asked for.
+    fixture.click("Hide");
+    let (_, height) = size_asked_for(&fixture.click("Keyboard"), 2);
+    let keyboard = fixture.find("Esc").unwrap().y;
+    assert!(height >= 200.0 && height < keyboard, "{height}, the first row of keys is at {keyboard}");
+}
+
+fn tabs_are_back_after_hide() {
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    assert_eq!(fixture.find(&title(2)), None, "a tab is to be seen");
+    let calls = fixture.click("Hide");
+    assert_tabs_in_sight(&fixture, 2);
+    let (_, height) = size_asked_for(&calls, 2);
+    assert_eq!(fixture.at(2, 0.0, height).y, LOW_SCREEN.1);
+}
+
+/// Text fields have their own way to stay in sight, which leaves the tabs alone.
+fn tabs_are_back_for_a_text_field() {
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    assert_eq!(fixture.find(&title(2)), None, "a tab is to be seen");
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_toplevel(2);
+    global.set_text_input_active(true);
+    fixture.settle();
+    assert!(fixture.find("Space").is_some() && fixture.find("Esc").is_none(), "not the keyboard for text fields");
+    assert_tabs_in_sight(&fixture, 2);
+}
+
+fn tabs_are_back_after_a_mode_switch() {
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    assert_eq!(fixture.find(&title(2)), None, "a tab is to be seen");
+    fixture.click("Windows");
+    fixture.click("Hide");
+    fixture.click("Full screen");
+    assert_tabs_in_sight(&fixture, 2);
+}
+
+fn tabs_are_back_after_a_change_of_the_window() {
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    assert_eq!(fixture.find(&title(2)), None, "a tab is to be seen");
+    fixture.activate(1);
+    assert!(fixture.shows(1) && !fixture.shows(2));
+    assert_tabs_in_sight(&fixture, 1);
+    // Also when the window is gone.
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    fixture.remove(2);
+    fixture.activate(1);
+    assert_tabs_in_sight(&fixture, 1);
+}
+
+fn keys_leave_the_tabs_alone_where_there_is_room() {
+    // A screen of 1280x720 at a scale factor of 1.
+    let fixture = typed_into_with_keys((1280.0, 720.0));
+    assert_tabs_in_sight(&fixture, 2);
+}
+
 fn keys_go_to_the_list_after_the_last_window() {
     let fixture = Fixture::new(&[]);
     fixture.assert_keys_go_to_the_list();
@@ -667,6 +758,12 @@ const TESTS: &[(&str, fn())] = &[
     ("tabs", tabs),
     ("full_screen_mode_and_back", full_screen_mode_and_back),
     ("new_window_in_full_screen_mode", new_window_in_full_screen_mode),
+    ("keys_on_a_low_screen_cover_the_tabs", keys_on_a_low_screen_cover_the_tabs),
+    ("tabs_are_back_after_hide", tabs_are_back_after_hide),
+    ("tabs_are_back_for_a_text_field", tabs_are_back_for_a_text_field),
+    ("tabs_are_back_after_a_mode_switch", tabs_are_back_after_a_mode_switch),
+    ("tabs_are_back_after_a_change_of_the_window", tabs_are_back_after_a_change_of_the_window),
+    ("keys_leave_the_tabs_alone_where_there_is_room", keys_leave_the_tabs_alone_where_there_is_room),
     ("keys_go_to_the_list_after_the_last_window", keys_go_to_the_list_after_the_last_window),
     ("keys_stay_with_the_windows_that_are_left", keys_stay_with_the_windows_that_are_left),
     ("keys_go_to_the_list_beside_windows_without_keys", keys_go_to_the_list_beside_windows_without_keys),
