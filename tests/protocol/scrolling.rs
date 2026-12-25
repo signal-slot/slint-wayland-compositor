@@ -114,10 +114,11 @@ pub fn small_steps_add_up_to_whole_notches() {
     let wheel = wheel_of(&fixture, &client);
     fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
     // A notch in pieces of 1.2 of its 120ths.
-    for _ in 0..100 {
+    // Each step is read before the next, or the client counts as behind and gets the rest in one.
+    for step in 1..=100 {
         fixture.compositor.pointer_axis(0.0, -0.6);
+        fixture.wait("the step", || vertical(&client).len() == step);
     }
-    fixture.wait("all steps", || vertical(&client).len() == 100);
     fixture.settle();
     assert_eq!(value120(&wheel).iter().sum::<i32>(), 120);
 }

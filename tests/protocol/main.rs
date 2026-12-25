@@ -1752,8 +1752,12 @@ fn only_one_window_is_active() {
     fixture.compositor.activate(one.id);
     fixture.wait_for_toplevel("one", |t| t.activated);
     fixture.wait("the first client to be told", || is_active(&first));
+    // The configure comes before the enter of the keyboard, so the client may not have that yet.
+    fixture.wait("the keyboard focus", || first.log(|log| log.keyboard_focus));
+    // Time for the second client to be told what it should not be.
+    fixture.settle();
     assert!(!is_active(&second));
-    assert!(first.log(|log| log.keyboard_focus));
+    assert!(!second.log(|log| log.keyboard_focus));
 
     fixture.compositor.activate(two.id);
     fixture.wait_for_toplevel("two", |t| t.activated);
