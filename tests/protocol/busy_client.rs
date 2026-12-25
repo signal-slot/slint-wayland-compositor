@@ -184,14 +184,19 @@ pub fn survives_keys_that_repeat_or_go_elsewhere() {
         compositor.key("a", true);
         compositor.pointer_motion(toplevel.id, 10.0 + step, 20.0);
     });
-    let (_other, two) = fixture.client_with_window("two", 100, 100, BLUE);
+    let (other, two) = fixture.client_with_window("two", 100, 100, BLUE);
     compositor.activate(two.id);
     // The user types into one window while the pointer is on another one.
-    for n in 0..1000 {
+    for n in 0..1000_usize {
         compositor.key("a", true);
         compositor.pointer_motion(toplevel.id, 10.0 + (n % 200) as f32, 20.0);
         compositor.key("a", false);
         run_event_loop_for(Duration::ZERO);
+        // Keys cannot be left out: a client that falls behind with them is ended, and the rest
+        // would go to the busy one.
+        if n % 100 == 99 {
+            fixture.wait("the keys", || other.log(|log| log.keys.len() == 2 * (n + 1)));
+        }
     }
     compositor.pointer_motion(toplevel.id, 12.0, 34.0);
 
