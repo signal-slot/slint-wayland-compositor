@@ -200,6 +200,8 @@ component ClientWindow inherits Rectangle {
     callback next-place() -> int;
     // The on-screen keyboard is there and types into this window.
     in property <bool> typed-into;
+    // It does so with keys, and where they end up in the window is not known.
+    in property <bool> typed-by-keys;
     // The z of this window, for the compositor to know which one is on top.
     in property <int> stacking;
     callback raise();
@@ -230,10 +232,11 @@ component ClientWindow inherits Rectangle {
     // The height of the area without the keyboard. A window that fills it is not made lower
     // than `fill-limit` for the keyboard: for the rest, its content is moved up within the
     // window, which keeps the tabs and the title bar in sight. A client does not tell the UI
-    // its minimum size.
+    // its minimum size. When it is typed into with keys, nobody knows what to move into sight,
+    // and it is made as low as the area.
     in property <length> full-height;
     property <length> fill-limit: 440px;
-    property <length> fill-height: max(root.area-height, min(root.full-height, root.fill-limit));
+    property <length> fill-height: root.typed-by-keys ? root.area-height : max(root.area-height, min(root.full-height, root.fill-limit));
     property <length> fill-lift: root.fill ? max(0px, min(root.lift, surface.height + root.bar-height - root.area-height)) : 0px;
     property <length> cursor-x: WaylandCompositor.text-input-x;
     property <length> cursor-y: WaylandCompositor.text-input-y;
@@ -244,6 +247,12 @@ component ClientWindow inherits Rectangle {
     function reveal-cursor() {
         if !root.liftable {
             root.lift = 0;
+        } else if root.typed-by-keys {
+            // All of a floating window, or its upper part. One that fills the area is asked
+            // to be as low as that is.
+            if !root.fill {
+                reveal(root.float-y, root.float-y + root.bar-height + toplevel.height);
+            }
         } else if WaylandCompositor.text-input-toplevel == toplevel.id && root.cursor-height > 0 {
             // What a client says about a place outside of its window and popups is not followed.
             // A window that fills the area is cut off at its top: the cursor stays below that.
@@ -254,6 +263,13 @@ component ClientWindow inherits Rectangle {
         root.lift = max(0px, min(max(root.lift, bottom + 20px - root.area-y - root.area-height), top - 12px));
     }
     changed liftable => {
+        root.reveal-cursor();
+    }
+    changed typed-by-keys => {
+        root.lift = 0;
+        if root.fill {
+            root.apply-mode();
+        }
         root.reveal-cursor();
     }
     // Typing brings back a text field that was dragged below the keyboard.
@@ -673,7 +689,8 @@ export component LauncherWindow inherits Window {
     // What of the height of the launcher's window the list of minimized windows leaves to the
     // rest of the column: 229px for the padding, the heading, the mode switch, the status line and
     // the spacing between them, and 100px for the demos, which is one entry and part of the next.
-    property <length> beside-minimized: 229px + 100px;
+    // And 64px for the control that brings the keyboard up.
+    property <length> beside-minimized: 229px + 100px + (keyboard.available ? 64px : 0px);
     // Grows with every window that is raised above the others.
     property <int> top;
     // The active window fills the space next to the list, instead of all windows floating.
@@ -760,6 +777,16 @@ export component LauncherWindow inherits Window {
 
         for toplevel in WaylandCompositor.toplevels: Rectangle {
             height: toplevel.minimized || toplevel.input-method ? 0px : 1px;
+        }
+    }
+    // As many pixels as the id of the window in use says, as Slint cannot search a model either.
+    active-window := VerticalLayout {
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.activated && !toplevel.minimized && !toplevel.input-method ? toplevel.id * 1px : 0px;
         }
     }
     property <bool> no-keyboard-window: keyboard-windows.preferred-height == 0;
@@ -887,8 +914,9 @@ export component LauncherWindow inherits Window {
             wrap: word-wrap;
         }
 
-        // The place of the control that brings the keyboard back.
-        if keyboard.put-away: Rectangle {
+        // The place of the control that brings the keyboard up, also while there is a keyboard:
+        // the list is not to jump.
+        if keyboard.available: Rectangle {
             height: 48px;
         }
     }
@@ -971,6 +999,7 @@ export component LauncherWindow inherits Window {
             area-height: root.area-bottom - self.area-y;
             full-height: root.height - self.area-y;
             typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
+            typed-by-keys: keyboard.by-keys && keyboard.toplevel == toplevel.id;
             screen-width: root.width;
             screen-height: root.height;
             raise => {
@@ -993,11 +1022,13 @@ export component LauncherWindow inherits Window {
         y: root.height - self.height;
         // Over the list where the space beside it is narrow, but not beyond a narrow screen.
         width: min(root.width, max(560px, root.width - root.area-x));
+        active-toplevel: round(active-window.preferred-height / 1px);
     }
 
-    // Brings the keyboard back that was put away. Below the list it covers nothing, except for a
-    // window that was dragged there, which must not cover it.
-    if keyboard.put-away: KeyCap {
+    // Brings the keyboard back that was put away, or up for a client that does not tell about
+    // its text fields. Below the list it covers nothing, except for a window that was dragged
+    // there, which must not cover it.
+    if keyboard.available && !keyboard.shown: KeyCap {
         x: 24px;
         y: root.height - self.height - 24px;
         width: 120px;
