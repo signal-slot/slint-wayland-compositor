@@ -167,12 +167,17 @@ impl Fixture {
         fixture
     }
 
-    /// Has Slint create items, run `changed` callbacks and end its animations.
-    fn settle(&self) {
+    /// Has Slint create items and run `changed` callbacks, without any time going by.
+    fn run_callbacks(&self) {
         // One callback can change what another one waits for.
         for _ in 0..3 {
             mock_elapsed_time(Duration::ZERO);
         }
+    }
+
+    /// The same, and ends the animations.
+    fn settle(&self) {
+        self.run_callbacks();
         // Longer than a window takes to change between floating and filling.
         for _ in 0..4 {
             mock_elapsed_time(Duration::from_millis(500));
@@ -209,11 +214,17 @@ impl Fixture {
 
     /// Changes a toplevel the way the compositor does: its row is replaced, the item stays.
     fn change(&self, id: i32, change: impl FnOnce(&mut WaylandToplevel)) {
+        self.change_now(id, change);
+        self.settle();
+    }
+
+    /// The same without any time going by.
+    fn change_now(&self, id: i32, change: impl FnOnce(&mut WaylandToplevel)) {
         let row = self.row(id);
         let mut toplevel = self.toplevels.row_data(row).unwrap();
         change(&mut toplevel);
         self.toplevels.set_row_data(row, toplevel);
-        self.settle();
+        self.run_callbacks();
     }
 
     /// The compositor activates a toplevel, which ends its being minimized.
@@ -753,6 +764,165 @@ fn new_window_in_full_screen_mode() {
     assert!(fixture.shows(2) && !fixture.shows(1));
 }
 
+/// Two windows in full screen mode, of which the second was activated just now and has yet to draw
+/// in the size it was asked for, which is returned.
+fn second_window_just_activated() -> (Fixture, (f32, f32)) {
+    let fixture = Fixture::new(&[1]);
+    let calls = fixture.click("Full screen");
+    let size = size_asked_for(&calls, 1);
+    fixture.change(1, |toplevel| resize(toplevel, size));
+    fixture.open(toplevel(2));
+    fixture.change_now(1, |toplevel| toplevel.activated = false);
+    fixture.change_now(2, |toplevel| toplevel.activated = true);
+    fixture.calls.take();
+    (fixture, size)
+}
+
+/// The client draws in this size.
+fn resize(toplevel: &mut WaylandToplevel, size: (f32, f32)) {
+    (toplevel.width, toplevel.height) = size;
+    (toplevel.input_width, toplevel.input_height) = size;
+}
+
+/// There is no black to be seen before the new window covers the area.
+fn old_window_stays_until_it_is_covered() {
+    let (fixture, size) = second_window_just_activated();
+    assert!(fixture.shows(1) && fixture.shows(2));
+    fixture.assert_on_top(2);
+    // What is seen of the old window beside the new one is not to be used.
+    fixture.click_at(fixture.at(2, SIZE.0 + 50.0, SIZE.1 + 50.0));
+    let calls = fixture.calls.take();
+    assert!(!calls.contains(&Activate(1)) && !calls.contains(&PointerMoved(1)), "{calls:?}");
+    assert!(!calls.contains(&PointerButton(true)), "{calls:?}");
+    // The new one has the pointer and the keys already.
+    fixture.click_at(fixture.at(2, 50.0, 50.0));
+    let key = SharedString::from("a");
+    fixture.send(WindowEvent::KeyPressed { text: key.clone() });
+    fixture.send(WindowEvent::KeyReleased { text: key });
+    let calls = fixture.calls.take();
+    assert!(calls.contains(&PointerMoved(2)) && calls.contains(&PointerButton(true)), "{calls:?}");
+    assert!(calls.contains(&Key("a".into(), true)), "{calls:?}");
+    assert!(fixture.shows(1), "time went by");
+
+    fixture.change_now(2, |toplevel| resize(toplevel, size));
+    assert!(fixture.shows(2) && !fixture.shows(1));
+}
+
+/// The first window covers the area from the moment it appears, being larger than that, and goes on
+/// doing so when its client takes the size it is asked for.
+fn first_window_that_starts_out_larger_stays_too() {
+    let larger = |id| {
+        let mut toplevel = toplevel(id);
+        resize(&mut toplevel, (1200.0, 900.0));
+        toplevel
+    };
+    for (active_at_once, takes_size) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fixture = Fixture::new(&[]);
+        fixture.ui.set_fill_mode(true);
+        fixture.settle();
+        if active_at_once {
+            fixture.open(WaylandToplevel { activated: true, ..larger(1) });
+        } else {
+            // The compositor answers while the item is being created.
+            let (toplevels, calls) = (fixture.toplevels.clone(), fixture.calls.clone());
+            fixture.ui.global::<WaylandCompositor>().on_activate(move |id| {
+                calls.borrow_mut().push(Activate(id));
+                for row in 0..toplevels.row_count() {
+                    let mut toplevel = toplevels.row_data(row).unwrap();
+                    toplevel.activated = toplevel.id == id;
+                    toplevels.set_row_data(row, toplevel);
+                }
+            });
+            fixture.toplevels.push(larger(1));
+            fixture.run_callbacks();
+            // Less than the time after which a window counts as covering the area whatever its size.
+            mock_elapsed_time(Duration::from_millis(20));
+        }
+        fixture.run_callbacks();
+        assert!(fixture.toplevels.row_data(0).unwrap().activated);
+        let size = size_asked_for(&fixture.calls.take(), 1);
+        assert!(size.0 < 1200.0 && size.1 < 900.0, "{size:?}");
+        if takes_size {
+            fixture.change_now(1, |toplevel| resize(toplevel, size));
+        }
+
+        fixture.toplevels.push(toplevel(2));
+        fixture.run_callbacks();
+        if active_at_once {
+            fixture.change_now(1, |toplevel| toplevel.activated = false);
+            fixture.change_now(2, |toplevel| toplevel.activated = true);
+        }
+        assert!(fixture.toplevels.row_data(1).unwrap().activated);
+        let case = format!("active at once: {active_at_once}, takes the size: {takes_size}");
+        assert!(fixture.shows(1) && fixture.shows(2), "{case}");
+        fixture.assert_on_top(2);
+        fixture.change_now(2, |toplevel| resize(toplevel, size));
+        assert!(fixture.shows(2) && !fixture.shows(1), "{case}");
+    }
+}
+
+/// A client that keeps its size does not keep the old window on the screen.
+fn old_window_goes_when_it_is_not_covered() {
+    let (fixture, _) = second_window_just_activated();
+    mock_elapsed_time(Duration::from_millis(400));
+    fixture.run_callbacks();
+    assert!(fixture.shows(1));
+    mock_elapsed_time(Duration::from_millis(200));
+    fixture.run_callbacks();
+    assert!(fixture.shows(2) && !fixture.shows(1));
+}
+
+/// The old window is closed or minimized before the new one covers it.
+fn old_window_goes_meanwhile() {
+    let (fixture, _) = second_window_just_activated();
+    assert!(fixture.shows(1));
+    fixture.change_now(1, |toplevel| toplevel.minimized = true);
+    assert!(fixture.shows(2) && !fixture.shows(1));
+
+    let (fixture, size) = second_window_just_activated();
+    assert!(fixture.shows(1));
+    fixture.toplevels.remove(fixture.row(1));
+    fixture.run_callbacks();
+    assert!(fixture.shows(2) && !fixture.shows(1));
+    fixture.change(2, |toplevel| resize(toplevel, size));
+    assert!(fixture.shows(2));
+    fixture.assert_keys_go_to_a_window();
+}
+
+/// Which window covered the area is not remembered beyond the full screen mode.
+fn old_window_is_forgotten_with_the_mode() {
+    let (fixture, size) = second_window_just_activated();
+    assert!(fixture.shows(1));
+    fixture.change(2, |toplevel| resize(toplevel, size));
+    fixture.click("Windows");
+    fixture.activate(1);
+    fixture.click_at(fixture.find("Full screen").unwrap());
+    fixture.run_callbacks();
+    assert!(fixture.shows(1) && !fixture.shows(2));
+}
+
+/// On a low screen a window with a text field is asked to be higher than what the keyboard leaves,
+/// and covers that all the same.
+fn old_window_is_covered_above_the_keyboard() {
+    let (fixture, _) = second_window_just_activated();
+    // Smaller than the area above the keyboard.
+    fixture.change_now(2, |toplevel| resize(toplevel, (300.0, 150.0)));
+    fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_toplevel(2);
+    global.set_text_input_active(true);
+    fixture.run_callbacks();
+    // The keyboard takes that long to appear.
+    mock_elapsed_time(Duration::from_millis(250));
+    fixture.run_callbacks();
+    assert!(fixture.shows(1) && fixture.shows(2));
+    let size = size_asked_for(&fixture.calls.take(), 2);
+    let keyboard = fixture.find("Space").expect("no keyboard").y;
+    assert!(fixture.at(2, 0.0, size.1).y > keyboard, "{size:?} ends above the keyboard");
+    fixture.change_now(2, |toplevel| resize(toplevel, size));
+    assert!(fixture.shows(2) && !fixture.shows(1));
+}
+
 /// The toplevel of an input method that leaves its title bar to the launcher.
 fn input_method(id: i32) -> WaylandToplevel {
     WaylandToplevel { input_method: true, server_decorated: true, ..toplevel(id) }
@@ -1208,6 +1378,12 @@ const TESTS: &[(&str, fn())] = &[
     ("tabs", tabs),
     ("full_screen_mode_and_back", full_screen_mode_and_back),
     ("new_window_in_full_screen_mode", new_window_in_full_screen_mode),
+    ("old_window_stays_until_it_is_covered", old_window_stays_until_it_is_covered),
+    ("first_window_that_starts_out_larger_stays_too", first_window_that_starts_out_larger_stays_too),
+    ("old_window_goes_when_it_is_not_covered", old_window_goes_when_it_is_not_covered),
+    ("old_window_goes_meanwhile", old_window_goes_meanwhile),
+    ("old_window_is_forgotten_with_the_mode", old_window_is_forgotten_with_the_mode),
+    ("old_window_is_covered_above_the_keyboard", old_window_is_covered_above_the_keyboard),
     ("input_method_window_floats_in_full_screen_mode", input_method_window_floats_in_full_screen_mode),
     ("input_method_window_can_be_moved", input_method_window_can_be_moved),
     ("input_method_window_stays_on_top", input_method_window_stays_on_top),

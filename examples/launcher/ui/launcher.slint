@@ -268,8 +268,9 @@ component WindowShadow inherits Rectangle {
 }
 
 // The window of a client. It either floats, with a title bar unless the client draws its
-// own, or fills an area, in which case only the active window is to be seen. That of an input
-// method always floats. A window that is minimized is not to be seen at all.
+// own, or fills an area, in which case only the active window is to be seen, and the one before it
+// until the active one covers the area. That of an input method always floats. A window that is
+// minimized is not to be seen at all.
 component ClientWindow inherits Rectangle {
     in property <WaylandToplevel> toplevel;
     // This window and the others fill the area, one at a time.
@@ -520,7 +521,37 @@ component ClientWindow inherits Rectangle {
             root.settling = false;
         }
     }
-    visible: !toplevel.minimized && (!root.fill-mode || toplevel.activated);
+    // In full screen mode, the window that was the last to cover the area. It stays below the one
+    // that was activated until that covers the area as well, for no black to be seen meanwhile.
+    in-out property <int> covering;
+    // A client is told the size of the area when its window is there already, and takes a moment
+    // to draw in it. One that does not take the size is not waited for any longer, nor again.
+    property <bool> waited;
+    // While there is a keyboard, a window can be higher than the area, but never has to be.
+    property <bool> covers: root.fill-mode && toplevel.activated && (root.waited || (surface.width > root.area-width - 1px && surface.height > root.area-height - 1px));
+    changed covers => {
+        if root.covers {
+            root.covering = toplevel.id;
+        }
+    }
+    // A window that is larger than the area covers it from the start, and a `changed` handler is not
+    // called for the first value.
+    Timer {
+        interval: 1ms;
+        running: root.covers && root.covering != toplevel.id;
+        triggered => {
+            root.covering = toplevel.id;
+        }
+    }
+    Timer {
+        interval: 500ms;
+        running: root.fill-mode && toplevel.activated && !root.covers;
+        triggered => {
+            root.waited = true;
+        }
+    }
+    // A binding, as a `changed` handler would let a frame without any window through.
+    visible: !toplevel.minimized && (!root.fill-mode || toplevel.activated || root.covering == toplevel.id);
     // A floating window with a title bar of ours has a shadow. `WindowShadow` is outside of the
     // window, where the frame clips it during a transition: a drop shadow stands in for it then.
     property <bool> casts-shadow: toplevel.server-decorated && !root.fill;
@@ -529,10 +560,11 @@ component ClientWindow inherits Rectangle {
     // colour is transparent.
     drop-shadow-color: root.casts-shadow && root.transitioning ? #000000a0 : transparent;
 
-    // Windows fade in.
+    // Windows fade in where they float. One that fills the area is there at once: there is only
+    // black to fade in from.
     property <float> appear: 0;
     opacity: self.appear;
-    animate appear { duration: 250ms; easing: ease-out; }
+    animate appear { duration: root.fill-mode ? 0ms : 250ms; easing: ease-out; }
     // Puts a new window a step further than the one before it, without leaving the launcher
     // where the window is small enough for that. Assigned once instead of bound: the index of
     // a window changes when an earlier one goes away, which is not to move it.
@@ -742,6 +774,10 @@ component ClientWindow inherits Rectangle {
             root.pressed();
         }
     }
+
+    // What is still to be seen of this window beside a new one that is smaller than the area is
+    // not to be used anymore.
+    if root.fill-mode && !toplevel.activated: TapArea { }
 }
 
 // Selects between two ways to show the windows.
@@ -951,6 +987,13 @@ export component LauncherWindow inherits Window {
     }
     // The active window fills the space next to the list, instead of all windows floating.
     in-out property <bool> fill-mode;
+    // The id of the window that was the last to cover that space.
+    property <int> covering;
+    changed fill-mode => {
+        if !root.fill-mode {
+            root.covering = 0;
+        }
+    }
     property <length> area-x: root.list-width + 48px;
     property <length> tab-height: 52px;
     // Grows with every window that appears.
@@ -1333,6 +1376,7 @@ export component LauncherWindow inherits Window {
             toplevel: toplevel;
             // The window of an input method floats in both modes.
             fill-mode: root.fill-mode && !toplevel.input-method;
+            covering <=> root.covering;
             // A window that is maximized on its own leaves the list alone as well. The tabs
             // are there in full screen mode only.
             area-x: root.area-x;
