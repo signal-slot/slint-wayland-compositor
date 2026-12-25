@@ -378,6 +378,8 @@ pub struct State {
     /// The buffers on the GPU of commits that wait. Those of them that are destroyed are in here
     /// and not in `dead_buffers`.
     waiting_buffers: WaitingBuffers,
+    /// Surfaces commit without their client's doing, see `crate::uncommitted::apply_waiting()`.
+    pub applies_waiting: bool,
     /// Something changed that Slint does not see as a change of an image.
     pub needs_redraw: bool,
 
@@ -560,6 +562,7 @@ impl State {
             gpu_buffers: HashMap::new(),
             dead_buffers: Vec::new(),
             waiting_buffers: WaitingBuffers::default(),
+            applies_waiting: false,
             needs_redraw: false,
             keymap,
             pressed_keys: HashMap::new(),
@@ -2945,7 +2948,10 @@ impl CompositorHandler for State {
         self.limit_configures_of_refused(&surface.id());
         let had_content = has_content(surface);
         self.presentation.commit(surface);
-        move_subsurfaces(surface);
+        // Then the surface may have been told other positions since its last commit.
+        if !self.applies_waiting {
+            move_subsurfaces(surface);
+        }
         note_transforms(surface);
         // smithay would show nothing of a driver's buffer that was destroyed while it waited.
         if let Some(importer) = &mut self.importer {

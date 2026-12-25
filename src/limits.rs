@@ -192,6 +192,14 @@ impl Cacheable for Sent {
     }
 }
 
+/// Whether there are commits of a surface that are not applied, as they wait for its parent.
+pub fn has_waiting_commits(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let mut sent = states.cached_state.get::<Sent>();
+        sent.pending().commits != sent.current().commits
+    })
+}
+
 /// Counts a commit, which is about to be made.
 pub fn count_commit(surface: &WlSurface) -> Result<(), &'static str> {
     with_states(surface, |states| {

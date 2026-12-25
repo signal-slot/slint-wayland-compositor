@@ -11,35 +11,35 @@ use crate::*;
 
 /// A subsurface, 40 by 30 pixels large, whose viewport shows what it is told in the width.
 #[derive(Clone)]
-struct Sub {
-    surface: WlSurface,
-    role: WlSubsurface,
+pub struct Sub {
+    pub surface: WlSurface,
+    pub role: WlSubsurface,
     viewport: WpViewport,
 }
 
 impl Sub {
-    fn new(state: &State, qh: &QueueHandle<State>, parent: &WlSurface) -> Self {
+    pub fn new(state: &State, qh: &QueueHandle<State>, parent: &WlSurface) -> Self {
         let (surface, role) = state.subsurface_in(qh, parent, (5, 6));
         let viewport = state.new_viewport(qh, &surface);
         state.attach_pixels(qh, &surface, (40, 30), drawing(1), (0, 0));
         Self { surface, role, viewport }
     }
 
-    fn set_width(&self, width: i32) {
+    pub fn set_width(&self, width: i32) {
         self.viewport.set_destination(width, 30);
     }
 }
 
-struct Window {
-    fixture: Fixture,
-    client: Client,
-    outer: Sub,
+pub struct Window {
+    pub fixture: Fixture,
+    pub client: Client,
+    pub outer: Sub,
     /// A subsurface of the outer one.
-    inner: Sub,
+    pub inner: Sub,
 }
 
 impl Window {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let fixture = Fixture::new();
         let (client, _) = fixture.client_with_window("one", 200, 100, RED);
         let (sender, receiver) = channel();
