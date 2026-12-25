@@ -25,6 +25,7 @@ const KEY_DELETE: u32 = 111;
 const KEY_COMMA: u32 = 51;
 const KEY_DOT: u32 = 52;
 const KEY_END: u32 = 107;
+const KEY_LEFTSHIFT: u32 = 42;
 
 /// A compositor and a client with a window that has the keyboard.
 fn typist() -> (Fixture, Client) {
@@ -43,6 +44,18 @@ fn keys(fixture: &Fixture, client: &Client, keys: &[(&str, bool)]) -> Vec<(u32, 
     }
     fixture.settle();
     client.log(|log| log.keys[before..].to_vec())
+}
+
+/// Passes on keys of the UI, and waits for what the client is to get, however long that takes on
+/// a busy machine. Nothing else may come with it.
+fn expect_keys(fixture: &Fixture, client: &Client, keys: &[(&str, bool)], expected: &[(u32, bool)]) {
+    let before = client.log(|log| log.keys.len());
+    for (text, pressed) in keys {
+        fixture.compositor.key(text, *pressed);
+    }
+    fixture.wait("the keys", || client.log(|log| log.keys.len() >= before + expected.len()));
+    fixture.settle();
+    assert_eq!(client.log(|log| log.keys[before..].to_vec()), expected, "{keys:?}");
 }
 
 /// Each key of a keypad with NumLock on and off: its two texts, and the codes the clients get for
@@ -132,9 +145,18 @@ pub fn keypad_release_leaves_a_key_held_with_another() {
     ];
     for (held, held_code, shifted, shifted_code, plain) in cases {
         let (fixture, client) = typist();
-        keys(&fixture, &client, &[(held, true), (SHIFT, true), (shifted, true), (SHIFT, false)]);
-        assert_eq!(keys(&fixture, &client, &[(plain, false)]), [(shifted_code, false)], "{shifted:?} as {plain:?}");
-        assert_eq!(keys(&fixture, &client, &[(held, false)]), [(held_code, false)], "{held:?}");
+        let press = [(held, true), (SHIFT, true), (shifted, true), (SHIFT, false)];
+        let shift = |down| (KEY_LEFTSHIFT, down);
+        // The clients have `/` and `;` without Shift, which therefore goes up around the key.
+        let typed: &[_] = if ["/", ";"].contains(&shifted) {
+            &[shift(false), (shifted_code, true), shift(true)]
+        } else {
+            &[(shifted_code, true)]
+        };
+        let pressed = [&[(held_code, true), shift(true)], typed, &[shift(false)]].concat();
+        expect_keys(&fixture, &client, &press, &pressed);
+        expect_keys(&fixture, &client, &[(plain, false)], &[(shifted_code, false)]);
+        expect_keys(&fixture, &client, &[(held, false)], &[(held_code, false)]);
     }
 }
 
