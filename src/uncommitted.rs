@@ -9,19 +9,26 @@
 //! of their own last commit, which smithay then commits once more without changing anything. Not
 //! so their position ([`SubsurfaceCachedState`]), which is applied with a commit of the parent.
 //!
-//! [`SubsurfaceCachedState`]: smithay::wayland::compositor::SubsurfaceCachedState
-
+//! The other way around, smithay leaves what was committed waiting when a subsurface becomes
+//! desynchronized, although there is nothing to wait for anymore. [`apply_waiting()`] has it
+//! applied, with one more commit that says nothing new.
+//!
 use std::sync::Mutex;
 
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::reexports::wayland_server::protocol::wl_subsurface::{self, WlSubsurface};
+use smithay::reexports::wayland_server::protocol::wl_surface::{self, WlSurface};
+use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource, Weak};
+use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{
-    get_children, is_sync_subsurface, with_states, Cacheable, SurfaceAttributes, SurfaceData,
+    get_children, is_sync_subsurface, with_states, Cacheable, CompositorState, SubsurfaceCachedState,
+    SubsurfaceUserData, SurfaceAttributes, SurfaceData, SurfaceUserData,
 };
 use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
-use crate::limits::Sent;
+use crate::limits::{has_waiting_commits, Sent};
+use crate::state::State;
 
 /// The states that requests of a client change before the commit they are for. One that only
 /// changes while its surface commits, in a hook, has nothing in it that is not committed.
@@ -97,4 +104,134 @@ pub fn keep_during_commit(surface: &WlSurface, display: &DisplayHandle, commit: 
     commit();
     swap_all(&subsurfaces);
     with_states(surface, |states| STATES.iter().for_each(|state| (state.note_commit)(states, display)));
+    note_positions(surface);
+}
+
+/// What makes a surface a subsurface.
+struct Role {
+    subsurface: Weak<WlSubsurface>,
+    /// Where the last commit of its parent put it, if there was any since it is a subsurface. The
+    /// position is state of the parent, but smithay has it go along with the commits of the
+    /// subsurface.
+    position: Option<Point<i32, Logical>>,
+}
+
+/// Has to be called for every new subsurface.
+pub fn note_role(surface: &WlSurface, subsurface: &WlSubsurface) {
+    // Weak, as the object has a reference to the surface.
+    let role = Role { subsurface: subsurface.downgrade(), position: None };
+    with_states(surface, |states| {
+        *states.data_map.get_or_insert_threadsafe(Mutex::<Option<Role>>::default).lock().unwrap() = Some(role);
+    });
+}
+
+fn with_role<T>(surface: &WlSurface, f: impl FnOnce(&mut Role) -> T) -> Option<T> {
+    with_states(surface, |states| states.data_map.get::<Mutex<Option<Role>>>()?.lock().unwrap().as_mut().map(f))
+}
+
+fn with_position<T>(surface: &WlSurface, f: impl FnOnce(&mut SubsurfaceCachedState) -> T) -> T {
+    with_states(surface, |states| f(states.cached_state.get::<SubsurfaceCachedState>().current()))
+}
+
+/// Notes where a surface that has committed has its subsurfaces.
+fn note_positions(surface: &WlSurface) {
+    for child in get_children(surface) {
+        let position =
+            with_states(&child, |states| states.cached_state.get::<SubsurfaceCachedState>().pending().location);
+        with_role(&child, |role| role.position = Some(position));
+    }
+}
+
+/// Applies the commits that waited for the parent of a subsurface that has just become
+/// desynchronized, and those of the subsurfaces below that became so with it. What was not
+/// committed, and what waits for a surface that has not committed since, is left as it is.
+pub fn apply_waiting(
+    state: &mut State,
+    client: &Client,
+    surface: &WlSurface,
+    display: &DisplayHandle,
+    data_init: &mut DataInit<'_, State>,
+) {
+    let mut below = vec![surface.clone()];
+    let mut next = 0;
+    while let Some(surface) = below.get(next) {
+        below.extend(get_children(surface));
+        next += 1;
+    }
+    let waited: Vec<_> = below.iter().filter(|surface| has_waiting_commits(surface)).cloned().collect();
+    if waited.is_empty() {
+        return;
+    }
+
+    state.applies_waiting = true;
+    // Parents come first: what waited in their commits is older than what still waits below.
+    for surface in below.iter().filter(|surface| !is_sync_subsurface(surface)) {
+        // It may have been applied with the one above.
+        if has_waiting_commits(surface) {
+            commit_again(state, client, surface, display, data_init);
+        }
+    }
+    state.applies_waiting = false;
+
+    // With all of a surface applied, its subsurfaces are where its last commit had them.
+    for surface in waited.iter().filter(|surface| !has_waiting_commits(surface)) {
+        for child in get_children(surface) {
+            if let Some(position) = with_role(&child, |role| role.position).flatten() {
+                with_position(&child, |state| state.location = position);
+            }
+        }
+    }
+    // The commits had smithay look at the positions before they were put right.
+    on_commit_buffer_handler::<State>(surface);
+}
+
+/// Commits what is left of the last commit of a surface once more, which has smithay apply those
+/// that waited.
+fn commit_again(
+    state: &mut State,
+    client: &Client,
+    surface: &WlSurface,
+    display: &DisplayHandle,
+    data_init: &mut DataInit<'_, State>,
+) {
+    // smithay would also apply what waits in the synchronized subsurfaces, which may have been
+    // committed after this surface was. It leaves out those that are not synchronized.
+    let synchronized: Vec<WlSubsurface> = get_children(surface)
+        .iter()
+        .filter(|child| is_sync_subsurface(child))
+        .filter_map(|child| with_role(child, |role| role.subsurface.upgrade().ok()).flatten())
+        .collect();
+    let request_all =
+        |state: &mut State, data_init: &mut DataInit<'_, State>, request: fn() -> wl_subsurface::Request| {
+            for subsurface in &synchronized {
+                let Some(data) = subsurface.data::<SubsurfaceUserData>() else { continue };
+                <CompositorState as Dispatch<_, _, State>>::request(
+                    state,
+                    client,
+                    subsurface,
+                    request(),
+                    data,
+                    display,
+                    data_init,
+                );
+            }
+        };
+    let swap_all = || with_states(surface, |states| STATES.iter().for_each(|state| (state.swap)(states)));
+    // The parent has not committed, so the surface stays where that has put it. One that the
+    // parent does not know yet is shown nevertheless, as with any commit of its own, and then
+    // rather where it is going to be.
+    let was_placed = with_role(surface, |role| role.position.is_some()).unwrap_or(false);
+    let position = was_placed.then(|| with_position(surface, |state| state.location));
+
+    request_all(state, data_init, || wl_subsurface::Request::SetDesync);
+    swap_all();
+    if let Some(data) = surface.data::<SurfaceUserData>() {
+        let request = wl_surface::Request::Commit;
+        <CompositorState as Dispatch<_, _, State>>::request(state, client, surface, request, data, display, data_init);
+    }
+    swap_all();
+    request_all(state, data_init, || wl_subsurface::Request::SetSync);
+    if let Some(position) = position {
+        with_position(surface, |state| state.location = position);
+    }
 }
