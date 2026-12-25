@@ -427,7 +427,8 @@ pub struct State {
     /// the latter: the surface that has the pointer, and the one that is given it when a drag
     /// ends without another motion. Only `pointer_on()` is to ask this.
     pointer_origins: [Option<(WlSurface, Point<f64, Logical>)>; 2],
-    /// A popup is gone: what is under the pointer has to be looked up again.
+    /// What is under the pointer may be something else although it did not move, as a surface of
+    /// the window it is on has committed or is gone: it has to be looked up again.
     look_under_pointer: bool,
     /// The buttons that are down. A set, so that a press or release that is reported twice
     /// or not at all cannot leave a move or resize going forever.
@@ -1817,16 +1818,20 @@ impl State {
         self.move_pointer(focus, location);
     }
 
-    /// Gives the pointer to what is under it once a popup or a subsurface is gone, without waiting
-    /// for it to move. While a button is down it stays with the surface that got the press.
+    /// Gives the pointer to what is under it once something in the window it is on has moved, has
+    /// changed or is gone, without waiting for it to move. While a button is down it stays with the
+    /// surface that got the press. If nothing is different, the client is told nothing.
     fn follow_pointer(&mut self) {
         if !self.buttons_down.is_empty() || !std::mem::take(&mut self.look_under_pointer) {
             return;
         }
         let Some((id, mut x, mut y)) = self.pointer_over else { return };
-        // The item may have moved since the pointer was reported, which did not move.
+        // The item may have moved since the pointer was reported, which did not move. If the item
+        // did not either, rounding must not make another position of it.
         if let (Some((at_x, at_y)), Some((left, top))) = (self.pointer_position, self.item_positions.get(&id)) {
-            (x, y) = (at_x - left, at_y - top);
+            if (left + x, top + y) != (at_x, at_y) {
+                (x, y) = (at_x - left, at_y - top);
+            }
         }
         // The item of a toplevel that was put aside may be gone without a word about the pointer.
         if self.entry(id).is_some_and(|entry| entry.announced && !entry.minimized) {
@@ -1956,8 +1961,12 @@ impl State {
     fn send_motion(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         // What the client has been told is not told again: some take that for a new hover. A grab
-        // of the pointer may still repeat it.
-        let told = !pointer.is_grabbed()
+        // of the pointer may still repeat it, except that of an open menu, which would only pass it
+        // on: the client may draw in the meantime, see follow_pointer().
+        let passes_on = |_, grab: &dyn PointerGrab<Self>| {
+            grab.downcast_ref::<PointerGrabOfPopup>().is_some_and(|grab| grab.open_menu().is_some())
+        };
+        let told = pointer.with_grab(passes_on).unwrap_or(true)
             && focus.as_ref().is_some_and(|(surface, _)| pointer.current_focus().as_ref() == Some(surface))
             && self.pointer_origins[0] == focus
             && pointer.current_location() == location;
@@ -2986,6 +2995,8 @@ impl CompositorHandler for State {
 
         if let Some(id) = self.toplevel_of(surface) {
             self.dirty.insert(id);
+            // Subsurfaces, the window geometry or input regions may be different now.
+            self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
         }
     }
 
