@@ -48,6 +48,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+The example starts `weston-terminal` (package `weston`, on Alpine `weston-terminal`), and if that is
+not installed, `spawn_program()` returns an error and the program ends.
+
 The crate and the build script of its user need the `experimental-module-builds` feature of
 `slint-build`, which is what makes `@wayland_compositor` importable. It is experimental in Slint,
 and so is this crate.
@@ -95,8 +98,10 @@ With Skia (`renderer-skia`) and an existing lock file, the build may stop in `bi
 `syn::file::File` does not implement `syn::parse_quote::ParseQuote`.
 `cargo update prettyplease --precise 0.3.0` helps.
 
-At run time a compositor needs the libraries it is linked to, `libfontconfig1` and `libxkbcommon0`,
-and others that it only loads while it runs, so that neither the build nor `ldd` asks for them.
+At run time a compositor needs the libraries it is linked to, `libfontconfig1`, `libxkbcommon0` and
+GCC's `libgcc_s`. It needs a font, too: without one no text is drawn and nothing says why (seen on
+X11 with FemtoVG). And it needs others that it only loads while it runs, so that neither the build
+nor `ldd` asks for them.
 Buffers of clients on the GPU need libEGL (`libegl1`, with a driver like Mesa's `libegl-mesa0`). A
 compositor on X11 also runs without `libEGL.so.1`, with Slint rendering with GLX from `libgl1` and
 `libglx-mesa0`: clients then use shared memory. In a Wayland session Slint's OpenGL renderers need
@@ -113,6 +118,35 @@ cursor).
 
 Programs the compositor starts run with its user and groups. Where it runs as root, or in the groups
 `video`, `render` and `input` for the linuxkms backend, so do they, and they can open those devices.
+
+The names on other distributions:
+
+| | Fedora | Arch Linux | Alpine |
+|---|---|---|---|
+| Build | `gcc pkgconf-pkg-config fontconfig-devel libxkbcommon-devel` | `gcc pkgconf fontconfig libxkbcommon` | `gcc musl-dev pkgconf fontconfig-dev libxkbcommon-dev` |
+| Run, on X11 | `fontconfig libxkbcommon libX11 libX11-xcb libXcursor libXi libxkbcommon-x11 libglvnd-glx mesa-libGL` | `fontconfig libxkbcommon libx11 libxcursor libxi libxkbcommon-x11 libglvnd mesa` | `fontconfig libxkbcommon libgcc libx11 libxcursor libxi libxkbcommon-x11 mesa-gl` |
+| libEGL | `libglvnd-egl mesa-libEGL` | `libglvnd mesa` | `mesa-egl` |
+| Wayland session | `libwayland-client libwayland-egl` | `wayland` | `wayland-libs-client wayland-libs-egl` |
+| `bind-wayland-display`, build and run | `wayland-devel libwayland-server` | `wayland` | `wayland-dev wayland-libs-server` |
+| linuxkms, build | `libinput-devel systemd-devel mesa-libgbm-devel libseat-devel` | `libinput systemd-libs mesa seatd` | `libinput-dev eudev-dev mesa-dev libseat-dev` |
+
+Arch Linux and Alpine install no font by themselves: add `ttf-dejavu` on Arch Linux and `font-dejavu`
+on Alpine.
+
+With these, the packaged crate was built and started on Xvfb on Fedora 45, Arch Linux (20261220) and
+Alpine 3.25.1, x86_64, on 2026-12-24. No Wayland client was connected to it. It was not run in a
+Wayland session. The linuxkms backend and `bind-wayland-display` were only built there.
+
+On Alpine, and other systems with musl, turn off the static linking that Rust does by default there,
+in `.cargo/config.toml` of your project:
+
+```toml
+[target.'cfg(target_env = "musl")']
+rustflags = ["-C", "target-feature=-crt-static"]
+```
+
+Without it the build does not find `-lxkbcommon` and `-lfontconfig`. A statically linked compositor
+is no option, as it cannot load the libraries of the window system.
 
 ## Slint versions
 
