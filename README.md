@@ -313,6 +313,12 @@ only the two measured demos built, before the launcher's shadows became gradient
   Weston. `glimagesink`, with `GST_GL_WINDOW=wayland GST_GL_PLATFORM=egl GST_GL_API=gles2`, played
   720p at 28 to 30 fps (2026-12-25, commit 033f585).
 - No layer-shell, no XWayland, one output.
+  X11 programs can be used today through an X server that is a Wayland client:
+  xwayland-satellite (tried with 0.8.3) shows each X11 window as a window of its own, with menus,
+  dialogs and the clipboard, and `Xwayland -decorate` or `Xwayland -fullscreen` shows a whole X
+  screen in one window, which needs a window manager of its own and does not share the clipboard.
+  Start X11 programs with the `DISPLAY` of that server, and GTK programs with `GDK_BACKEND=x11`
+  as well.
 - Client buffers go through the GPU. Showing them on hardware planes needs support in Slint's
   linuxkms backend that does not exist yet.
 
