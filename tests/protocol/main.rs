@@ -19,6 +19,7 @@ mod from_ui;
 mod hostile_configures;
 mod hostile_devices;
 mod hostile_drags;
+mod hostile_files;
 mod hostile_limits;
 mod hostile_moves;
 mod hostile_objects;
@@ -3950,6 +3951,9 @@ const TESTS: &[(&str, fn())] = &[
         "hostile_damage_limit_leaves_everything_damaged",
         hostile_requests::hostile_damage_limit_leaves_everything_damaged,
     ),
+    ("hostile_files_that_are_not_read_end_only_the_client", hostile_files::that_are_not_read_end_only_the_client),
+    ("hostile_files_that_are_not_closed_end_only_the_client", hostile_files::that_are_not_closed_end_only_the_client),
+    ("hostile_files_checks_let_files_on_a_disk_be_shown", hostile_files::checks_let_files_on_a_disk_be_shown),
     ("subsurface_is_a_view_of_its_window", subsurface_is_a_view_of_its_window),
     (
         "subsurface_moves_desynchronized_with_a_commit_of_the_parent",
@@ -4315,6 +4319,9 @@ fn raise_file_limit() {
 }
 
 fn main() {
+    if std::env::args().any(|argument| argument == hostile_files::AS_FILESYSTEM) {
+        return hostile_files::filesystem();
+    }
     if std::env::args().any(|argument| argument == AS_INPUT_METHOD) {
         return run_as_input_method();
     }
