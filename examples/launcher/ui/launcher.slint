@@ -332,6 +332,10 @@ component WindowShadow inherits Rectangle {
     ShadowCorner { x: parent.width; y: parent.height - 24px; width: 24px; height: 24px; center-x: -24px; center-y: 0; }
 }
 
+// A size a window had or was to have while it filled the area, and by how much less than that in
+// width and height still counts as it.
+struct FilledSize { width: length, height: length, slack: length }
+
 // The window of a client. It either floats, with a title bar unless the client draws its
 // own, or fills an area, in which case only the active window is to be seen, and the one before it
 // until the active one covers the area. That of an input method always floats. A window that is
@@ -412,6 +416,58 @@ component ClientWindow inherits Rectangle {
     // The size to go back to when the window floats again, noted when it begins to fill the area.
     property <length> float-width;
     property <length> float-height;
+    // Whether that was looked at since the window floated last.
+    property <bool> float-kept;
+    // The sizes of filling the area of late, newest first. A client that is slow may still show one
+    // of them when the window fills the area again, which is not one to go back to.
+    property <[FilledSize]> filled;
+    property <length> client-width: toplevel.width;
+    property <length> client-height: toplevel.height;
+
+    function note-filled(size: FilledSize) {
+        if size != root.filled[0] {
+            root.filled = [size, root.filled[0], root.filled[1], root.filled[2], root.filled[3],
+                root.filled[4], root.filled[5], root.filled[6]];
+        }
+    }
+    pure function is-within(size: FilledSize, width: length, height: length) -> bool {
+        return width <= size.width && size.width - width < size.slack
+            && height <= size.height && size.height - height < size.slack;
+    }
+    pure function is-filled(width: length, height: length) -> bool {
+        return is-within(root.filled[0], width, height) || is-within(root.filled[1], width, height)
+            || is-within(root.filled[2], width, height) || is-within(root.filled[3], width, height)
+            || is-within(root.filled[4], width, height) || is-within(root.filled[5], width, height)
+            || is-within(root.filled[6], width, height) || is-within(root.filled[7], width, height);
+    }
+    // Called by whatever sees first that the window fills the area, as the order of `changed`
+    // handlers is not to matter: before the size asked for or drawn is noted.
+    function keep-float-size() {
+        if root.float-kept {
+            return;
+        }
+        root.float-kept = true;
+        // Right after the last switch the client may not have drawn in the size it was asked for,
+        // and one that is slower than that still shows a size of filling the area: what it shows
+        // then is not the size to go back to. Without any size yet, this one is better than none.
+        if root.float-width == 0px || (!root.settling && !root.is-filled(toplevel.width, toplevel.height)) {
+            root.float-width = toplevel.width;
+            root.float-height = toplevel.height;
+        }
+    }
+    // What the client makes of the size it is asked for may be anything, and counts as well.
+    function note-drawn() {
+        if root.fill {
+            root.keep-float-size();
+            root.note-filled({ width: toplevel.width, height: toplevel.height, slack: 1px });
+        }
+    }
+    changed client-width => {
+        root.note-drawn();
+    }
+    changed client-height => {
+        root.note-drawn();
+    }
 
     // How far a window is moved up for its text cursor to be above the keyboard, which begins
     // where the area ends.
@@ -519,15 +575,29 @@ component ClientWindow inherits Rectangle {
     // Resizing goes wherever the pointer does, also out of the window of the launcher.
     property <bool> being-resized: toplevel.resize-edges != 0;
     changed being-resized => {
-        if !root.being-resized && !root.fill {
+        if root.fill {
+            return;
+        }
+        if root.being-resized {
+            // Who drags an edge of a window chooses its size, whatever it was before.
+            root.filled = [];
+            root.settling = false;
+        } else {
             root.keep-in-reach();
         }
     }
 
     function apply-mode() {
         if root.fill {
-            WaylandCompositor.resize(toplevel.id, root.area-width, root.fill-height - root.bar-height);
+            root.keep-float-size();
+            // Whole pixels, as the client is told them.
+            let width = round(root.area-width / 1px) * 1px;
+            let height = round((root.fill-height - root.bar-height) / 1px) * 1px;
+            // A client with a grid of characters may stay a cell below what it is asked for.
+            root.note-filled({ width: width, height: height, slack: 32px });
+            WaylandCompositor.resize(toplevel.id, width, height);
         } else {
+            root.float-kept = false;
             WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
         }
     }
@@ -689,11 +759,8 @@ component ClientWindow inherits Rectangle {
         root.lift-below-menu = 0;
         root.reveal-cursor();
         root.settled-fill = root.fill;
-        // Right after the last switch the client may not have drawn in the size it was asked
-        // for, so what it shows is not the size to go back to.
-        if root.fill && !root.settling {
-            root.float-width = toplevel.width;
-            root.float-height = toplevel.height;
+        if root.fill {
+            root.keep-float-size();
         }
         root.settling = true;
         settle.restart();

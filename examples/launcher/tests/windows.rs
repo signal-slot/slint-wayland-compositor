@@ -1569,7 +1569,127 @@ fn drag_opens_no_minimized_window_out_of_sight() {
     assert_eq!(rest(&fixture, REST), []);
 }
 
+/// A state a window can fill the area in.
+#[derive(Clone, Copy)]
+enum Fill {
+    Maximized,
+    Fullscreen,
+}
+
+/// Asks for a toplevel to fill the area or to float again, the way the compositor does for its
+/// client, without any time going by. Returns the size asked for in answer.
+fn switch(fixture: &Fixture, id: i32, fill: Fill, on: bool) -> (f32, f32) {
+    fixture.calls.take();
+    fixture.change_now(id, |toplevel| match fill {
+        Fill::Maximized => toplevel.maximized = on,
+        Fill::Fullscreen => toplevel.fullscreen = on,
+    });
+    size_asked_for(&fixture.calls.take(), id)
+}
+
+/// A client that draws each size it is asked for only a second later, and asks for another state
+/// every 800 ms. Each time it floats again it is to be asked for the size it had at first.
+fn switch_slowly(fixture: &Fixture, states: &[Fill]) {
+    const PERIOD: u64 = 800;
+    const DELAY: u64 = 1000;
+    let mut due: Vec<(u64, (f32, f32))> = Vec::new();
+    let mut time = 0;
+    let mut restored = Vec::new();
+    for round in 0..8 * 2 * states.len() {
+        let next = round as u64 * PERIOD;
+        while let Some(&(at, size)) = due.first().filter(|(at, _)| *at <= next) {
+            mock_elapsed_time(Duration::from_millis(at - time));
+            time = at;
+            fixture.change_now(1, |toplevel| resize(toplevel, size));
+            due.remove(0);
+        }
+        mock_elapsed_time(Duration::from_millis(next - time));
+        time = next;
+        let (fill, on) = (states[round / 2 % states.len()], round % 2 == 0);
+        let size = switch(fixture, 1, fill, on);
+        due.push((time + DELAY, size));
+        if !on {
+            restored.push(size);
+        }
+    }
+    let wrong: Vec<_> = restored.iter().filter(|size| **size != SIZE).collect();
+    assert!(wrong.is_empty(), "{} of {} restored sizes are wrong: {wrong:?}", wrong.len(), restored.len());
+}
+
+fn slow_client_keeps_its_size_when_maximized() {
+    switch_slowly(&Fixture::new(&[1]), &[Fill::Maximized]);
+}
+
+fn slow_client_keeps_its_size_in_full_screen_after_maximized() {
+    switch_slowly(&Fixture::new(&[1]), &[Fill::Maximized, Fill::Fullscreen]);
+}
+
+/// The same with the switch of the launcher, which the client is not asked about.
+fn slow_client_keeps_its_size_in_full_screen_mode() {
+    let fixture = Fixture::new(&[1]);
+    // The client draws the size of the mode when the window floats again already.
+    let filled = size_asked_for(&fixture.click("Full screen"), 1);
+    fixture.click("Windows");
+    fixture.change(1, |toplevel| resize(toplevel, filled));
+    fixture.click("Full screen");
+    assert_eq!(size_asked_for(&fixture.click("Windows"), 1), SIZE);
+}
+
+/// A terminal stays below what it is asked for by part of a character cell.
+fn client_that_rounds_its_size_keeps_its_floating_one() {
+    let fixture = Fixture::new(&[1]);
+    let asked = switch(&fixture, 1, Fill::Maximized, true);
+    switch(&fixture, 1, Fill::Maximized, false);
+    fixture.settle();
+    // Only now it draws in what it was asked for when it was maximized.
+    fixture.change(1, |toplevel| resize(toplevel, (asked.0 - 6.0, asked.1 - 15.0)));
+    switch(&fixture, 1, Fill::Maximized, true);
+    fixture.settle();
+    assert_eq!(switch(&fixture, 1, Fill::Maximized, false), SIZE);
+}
+
+/// Also one that is about as large as what fills the area.
+fn size_of_a_resize_by_the_user_is_kept() {
+    let fixture = Fixture::new(&[1]);
+    let asked = switch(&fixture, 1, Fill::Maximized, true);
+    fixture.change(1, |toplevel| resize(toplevel, asked));
+    switch(&fixture, 1, Fill::Maximized, false);
+    fixture.change(1, |toplevel| resize(toplevel, SIZE));
+    for size in [(600.0, 450.0), (asked.0 - 10.0, asked.1 - 10.0)] {
+        fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+        fixture.change(1, |toplevel| resize(toplevel, size));
+        fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+        switch(&fixture, 1, Fill::Maximized, true);
+        fixture.change(1, |toplevel| resize(toplevel, asked));
+        assert_eq!(switch(&fixture, 1, Fill::Maximized, false), size);
+        fixture.change(1, |toplevel| resize(toplevel, size));
+    }
+}
+
+fn quick_client_goes_back_to_the_size_it_had() {
+    let fixture = Fixture::new(&[1]);
+    let mut size = SIZE;
+    for fill in [Fill::Maximized, Fill::Fullscreen, Fill::Maximized] {
+        let asked = switch(&fixture, 1, fill, true);
+        fixture.change(1, |toplevel| resize(toplevel, asked));
+        assert_eq!(switch(&fixture, 1, fill, false), size);
+        fixture.change(1, |toplevel| resize(toplevel, size));
+        // By itself it takes another size, which is the one to go back to from then on.
+        size = (size.0 - 40.0, size.1 - 40.0);
+        fixture.change(1, |toplevel| resize(toplevel, size));
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
+    ("slow_client_keeps_its_size_when_maximized", slow_client_keeps_its_size_when_maximized),
+    (
+        "slow_client_keeps_its_size_in_full_screen_after_maximized",
+        slow_client_keeps_its_size_in_full_screen_after_maximized,
+    ),
+    ("slow_client_keeps_its_size_in_full_screen_mode", slow_client_keeps_its_size_in_full_screen_mode),
+    ("client_that_rounds_its_size_keeps_its_floating_one", client_that_rounds_its_size_keeps_its_floating_one),
+    ("size_of_a_resize_by_the_user_is_kept", size_of_a_resize_by_the_user_is_kept),
+    ("quick_client_goes_back_to_the_size_it_had", quick_client_goes_back_to_the_size_it_had),
     ("new_window_is_activated", new_window_is_activated),
     ("new_minimized_window_is_not_activated", new_minimized_window_is_not_activated),
     ("press_activates_and_raises", press_activates_and_raises),
