@@ -25,6 +25,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --lib
+        env:
+          # The tests of src/gpu_pass.rs fail instead of being skipped where nothing can be drawn.
+          REQUIRE_GPU_PASS_TESTS: 1
       - run: cargo test --test protocol
       - run: cargo test -p minimal --test shell_surface_item
       - run: cargo test -p minimal --test client_cursor

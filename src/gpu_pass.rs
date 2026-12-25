@@ -717,7 +717,8 @@ fn read_log(get: impl FnOnce(i32, *mut i32, *mut gl::types::GLchar)) -> String {
 
 /// These draw with whatever EGL has without a screen, which is Mesa's software rasterizer on a
 /// machine without a GPU. Without such an EGL they pass and say so, which
-/// `cargo test --lib gpu_pass -- --nocapture` shows.
+/// `cargo test --lib gpu_pass -- --nocapture` shows. With `REQUIRE_GPU_PASS_TESTS` set, as in CI,
+/// they fail instead.
 #[cfg(test)]
 mod tests {
     use smithay::backend::egl::ffi as egl_ffi;
@@ -737,7 +738,13 @@ mod tests {
         fn new() -> Option<Self> {
             // SAFETY: nothing else is current on the thread of a test.
             let context = unsafe { Self::create() };
-            context.inspect_err(|reason| eprintln!("SKIPPED, nothing was drawn: {reason}")).ok()
+            let required = std::env::var_os("REQUIRE_GPU_PASS_TESTS").is_some();
+            context
+                .inspect_err(|reason| {
+                    assert!(!required, "REQUIRE_GPU_PASS_TESTS is set, but nothing can be drawn: {reason}");
+                    eprintln!("SKIPPED, nothing was drawn: {reason}");
+                })
+                .ok()
         }
 
         unsafe fn create() -> Result<Self, String> {
