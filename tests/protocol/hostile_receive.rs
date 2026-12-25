@@ -2,7 +2,10 @@
 
 use std::sync::mpsc::{channel, Sender};
 
-use super::client::{Client, PointerEvent};
+use wayland_client::protocol::wl_callback::{self, WlCallback};
+use wayland_client::{Connection, Dispatch, QueueHandle};
+
+use super::client::{self, Client, PointerEvent};
 use super::{Fixture, BLUE, BTN_LEFT, RED};
 
 /// How many requests a client gets that it has not read (`MAX_REQUESTS` in `src/receive.rs`).
@@ -21,6 +24,40 @@ fn two_clients(fixture: &Fixture) -> (Client, Client, u32, u32) {
     fixture.compositor.activate(one.id);
     fixture.wait("the keyboard focus", || first.log(|log| log.keyboard_focus));
     (first, second, one.id, two.id)
+}
+
+/// Told when the sync of `answer_pings()` is done.
+impl Dispatch<WlCallback, Sender<()>> for client::State {
+    fn event(
+        _: &mut Self,
+        _: &WlCallback,
+        event: wl_callback::Event,
+        done: &Sender<()>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            // The test may have stopped waiting.
+            let _ = done.send(());
+        }
+    }
+}
+
+/// Waits until the compositor has a client's answer to every ping it sent. Until then, what the
+/// client was sent after a ping still counts against its limit.
+///
+/// A sync on the queue of the client's events is done after the client has answered the pings sent
+/// before. The next one reaches the compositor behind that answer. One answer can bring one more
+/// ping, for what was sent after the first: the third round follows the answer to that one.
+fn answer_pings(fixture: &Fixture, client: &Client) {
+    for _ in 0..3 {
+        let (done, is_done) = channel();
+        let display = client.connection.display();
+        client.run(move |_, qh| {
+            display.sync(qh, done);
+        });
+        fixture.wait("the client to have its events", || is_done.try_recv().is_ok());
+    }
 }
 
 /// Keeps a client from reading until the sender is dropped.
@@ -66,6 +103,7 @@ pub fn clipboard() {
     fixture.wait("the text", || second.log(|log| log.clipboard == ["from one"]));
     fixture.settle();
 
+    answer_pings(&fixture, &first);
     let asked = first.log(|log| log.asked);
     let busy = keep_busy(&fixture, &first);
     second.run(|state, _| state.ask_for_clipboard(TOO_MANY));
@@ -87,6 +125,7 @@ pub fn primary_selection() {
     fixture.wait("the text", || second.log(|log| log.primary == ["selected in one"]));
     fixture.settle();
 
+    answer_pings(&fixture, &first);
     let asked = first.log(|log| log.asked);
     let busy = keep_busy(&fixture, &first);
     second.run(|state, _| state.ask_for_primary(TOO_MANY));
@@ -123,6 +162,8 @@ pub fn drag_before_the_drop() {
     // Whenever the drag comes back there is a new offer, which has a limit as well.
     fixture.compositor.pointer_motion(one, 200.0, 60.0);
     drag_over(&fixture, &second, one);
+    // The source was told which type the target takes.
+    answer_pings(&fixture, &first);
 
     let busy = keep_busy(&fixture, &first);
     second.run(|state, _| state.ask_for_drag(TOO_MANY));
@@ -147,6 +188,7 @@ pub fn drop_of_a_drag() {
 
     second.run(|state, _| state.requests_on_drop = TOO_MANY);
     finish(&fixture, &second);
+    answer_pings(&fixture, &first);
     let asked = first.log(|log| log.asked);
     let busy = keep_busy(&fixture, &first);
     fixture.compositor.pointer_button(BTN_LEFT, false);
@@ -174,6 +216,7 @@ pub fn every_type_of_a_busy_client() {
     second.run(|state, _| state.paste_as(vec![TEXT.into(); 100]));
     fixture.wait("the answers", || second.log(|log| log.clipboard.len() == 101));
     fixture.settle();
+    answer_pings(&fixture, &first);
 
     let busy = keep_busy(&fixture, &first);
     second.run(move |state, _| state.paste_as(types));
