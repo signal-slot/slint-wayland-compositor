@@ -233,11 +233,11 @@ component WindowShadow inherits Rectangle {
 }
 
 // The window of a client. It either floats, with a title bar unless the client draws its
-// own, or fills an area, in which case only the active window is to be seen. While it is
-// minimized it is not to be seen at all.
+// own, or fills an area, in which case only the active window is to be seen. That of an input
+// method always floats. A window that is minimized is not to be seen at all.
 component ClientWindow inherits Rectangle {
     in property <WaylandToplevel> toplevel;
-    // All windows fill the area, one at a time.
+    // This window and the others fill the area, one at a time.
     in property <bool> fill-mode;
     // A window comes to the front when it becomes the active one, whoever activated it.
     property <bool> active: toplevel.activated;
@@ -276,12 +276,25 @@ component ClientWindow inherits Rectangle {
     // The user pressed something in the client's part of the window.
     callback pressed();
 
-    // This one fills the area, be it because of the mode or because its client asked.
-    property <bool> fill: root.fill-mode || toplevel.maximized || toplevel.fullscreen;
+    // This one fills the area, be it because of the mode or because its client asked. The window
+    // of an input method never does: it is there to type into the one that is below it.
+    property <bool> fill: !toplevel.input-method && (root.fill-mode || toplevel.maximized || toplevel.fullscreen);
+    // So its client is told that it does not get what it asked for, and goes on with a size and a
+    // decoration of its own.
+    property <bool> overreaches: toplevel.input-method && (toplevel.maximized || toplevel.fullscreen);
+    changed overreaches => {
+        root.refuse-area();
+    }
+    function refuse-area() {
+        if root.overreaches {
+            WaylandCompositor.set-fullscreen(toplevel.id, false);
+            WaylandCompositor.set-maximized(toplevel.id, false);
+        }
+    }
     // While the windows float, a client that fills the area gets a title bar to end that
     // with, unless it draws its own decoration and so has a control for it. In full screen it
     // draws none.
-    property <bool> restorable: !root.fill-mode && (toplevel.fullscreen || (toplevel.maximized && toplevel.server-decorated));
+    property <bool> restorable: root.fill && !root.fill-mode && (toplevel.fullscreen || (toplevel.maximized && toplevel.server-decorated));
     property <length> bar-height: (toplevel.server-decorated && !root.fill) || root.restorable ? 48px : 0px;
     // The buttons at the right end of the title bar.
     property <length> buttons-width: 96px;
@@ -461,8 +474,15 @@ component ClientWindow inherits Rectangle {
             root.float-width = toplevel.width;
             root.float-height = toplevel.height;
         }
-        let place = root.next-place();
         let height = toplevel.height + (toplevel.server-decorated ? 48px : 0px);
+        if toplevel.input-method {
+            // Like the keyboard of the launcher: at the bottom, beside the list if there is room.
+            let room = root.drag-right - root.area-x;
+            root.float-x = toplevel.width <= room ? root.area-x + (room - toplevel.width) / 2 : max(0px, root.drag-right - toplevel.width);
+            root.float-y = max(0px, root.drag-bottom - height);
+            return;
+        }
+        let place = root.next-place();
         let columns = clamp(floor((root.drag-right - toplevel.width - root.area-x - 16px) / 40px) + 1, 1, 6);
         let rows = clamp(floor((root.drag-bottom - height - 40px) / 48px) + 1, 1, 6);
         root.float-x = max(root.area-x, min(root.area-x + 16px + mod(place, columns) * 40px, root.drag-right - toplevel.width));
@@ -479,6 +499,7 @@ component ClientWindow inherits Rectangle {
         if root.fill {
             root.apply-mode();
         }
+        root.refuse-area();
     }
     // Clients drop their decoration for the mode, and get it back when it ends.
     changed fill-mode => {
@@ -669,7 +690,7 @@ component ModeSwitch inherits Rectangle {
     }
 }
 
-// Names a window that fills the area, to switch to it or to close it.
+// Names a window that fills the area, or one that is minimized, to switch to it or to close it.
 component WindowTab inherits Rectangle {
     in property <WaylandToplevel> toplevel;
 
@@ -681,10 +702,12 @@ component WindowTab inherits Rectangle {
     height: 48px;
     // Where the tab ends, while it is the one to be seen in the row.
     callback reveal(left: length, right: length);
-    property <length> shown-at: root.active ? root.x + root.width : -1px;
+    // Where the tab begins in the row.
+    in property <length> row-x;
+    property <length> shown-at: root.active ? root.row-x + root.width : -1px;
     function show() {
         if root.active {
-            root.reveal(root.x, root.x + root.width);
+            root.reveal(root.row-x, root.row-x + root.width);
         }
     }
     changed shown-at => {
@@ -833,8 +856,11 @@ export component LauncherWindow inherits Window {
     property <int> opened;
     // Where the windows end: above the keyboard while there is one.
     property <length> area-bottom: keyboard.shown ? keyboard.y : root.height;
-    // The windows take the whole space next to the list.
-    property <bool> windows-fill: root.fill-mode && WaylandCompositor.toplevels.length > 0;
+    // The windows take the whole space next to the list. Those of input methods do not.
+    property <bool> windows-fill: root.fill-mode && filling-windows.preferred-height > 0;
+    // Added to the z of an input method's window, for it to be above all others: more than windows
+    // are ever raised, and small enough for a z, which is exact up to 16777216.
+    property <int> above-windows: 8000000;
     // Where a low screen leaves less than 200px between the tabs and a keyboard that sends keys,
     // the window has the place of the tabs as well. Programs do not get as low as they are asked
     // to: weston-terminal draws 200px at least. What does not fit is behind the keyboard, and in
@@ -925,6 +951,16 @@ export component LauncherWindow inherits Window {
 
         for toplevel in WaylandCompositor.toplevels: Rectangle {
             height: toplevel.minimized || toplevel.input-method ? 0px : 1px;
+        }
+    }
+    // The same for every window that fills the area in full screen mode, minimized or not.
+    filling-windows := VerticalLayout {
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.input-method ? 0px : 1px;
         }
     }
     // As many pixels as the id of the window in use says, as Slint cannot search a model either.
@@ -1072,8 +1108,9 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // What the windows fill in full screen mode, with a tab for each of them on top.
-    if root.windows-fill: Rectangle {
+    // What the windows fill in full screen mode, with their tabs on top. Also there when all there
+    // is are windows of input methods, which fill nothing but can be minimized.
+    if root.fill-mode && WaylandCompositor.toplevels.length > 0: Rectangle {
         x: root.area-x;
         y: 0;
         width: root.width - self.x;
@@ -1118,14 +1155,26 @@ export component LauncherWindow inherits Window {
                 padding: 6px;
                 padding-top: 2px;
                 padding-bottom: 2px;
-                spacing: 6px;
+                // The space between the tabs comes with each of them.
+                padding-right: 0;
                 alignment: start;
 
-                for toplevel in WaylandCompositor.toplevels: WindowTab {
-                    toplevel: toplevel;
-                    row-width: tabs.width;
-                    reveal(left, right) => {
-                        tabs.reveal(left, right);
+                for toplevel in WaylandCompositor.toplevels: Rectangle {
+                    // The window of an input method is in sight beside the one that fills the
+                    // area. Only while it is minimized it needs a tab, to bring it back.
+                    property <bool> needed: !toplevel.input-method || toplevel.minimized;
+
+                    width: self.needed ? tab.width + 6px : 0px;
+
+                    tab := WindowTab {
+                        x: 0;
+                        visible: parent.needed;
+                        toplevel: toplevel;
+                        row-x: parent.x;
+                        row-width: tabs.width;
+                        reveal(left, right) => {
+                            tabs.reveal(left, right);
+                        }
                     }
                 }
             }
@@ -1153,10 +1202,11 @@ export component LauncherWindow inherits Window {
                 root.opened += 1;
                 return root.opened - 1;
             }
-            z: self.order;
-            stacking: self.order;
+            stacking: toplevel.input-method ? root.above-windows + self.order : self.order;
+            z: self.stacking;
             toplevel: toplevel;
-            fill-mode: root.fill-mode;
+            // The window of an input method floats in both modes.
+            fill-mode: root.fill-mode && !toplevel.input-method;
             // A window that is maximized on its own leaves the list alone as well. The tabs
             // are there in full screen mode only.
             area-x: root.area-x;
