@@ -1,0 +1,47 @@
+[Unit]
+Description=Slint demo launcher, a Wayland compositor written with Slint
+After=systemd-user-sessions.service systemd-udev-trigger.service
+# Waits until the driver of the GPU is there. Also runs when Weston is disabled.
+After=weston-checkgpu.service
+# Only one of the two can have the display: starting one stops the other. While Weston runs,
+# systemd does not start this one again on its own.
+Conflicts=weston-graphical-session.service
+After=weston-graphical-session.service
+After=psplash-drm-start.service
+# Gives up when the launcher fails again and again, rather than going on for good.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# The user OpenSTLinux has for Weston. The display belongs to group video, input devices to input.
+User=weston
+Group=weston
+SupplementaryGroups=video input
+RuntimeDirectory=slint-launcher
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/slint-launcher
+Environment=SLINT_BACKEND=linuxkms-skia-opengl
+# Demos built with Skia pick wgpu if left to themselves, and crash in the driver of this GPU.
+Environment=SLINT_CLIENT_BACKEND=winit-skia-opengl
+# This GPU is slow at filling the screen: at 1920x1080 the frame rate is about half of this.
+Environment=SLINT_DRM_MODE=1280x720
+# The splash screen of the boot keeps the display until it is told to go, which only Weston's
+# session does otherwise.
+ExecStartPre=-+/usr/bin/psplash-drm-quit
+# Keys go to the active virtual console as well, as the launcher may not turn that off without
+# being root. Nobody listens on tty7, which is Weston's; on tty1 there is a login prompt.
+ExecStartPre=-+/usr/bin/chvt 7
+ExecStart=/opt/slint-demo/launcher
+ExecStopPost=-+/usr/bin/chvt 1
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+Restart=always
+RestartSec=5
+# The launcher ends at once when it is asked to, but in rare cases (twice in over 100) it hung in
+# the driver of the GPU instead. It then is killed after this time rather than after 90 seconds,
+# and Weston, which waits for it, can start.
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
