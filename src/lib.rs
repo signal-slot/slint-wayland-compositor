@@ -75,6 +75,7 @@ mod requests;
 mod objects;
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::net::UnixStream;
@@ -410,6 +411,9 @@ impl Drop for Core {
 struct Inner {
     core: RefCell<Core>,
     handler: RefCell<Option<EventHandler>>,
+    /// Events taken from the state that no handler has received yet. They are older than those
+    /// in the state, and not kept by the one who delivers them, as the handler may be replaced.
+    undelivered: RefCell<VecDeque<Event>>,
     /// Events went to the handler since this was last reset.
     delivered: std::cell::Cell<bool>,
     /// Makes the window the compositor is bound to render again.
@@ -533,18 +537,27 @@ impl Inner {
     }
 
     /// Hands pending events to the handler, which is free to call back into the compositor.
+    /// While it runs, nothing is borrowed and `handler` is empty, unless it set another one.
     fn deliver_events(&self) {
         let Some(mut handler) = self.handler.take() else { return };
-        loop {
-            let events = std::mem::take(&mut self.core.borrow_mut().state.events);
-            if events.is_empty() {
-                break;
-            }
+        while let Some(event) = self.next_event() {
             self.delivered.set(true);
-            events.into_iter().for_each(&mut handler);
+            handler(event);
+            // The handler was replaced, and `set_event_handler()` gave the rest to the new one.
+            if self.handler.borrow().is_some() {
+                return;
+            }
         }
-        // Unless the handler replaced itself.
-        self.handler.borrow_mut().get_or_insert(handler);
+        self.handler.replace(Some(handler));
+    }
+
+    /// Takes the oldest event that no handler has received yet.
+    fn next_event(&self) -> Option<Event> {
+        let mut undelivered = self.undelivered.borrow_mut();
+        if undelivered.is_empty() {
+            *undelivered = std::mem::take(&mut self.core.borrow_mut().state.events).into();
+        }
+        undelivered.pop_front()
     }
 }
 
@@ -676,6 +689,7 @@ impl Compositor {
         let inner = Rc::new(Inner {
             core: RefCell::new(Core { display, state }),
             handler: RefCell::new(None),
+            undelivered: RefCell::new(VecDeque::new()),
             delivered: std::cell::Cell::new(false),
             redraw: RefCell::new(None),
             socket_name,
