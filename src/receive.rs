@@ -14,21 +14,29 @@
 //!
 //! That a client has read what it was sent is known from the answer to a ping of xdg_shell. There
 //! is one on its way whenever there are requests that may not have been read.
+//!
+//! Two more things about offers are done here because smithay does not: a device that is made while
+//! its client has the keyboard is told the selection, and the source of a drag is told which type
+//! the client below takes. The latter are events another client causes, too, and count like requests.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
-use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_offer_v1::{
-    self, ZwpPrimarySelectionOfferV1,
+use smithay::reexports::wayland_protocols::wp::primary_selection::zv1::server::{
+    zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+    zwp_primary_selection_offer_v1::{self, ZwpPrimarySelectionOfferV1},
+    zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
 };
 use smithay::reexports::wayland_server::backend::protocol::{Argument, Message};
 use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, ObjectId};
+use smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice;
 use smithay::reexports::wayland_server::protocol::wl_data_offer::{self, WlDataOffer};
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::SERIAL_COUNTER;
-use smithay::wayland::selection::SelectionTarget;
+use smithay::wayland::selection::data_device::with_source_metadata;
+use smithay::wayland::selection::{SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::ShellClient;
 
 use crate::selection::{MAX_BYTES, MAX_TYPES};
@@ -124,11 +132,28 @@ struct Source {
     id: ObjectId,
     /// It was destroyed, by its client or with it. smithay does not look at that by itself.
     gone: bool,
+    /// Tells the types of a selection. A drag has none here.
+    types: Option<SelectionSource>,
 }
 
 impl Source {
-    fn new(client: ClientId, id: ObjectId) -> Self {
-        Self { client, id, gone: false }
+    fn new(client: ClientId, id: ObjectId, types: Option<SelectionSource>) -> Self {
+        Self { client, id, gone: false, types }
+    }
+
+    /// Makes an offer of this selection for the client of a device, and tells its types.
+    fn offer_to<Offer: Resource>(
+        &self,
+        display: &DisplayHandle,
+        device: &impl Resource,
+    ) -> Option<(Offer, Vec<String>)> {
+        let types = self.types.clone().filter(|_| !self.gone)?;
+        let mime_types = types.mime_types();
+        let offer = Arc::new(SelectionOffer { source: self.id.clone(), types });
+        let checked = Arc::new(CheckedOffer { offer, source: self.client.clone() });
+        let client = device.client()?.id();
+        let id = display.backend_handle().create_object::<State>(client, Offer::interface(), device.version(), checked);
+        Some((Offer::from_id(display, id.ok()?).ok()?, mime_types))
     }
 }
 
@@ -142,6 +167,9 @@ pub struct Offers {
     clipboard: Option<Source>,
     primary: Option<Source>,
     drag: Option<Source>,
+    dragged: Option<WlDataSource>,
+    /// What the source of the drag was last told that the client it is over takes, if anything.
+    drag_target: Option<Option<String>>,
     /// The surface the drag was over when its offers were last looked at.
     drag_over: Option<ObjectId>,
     /// What the client of that surface was offered for the drag.
@@ -156,8 +184,8 @@ impl Offers {
     }
 
     /// The client that has the keyboard has set or cleared a selection.
-    pub fn selection_changed(&mut self, target: SelectionTarget) {
-        let source = self.focused.clone().zip(self.asked_for.take()).map(|(client, id)| Source::new(client, id));
+    pub fn selection_changed(&mut self, target: SelectionTarget, types: Option<SelectionSource>) {
+        let source = self.focused.clone().zip(self.asked_for.take()).map(|(client, id)| Source::new(client, id, types));
         match target {
             SelectionTarget::Clipboard => self.clipboard = source,
             SelectionTarget::Primary => self.primary = source,
@@ -203,8 +231,56 @@ impl Offers {
         }
     }
 
+    /// Tells a device what the clipboard is. To be called for one that was made while its client has
+    /// the keyboard: smithay tells those there are when the client gets it. It could only be made to
+    /// tell all of them again, which for a client that makes many is more than its connection holds.
+    pub fn tell_data_device(&self, display: &DisplayHandle, device: &WlDataDevice) {
+        let offer = self.clipboard.as_ref().and_then(|source| source.offer_to::<WlDataOffer>(display, device));
+        let Some((offer, mime_types)) = offer else { return device.selection(None) };
+        device.data_offer(&offer);
+        mime_types.into_iter().for_each(|mime_type| offer.offer(mime_type));
+        device.selection(Some(&offer));
+    }
+
+    /// The same for the primary selection.
+    pub fn tell_primary_device(&self, display: &DisplayHandle, device: &ZwpPrimarySelectionDeviceV1) {
+        let offer = self.primary.as_ref().and_then(|source| source.offer_to(display, device));
+        let Some((offer, mime_types)): Option<(ZwpPrimarySelectionOfferV1, _)> = offer else {
+            return device.selection(None);
+        };
+        device.data_offer(&offer);
+        mime_types.into_iter().for_each(|mime_type| offer.offer(mime_type));
+        device.selection(Some(&offer));
+    }
+
+    /// Tells the source of the drag which of its types the client it is over takes, if any, when that
+    /// client says so about one of its offers. smithay keeps that to itself.
+    ///
+    /// Offers of a drag that has left, was dropped or lost its source are not in `drag_offers`. Only
+    /// what is new is told. If the source is too far behind in reading, the next answer is.
+    fn accepted(&mut self, handle: &Handle, offer: &ObjectId, mime_type: Option<String>) {
+        let Some(source) = self.dragged.as_ref().filter(|source| source.is_alive()) else { return };
+        if !self.drag_offers.contains(offer) {
+            return;
+        }
+        let has = |mime_type: &String| {
+            with_source_metadata(source, |source| source.mime_types.contains(mime_type)).unwrap_or(false)
+        };
+        let mime_type = mime_type.filter(has);
+        if self.drag_target.as_ref() == Some(&mime_type) {
+            return;
+        }
+        let bytes = mime_type.as_ref().map_or(0, |mime_type| mime_type.len() + 1);
+        if source.client().is_some_and(|client| can_be_sent(handle, client.id(), bytes)) {
+            source.target(mime_type.clone());
+            self.drag_target = Some(mime_type);
+        }
+    }
+
     pub fn drag_started(&mut self, source: Option<&WlDataSource>) {
-        self.drag = source.and_then(|source| Some(Source::new(source.client()?.id(), source.id())));
+        self.drag = source.and_then(|source| Some(Source::new(source.client()?.id(), source.id(), None)));
+        self.dragged = source.cloned();
+        self.drag_target = None;
         self.drag_over = None;
         self.drag_offers.clear();
     }
@@ -212,6 +288,7 @@ impl Offers {
     /// It was dropped, or is over without that. What becomes of the source is up to its client then.
     pub fn drag_ended(&mut self) {
         self.drag = None;
+        self.dragged = None;
         self.drag_offers.clear();
     }
 
@@ -229,6 +306,7 @@ impl Offers {
             return;
         }
         self.drag_over = over;
+        self.drag_target = None;
         self.drag_offers.clear();
         if let Some(client) = surface.and_then(Resource::client) {
             let source = self.drag.as_ref().map(|source| &source.client);
@@ -281,6 +359,57 @@ pub fn refuse_drag(handle: &Handle, state: &mut State, offers: Vec<ObjectId>) {
     }
 }
 
+/// Whether a client can be sent another event because of what a different one asked for, for which it
+/// is counted. The length is that of the string in it, with its terminator.
+fn can_be_sent(handle: &Handle, client: ClientId, length: usize) -> bool {
+    // The header of the event, the length of the string, and the string, filled up to a
+    // multiple of four.
+    let bytes = 8 + 4 + length.next_multiple_of(4);
+    // Without the client, nothing is sent.
+    let Ok(data) = handle.get_client_data(client) else { return true };
+    (*data).downcast_ref::<ClientState>().is_none_or(|data| data.unread.lock().unwrap().accept(bytes))
+}
+
+/// The data of an offer made by [`Source::offer_to`], which does what that of smithay does.
+struct SelectionOffer {
+    /// The `wl_data_source`, or that of the primary selection.
+    source: ObjectId,
+    types: SelectionSource,
+}
+
+impl ObjectData<State> for SelectionOffer {
+    fn request(
+        self: Arc<Self>,
+        handle: &Handle,
+        _: &mut State,
+        _: ClientId,
+        request: Message<ObjectId, OwnedFd>,
+    ) -> Option<Arc<dyn ObjectData<State>>> {
+        let display = DisplayHandle::from(handle.clone());
+        let has = |mime_type: &String| self.types.mime_types().contains(mime_type);
+        // Nothing is sent to a source that is gone. The other requests need no answer.
+        if request.sender_id.interface().name == WlDataOffer::interface().name {
+            if let Ok((_, wl_data_offer::Request::Receive { mime_type, fd })) =
+                WlDataOffer::parse_request(&display, request)
+            {
+                if let (true, Ok(source)) = (has(&mime_type), WlDataSource::from_id(&display, self.source.clone())) {
+                    source.send(mime_type, fd.as_fd());
+                }
+            }
+        } else if let Ok((_, zwp_primary_selection_offer_v1::Request::Receive { mime_type, fd })) =
+            ZwpPrimarySelectionOfferV1::parse_request(&display, request)
+        {
+            let source = ZwpPrimarySelectionSourceV1::from_id(&display, self.source.clone());
+            if let (true, Ok(source)) = (has(&mime_type), source) {
+                source.send(mime_type, fd.as_fd());
+            }
+        }
+        None
+    }
+
+    fn destroyed(self: Arc<Self>, _: &Handle, _: &mut State, _: ClientId, _: ObjectId) {}
+}
+
 /// The data of an offer, with the limit in front of it.
 struct CheckedOffer {
     offer: Arc<dyn ObjectData<State>>,
@@ -298,12 +427,7 @@ impl CheckedOffer {
         let (true, Some(Argument::Str(Some(mime_type)))) = (request.opcode == receive, request.args.first()) else {
             return true;
         };
-        // The header of the event, the length of the string, and the string with its
-        // terminator, filled up to a multiple of four.
-        let bytes = 8 + 4 + mime_type.as_bytes_with_nul().len().next_multiple_of(4);
-        // Without the client, smithay sends nothing.
-        let Ok(data) = handle.get_client_data(self.source.clone()) else { return true };
-        (*data).downcast_ref::<ClientState>().is_none_or(|data| data.unread.lock().unwrap().accept(bytes))
+        can_be_sent(handle, self.source.clone(), mime_type.as_bytes_with_nul().len())
     }
 }
 
@@ -317,6 +441,12 @@ impl ObjectData<State> for CheckedOffer {
     ) -> Option<Arc<dyn ObjectData<State>>> {
         if !self.accepts(handle, &request) {
             return None;
+        }
+        let is_answer = request.sender_id.interface().name == WlDataOffer::interface().name
+            && request.opcode == wl_data_offer::REQ_ACCEPT_OPCODE;
+        if let (true, Some(Argument::Str(mime_type))) = (is_answer, request.args.get(1)) {
+            let mime_type = mime_type.as_ref().and_then(|mime_type| mime_type.to_str().ok()).map(String::from);
+            state.offers.accepted(handle, &request.sender_id, mime_type);
         }
         self.offer.clone().request(handle, state, client, request)
     }

@@ -77,6 +77,7 @@ mod popup_order;
 mod program_start;
 mod rebind;
 mod resize_drift;
+mod selection_told;
 mod several_windows;
 mod shell_answers;
 
@@ -3628,6 +3629,16 @@ const TESTS: &[(&str, fn())] = &[
         lost_source::selection_stays_when_another_source_is_destroyed,
     ),
     ("text_is_dragged_from_window_to_window", text_is_dragged_from_window_to_window),
+    ("selection_told_to_a_device_made_with_the_keyboard", selection_told::to_a_device_made_with_the_keyboard),
+    ("selection_told_to_no_device_made_without_the_keyboard", selection_told::to_no_device_made_without_the_keyboard),
+    ("selection_told_when_the_same_client_gets_the_keyboard_back", selection_told::when_the_keyboard_comes_back),
+    ("selection_told_to_as_many_devices_as_allowed", selection_told::to_as_many_devices_as_allowed),
+    ("selection_told_before_the_keyboard", selection_told::before_the_keyboard),
+    ("selection_told_before_a_menu_gets_the_keyboard_back", selection_told::before_a_menu_gives_the_keyboard_back),
+    ("selection_told_target_of_a_drag", selection_told::target_of_a_drag),
+    ("selection_told_no_target_after_the_drop", selection_told::no_target_after_the_drop),
+    ("selection_told_no_target_to_a_source_that_is_gone", selection_told::no_target_to_a_source_that_is_gone),
+    ("selection_told_targets_to_a_busy_source", selection_told::targets_to_a_busy_source),
     ("old_drags_old_client_is_told_nothing_of_a_drag", old_drags::old_client_is_told_nothing_of_a_drag),
     ("old_drags_old_device_next_to_a_new_one_is_enough", old_drags::old_device_next_to_a_new_one_is_enough),
     ("old_drags_old_device_made_during_a_drag", old_drags::old_device_made_during_a_drag),

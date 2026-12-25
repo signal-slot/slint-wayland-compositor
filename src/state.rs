@@ -1920,7 +1920,22 @@ impl State {
             // Keys that are down belong to the window they were pressed in, menus included.
             self.send_key_releases();
         }
+        self.tell_selections(active.client());
         keyboard.set_focus(self, Some(active), SERIAL_COUNTER.next_serial());
+    }
+
+    /// Whether the client of an object has the keyboard.
+    pub fn client_has_keyboard(&self, object: &impl Resource) -> bool {
+        self.seat.get_keyboard().is_some_and(|keyboard| keyboard.client_of_object_has_focus(&object.id()))
+    }
+
+    /// Tells a client what the clipboard and the primary selection are, unless it was the last one to
+    /// be told. To be called before it gets the keyboard, as the protocols have it: `focus_changed()`
+    /// comes after. Without a client, the next one is told in any case.
+    fn tell_selections(&mut self, client: Option<Client>) {
+        set_data_device_focus(&self.display_handle, &self.seat, client.clone());
+        set_primary_focus(&self.display_handle, &self.seat, client.clone());
+        self.offers.focus_changed(&self.display_handle.backend_handle(), client.as_ref());
     }
 
     /// Ends the keyboard's part of the grab of popups that are gone. Smithay would notice with
@@ -2289,6 +2304,7 @@ impl State {
             if !keyboard.is_grabbed() && keyboard.current_focus().as_ref() != Some(&focus) {
                 // Keys that are down belong to the window they were pressed in.
                 self.release_keys();
+                self.tell_selections(focus.client());
                 keyboard.set_focus(self, Some(focus), SERIAL_COUNTER.next_serial());
             }
         }
@@ -2517,6 +2533,8 @@ impl State {
                 // smithay calls focus_changed() only when there is a new focus.
                 self.text_inputs.set_focus(None);
                 self.activation.focus_lost();
+                // A device its client makes until it gets the keyboard back is not told either.
+                self.tell_selections(None);
             }
         }
     }
@@ -2928,7 +2946,9 @@ impl XdgShellHandler for State {
             return;
         }
         if let Some(keyboard) = keyboard {
-            keyboard.set_focus(self, grab.current_grab(), serial);
+            let focus = grab.current_grab();
+            self.tell_selections(focus.as_ref().and_then(Resource::client));
+            keyboard.set_focus(self, focus, serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
             // Of the menu this one opens in, if there is one.
             if let Some(pointer) = &pointer {
@@ -3059,13 +3079,12 @@ impl SeatHandler for State {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
         let client = focused.and_then(|surface| self.display_handle.get_client(surface.id()).ok());
         let toplevel = focused.and_then(|surface| self.toplevel_of(surface));
         self.activation.focus_changed(client.as_ref().map(|client| client.id()), toplevel);
-        set_data_device_focus(&self.display_handle, seat, client.clone());
-        set_primary_focus(&self.display_handle, seat, client.clone());
-        self.offers.focus_changed(&self.display_handle.backend_handle(), client.as_ref());
+        // Whatever gives the keyboard has done this before, unless smithay did it by itself.
+        self.tell_selections(client);
         self.text_inputs.set_focus(focused);
     }
 
@@ -3100,8 +3119,8 @@ impl SelectionHandler for State {
     type SelectionUserData = ();
 
     /// Called for the client that has the keyboard only.
-    fn new_selection(&mut self, target: SelectionTarget, _source: Option<SelectionSource>, _seat: Seat<Self>) {
-        self.offers.selection_changed(target);
+    fn new_selection(&mut self, target: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+        self.offers.selection_changed(target, source);
     }
 }
 
