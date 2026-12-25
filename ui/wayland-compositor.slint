@@ -465,7 +465,8 @@ export component ShellSurfaceItem {
         return (key == Key.Control && StandIn.control) || (key == Key.Shift && StandIn.shift) || (key == Key.Alt && StandIn.alt) || (key == Key.Meta && StandIn.meta);
     }
 
-    // Linux input event codes: BTN_LEFT and friends.
+    // Linux input event codes: BTN_LEFT and friends. Back and forward are BTN_SIDE and BTN_EXTRA,
+    // which the side buttons of mice send and clients look for, not BTN_BACK and BTN_FORWARD.
     function button-code(button: PointerEventButton) -> int {
         if button == PointerEventButton.left {
             return 272;
@@ -477,10 +478,10 @@ export component ShellSurfaceItem {
             return 274;
         }
         if button == PointerEventButton.forward {
-            return 277;
+            return 276;
         }
         if button == PointerEventButton.back {
-            return 278;
+            return 275;
         }
         return 0;
     }

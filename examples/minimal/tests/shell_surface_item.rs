@@ -49,6 +49,8 @@ enum Call {
 const LEFT: i32 = 272;
 const RIGHT: i32 = 273;
 const MIDDLE: i32 = 274;
+const BACK: i32 = 275;
+const FORWARD: i32 = 276;
 
 /// Where the item of the first toplevel is in the window, and that of the second.
 const FIRST: (f32, f32) = (100.0, 50.0);
@@ -216,7 +218,12 @@ fn click_and_motion() {
 
 fn other_buttons() {
     let fixture = Fixture::new(vec![toplevel(1)]);
-    for (button, code) in [(PointerEventButton::Right, RIGHT), (PointerEventButton::Middle, MIDDLE)] {
+    for (button, code) in [
+        (PointerEventButton::Right, RIGHT),
+        (PointerEventButton::Middle, MIDDLE),
+        (PointerEventButton::Back, BACK),
+        (PointerEventButton::Forward, FORWARD),
+    ] {
         fixture.move_to(FIRST, 1.0, 2.0);
         fixture.take();
         fixture.press(FIRST, 1.0, 2.0, button);
