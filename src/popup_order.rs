@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::desktop::utils::bbox_from_surface_tree;
@@ -10,16 +11,40 @@ use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{Logical, Point, Rectangle};
-use smithay::wayland::compositor::{with_surface_tree_downward, SurfaceAttributes, SurfaceData, TraversalAction};
+use smithay::wayland::compositor::{
+    with_states, with_surface_tree_downward, SurfaceAttributes, SurfaceData, TraversalAction,
+};
 
 /// A popup, and where its window geometry is relative to that of its toplevel.
 type Placed = (PopupKind, Point<i32, Logical>);
 
+/// When the popup of a surface was made: the later, the higher the number.
+#[derive(Default)]
+struct Age(AtomicU64);
+
+/// Notes that a surface has become a popup, which is above all made before it. To be called for
+/// every new popup, also for one whose surface was a popup before.
+pub fn note_new(popup: &WlSurface) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let age = NEXT.fetch_add(1, Ordering::Relaxed);
+    with_states(popup, |states| {
+        states.data_map.insert_if_missing_threadsafe(Age::default);
+        if let Some(Age(noted)) = states.data_map.get::<Age>() {
+            noted.store(age, Ordering::Relaxed);
+        }
+    });
+}
+
+fn age(popup: &WlSurface) -> u64 {
+    with_states(popup, |states| states.data_map.get::<Age>().map_or(0, |Age(age)| age.load(Ordering::Relaxed)))
+}
+
 /// The popups of a toplevel from the bottom to the top. Every popup comes after its parent, and
 /// what is in a popup comes right after it, so below whatever is above that popup. Those of one
-/// parent are in the order smithay has them, the one that was made last on top.
+/// parent are in the order they were made in ([`note_new`]), the last one on top.
 ///
-/// Smithay gives them the other way round where they are nested: a submenu before its menu.
+/// The order smithay gives them in says nothing here. It has a submenu before its menu, and which
+/// of two popups of one parent comes first differs between its versions.
 #[allow(clippy::mutable_key_type)] // neither the hash nor `==` of an id read what can change
 pub fn bottom_to_top(toplevel: &WlSurface) -> Vec<Placed> {
     let popups: Vec<Placed> = PopupManager::popups_for_surface(toplevel).collect();
@@ -34,6 +59,9 @@ pub fn bottom_to_top(toplevel: &WlSurface) -> Vec<Placed> {
         };
         let parent = parent.filter(|parent| known.contains(parent)).unwrap_or_else(|| toplevel.id());
         children.entry(parent).or_default().push((popup, location));
+    }
+    for siblings in children.values_mut() {
+        siblings.sort_by_cached_key(|(popup, _)| age(popup.wl_surface()));
     }
     // What is still to be placed, the next one last. The children of a popup are taken out when it
     // is placed, so this ends whatever the parents are.

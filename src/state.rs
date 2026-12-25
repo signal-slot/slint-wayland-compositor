@@ -3066,6 +3066,7 @@ impl XdgShellHandler for State {
         }
         let geometry = self.place_popup(&surface, positioner);
         surface.with_pending_state(|state| state.geometry = geometry);
+        crate::popup_order::note_new(surface.wl_surface());
         // Popups that are gone must not get this one as a child, if their surface is used again.
         self.popups.cleanup();
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));

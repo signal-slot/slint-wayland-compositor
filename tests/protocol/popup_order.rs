@@ -210,3 +210,80 @@ pub fn does_not_depend_on_which_is_shown_first() {
     popups.expect_pointer((60, 40), next);
     popups.expect_pointer((40, 25), submenu);
 }
+
+/// Three of one parent, in the window and in a popup, of which the middle one is closed.
+pub fn of_three_the_middle_one_can_close() {
+    let mut popups = Popups::new();
+    let first = popups.open(None, 10, 10);
+    let second = popups.open(None, 25, 18);
+    let third = popups.open(None, 40, 26);
+    popups.expect_drawn(&[first, second, third]);
+    popups.expect_pointer((60, 40), third);
+    popups.close(second);
+    popups.expect_drawn(&[first, third]);
+    popups.expect_pointer((60, 40), third);
+    popups.expect_pointer((30, 22), first);
+    // A new one is above those that were there.
+    let fourth = popups.open(None, 30, 22);
+    popups.expect_drawn(&[first, third, fourth]);
+    popups.expect_pointer((60, 40), fourth);
+
+    let mut popups = Popups::new();
+    let menu = popups.open(None, 0, 0);
+    let first = popups.open(Some(menu), 10, 10);
+    let second = popups.open(Some(menu), 25, 18);
+    let third = popups.open(Some(menu), 40, 26);
+    popups.expect_drawn(&[menu, first, second, third]);
+    popups.expect_pointer((60, 40), third);
+    popups.close(second);
+    popups.expect_drawn(&[menu, first, third]);
+    popups.expect_pointer((60, 40), third);
+    popups.expect_pointer((30, 22), first);
+}
+
+/// Taking the content away and showing it again does not make a popup a new one.
+pub fn is_kept_when_a_popup_is_shown_again() {
+    let mut popups = Popups::new();
+    let older = popups.open(None, 10, 10);
+    let newer = popups.open(None, 30, 20);
+    let views = || popups.fixture.toplevel("one").unwrap().views.len();
+    popups.with_surface(older, |surface| {
+        surface.attach(None, 0, 0);
+        surface.commit();
+    });
+    popups.fixture.wait("the popup to be hidden", || views() == 2);
+    popups.map(older);
+    popups.expect_drawn(&[older, newer]);
+    popups.expect_pointer((40, 30), newer);
+}
+
+/// A surface that is a popup once more counts from then on.
+pub fn a_surface_used_again_is_on_top() {
+    let mut popups = Popups::new();
+    let first = popups.open(None, 10, 10);
+    let second = popups.open(None, 30, 20);
+    let again = popups.origins.len();
+    popups.origins.push((20, 15));
+    let surfaces = popups.surfaces.clone();
+    popups.client.run(move |state, qh| {
+        let mut surfaces = surfaces.lock().unwrap();
+        let (surface, xdg_surface, popup) = surfaces[first].take().expect("an open popup");
+        popup.destroy();
+        xdg_surface.destroy();
+        surface.attach(None, 0, 0);
+        surface.commit();
+        let positioner = state.positioner(qh);
+        positioner.set_size(SIZE.0, SIZE.1);
+        positioner.set_anchor_rect(20, 15, 1, 1);
+        positioner.set_anchor(Anchor::TopLeft);
+        positioner.set_gravity(Gravity::BottomRight);
+        let xdg_surface = state.xdg_surface_of(qh, &surface);
+        let popup = state.make_popup_at(qh, &xdg_surface, None, &positioner);
+        positioner.destroy();
+        surfaces.push(Some((surface, xdg_surface, popup)));
+    });
+    popups.fixture.wait("the popup to go", || popups.fixture.toplevel("one").unwrap().views.len() == 2);
+    popups.map(again);
+    popups.expect_drawn(&[second, again]);
+    popups.expect_pointer((40, 30), again);
+}
