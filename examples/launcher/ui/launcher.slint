@@ -768,6 +768,11 @@ export component LauncherWindow inherits Window {
     property <length> area-bottom: keyboard.shown ? keyboard.y : root.height;
     // The windows take the whole space next to the list.
     property <bool> windows-fill: root.fill-mode && WaylandCompositor.toplevels.length > 0;
+    // Where a low screen leaves less than 200px between the tabs and a keyboard that sends keys,
+    // the window has the place of the tabs as well. Programs do not get as low as they are asked
+    // to: weston-terminal draws 200px at least. What does not fit is behind the keyboard, and in
+    // a terminal that is full it is the prompt.
+    property <bool> tabs-covered: root.fill-mode && keyboard.by-keys && root.area-bottom - root.tab-height < 200px;
 
     init => {
         Palette.color-scheme = ColorScheme.dark;
@@ -1002,6 +1007,7 @@ export component LauncherWindow inherits Window {
             y: 0;
             width: parent.width;
             height: root.tab-height;
+            visible: !root.tabs-covered;
             content-width: max(self.width, tab-row.preferred-width);
             // Closed tabs must not leave the row scrolled past its end.
             changed content-width => {
@@ -1061,7 +1067,7 @@ export component LauncherWindow inherits Window {
             // A window that is maximized on its own leaves the list alone as well. The tabs
             // are there in full screen mode only.
             area-x: root.area-x;
-            area-y: root.fill-mode ? root.tab-height : 0;
+            area-y: root.fill-mode && !root.tabs-covered ? root.tab-height : 0;
             area-width: root.width - self.area-x;
             area-height: root.area-bottom - self.area-y;
             full-height: root.height - self.area-y;
