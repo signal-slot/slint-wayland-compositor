@@ -86,6 +86,7 @@ mod scrolling;
 mod selection_told;
 mod several_windows;
 mod shell_answers;
+mod stale_keys;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -3489,6 +3490,18 @@ const TESTS: &[(&str, fn())] = &[
     ("keypad_release_leaves_a_key_held_with_another", keypad_release::keypad_release_leaves_a_key_held_with_another),
     ("keypad_release_with_alt_gr_that_is_not_told", keypad_release::keypad_release_with_alt_gr_that_is_not_told),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
+    (
+        "release_of_a_key_released_elsewhere_keeps_the_others",
+        stale_keys::release_of_a_key_released_elsewhere_keeps_the_others,
+    ),
+    (
+        "release_of_a_key_the_keymap_lacks_keeps_the_others",
+        stale_keys::release_of_a_key_the_keymap_lacks_keeps_the_others,
+    ),
+    (
+        "release_of_a_renamed_key_after_one_that_never_came",
+        stale_keys::release_of_a_renamed_key_after_one_that_never_came,
+    ),
     ("shift_is_added_for_text_that_needs_it", shift_is_added_for_text_that_needs_it),
     ("brackets_go_up_when_shift_is_released_first", brackets::go_up_when_shift_is_released_first),
     ("brackets_go_up_on_another_layout_of_the_host", brackets::go_up_on_another_layout_of_the_host),

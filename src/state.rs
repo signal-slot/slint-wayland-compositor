@@ -200,6 +200,8 @@ const EDGE_RIGHT: u32 = 8;
 const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
 /// How many [`Event::BufferRefused`] are kept while there is no handler.
 const MAX_KEPT_REFUSALS: usize = 64;
+/// How many names of presses are kept whose releases are still to come.
+const MAX_GONE_PRESSES: usize = 64;
 
 impl ToplevelEntry {
     fn toplevel(&self) -> &ToplevelSurface {
@@ -373,6 +375,9 @@ pub struct State {
     /// Whether the user held Shift and AltGr when these keys went down, by the same text. May
     /// have keys that are up again.
     pressed_with: HashMap<String, (bool, bool)>,
+    /// The names of presses whose release is still to come and must not let go of another key:
+    /// of those the keymap has no key for, and of the keys released without the user.
+    gone_presses: HashSet<String>,
     /// The text fields of clients.
     pub text_inputs: TextInputs,
     /// Where the item of each toplevel is in the window of the UI, if the UI told.
@@ -547,6 +552,7 @@ impl State {
             keymap,
             pressed_keys: HashMap::new(),
             pressed_with: HashMap::new(),
+            gone_presses: HashSet::new(),
             text_inputs,
             item_positions: HashMap::new(),
             item_stacking: HashMap::new(),
@@ -2222,6 +2228,12 @@ impl State {
         if !typed.is_empty() {
             return typed;
         }
+        // The release of a press that left nothing down is about none of the keys that type. One
+        // of a keypad still goes up, as it may be the other name of this: a release that Slint
+        // never sent leaves the name here, and must not keep that key down.
+        if self.gone_presses.contains(&name) {
+            return keypad.into_iter().cloned().collect();
+        }
         // Not every backend tells about AltGr. So what was released can be a key that types as well
         // as one of a keypad, and neither may stay down: both go up.
         keypad.into_iter().chain(self.pressed_keys.keys().filter(types)).cloned().collect()
@@ -2230,7 +2242,9 @@ impl State {
     pub fn key(&mut self, text: &str, pressed: bool) {
         let Some(keymap) = &self.keymap else { return };
         if !pressed {
-            for name in self.released_keys(keymap, text) {
+            let released = self.released_keys(keymap, text);
+            self.gone_presses.remove(&text.to_lowercase());
+            for name in released {
                 if let Some(keycode) = self.pressed_keys.remove(&name) {
                     self.release_pointer_before_key();
                     self.send_key(keycode, false);
@@ -2239,7 +2253,10 @@ impl State {
             return;
         }
 
-        let Some(resolved) = keymap.resolve(text) else { return };
+        let Some(resolved) = keymap.resolve(text) else {
+            self.note_gone_press(text.to_lowercase());
+            return;
+        };
         let keycode = resolved.location.keycode;
         if self.pressed_keys.values().any(|k| *k == keycode) {
             return;
@@ -2278,6 +2295,7 @@ impl State {
         self.pressed_with.retain(|name, _| self.pressed_keys.contains_key(name));
         self.pressed_with.insert(text.to_lowercase(), held);
         self.pressed_keys.insert(text.to_lowercase(), keycode);
+        self.gone_presses.remove(&text.to_lowercase());
         self.send_key(keycode, true);
         for key in &faked {
             self.send_key(*key, false);
@@ -2298,10 +2316,24 @@ impl State {
 
     /// The part of it that a grab of the pointer can ask for.
     fn send_key_releases(&mut self) {
-        let keys: Vec<Keycode> = self.pressed_keys.drain().map(|(_, keycode)| keycode).collect();
-        for keycode in keys {
+        let keys: Vec<(String, Keycode)> = self.pressed_keys.drain().collect();
+        for (name, keycode) in keys {
+            self.note_gone_press(name);
             self.send_key(keycode, false);
         }
+    }
+
+    fn note_gone_press(&mut self, name: String) {
+        // Only the releases of characters can be taken for those of other keys.
+        if !is_character(&name) {
+            return;
+        }
+        // Slint does not send every release, and an application may pass on any text. Forgetting
+        // names only brings back what a release does without them.
+        if self.gone_presses.len() >= MAX_GONE_PRESSES {
+            self.gone_presses.clear();
+        }
+        self.gone_presses.insert(name);
     }
 
     fn send_key(&mut self, keycode: Keycode, pressed: bool) {
