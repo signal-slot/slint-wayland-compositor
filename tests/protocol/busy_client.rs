@@ -337,15 +337,14 @@ pub fn has_a_menu_open() {
 
 /// The drag ends the grab of the menu from inside of smithay, which holds the lock of the pointer
 /// then: asking the pointer for anything there would stop the compositor for good.
-pub fn starts_a_drag_from_a_menu_of_a_minimized_window() {
+pub fn starts_a_drag_from_a_menu_of_a_window_that_was_never_active() {
     let fixture = Fixture::new();
     let compositor = &fixture.compositor;
-    let (client, toplevel) = client_in_use(&fixture);
+    // No toplevel is active. The window has the pointer, so its menu gets the keyboard.
+    let (client, toplevel) = fixture.client_with_window("busy", 400, 300, RED);
+    compositor.pointer_motion(toplevel.id, 5.0, 5.0);
     compositor.pointer_button(BTN_LEFT, true);
     wait_for_pointer(&fixture, &client, PointerEvent::Button(BTN_LEFT, true));
-    // No toplevel is active from now on. The window still has the pointer, so its menu gets the
-    // keyboard. One that was open already would be closed.
-    compositor.set_minimized(toplevel.id, true);
     client.run(|state, qh| {
         state.grab_popups = true;
         state.open_popup(qh, 20, 30, 250, 100, BLUE);

@@ -1010,6 +1010,25 @@ impl State {
         self.close_menu(popup);
     }
 
+    /// Closes the menu that has a grab if this popup, whose client has just taken its content away,
+    /// was the last of it that is shown. Until then the keyboard stays with the client.
+    fn close_emptied_menu(&mut self, emptied: &WlSurface) {
+        let Some(popup) = self.open_menu() else { return };
+        // From the menu that has the keyboard down to the window.
+        let mut part = popup.current_grab();
+        let mut is_part = false;
+        while let Some(PopupKind::Xdg(menu)) = part.as_ref().and_then(|surface| self.popups.find_popup(surface)) {
+            if has_content(menu.wl_surface()) {
+                return;
+            }
+            is_part |= menu.wl_surface() == emptied;
+            part = menu.get_parent_surface();
+        }
+        if is_part {
+            self.close_menu(popup);
+        }
+    }
+
     /// The grab of the menu that is open.
     fn open_menu(&self) -> Option<PopupGrab<State>> {
         let pointer = self.seat.get_pointer()?;
@@ -2501,6 +2520,7 @@ impl State {
             self.deactivate(id);
             // One that was not active can have a menu with the keyboard, too.
             self.close_menu_if(|toplevel| *toplevel == surface);
+            self.end_pointer_use(id);
         }
     }
 
@@ -2625,7 +2645,7 @@ impl State {
         }
     }
 
-    /// Takes the pointer from a toplevel that is hidden, refused or gone, and ends the press that was
+    /// Takes the pointer from a toplevel that is minimized, hidden, refused or gone, and ends the press that was
     /// given to it: the item that got it is gone as well, so the UI may never tell that the button is
     /// up, and the next press would be taken for this one. If it does tell, that changes nothing.
     ///
@@ -2633,7 +2653,8 @@ impl State {
     fn end_pointer_use(&mut self, id: u32) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         // First, so that the grab of the press does not give the pointer back when it ends.
-        if self.pointer_over.is_some_and(|(over, ..)| over == id) {
+        // One that is left out of a drag would get the pointer when the drag is over.
+        if [self.pointer_over, self.kept_from_drag].iter().flatten().any(|(over, ..)| *over == id) {
             self.pointer_leave();
         }
         if self.pointer_taken_from == Some(id) {
@@ -2748,6 +2769,11 @@ impl State {
     fn id_of(&self, toplevel: &ToplevelSurface) -> Option<u32> {
         self.toplevels.iter().find(|t| t.toplevel() == toplevel).map(|t| t.id)
     }
+}
+
+/// Whether a surface has a buffer, be it shown, refused or still to be converted.
+fn has_content(surface: &WlSurface) -> bool {
+    with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
 }
 
 /// Makes the area in which a toplevel takes the pointer large enough for its subsurfaces: what
@@ -2879,6 +2905,7 @@ impl CompositorHandler for State {
 
     fn commit(&mut self, surface: &WlSurface) {
         self.limit_configures_of_refused(&surface.id());
+        let had_content = has_content(surface);
         self.presentation.commit(surface);
         move_subsurfaces(surface);
         note_transforms(surface);
@@ -2888,6 +2915,9 @@ impl CompositorHandler for State {
             self.note_commit(surface);
         }
         self.popups.commit(surface);
+        if had_content && !has_content(surface) {
+            self.close_emptied_menu(surface);
+        }
         let unmapped = self.follow_mapping(surface);
         self.send_scale(surface);
         self.commit_cursor(surface);
@@ -3107,8 +3137,8 @@ impl XdgShellHandler for State {
         }
         let popup = PopupKind::Xdg(surface.clone());
         let Ok(root) = find_popup_root_surface(&popup) else { return };
-        // A menu of a window without content is not shown, and must not take the keys.
-        if self.toplevels.iter().any(|entry| *entry.surface() == root && !entry.mapped) {
+        // A menu of a window without content, or that is put aside, is not shown, and must not take the keys.
+        if self.toplevels.iter().any(|entry| *entry.surface() == root && (!entry.mapped || entry.minimized)) {
             return surface.send_popup_done();
         }
         let Ok(mut grab) = self.popups.grab_popup(root, popup, &seat, serial) else { return };
