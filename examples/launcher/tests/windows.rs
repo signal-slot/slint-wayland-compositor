@@ -49,6 +49,8 @@ enum Call {
     SetMinimized(i32, bool),
     PointerMoved(i32),
     PointerButton(bool),
+    /// Only recorded by the test of what closes a menu.
+    PointerLeft,
     Key(String, bool),
     /// An entry of the list of demos, by its index.
     Launch(i32),
@@ -525,6 +527,115 @@ fn wheel_scrolls_the_tabs() {
     assert!(fixture.find(&title(1)).is_some() && fixture.find(&title(6)).is_none());
     wheel(-60.0);
     assert!(fixture.find(&title(6)).is_some() && fixture.find(&title(1)).is_none());
+}
+
+/// The tag of the image of a menu, as the id is that of a window.
+const MENU: i32 = 77;
+
+/// The client opens a menu this far below the top of its window, 30 pixels high.
+fn open_menu(fixture: &Fixture, id: i32, y: f32) {
+    let toplevel = fixture.toplevels.row_data(fixture.row(id)).unwrap();
+    let views = toplevel.views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap();
+    let image = Image::from_rgba8(SharedPixelBuffer::new(MENU as u32, 1));
+    views.push(WaylandView { y, width: 100.0, height: 30.0, image, popup: true, ..Default::default() });
+    fixture.change(id, |toplevel| {
+        toplevel.input_y = y.min(0.0);
+        toplevel.input_height -= toplevel.input_y;
+    });
+}
+
+/// The launcher keeps such a press to itself, so it has to tell the compositor about it: as one on
+/// no window, before anything else happens.
+fn press_on_the_launcher_closes_a_menu() {
+    let close = [PointerLeft, PointerButton(true), PointerButton(false)];
+    let press = |fixture: &Fixture, position| {
+        fixture.send(WindowEvent::PointerMoved { position });
+        fixture.take();
+        let button = PointerEventButton::Left;
+        fixture.send(WindowEvent::PointerPressed { position, button });
+        let calls = fixture.take();
+        fixture.send(WindowEvent::PointerReleased { position, button });
+        calls
+    };
+    for (mode, places) in [
+        ("Windows", &["background", "Client 1", "First", "Minimize", "Full screen"][..]),
+        ("Full screen", &["background", "Client 1", "empty part of the tab row", "Windows"]),
+    ] {
+        for place in places {
+            let fixture = Fixture::new(&[]);
+            let calls = fixture.calls.clone();
+            let global = fixture.ui.global::<WaylandCompositor>();
+            global.on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+            fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+            fixture.activate(1);
+            fixture.click(mode);
+            let position = match *place {
+                "background" => BACKGROUND,
+                "empty part of the tab row" => LogicalPosition::new(SCREEN.0 - 100.0, 25.0),
+                label => fixture.find(label).unwrap(),
+            };
+            let calls = press(&fixture, position);
+            assert!(!calls.contains(&PointerButton(true)), "{mode}, {place}, no menu: {calls:?}");
+            fixture.click(mode);
+            open_menu(&fixture, 1, 20.0);
+            let calls = press(&fixture, position);
+            assert!(calls.starts_with(&close), "{mode}, {place}: {calls:?}");
+        }
+    }
+}
+
+/// A menu is put where there is room in the window of the launcher, not only in the area.
+fn menu_reaches_over_the_tabs() {
+    let fixture = Fixture::new(&[1]);
+    fixture.click("Full screen");
+    open_menu(&fixture, 1, -40.0);
+    assert!(fixture.shows(MENU), "the menu is cut off");
+    // It gets the click, and not the tab below it.
+    fixture.click_at(fixture.at(1, 50.0, -25.0));
+    let calls = fixture.take();
+    assert!(calls.contains(&PointerMoved(1)) && calls.contains(&PointerButton(true)), "{calls:?}");
+}
+
+/// The window is moved up for its text field, below the tabs. What opens while typing, like a list of
+/// completions, is no reason to have its content cover them.
+fn tabs_stay_in_reach_while_typing_with_a_popup() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+    fixture.click("Full screen");
+    let place = fixture.at(2, 0.0, 0.0).y;
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_toplevel(2);
+    global.set_text_input_y(SIZE.1 - 30.0);
+    global.set_text_input_height(20.0);
+    global.set_text_input_active(true);
+    fixture.settle();
+    assert!(fixture.at(2, 0.0, 0.0).y < place, "not moved up");
+    open_menu(&fixture, 2, 100.0);
+    fixture.settle();
+    assert!(fixture.at(2, 0.0, 0.0).y < place, "not moved up anymore");
+    let calls = fixture.click(&title(1));
+    assert!(calls.contains(&Activate(1)), "{calls:?}");
+}
+
+/// Its title bar would be below the tabs. A client that leaves again and again gets its way.
+fn client_that_leaves_full_screen_is_sent_back() {
+    let fixture = Fixture::new(&[1]);
+    fixture.click("Full screen");
+    let leave = || {
+        fixture.change(1, |toplevel| toplevel.fullscreen = true);
+        fixture.take();
+        fixture.change(1, |toplevel| toplevel.fullscreen = false);
+        fixture.take()
+    };
+    for _ in 0..3 {
+        assert_eq!(leave(), [SetFullscreen(1, true)]);
+    }
+    assert_eq!(leave(), [], "without an end");
+    // Much later it is the user who leaves.
+    for _ in 0..5 {
+        fixture.settle();
+    }
+    assert_eq!(leave(), [SetFullscreen(1, true)]);
 }
 
 fn minimized_window_is_hidden() {
@@ -1035,28 +1146,31 @@ fn minimized_windows_of_a_demo_come_back() {
 /// chosen. It does not get the keyboard by that.
 fn chosen_input_method_window_is_raised() {
     let fixture = Fixture::new(&[1]);
-    fixture.open(WaylandToplevel { input_method: true, ..toplevel(2) });
-    for mode in ["Windows", "Full screen"] {
-        // The other window covers it.
-        fixture.raise_all(&[1]);
-        fixture.assert_on_top(1);
+    // It is above all other windows, so only another one of its kind can cover it.
+    for id in [2, 3] {
+        fixture.open(WaylandToplevel { input_method: true, ..toplevel(id) });
+    }
+    let choose = |id| {
         // The compositor only ends the minimized state of such a window.
-        fixture.change(2, |toplevel| toplevel.minimized = true);
+        fixture.change(id, |toplevel| toplevel.minimized = true);
+        assert_eq!(fixture.click(&title(id)), [Activate(id)]);
+        fixture.change(id, |toplevel| toplevel.minimized = false);
+        fixture.assert_on_top(id);
+    };
+    for mode in ["Windows", "Full screen"] {
         fixture.click(mode);
-        assert_eq!(fixture.click(&title(2)), [Activate(2)], "{mode}");
-        fixture.change(2, |toplevel| toplevel.minimized = false);
-        fixture.assert_on_top(2);
-        fixture.assert_keys_go_to_a_window();
+        for id in [2, 3, 2] {
+            choose(id);
+            fixture.assert_keys_go_to_a_window();
+        }
     }
     // Keys that the list has stay there.
     fixture.click("Windows");
-    fixture.raise_all(&[1]);
-    fixture.change(2, |toplevel| toplevel.minimized = true);
     fixture.click_background();
-    fixture.click(&title(2));
-    fixture.change(2, |toplevel| toplevel.minimized = false);
-    fixture.assert_on_top(2);
-    fixture.assert_keys_go_to_the_list();
+    for id in [3, 2] {
+        choose(id);
+        fixture.assert_keys_go_to_the_list();
+    }
 }
 
 /// `main.rs` goes by this to know which window was used last.
@@ -1083,6 +1197,10 @@ const TESTS: &[(&str, fn())] = &[
     ("resized_window_stays_in_reach", resized_window_stays_in_reach),
     ("active_tab_stays_in_sight", active_tab_stays_in_sight),
     ("wheel_scrolls_the_tabs", wheel_scrolls_the_tabs),
+    ("press_on_the_launcher_closes_a_menu", press_on_the_launcher_closes_a_menu),
+    ("menu_reaches_over_the_tabs", menu_reaches_over_the_tabs),
+    ("tabs_stay_in_reach_while_typing_with_a_popup", tabs_stay_in_reach_while_typing_with_a_popup),
+    ("client_that_leaves_full_screen_is_sent_back", client_that_leaves_full_screen_is_sent_back),
     ("minimized_window_is_hidden", minimized_window_is_hidden),
     ("minimized_window_comes_back", minimized_window_comes_back),
     ("minimized_window_is_hidden_in_full_screen_mode", minimized_window_is_hidden_in_full_screen_mode),

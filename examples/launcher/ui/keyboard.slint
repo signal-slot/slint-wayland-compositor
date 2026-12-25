@@ -9,7 +9,7 @@ import { WaylandCompositor } from "@wayland_compositor";
 // or the first, which has typed already and must not type once more.
 //
 // For all keys together, as the key at the finger can be another one after a change of the page.
-global Fingers {
+export global Fingers {
     // The touch-finger-id of the finger that is down, zero for none and for a mouse.
     property <int> down;
     // The one Slint released although it may still be down, and where it was in the window.
@@ -141,6 +141,9 @@ export component Keyboard inherits Rectangle {
     out property <int> toplevel;
     // The user has put it away although there is something to type into.
     property <bool> put-away: root.wanted && root.dismissed;
+    // The keyboard went because the user has put it away, and not with what it typed into. Until
+    // it is there again.
+    out property <bool> put-away-by-user;
 
     // The toplevel that keys go to, zero if there is none.
     in property <int> active-toplevel;
@@ -166,6 +169,7 @@ export component Keyboard inherits Rectangle {
         root.let-go();
         root.dismissed = root.text-field;
         root.called-for = 0;
+        root.put-away-by-user = true;
         root.shown = false;
     }
     public function bring-back() {
@@ -289,7 +293,9 @@ export component Keyboard inherits Rectangle {
     // Outlasts by-keys like `shown` does, for the keyboard not to change before it goes.
     property <bool> by-keys-shown;
     changed shown => {
-        if !root.shown {
+        if root.shown {
+            root.put-away-by-user = false;
+        } else {
             root.start();
         }
     }
