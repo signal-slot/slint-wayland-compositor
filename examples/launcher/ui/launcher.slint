@@ -42,7 +42,8 @@ global Style {
 }
 
 // Whether the keys of the list are in use, for the selected entry to be marked. A finger has no
-// use for the mark: an arrow key brings it, and a tap takes it away.
+// use for the mark: Tab or an arrow key brings it, and a tap takes it away. Only what is marked is
+// started by a key.
 global ListKeys {
     in-out property <bool> in-use;
 }
@@ -768,7 +769,7 @@ export component LauncherWindow inherits Window {
     // mode. It clears the window, which costs less than a black rectangle over the decoration.
     background: black;
 
-    // Keyboard navigation state: the entry launched with the Return key.
+    // Keyboard navigation state: the entry launched with Return or Space while it is marked.
     property <int> current-item: 0;
     property <length> item-height: 5rem;
     property <length> item-spacing: 8px;
@@ -831,6 +832,11 @@ export component LauncherWindow inherits Window {
     forward-focus: key-handler;
 
     key-handler := FocusScope {
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation {
+                ListKeys.in-use = true;
+            }
+        }
         // The keys went into a window.
         changed has-focus => {
             if !self.has-focus {
@@ -849,7 +855,9 @@ export component LauncherWindow inherits Window {
                 return accept;
             }
             if event.text == Key.Return || event.text == " " {
-                if Launcher.entries.length > 0 {
+                // Without a mark nobody has turned to the list: the last window went while
+                // somebody was typing into it.
+                if ListKeys.in-use && Launcher.entries.length > 0 {
                     Launcher.launch(root.current-item);
                 }
                 return accept;
