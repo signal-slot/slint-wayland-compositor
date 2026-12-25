@@ -219,6 +219,9 @@ struct ResizeSettling {
     over: bool,
 }
 
+/// What Slint calls the Escape key.
+const ESCAPE: &str = "\u{1b}";
+
 const EDGE_TOP: u32 = 1;
 const EDGE_BOTTOM: u32 = 2;
 const EDGE_LEFT: u32 = 4;
@@ -470,6 +473,12 @@ pub struct State {
     unflushed: bool,
     /// The surface that was last told about the drag that is going on.
     drag_over: Option<WlSurface>,
+    /// A drag was given up while a button was down, see [`State::give_up_drag()`]. Until all
+    /// buttons are up, no client gets the pointer.
+    drag_given_up: bool,
+    /// The press of Escape that gave up a drag went to no client, so neither does what follows of
+    /// that key until it is up.
+    escape_kept: bool,
     /// The client that was scrolled last, and what is left in either direction of what it was to
     /// be told in 120ths of a notch, which are whole.
     scrolled: (Option<ClientId>, [f32; 2]),
@@ -616,6 +625,8 @@ impl State {
             held_pointer: None,
             unflushed: false,
             drag_over: None,
+            drag_given_up: false,
+            escape_kept: false,
             scrolled: (None, [0.0; 2]),
             toplevels: Vec::new(),
             next_id: 1,
@@ -1879,13 +1890,20 @@ impl State {
         }
         // While a button is down, the UI reports the pointer to the toplevel the button
         // went down in. What is dragged is meant for the toplevel the pointer is over.
-        if self.dragging {
+        if self.dragging || self.drag_given_up {
             if let Some((left, top)) = self.item_positions.get(&id) {
                 match self.toplevel_at(left + x, top + y) {
                     Some(target) => (id, x, y) = target,
                     None => return self.pointer_leave(),
                 }
             }
+        }
+        // The button of a drag that was given up is still down. A client that got the pointer now
+        // would get the release of a press it never saw: it has to wait for that.
+        if self.drag_given_up {
+            self.pointer_over = Some((id, x, y));
+            self.look_under_pointer = true;
+            return;
         }
         let Some(entry) = self.entry(id) else { return };
         if entry.moving || self.resize.is_some() {
@@ -2105,22 +2123,7 @@ impl State {
     /// told that there is nothing to paste anymore.
     fn end_what_lost_its_source(&mut self) {
         if self.offers.has_lost_drag() {
-            let offers = self.offers.take_drag_offers();
-            crate::receive::refuse_drag(&self.display_handle.backend_handle(), self, offers);
-            // Away from the target, or it would get the pointer with the end of the drag.
-            let Some(pointer) = self.seat.get_pointer() else { return };
-            self.move_pointer(None, pointer.current_location());
-            let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
-            pointer.unset_grab(self, serial, time);
-            pointer.frame(self);
-            self.offers.drag_ended();
-            // What is under the pointer gets it once the button is up.
-            self.look_under_pointer = true;
-            // The press became the drag. If its window went along, follow_destroyed() must not take
-            // that for a press that is left, and release the button.
-            if self.pressed_toplevel.is_some_and(|id| self.entry(id).is_none()) {
-                self.pressed_toplevel = None;
-            }
+            self.give_up_drag();
         }
         if self.offers.take_lost_selection(SelectionTarget::Clipboard) {
             clear_data_device_selection(&self.display_handle, &self.seat);
@@ -2128,6 +2131,36 @@ impl State {
         if self.offers.take_lost_selection(SelectionTarget::Primary) {
             clear_primary_selection(&self.display_handle, &self.seat);
         }
+    }
+
+    /// Ends the drag that is going on without a drop, and tells whether there was one. Its target
+    /// gets `leave`, its source `cancelled` if it still exists, and the icon goes.
+    ///
+    /// The button is still down then. Its press became the drag, so no client is to see it go up,
+    /// or anything else of the pointer before that.
+    fn give_up_drag(&mut self) -> bool {
+        let Some(pointer) = self.seat.get_pointer().filter(|_| self.has_drag_grab()) else { return false };
+        // Or smithay would take the end for a drop, wherever the pointer is by then.
+        let offers = self.offers.take_drag_offers();
+        crate::receive::refuse_drag(&self.display_handle.backend_handle(), self, offers);
+        // Away from the target, or it would get the pointer with the end of the drag.
+        self.move_pointer(None, pointer.current_location());
+        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
+        pointer.unset_grab(self, serial, time);
+        pointer.frame(self);
+        self.offers.drag_ended();
+        // What is under the pointer gets it once the button is up. A window that was kept from the
+        // drag is not known to have it: kept_from_drag stays for pointer_button() to find.
+        self.look_under_pointer = true;
+        self.drag_given_up = !self.buttons_down.is_empty();
+        // The press is over for the clients, see has_press(), but its window is still the one whose
+        // item tells when the button goes up: if it goes first, end_pointer_use() has to find it.
+        // If it went along with the drag, follow_destroyed() must not take that for a press that
+        // is left and release the button, or what is below would get the pointer right away.
+        if self.pressed_toplevel.is_some_and(|id| self.entry(id).is_none()) {
+            self.pressed_toplevel = None;
+        }
+        true
     }
 
     /// The surface of the toplevel that was activated last, if it still is the active one.
@@ -2238,7 +2271,14 @@ impl State {
         // Clients are only told about changes.
         let changed = if pressed { self.buttons_down.insert(button) } else { self.buttons_down.remove(&button) };
         if !changed {
-            return;
+            if !(pressed && self.drag_given_up) {
+                return;
+            }
+            // The button of a drag that was given up goes down again, so it was up meanwhile: the
+            // item that would have told is gone with its window. This is a press like any other.
+            self.pointer_button(button, false);
+            self.follow_pointer();
+            self.buttons_down.insert(button);
         }
         self.release_pointer();
         if self.buttons_down.is_empty() {
@@ -2262,6 +2302,7 @@ impl State {
         }
         if self.buttons_down.is_empty() {
             self.pressed_toplevel = None;
+            self.drag_given_up = false;
             for entry in self.toplevels.iter_mut().filter(|t| t.moving) {
                 entry.moving = false;
                 self.dirty.insert(entry.id);
@@ -2447,6 +2488,19 @@ impl State {
     }
 
     pub fn key(&mut self, text: &str, pressed: bool) {
+        // Escape gives up a drag, which clients do not do themselves: they get the key and ignore
+        // it. Whoever has the keyboard is not told about a key that was used up like this, be it
+        // its press, its repetition or its release. An Escape that a client has as down since
+        // before the drag is that client's: its repetition gives up nothing, and it goes up there.
+        if text == ESCAPE {
+            if pressed && !self.pressed_keys.contains_key(ESCAPE) && self.give_up_drag() {
+                self.escape_kept = true;
+            }
+            if self.escape_kept {
+                self.escape_kept = pressed;
+                return;
+            }
+        }
         let Some(keymap) = &self.keymap else { return };
         if !pressed {
             let released = self.released_keys(keymap, text);
@@ -2523,6 +2577,8 @@ impl State {
 
     /// The part of it that a grab of the pointer can ask for.
     fn send_key_releases(&mut self) {
+        // The release of Escape may come to another item of the UI, or never.
+        self.escape_kept = false;
         let keys: Vec<(String, Keycode)> = self.pressed_keys.drain().collect();
         for (name, keycode) in keys {
             self.note_gone_press(name);
@@ -2896,11 +2952,13 @@ impl State {
     /// The serial of the request is not looked at: smithay only compares it with that of the
     /// grab, which is another one while a popup has the grab and gone after a move.
     fn has_press(&self, toplevel: &ToplevelSurface) -> bool {
-        self.pressed_toplevel.is_some() && self.pressed_toplevel == self.id_of(toplevel)
+        // The press of a drag that was given up is over, though its button is still down.
+        !self.drag_given_up && self.pressed_toplevel.is_some() && self.pressed_toplevel == self.id_of(toplevel)
     }
 
     /// Whether a client can start a drag from this surface of its own: only with the press that is
-    /// going on in one of its toplevels, and only if nothing is being dragged yet.
+    /// going on in one of its toplevels, and only if nothing is being dragged yet and that press
+    /// did not become a drag that was given up.
     ///
     /// Unlike for a move, the surface need not be part of the toplevel with the press: a menu may
     /// have closed since. smithay looks at the serial, which is no secret and stays that of the
@@ -2908,7 +2966,9 @@ impl State {
     /// UI that dragging is over.
     pub fn can_start_drag(&self, origin: &WlSurface) -> bool {
         let pressed = self.pressed_toplevel.and_then(|id| self.entry(id));
-        pressed.is_some_and(|entry| entry.surface().id().same_client_as(&origin.id())) && !self.has_drag_grab()
+        let own = pressed.is_some_and(|entry| entry.surface().id().same_client_as(&origin.id()));
+        // Not with the press of a drag that was given up either.
+        own && !self.drag_given_up && !self.has_drag_grab()
     }
 
     /// Whether the pointer is that of a drag.
