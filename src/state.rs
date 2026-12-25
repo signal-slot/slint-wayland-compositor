@@ -470,6 +470,8 @@ pub struct State {
     gpu_memory_limit: usize,
     /// Toplevels the UI has to be updated about.
     dirty: HashSet<u32>,
+    /// All toplevels are to be taken for `dirty`.
+    all_dirty: bool,
     /// Events waiting to be delivered to the UI, filled by [`State::queue`].
     pub events: Vec<Event>,
     /// A handler has been set. Until then only what is current is kept of the events.
@@ -599,6 +601,7 @@ impl State {
             shm_freed: false,
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
             dirty: HashSet::new(),
+            all_dirty: false,
             events: Vec::new(),
             has_handler: false,
             display_handle,
@@ -643,7 +646,8 @@ impl State {
         // This has to come first: get_popup_toplevel_coords() panics where this is an error, which
         // is when a popup further up has no parent.
         let root = find_popup_root_surface(&popup).ok();
-        let toplevel = root.and_then(|root| self.toplevels.iter().find(|t| *t.surface() == root));
+        // One that is hidden has no item. The position is from before, and the UI may place it anew.
+        let toplevel = root.and_then(|root| self.toplevels.iter().find(|t| t.announced && *t.surface() == root));
         let Some(&(x, y)) = toplevel.and_then(|toplevel| self.item_positions.get(&toplevel.id)) else {
             return positioner.get_geometry();
         };
@@ -723,8 +727,10 @@ impl State {
         self.events.push(event);
     }
 
+    /// Has the next `refresh()` look at all toplevels. A client can cause this any number of times in
+    /// one go, so it must not take longer with more toplevels.
     pub fn mark_all_dirty(&mut self) {
-        self.dirty.extend(self.toplevels.iter().map(|t| t.id));
+        self.all_dirty = true;
     }
 
     /// Queues events that tell how everything is, for a UI that was just bound: it would not
@@ -935,6 +941,9 @@ impl State {
         }
         if std::mem::take(&mut self.drag_changed) {
             self.queue(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
+        }
+        if std::mem::take(&mut self.all_dirty) {
+            self.dirty.extend(self.toplevels.iter().map(|t| t.id));
         }
         let mut dirty: Vec<u32> = self.dirty.drain().collect();
         dirty.sort_unstable();
@@ -2020,6 +2029,10 @@ impl State {
     /// be told. To be called before it gets the keyboard, as the protocols have it: `focus_changed()`
     /// comes after. Without a client, the next one is told in any case.
     fn tell_selections(&mut self, client: Option<Client>) {
+        // smithay makes no offers then, and looking for them goes through all objects of the client.
+        if self.offers.is_focused(client.as_ref()) {
+            return;
+        }
         set_data_device_focus(&self.display_handle, &self.seat, client.clone());
         set_primary_focus(&self.display_handle, &self.seat, client.clone());
         self.offers.focus_changed(&self.display_handle.backend_handle(), client.as_ref());
@@ -2496,8 +2509,9 @@ impl State {
     /// Marks a toplevel as put aside. Clients are not told, it is the UI that hides it.
     pub fn set_minimized(&mut self, id: u32, minimized: bool) {
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
-        entry.minimized = minimized;
-        self.dirty.insert(id);
+        if std::mem::replace(&mut entry.minimized, minimized) != minimized {
+            self.dirty.insert(id);
+        }
         if minimized {
             let surface = entry.surface().clone();
             self.deactivate(id);
@@ -2694,6 +2708,8 @@ impl State {
     fn set_toplevel_state(&mut self, id: u32, which: xdg_toplevel::State, on: bool, send: bool) {
         let output_size = self.output_size;
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
+        let told = |entry: &ToplevelEntry| (entry.maximized, entry.fullscreen, entry.told_size());
+        let before = told(entry);
         // Only a request of a client is not sent right away. Before it is announced, the UI has no
         // size to save.
         if on && !send && entry.announced && !entry.maximized && !entry.fullscreen {
@@ -2717,7 +2733,10 @@ impl State {
         if due && toplevel.is_initial_configure_sent() {
             send_configure(toplevel, self.output_size);
         }
-        self.dirty.insert(id);
+        // Or a UI that sets a state whenever it is told of a change would never come to rest.
+        if told(entry) != before {
+            self.dirty.insert(id);
+        }
     }
 
     /// Whether the press that is going on was given to this toplevel, its popups or subsurfaces.
