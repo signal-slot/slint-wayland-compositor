@@ -25,6 +25,8 @@
 
 slint::include_modules!();
 
+mod window_name;
+
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -435,6 +437,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|(entry, _)| LauncherEntry { title: entry.title.into(), description: entry.description.into() })
             .collect::<VecModel<_>>(),
     ));
+
+    launcher.on_window_name(|title, app_id| window_name::window_name(&title, &app_id).into());
 
     let output = compositor.clone();
     let client_backend = std::env::var("SLINT_CLIENT_BACKEND").unwrap_or_else(|_| "winit".into());

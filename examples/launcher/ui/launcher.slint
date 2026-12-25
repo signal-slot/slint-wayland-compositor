@@ -23,6 +23,8 @@ export global Launcher {
     callback launch(int);
     // A toplevel became the active one, whoever activated it.
     callback activated(id: int);
+    // What to call a window: one line, which is never empty.
+    pure callback window-name(title: string, app-id: string) -> string;
 
     // The toplevel that was chosen last. The count tells when: one can be chosen again.
     out property <int> chosen;
@@ -283,6 +285,8 @@ component ClientWindow inherits Rectangle {
     property <length> bar-height: (toplevel.server-decorated && !root.fill) || root.restorable ? 48px : 0px;
     // The buttons at the right end of the title bar.
     property <length> buttons-width: 96px;
+    // A floating window is no narrower than its buttons and a part to drag it by.
+    property <length> least-width: root.bar-height > 0 && !root.fill ? root.buttons-width + 48px : 0px;
     // Where the title bar ends to the eye: the buttons stay in the window of the launcher, as
     // long as there is room for them and for a part to drag the window by.
     property <length> bar-width: clamp(root.drag-right - root.x, min(root.width, 120px + root.buttons-width), root.width);
@@ -354,12 +358,23 @@ component ClientWindow inherits Rectangle {
         root.float-y += delta-y - root.lift;
         root.lift = 0;
     }
-    // A move leaves enough of the title bar in the window of the launcher to drag it back by:
-    // all of its height, and 120px of its width.
     function move(delta-x: length, delta-y: length) {
         root.drag(delta-x, delta-y);
-        root.float-x = max(120px + root.buttons-width - root.width, min(root.float-x, root.drag-right - 120px));
-        root.float-y = max(0px, min(root.float-y, root.drag-bottom - 48px));
+        root.keep-in-reach();
+    }
+    // Leaves enough of the title bar in the window of the launcher to drag the window back by:
+    // all of its height, and 120px of its width beside the buttons. One that is too narrow for
+    // that stays in on the left as a whole.
+    function keep-in-reach() {
+        root.float-x = max(min(0px, 120px + root.buttons-width - root.width), min(root.float-x, root.drag-right - 120px));
+        root.float-y = max(0px, min(root.float-y - root.lift, root.drag-bottom - 48px)) + root.lift;
+    }
+    // Resizing goes wherever the pointer does, also out of the window of the launcher.
+    property <bool> being-resized: toplevel.resize-edges != 0;
+    changed being-resized => {
+        if !root.being-resized && !root.fill {
+            root.keep-in-reach();
+        }
     }
 
     function apply-mode() {
@@ -405,7 +420,7 @@ component ClientWindow inherits Rectangle {
     property <length> pixel: 1phx;
     x: root.fill ? root.area-x : round(root.float-x / root.pixel) * root.pixel;
     y: root.fill ? root.area-y : round((root.float-y - root.lift) / root.pixel) * root.pixel;
-    width: root.fill ? root.area-width : root.transitioning ? root.float-width : surface.width;
+    width: root.fill ? root.area-width : max(root.least-width, root.transitioning ? root.float-width : surface.width);
     height: root.fill ? root.area-height
         : root.transitioning ? root.float-height + self.bar-height : surface.height + self.bar-height;
     animate x, y, width, height { duration: root.move-duration; easing: ease-in-out; }
@@ -548,7 +563,7 @@ component ClientWindow inherits Rectangle {
             overflow: elide;
             color: toplevel.activated ? Palette.accent-foreground : Palette.foreground;
             font-weight: 500;
-            text: toplevel.title != "" ? toplevel.title : toplevel.app-id;
+            text: Launcher.window-name(toplevel.title, toplevel.app-id);
         }
 
         // A window that fills the area has no use for being out of the way of others.
@@ -571,6 +586,24 @@ component ClientWindow inherits Rectangle {
             x: root.bar-width - self.width;
             clicked => {
                 WaylandCompositor.close(toplevel.id);
+            }
+        }
+    }
+
+    // Beside a client that is narrower than its title bar.
+    if surface.width < root.least-width: Rectangle {
+        x: surface.width;
+        y: root.bar-height;
+        width: root.width - self.x;
+        height: root.height - self.y;
+        background: Style.card;
+
+        TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    surface.activate();
+                    root.raise();
+                }
             }
         }
     }
@@ -662,6 +695,11 @@ component WindowTab inherits Rectangle {
     changed shown-at => {
         root.show();
     }
+    // The width of the part of the row that is to be seen.
+    in property <length> row-width;
+    changed row-width => {
+        root.show();
+    }
     // A new tab has its place only after the row was laid out.
     property <bool> fresh: true;
     Timer {
@@ -702,7 +740,7 @@ component WindowTab inherits Rectangle {
         font-size: 0.82rem;
         font-weight: 500;
         color: root.active ? Palette.accent-foreground : toplevel.minimized ? Style.secondary-text : Palette.foreground;
-        text: toplevel.title != "" ? toplevel.title : toplevel.app-id;
+        text: Launcher.window-name(toplevel.title, toplevel.app-id);
     }
 
     CloseButton {
@@ -755,7 +793,7 @@ component MinimizedEntry inherits Rectangle {
             overflow: elide;
             font-size: 0.82rem;
             font-weight: 500;
-            text: root.toplevel.title != "" ? root.toplevel.title : root.toplevel.app-id;
+            text: Launcher.window-name(root.toplevel.title, root.toplevel.app-id);
         }
     }
 }
@@ -831,6 +869,12 @@ export component LauncherWindow inherits Window {
 
     forward-focus: key-handler;
 
+    // A tap beside everything else: the keys go to the list as before, unmarked.
+    function background-tapped() {
+        ListKeys.in-use = false;
+        key-handler.focus();
+    }
+
     key-handler := FocusScope {
         focus-gained(reason) => {
             if reason == FocusReason.tab-navigation {
@@ -865,11 +909,9 @@ export component LauncherWindow inherits Window {
             reject
         }
 
-        // A tap beside everything else: the keys go to the list as before, unmarked.
         TouchArea {
             clicked => {
-                ListKeys.in-use = false;
-                key-handler.focus();
+                root.background-tapped();
             }
         }
     }
@@ -1042,6 +1084,20 @@ export component LauncherWindow inherits Window {
         width: root.width - self.x;
         height: root.area-bottom;
 
+        // Below the tabs, as `tabs` only scrolls by a wheel that goes sideways.
+        TouchArea {
+            x: 0;
+            y: 0;
+            height: root.tab-height;
+            scroll-event(event) => {
+                tabs.content-x = clamp(tabs.content-x + event.delta-y, tabs.width - tabs.content-width, 0px);
+                accept
+            }
+            clicked => {
+                root.background-tapped();
+            }
+        }
+
         // Scrolls when there are more tabs than fit, and to the one of the active window.
         tabs := Flickable {
             x: 0;
@@ -1058,8 +1114,9 @@ export component LauncherWindow inherits Window {
                 self.content-x = max(self.content-x, min(0px, self.width - self.content-width));
             }
 
+            // Of a tab that is wider than the row the beginning, which has the name.
             function reveal(left: length, right: length) {
-                if left - 6px < -self.content-x {
+                if left - 6px < -self.content-x || right - left + 12px > self.width {
                     self.content-x = 6px - left;
                 } else if right + 6px > self.width - self.content-x {
                     self.content-x = self.width - right - 6px;
@@ -1078,6 +1135,7 @@ export component LauncherWindow inherits Window {
 
                 for toplevel in WaylandCompositor.toplevels: WindowTab {
                     toplevel: toplevel;
+                    row-width: tabs.width;
                     reveal(left, right) => {
                         tabs.reveal(left, right);
                     }
