@@ -3,8 +3,8 @@
 
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use wayland_client::backend::WaylandError;
@@ -211,6 +211,8 @@ pub struct State {
     subsurface: Option<wl_surface::WlSurface>,
     /// The subsurface that one is in, if it is not in the window itself.
     outer_subsurface: Option<wl_surface::WlSurface>,
+    /// Who waits to be told that this client is up to date.
+    catching_up: Vec<Sender<()>>,
 }
 
 /// The surfaces besides the window that [`State::paint_part`] draws.
@@ -1184,9 +1186,27 @@ type Command = Box<dyn FnOnce(&mut State, &QueueHandle<State>) + Send>;
 
 /// The handle a test has on a client.
 pub struct Client {
-    commands: Sender<Command>,
+    /// Shared only with `CatchUp`, weakly: the thread of the client ends with this handle.
+    commands: Arc<Sender<Command>>,
     pub connection: Connection,
     pub log: Arc<Mutex<Log>>,
+}
+
+/// Asks a client whether it is up to date.
+pub struct CatchUp(Weak<Sender<Command>>);
+
+impl CatchUp {
+    /// The answer comes, or the channel closes, once the client has run all it was told to do
+    /// before, and has read all the compositor sent until it handled that. Neither happens while
+    /// the client is kept busy by a command. `None` if the client was dropped.
+    pub fn ask(&self) -> Option<Receiver<()>> {
+        let commands = self.0.upgrade()?;
+        let (answer, answered) = channel();
+        // Fails if the thread of the client has ended, which closes the channel.
+        let _ =
+            commands.send(Box::new(move |state: &mut State, _: &QueueHandle<State>| state.catching_up.push(answer)));
+        Some(answered)
+    }
 }
 
 impl Client {
@@ -1260,6 +1280,7 @@ impl Client {
             subsurface_role: None,
             subsurface: None,
             outer_subsurface: None,
+            catching_up: Vec::new(),
         };
         std::thread::spawn(move || {
             let mut queue = connection.new_event_queue::<State>();
@@ -1272,6 +1293,16 @@ impl Client {
                     return;
                 }
                 state.in_flight.clear();
+                if !state.catching_up.is_empty() {
+                    // Once more, for what was sent in answer to what the client just said.
+                    if queue.roundtrip(&mut state).is_err() {
+                        return;
+                    }
+                    for answer in state.catching_up.drain(..) {
+                        // The test may have stopped waiting.
+                        let _ = answer.send(());
+                    }
+                }
                 if let (None, Some(manager), Some(seat)) = (&state.data_device, &state.data_device_manager, &state.seat)
                 {
                     state.data_device = Some(manager.get_data_device(seat, &qh, ()));
@@ -1290,7 +1321,12 @@ impl Client {
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
-        Self { commands, connection: handle, log }
+        Self { commands: Arc::new(commands), connection: handle, log }
+    }
+
+    /// What [`CatchUp::ask()`] needs, without keeping the client.
+    pub fn catch_up_handle(&self) -> CatchUp {
+        CatchUp(Arc::downgrade(&self.commands))
     }
 
     /// Runs something on the thread of the client.

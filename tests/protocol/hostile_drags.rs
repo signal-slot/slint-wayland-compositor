@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Sender};
+use std::time::Duration;
 
 use slint_wayland_compositor::Toplevel;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
@@ -31,7 +32,8 @@ fn ask<T: Send + 'static>(
     let (send, answer) = channel();
     client.run(move |state, qh| send.send(command(state, qh)).unwrap());
     let result = RefCell::new(None);
-    fixture.wait("the client", || {
+    // Some commands wait for the compositor a thousand times, see `CHANGES`.
+    fixture.wait_up_to(Duration::from_secs(60), "the client", || {
         *result.borrow_mut() = answer.try_recv().ok();
         result.borrow().is_some()
     });
