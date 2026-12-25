@@ -38,6 +38,9 @@ Keyboard button calls it up: the button is there whenever a window is in use and
 not. The keyboard then sends keys, and has a row more with Esc, Tab, Ctrl (for the next key only)
 and the arrows. It does so only while the window it was called up for is in use, and until Hide.
 
+Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the
+other keys, and an arrow or Backspace after Ctrl, type once.
+
 ## On a board, without a windowing system
 
 ```sh

@@ -54,6 +54,9 @@ export component KeyCap inherits Rectangle {
     // Smaller for a label that is too long for its key on a narrow keyboard.
     in property <length> font-size: 20px;
     callback tapped;
+    // The finger is not on the key anymore, or not known to be. Can come more than once, and
+    // not at all: when a touch gets lost, and when the key goes away.
+    callback let-go;
 
     // The press that is going on began on this key.
     property <bool> armed;
@@ -69,6 +72,7 @@ export component KeyCap inherits Rectangle {
     accessible-label: root.text;
     accessible-action-default => {
         root.tapped();
+        root.let-go();
     }
 
     Text {
@@ -79,6 +83,10 @@ export component KeyCap inherits Rectangle {
 
     touch := TouchArea {
         pointer-event(event) => {
+            // Whatever release this is: with two fingers down nobody knows about the first.
+            if event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.up || self.mouse-x < 0 || self.mouse-x >= self.width || self.mouse-y < 0 || self.mouse-y >= self.height {
+                root.let-go();
+            }
             if event.button != PointerEventButton.left {
                 return;
             }
@@ -155,6 +163,7 @@ export component Keyboard inherits Rectangle {
     property <bool> dismissed;
 
     function put-away-now() {
+        root.let-go();
         root.dismissed = root.text-field;
         root.called-for = 0;
         root.shown = false;
@@ -240,6 +249,7 @@ export component Keyboard inherits Rectangle {
         root.by-keys-shown = root.by-keys;
         let toplevel = root.by-keys ? root.called-for : WaylandCompositor.text-input-toplevel;
         if root.toplevel != toplevel {
+            root.let-go();
             root.toplevel = toplevel;
             root.dismissed = false;
         }
@@ -250,17 +260,21 @@ export component Keyboard inherits Rectangle {
         }
     }
     function start() {
+        root.let-go();
         root.shift = false;
         root.control = false;
         root.page = root.purpose == "digits" || root.purpose == "number" || root.purpose == "phone" || root.purpose == "pin" || root.purpose == "date" || root.purpose == "time" || root.purpose == "datetime" ? "digits" : "letters";
     }
     changed wanted => {
+        root.let-go();
         if root.wanted {
             root.dismissed = false;
         }
         root.follow();
     }
+    // Also when another window becomes the active one.
     changed by-keys => {
+        root.let-go();
         root.control = false;
         root.follow();
     }
@@ -305,7 +319,37 @@ export component Keyboard inherits Rectangle {
         }
         root.control = false;
     }
+    // A key that is down until the finger leaves it. The client repeats it, like that of any
+    // keyboard, and so never faster than it can follow: presses made up here would pile up in a
+    // busy client, which would go on deleting after the finger was lifted.
+    property <string> held;
+    function hold(key: string) {
+        root.let-go();
+        if root.control {
+            // Ctrl is for one key press, not for as many as the client makes of it.
+            root.press(key);
+        } else if root.wanted {
+            WaylandCompositor.key(key, true);
+            root.held = key;
+            held-too-long.restart();
+        }
+    }
+    function let-go() {
+        if root.held != "" {
+            WaylandCompositor.key(root.held, false);
+            root.held = "";
+        }
+    }
+    // Slint does not always tell that a finger was lifted, and what is deleted is gone.
+    held-too-long := Timer {
+        interval: 3s;
+        running: root.held != "";
+        triggered => {
+            root.let-go();
+        }
+    }
     function show-page(page: string) {
+        root.let-go();
         root.page = page;
         root.shift = false;
     }
@@ -402,7 +446,10 @@ export component Keyboard inherits Rectangle {
                 horizontal-stretch: 1;
                 text: arrow.sign;
                 tapped => {
-                    root.press(arrow.key);
+                    root.hold(arrow.key);
+                }
+                let-go => {
+                    root.let-go();
                 }
             }
         }
@@ -454,7 +501,10 @@ export component Keyboard inherits Rectangle {
                 text: "Backspace";
                 font-size: min(20px, self.width / 6);
                 tapped => {
-                    root.press(Key.Backspace);
+                    root.hold(Key.Backspace);
+                }
+                let-go => {
+                    root.let-go();
                 }
             }
         }
@@ -545,7 +595,10 @@ export component Keyboard inherits Rectangle {
                 text: "Backspace";
                 font-size: min(20px, self.width / 6);
                 tapped => {
-                    root.press(Key.Backspace);
+                    root.hold(Key.Backspace);
+                }
+                let-go => {
+                    root.let-go();
                 }
             }
 
