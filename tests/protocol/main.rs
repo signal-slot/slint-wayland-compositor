@@ -33,6 +33,7 @@ mod late_handler;
 mod late_pointer;
 mod lost_source;
 mod menu_focus;
+mod menu_other_window;
 mod menu_pointer;
 mod menu_switch;
 mod old_drags;
@@ -3368,6 +3369,18 @@ const TESTS: &[(&str, fn())] = &[
         several_windows::typing_reaches_a_popup_and_then_its_window,
     ),
     ("several_windows_a_popup_stays_with_its_window", several_windows::a_popup_stays_with_its_window),
+    (
+        "menu_other_window_stays_when_the_other_window_is_closed",
+        menu_other_window::stays_when_the_other_window_is_closed,
+    ),
+    (
+        "menu_other_window_stays_when_the_other_window_is_hidden",
+        menu_other_window::stays_when_the_other_window_is_hidden,
+    ),
+    (
+        "menu_other_window_stays_when_the_other_window_asks_to_be_moved",
+        menu_other_window::stays_when_the_other_window_asks_to_be_moved,
+    ),
     ("idle_inhibitor_of_a_visible_toplevel_is_told", idle_inhibitor_of_a_visible_toplevel_is_told),
     ("idle_inhibitor_counts_once_its_window_shows", idle_inhibitor_counts_once_its_window_shows),
     ("idle_is_not_inhibited_by_a_minimized_toplevel", idle_is_not_inhibited_by_a_minimized_toplevel),
