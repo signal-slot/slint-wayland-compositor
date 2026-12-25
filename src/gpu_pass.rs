@@ -7,7 +7,6 @@
 //! This knows nothing of Wayland: the caller says which points of the source belong to the
 //! corners of the copy. The OpenGL context is the one Slint renders with, and Slint is not told
 //! that somebody else uses it: whatever is touched is put back ([`SavedState`]).
-#![cfg_attr(not(test), expect(dead_code, reason = "GpuImporter is to use this for buffers that need it"))]
 
 use std::ffi::{c_void, CStr};
 use std::num::NonZeroU32;
@@ -102,6 +101,13 @@ impl Targets {
         for target in self.textures.iter_mut().filter_map(Option::take) {
             pass.gl.DeleteTextures(1, &target.id.get());
         }
+    }
+
+    /// The textures there are, the one that was drawn last first.
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<NonZeroU32> {
+        let in_order = [self.textures[1 - self.next], self.textures[self.next]];
+        in_order.into_iter().flatten().map(|target| target.id).collect()
     }
 }
 
@@ -720,22 +726,22 @@ fn read_log(get: impl FnOnce(i32, *mut i32, *mut gl::types::GLchar)) -> String {
 /// `cargo test --lib gpu_pass -- --nocapture` shows. With `REQUIRE_GPU_PASS_TESTS` set, as in CI,
 /// they fail instead.
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use smithay::backend::egl::ffi as egl_ffi;
     use smithay::backend::egl::ffi::egl;
 
     use super::*;
 
     /// An OpenGL ES context that is current on this thread, without a surface.
-    struct Context {
+    pub struct Context {
         display: egl::types::EGLDisplay,
         context: egl::types::EGLContext,
-        gl: gl::Gles2,
+        pub gl: gl::Gles2,
         es3: bool,
     }
 
     impl Context {
-        fn new() -> Option<Self> {
+        pub fn new() -> Option<Self> {
             // SAFETY: nothing else is current on the thread of a test.
             let context = unsafe { Self::create() };
             let required = std::env::var_os("REQUIRE_GPU_PASS_TESTS").is_some();
@@ -795,7 +801,7 @@ mod tests {
             versions.into_iter().map(|es3| unsafe { Pass::with_version(self.gl.clone(), es3) }.unwrap()).collect()
         }
 
-        fn texture(&self, format: u32, (width, height): (u32, u32), pixels: &[u8]) -> NonZeroU32 {
+        pub fn texture(&self, format: u32, (width, height): (u32, u32), pixels: &[u8]) -> NonZeroU32 {
             let gl = &self.gl;
             // SAFETY: the context is current. Rows of three bytes per pixel are not padded.
             unsafe {
@@ -817,7 +823,7 @@ mod tests {
             Source { texture, size: picture.size, opaque: false }
         }
 
-        fn read(&self, texture: NonZeroU32, size: (u32, u32)) -> Picture {
+        pub fn read(&self, texture: NonZeroU32, size: (u32, u32)) -> Picture {
             let gl = &self.gl;
             let mut pixels = vec![[0; 4]; (size.0 * size.1) as usize];
             // SAFETY: the context is current, and there is room for four bytes per pixel.
@@ -861,9 +867,9 @@ mod tests {
     }
 
     #[derive(Debug, PartialEq)]
-    struct Picture {
+    pub struct Picture {
         size: (u32, u32),
-        pixels: Vec<[u8; 4]>,
+        pub pixels: Vec<[u8; 4]>,
     }
 
     impl Picture {

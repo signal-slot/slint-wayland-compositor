@@ -121,7 +121,7 @@ pub struct View {
     pub height: f32,
     /// What the client drew, usually larger than the logical size when the output is scaled.
     ///
-    /// If the client drew it into a buffer on the GPU, the image is not a copy: it is good
+    /// If the client drew it into a buffer on the GPU, the image is only borrowed: it is good
     /// only as long as the compositor reports it, so until the next [`Event`] that says
     /// something else about the toplevel, and only in the window the compositor is bound to.
     /// An image kept for longer shows nothing, or what another client has drawn.
@@ -274,7 +274,8 @@ pub enum RefusalReason {
     /// With this buffer, the buffers of all clients would take more than they may, see
     /// [`Compositor::set_shm_memory_limit`] and [`Compositor::set_gpu_memory_limit`]. A
     /// buffer in shared memory is shown as soon as there is room for it. A buffer on the
-    /// GPU is also refused like this when there are 4096 of them already.
+    /// GPU is also refused like this when there are 4096 of them already. One that exists is not
+    /// shown when there is no room for the copy it takes to crop, rotate or flip it, until there is.
     MemoryLimit,
 }
 
@@ -1047,8 +1048,8 @@ impl Compositor {
     }
 
     /// Sets how much memory the copies of the shared memory buffers of all clients may
-    /// take together, in bytes. The default is 1 GiB; buffers on the GPU are not copied
-    /// and do not count. A copy takes four bytes per pixel.
+    /// take together, in bytes. The default is 1 GiB; buffers on the GPU do not count. A
+    /// copy takes four bytes per pixel.
     ///
     /// A buffer that does not fit is not shown, which [`Event::BufferRefused`] tells, and
     /// is shown when there is room for it. With a limit below what is in use, the largest
@@ -1068,7 +1069,12 @@ impl Compositor {
     /// Sets how much memory the buffers on the GPU of all clients may take together, in
     /// bytes, counted as four bytes per pixel. The default is 2 GiB.
     ///
-    /// The memory is the clients' own, the limit keeps them from asking for all of it.
+    /// The memory is the clients' own, the limit keeps them from asking for all of it. Of a
+    /// buffer that a client has cropped, rotated or flipped (with a viewport or a buffer
+    /// transform), up to two copies are made on the GPU for each surface that shows it, of the
+    /// size of what is shown. They count as well, and without room for them the surface is not
+    /// shown until there is, which [`Event::BufferRefused`] tells.
+    ///
     /// A client is refused the dmabuf that does not fit when it creates it. A buffer of a
     /// driver's own protocol (the `bind-wayland-display` feature) that does not fit is not
     /// shown. Buffers that exist stay when the limit is lowered.
@@ -1530,7 +1536,7 @@ impl Compositor {
     /// - The event handler ([`Compositor::set_event_handler`]): the one set before is
     ///   replaced, and setting another later stops the updates of the UI.
     /// - The rendering notifier of the window of the component, which is how buffers on the
-    ///   GPU get shown without copying them and how clients are paced by the frames of
+    ///   GPU get shown and how clients are paced by the frames of
     ///   Slint. Do not set one, before or after: depending on the renderer, the later one
     ///   replaces the earlier or is not installed, and `bind()` ignores the error Slint has
     ///   for a second one. With a renderer that never calls it (Slint's software renderer,
