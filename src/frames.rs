@@ -63,8 +63,20 @@ impl FrameWait {
     /// `follows_rendering` says that Slint tells when it has rendered. If it does not, there
     /// is nothing to wait for, and every tick of the timer is taken for a frame.
     pub fn is_due(&self, now: Duration, occasion: Occasion, follows_rendering: bool, minimized: bool) -> bool {
+        self.is_due_in(self.in_frame, now, occasion, follows_rendering, minimized)
+    }
+
+    /// The same for what is a part of something else that was in the frame or not.
+    pub fn is_due_in(
+        &self,
+        in_frame: bool,
+        now: Duration,
+        occasion: Occasion,
+        follows_rendering: bool,
+        minimized: bool,
+    ) -> bool {
         match occasion {
-            Occasion::Rendered => self.in_frame && !minimized,
+            Occasion::Rendered => in_frame && !minimized,
             Occasion::Timer => self.due_in(now, follows_rendering, minimized) == Some(Duration::ZERO),
         }
     }

@@ -1,7 +1,7 @@
 //! Keeps buffers on the GPU that commits need which are not applied yet.
 //!
-//! What a synchronized subsurface commits waits until its parent commits. The client may destroy
-//! the buffer of such a commit meanwhile, and no surface shows it yet, so there is nothing else
+//! What a synchronized subsurface commits waits until its parent commits, and any commit can wait
+//! for a barrier (`crate::fifo`) or behind one that does. The client may destroy the buffer of such a commit meanwhile, and no surface shows it yet, so there is nothing else
 //! that tells that its texture or what it is to be made of is still needed. smithay does not let
 //! others see the commits that wait. [`Attached`] goes through the same queue as they do and has
 //! the only strong reference to the id of the buffer: it is gone as soon as the commit is.
@@ -23,7 +23,7 @@ struct Attached {
     /// The commit has another buffer than the one before, or takes the buffer away. If not, the
     /// one before is still needed.
     replaces: bool,
-    /// Only of commits that wait, and only if something is kept for the buffer.
+    /// Only if something is kept for the buffer.
     _buffer: Option<Arc<ObjectId>>,
 }
 
@@ -46,17 +46,17 @@ pub fn track_surface<D: 'static>(
     list_for: for<'a> fn(&'a mut D, &ObjectId) -> Option<&'a mut WaitingBuffers>,
 ) {
     add_pre_commit_hook::<D, _>(surface, move |state, _, surface| {
-        let waits = is_sync_subsurface(surface);
+        let with_parent = is_sync_subsurface(surface);
         with_states(surface, |states| {
             let buffer = match &states.cached_state.get::<SurfaceAttributes>().pending().buffer {
                 None => return,
-                Some(BufferAssignment::NewBuffer(buffer)) if waits => Some(buffer.id()),
-                Some(_) => None,
+                Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer.id()),
+                Some(BufferAssignment::Removed) => None,
             };
             let buffer = buffer.and_then(|id| {
                 let list = list_for(state, &id)?;
                 let buffer = Arc::new(id);
-                list.note(surface, &buffer);
+                list.note(surface, &buffer, with_parent);
                 Some(buffer)
             });
             *states.cached_state.get::<Attached>().pending() = Attached { replaces: true, _buffer: buffer };
@@ -68,23 +68,31 @@ pub fn track_surface<D: 'static>(
     });
 }
 
-/// The buffers of commits that wait for the parent of their surface.
+/// The buffer of a commit that is not applied yet.
+struct Waiting {
+    buffer: Weak<ObjectId>,
+    /// It is applied with a commit of the parent.
+    with_parent: bool,
+}
+
+/// The buffers of commits that wait.
 #[derive(Default)]
 pub struct WaitingBuffers {
     /// By surface, as smithay may keep the commits of one that is destroyed. There are no more
     /// for each than commits can wait, see `crate::limits`, and the last one that ended.
-    surfaces: HashMap<ObjectId, (WlSurface, Vec<Weak<ObjectId>>)>,
+    surfaces: HashMap<ObjectId, (WlSurface, Vec<Waiting>)>,
     /// Those that are destroyed.
     destroyed: Vec<ObjectId>,
 }
 
 impl WaitingBuffers {
-    /// Notes the buffer of a commit that is going to wait.
-    fn note(&mut self, surface: &WlSurface, buffer: &Arc<ObjectId>) {
+    /// Notes the buffer of a commit that may have to wait. If it does not, `buffer` is gone right
+    /// after this.
+    fn note(&mut self, surface: &WlSurface, buffer: &Arc<ObjectId>, with_parent: bool) {
         let (_, buffers) = self.surfaces.entry(surface.id()).or_insert_with(|| (surface.clone(), Vec::new()));
         // Commits that were applied or replaced are gone.
-        buffers.retain(|buffer| buffer.strong_count() > 0);
-        buffers.push(Arc::downgrade(buffer));
+        buffers.retain(|waiting| waiting.buffer.strong_count() > 0);
+        buffers.push(Waiting { buffer: Arc::downgrade(buffer), with_parent });
     }
 
     /// A surface is gone, and its commits are never applied.
@@ -99,13 +107,16 @@ impl WaitingBuffers {
         if dead.is_empty() && self.destroyed.is_empty() {
             return false;
         }
-        // Without a parent there is nothing to wait for, be it that the parent is destroyed or
-        // that the surface is no subsurface anymore.
+        // What is to be applied with the parent has nothing to wait for without one, be it that
+        // the parent is destroyed or that the surface is no subsurface anymore.
         let waiting: HashSet<Arc<ObjectId>> = self
             .surfaces
             .values()
-            .filter(|(surface, _)| get_parent(surface).is_some())
-            .flat_map(|(_, buffers)| buffers.iter().filter_map(Weak::upgrade))
+            .flat_map(|(surface, buffers)| {
+                let has_parent = get_parent(surface).is_some();
+                let waiting = buffers.iter().filter(move |waiting| has_parent || !waiting.with_parent);
+                waiting.filter_map(|waiting| waiting.buffer.upgrade())
+            })
             .collect();
         let ended: Vec<ObjectId> = self.destroyed.extract_if(.., |buffer| !waiting.contains(buffer)).collect();
         self.destroyed.extend(dead.extract_if(.., |buffer| waiting.contains(buffer)));
@@ -133,7 +144,9 @@ mod tests {
     use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
     use smithay::reexports::wayland_server::{Client, DataInit, Display};
     use smithay::wayland::buffer::BufferHandler;
-    use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+    use smithay::wayland::compositor::{
+        add_blocker, Barrier, CompositorClientState, CompositorHandler, CompositorState,
+    };
     use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
     use smithay::wayland::viewporter::ViewporterState;
     use smithay::{delegate_compositor, delegate_single_pixel_buffer, delegate_viewporter};
@@ -160,6 +173,8 @@ mod tests {
         /// the importer does for those of a driver's protocol.
         hold_as: Option<(i32, i32)>,
         held: HashMap<ObjectId, (i32, i32)>,
+        /// What the commits from now on wait for, as `crate::fifo` has it.
+        barrier: Option<Barrier>,
     }
 
     #[derive(Default)]
@@ -181,10 +196,17 @@ mod tests {
 
         fn new_surface(&mut self, surface: &WlSurface) {
             track_surface(surface, |server: &mut Self, buffer| {
-                if let Some(size) = server.hold_as {
+                // The content of one that is destroyed is gone.
+                let exists = server.handle.backend_handle().object_info(buffer.clone()).is_ok();
+                if let Some(size) = server.hold_as.filter(|_| exists) {
                     server.held.insert(buffer.clone(), size);
                 }
                 Some(&mut server.waiting)
+            });
+            add_pre_commit_hook::<Self, _>(surface, |server, _, surface| {
+                if let Some(barrier) = &server.barrier {
+                    add_blocker(surface, barrier.clone());
+                }
             });
             self.surfaces.push(surface.clone());
         }
@@ -305,6 +327,7 @@ mod tests {
                 stand_ins: StandIns::default(),
                 hold_as: None,
                 held: HashMap::new(),
+                barrier: None,
             };
             SinglePixelBufferState::new::<Server>(&handle);
             ViewporterState::new::<Server>(&handle);
@@ -411,6 +434,20 @@ mod tests {
             self.queue.dispatch_pending(&mut self.app).unwrap();
             assert!(self.connection.protocol_error().is_none());
             self.app.released
+        }
+
+        /// Has the commits from now on wait, once those from before are handled.
+        fn hold_commits(&mut self) {
+            self.frame();
+            self.server.barrier = Some(Barrier::new(false));
+        }
+
+        /// Applies the commits that waited, and those behind them.
+        fn release_commits(&mut self) {
+            self.server.barrier.take().unwrap().signal();
+            let client = self.server.surfaces[0].client().unwrap();
+            let handle = self.server.handle.clone();
+            client.get_data::<ServerClient>().unwrap().0.blocker_cleared(&mut self.server, &handle);
         }
 
         /// How many destroyed buffers are kept because a commit waits.
@@ -532,6 +569,71 @@ mod tests {
         assert_eq!((f.frame(), f.kept()), (0, 0), "shown without the parent");
         f.commit_and_destroy(&f.child);
         assert_eq!((f.frame(), f.kept()), (1, 0), "this one did not wait");
+    }
+
+    #[test]
+    fn buffers_of_commits_that_wait_for_a_barrier_are_kept() {
+        let mut f = Fixture::new();
+        f.hold_commits();
+        f.commit_and_destroy(&f.parent);
+        assert_eq!((f.frame(), f.kept()), (0, 1), "it waits, without a parent of its surface");
+        // This one waits for nothing but the one before it.
+        let barrier = f.server.barrier.take();
+        f.commit_and_destroy(&f.parent);
+        assert_eq!((f.frame(), f.kept()), (0, 2));
+        f.server.barrier = barrier;
+        f.release_commits();
+        assert_eq!((f.frame(), f.kept()), (1, 0), "the last one is shown");
+    }
+
+    #[test]
+    fn buffers_are_given_up_when_the_commits_that_waited_are_applied() {
+        let mut f = Fixture::new();
+        f.hold_commits();
+        // The buffer of the child waits with the commit of the parent.
+        f.commit_and_destroy(&f.child);
+        f.commit_and_destroy(&f.parent);
+        f.commit_and_destroy(&f.parent);
+        assert_eq!((f.frame(), f.kept()), (0, 3));
+        assert_eq!((f.frame(), f.kept()), (0, 3), "they still wait");
+        f.release_commits();
+        assert_eq!((f.frame(), f.kept()), (1, 0), "the last ones are shown");
+        for surface in [&f.child, &f.parent] {
+            surface.attach(None, 0, 0);
+            surface.commit();
+        }
+        assert_eq!((f.frame(), f.kept()), (3, 0));
+    }
+
+    #[test]
+    fn buffers_that_wait_for_a_barrier_are_given_up_with_the_surface_or_the_client() {
+        for with_client in [false, true] {
+            let mut f = Fixture::new();
+            f.hold_commits();
+            f.commit_and_destroy(&f.parent);
+            f.commit_and_destroy(&f.parent);
+            assert_eq!((f.frame(), f.kept()), (0, 2));
+            if with_client {
+                f.socket.shutdown(std::net::Shutdown::Both).unwrap();
+            } else {
+                f.parent.destroy();
+            }
+            assert_eq!((f.frame(), f.kept()), (2, 0));
+            assert!(f.server.waiting.surfaces.is_empty());
+        }
+    }
+
+    /// Like one of a driver's protocol, of which smithay cannot tell the size anymore.
+    #[test]
+    fn destroyed_buffer_that_waited_for_a_barrier_is_shown_if_its_content_is_held() {
+        let mut f = Fixture::new();
+        f.hold_commits();
+        f.server.hold_as = Some((6, 4));
+        f.commit_and_destroy(&f.parent);
+        assert_eq!((f.frame(), f.shown(0)), (0, None));
+        f.release_commits();
+        assert_eq!((f.frame(), f.shown(0)), (0, Some(((6, 4), true))));
+        assert_eq!(f.released(), 0, "the client has heard of nothing");
     }
 
     #[test]

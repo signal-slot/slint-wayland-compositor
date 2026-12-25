@@ -60,7 +60,7 @@ impl Scene {
     }
 
     /// The window has as many configures without an answer as are allowed.
-    fn fill(&self) {
+    pub fn fill(&self) {
         self.hostile.run(|state, _| state.ignore_configures = true);
         self.change_decoration(MAX_CONFIGURES);
     }
