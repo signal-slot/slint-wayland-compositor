@@ -887,6 +887,34 @@ fn minimized_windows_of_a_demo_come_back() {
     fixture.assert_keys_go_to_a_window();
 }
 
+/// Its window never becomes the active one, so nothing about it says to raise it but that it was
+/// chosen. It does not get the keyboard by that.
+fn chosen_input_method_window_is_raised() {
+    let fixture = Fixture::new(&[1]);
+    fixture.open(WaylandToplevel { input_method: true, ..toplevel(2) });
+    for mode in ["Windows", "Full screen"] {
+        // The other window covers it.
+        fixture.raise_all(&[1]);
+        fixture.assert_on_top(1);
+        // The compositor only ends the minimized state of such a window.
+        fixture.change(2, |toplevel| toplevel.minimized = true);
+        fixture.click(mode);
+        assert_eq!(fixture.click(&title(2)), [Activate(2)], "{mode}");
+        fixture.change(2, |toplevel| toplevel.minimized = false);
+        fixture.assert_on_top(2);
+        fixture.assert_keys_go_to_a_window();
+    }
+    // Keys that the list has stay there.
+    fixture.click("Windows");
+    fixture.raise_all(&[1]);
+    fixture.change(2, |toplevel| toplevel.minimized = true);
+    fixture.click_background();
+    fixture.click(&title(2));
+    fixture.change(2, |toplevel| toplevel.minimized = false);
+    fixture.assert_on_top(2);
+    fixture.assert_keys_go_to_the_list();
+}
+
 /// `main.rs` goes by this to know which window was used last.
 fn activations_by_the_compositor_are_told() {
     let fixture = Fixture::new(&[1, 2]);
@@ -935,6 +963,7 @@ const TESTS: &[(&str, fn())] = &[
     ("windows_of_a_demo_are_raised_together", windows_of_a_demo_are_raised_together),
     ("covered_active_window_is_raised", covered_active_window_is_raised),
     ("minimized_windows_of_a_demo_come_back", minimized_windows_of_a_demo_come_back),
+    ("chosen_input_method_window_is_raised", chosen_input_method_window_is_raised),
     ("activations_by_the_compositor_are_told", activations_by_the_compositor_are_told),
 ];
 

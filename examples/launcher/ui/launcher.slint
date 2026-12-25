@@ -31,7 +31,8 @@ export global Launcher {
     out property <int> choices;
     // Gives the keyboard to a toplevel that is activated as well. Its item takes it by itself
     // only when it becomes the active one, and it may be that already while the list has the
-    // keyboard. Nothing is kept for a window that is not there yet.
+    // keyboard. The window of an input method gets no keys: it comes to the front instead.
+    // Nothing is kept for a window that is not there yet.
     public function give-keys(id: int) {
         self.chosen = id;
         self.choices += 1;
@@ -249,9 +250,14 @@ component ClientWindow inherits Rectangle {
     }
     property <int> choices: Launcher.choices;
     changed choices => {
-        // An input method types into the others and leaves the keyboard to them.
-        if Launcher.chosen == toplevel.id && !toplevel.input-method && !surface.has-focus {
-            surface.focus();
+        if Launcher.chosen == toplevel.id {
+            // An input method types into the others and leaves the keyboard to them. Its window
+            // never becomes the active one, so being chosen is what brings it to the front.
+            if toplevel.input-method {
+                root.raise();
+            } else if !surface.has-focus {
+                surface.focus();
+            }
         }
     }
     in property <length> area-x;
@@ -754,6 +760,14 @@ component MinimizedEntry inherits Rectangle {
     height: toplevel.minimized ? 48px : 0px;
     visible: toplevel.minimized;
 
+    function bring-back() {
+        WaylandCompositor.activate(root.toplevel.id);
+        // The item of another window takes the keyboard by itself, once it is the active one.
+        if root.toplevel.input-method {
+            Launcher.give-keys(root.toplevel.id);
+        }
+    }
+
     Rectangle {
         y: parent.height - self.height;
         height: 40px;
@@ -766,14 +780,14 @@ component MinimizedEntry inherits Rectangle {
             mouse-cursor: pointer;
             clicked => {
                 ListKeys.in-use = false;
-                WaylandCompositor.activate(root.toplevel.id);
+                root.bring-back();
             }
         }
 
         accessible-role: button;
         accessible-label: name.text;
         accessible-action-default => {
-            WaylandCompositor.activate(root.toplevel.id);
+            root.bring-back();
         }
 
         MinimizedMark {
