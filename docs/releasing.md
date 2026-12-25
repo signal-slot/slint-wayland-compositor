@@ -1,8 +1,8 @@
 # Publishing 0.1.0
 
-A checklist for the owner. What it says about the tree was checked at commit `917188d` on
+A checklist for the owner. What it says about the tree was checked at commit `934fc60` on
 2026-12-25, on Rust 1.100.1. All commands of step 2 passed there, and with the lock file update of
-step 1 so did clippy, the unit and protocol tests and `cargo package --no-verify`.
+step 1 `cargo package --no-verify` printed no warning.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
 Make the [decisions](#2-decide-before-publishing) first: they can change the code.
@@ -143,6 +143,9 @@ cargo yank --version 0.1.0 slint-wayland-compositor
     `WaylandToplevel.input-method`, and in `WaylandCompositor` the properties `idle-inhibited`,
     `input-method-connected`, `text-input-*` and `drag-*` and the callbacks `item-stacked`,
     `commit-text`, `set-preedit-text` and `delete-surrounding-text`.
+  - `impl Debug for Compositor`, `TextInput::is_sensitive`, `TextInputPurpose::name`, and `From`
+    impls that make `TextInputHints` and `TextInputPurpose` from the protocol's types
+    ([Q4](api-review.md#q4-from-for-protocol-types)).
 - **Removed:** the Rust type `ui::ShellSurfaceItem` is gone and `ui::DragIcon` is there instead:
   Slint generates one only for the last exported component. Exporting another one after `DragIcon`
   would change that again ([Q5](api-review.md#q5-the-module-ui)).
@@ -173,15 +176,27 @@ None of these blocks publishing unless you say so.
   and can also come in 0.1.x.
 - A client that has the pointer and was clicked into since it came can still take the keys with a
   new menu although another window is active. No fix is prepared.
+- A key can keep repeating in the client if Shift or AltGr turns it into a dead key while it is
+  held. No fix is prepared.
+- Characters that the clients' keymap (a US layout unless `XKB_DEFAULT_LAYOUT` and its neighbours
+  say otherwise) has no key for are dropped, as `README.md` says.
+- Several clients that are pasted from while they do not read can together reach the system's limit
+  on file descriptors in flight (often 1024 per user), which the limit per client does not prevent.
+- `mpv --vo=wlshm` makes new shared memory pools while the compositor does not read from it, and
+  may be disconnected at the limit of 512 after a stall of about 11 seconds (extrapolated from 220
+  pools after 5 seconds, not tried).
 - `Compositor::new()` panics, instead of returning an error, when the process cannot start another
   thread (in `async-io`). No fix is prepared.
+- With `bind-wayland-display`, a `Compositor::new()` that runs out of file descriptors can panic,
+  or make every later one in the process fail. Item `libwayland-descriptors` of plan #745 is working
+  on that.
 - With Slint's software renderers, `gpu_buffers_unavailable_reason()` says "Slint has not started
   to render" also while it renders. Cosmetic; prepared, not applied:
 
 ```diff
 --- a/src/state.rs
 +++ b/src/state.rs
-@@ -533 +533 @@
+@@ -540 +540 @@
 -            gpu_unavailable: Some("Slint has not started to render".into()),
 +            gpu_unavailable: Some("Slint has not started to render, or its renderer does not tell when it does".into()),
 ```
@@ -210,7 +225,6 @@ None of these blocks publishing unless you say so.
 
 - The comment on `WaylandToplevel.activated` does not say that `changed` does not fire for a window
   that is active from the start: raise it in `init` too, as `examples/minimal` does.
-- CI does not run `examples/minimal/tests/client_cursor.rs` (step 2 does).
 - The examples in the crate's documentation are marked `ignore`, so the doc tests check nothing.
 - `ci.yml`, unlike `slint-latest.yml`, restricts neither `permissions` nor `persist-credentials`;
   `slint-latest.yml` installs `clippy` and `rustfmt` without using them.
