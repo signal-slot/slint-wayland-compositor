@@ -1766,7 +1766,8 @@ impl State {
         if entry.moving || self.resize.is_some() {
             return;
         }
-        if !entry.mapped {
+        // An application may go on reporting the pointer for a window that is gone from the UI.
+        if !entry.mapped || self.refused.contains_key(&entry.surface().id()) {
             return self.pointer_leave();
         }
         // Popups and subsurfaces are of the same client.
@@ -1784,13 +1785,17 @@ impl State {
         self.move_pointer(focus, location);
     }
 
-    /// Gives the pointer to what is under it once a popup is gone, without waiting for it to
-    /// move. While a button is down it stays with the surface that got the press.
+    /// Gives the pointer to what is under it once a popup or a subsurface is gone, without waiting
+    /// for it to move. While a button is down it stays with the surface that got the press.
     fn follow_pointer(&mut self) {
         if !self.buttons_down.is_empty() || !std::mem::take(&mut self.look_under_pointer) {
             return;
         }
-        let Some((id, x, y)) = self.pointer_over else { return };
+        let Some((id, mut x, mut y)) = self.pointer_over else { return };
+        // The item may have moved since the pointer was reported, which did not move.
+        if let (Some((at_x, at_y)), Some((left, top))) = (self.pointer_position, self.item_positions.get(&id)) {
+            (x, y) = (at_x - left, at_y - top);
+        }
         // The item of a toplevel that was put aside may be gone without a word about the pointer.
         if self.entry(id).is_some_and(|entry| entry.announced && !entry.minimized) {
             self.pointer_motion(id, x, y);
@@ -1802,6 +1807,24 @@ impl State {
     pub fn pointer_on_item(&self) -> Option<(u32, (f32, f32))> {
         let (id, ..) = self.pointer_over.filter(|_| !self.dragging)?;
         Some((id, self.pointer_position?))
+    }
+
+    /// Has the pointer looked up again, as a subsurface was taken out of its tree.
+    pub fn subsurface_removed(&mut self) {
+        self.look_under_pointer = true;
+    }
+
+    /// Has the pointer looked up again if it is on a surface that is about to be destroyed, or on
+    /// a subsurface below that one, which goes from the window with it.
+    fn look_again_if_under_pointer(&mut self, gone: &WlSurface) {
+        let mut under = self.seat.get_pointer().and_then(|pointer| pointer.current_focus());
+        while let Some(surface) = under {
+            if surface == *gone {
+                self.look_under_pointer = true;
+                return;
+            }
+            under = get_parent(&surface);
+        }
     }
 
     /// Tells the UI where in its window to draw what is dragged.
@@ -2924,6 +2947,8 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        // Before smithay takes its subsurfaces from it.
+        self.look_again_if_under_pointer(surface);
         self.output.leave(surface);
         self.images.remove(&surface.id());
         self.needs_redraw |= self.gpu_buffers.remove(&surface.id()).is_some() && !self.dead_buffers.is_empty();
