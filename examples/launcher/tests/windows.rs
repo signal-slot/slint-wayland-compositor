@@ -808,6 +808,19 @@ fn old_window_stays_until_it_is_covered() {
     assert!(fixture.shows(2) && !fixture.shows(1));
 }
 
+/// From now on the compositor answers while the launcher is asking for a toplevel to be activated.
+fn activate_at_once(fixture: &Fixture) {
+    let (toplevels, calls) = (fixture.toplevels.clone(), fixture.calls.clone());
+    fixture.ui.global::<WaylandCompositor>().on_activate(move |id| {
+        calls.borrow_mut().push(Activate(id));
+        for row in 0..toplevels.row_count() {
+            let mut toplevel = toplevels.row_data(row).unwrap();
+            toplevel.activated = toplevel.id == id;
+            toplevels.set_row_data(row, toplevel);
+        }
+    });
+}
+
 /// The first window covers the area from the moment it appears, being larger than that, and goes on
 /// doing so when its client takes the size it is asked for.
 fn first_window_that_starts_out_larger_stays_too() {
@@ -824,15 +837,7 @@ fn first_window_that_starts_out_larger_stays_too() {
             fixture.open(WaylandToplevel { activated: true, ..larger(1) });
         } else {
             // The compositor answers while the item is being created.
-            let (toplevels, calls) = (fixture.toplevels.clone(), fixture.calls.clone());
-            fixture.ui.global::<WaylandCompositor>().on_activate(move |id| {
-                calls.borrow_mut().push(Activate(id));
-                for row in 0..toplevels.row_count() {
-                    let mut toplevel = toplevels.row_data(row).unwrap();
-                    toplevel.activated = toplevel.id == id;
-                    toplevels.set_row_data(row, toplevel);
-                }
-            });
+            activate_at_once(&fixture);
             fixture.toplevels.push(larger(1));
             fixture.run_callbacks();
             // Less than the time after which a window counts as covering the area whatever its size.
@@ -1356,6 +1361,214 @@ fn activations_by_the_compositor_are_told() {
     assert_eq!(fixture.take_activated(), []);
 }
 
+/// Something is dragged to this place, without time going by: a client says what, and where the
+/// pointer is comes from the compositor.
+fn drag_to(fixture: &Fixture, position: LogicalPosition) {
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_drag_x(position.x);
+    global.set_drag_y(position.y);
+    global.set_drag_active(true);
+    fixture.run_callbacks();
+}
+
+fn end_drag(fixture: &Fixture) {
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(false);
+    fixture.run_callbacks();
+}
+
+/// What the launcher calls while something that is dragged rests for this long.
+fn rest(fixture: &Fixture, milliseconds: u64) -> Vec<Call> {
+    fixture.calls.take();
+    // A timer runs once per step at the most.
+    for _ in 0..milliseconds / 10 {
+        mock_elapsed_time(Duration::from_millis(10));
+    }
+    fixture.run_callbacks();
+    fixture.calls.take()
+}
+
+/// The client asks for its window to be moved, and the pointer brings its corner to this place.
+fn move_window(fixture: &Fixture, id: i32, to: LogicalPosition) {
+    let button = PointerEventButton::Left;
+    let position = fixture.at(id, 100.0, 100.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerPressed { position, button });
+    fixture.change(id, |toplevel| toplevel.moving = true);
+    let position = LogicalPosition::new(to.x + 100.0, to.y + 100.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerReleased { position, button });
+    fixture.change(id, |toplevel| toplevel.moving = false);
+}
+
+/// Longer than what opens a window, shorter than twice that.
+const REST: u64 = 900;
+
+/// Whether the compositor would find the window at a place that is in the launcher's window.
+fn can_be_dropped_on(fixture: &Fixture, id: i32) -> bool {
+    let (x, y) = fixture.positions.borrow()[&id];
+    x + SCREEN.0 > 0.0 && y + SCREEN.1 > 0.0
+}
+
+/// The compositor goes by where the items are, and not by what is to be seen.
+fn drags_do_not_reach_windows_that_are_only_tabs() {
+    let fixture = Fixture::new(&[1, 2, 3]);
+    fixture.click("Full screen");
+    let place = fixture.at(3, 0.0, 0.0);
+    drag_to(&fixture, fixture.at(3, SIZE.0 + 50.0, 50.0));
+    assert_eq!([1, 2, 3].map(|id| can_be_dropped_on(&fixture, id)), [false, false, true]);
+    // The one that is activated meanwhile is where it is to be seen.
+    fixture.activate(1);
+    assert_eq!([1, 2, 3].map(|id| can_be_dropped_on(&fixture, id)), [true, false, false]);
+    assert_eq!(fixture.at(1, 0.0, 0.0), place);
+    end_drag(&fixture);
+    assert_eq!([1, 2, 3].map(|id| fixture.at(id, 0.0, 0.0)), [place; 3]);
+
+    // All are to be seen while they float.
+    fixture.click("Windows");
+    let floating = fixture.positions.borrow().clone();
+    drag_to(&fixture, BACKGROUND);
+    assert_eq!(*fixture.positions.borrow(), floating);
+}
+
+/// It is activated while its item is being created, before the launcher notices that it moves.
+fn new_window_can_be_dropped_on() {
+    let fixture = Fixture::new(&[1]);
+    fixture.click("Full screen");
+    let place = fixture.at(1, 0.0, 0.0);
+    drag_to(&fixture, fixture.at(1, 50.0, 50.0));
+    activate_at_once(&fixture);
+    fixture.open(toplevel(2));
+    assert!(fixture.toplevels.row_data(1).unwrap().activated);
+    assert_eq!(fixture.at(2, 0.0, 0.0), place);
+    assert!(!can_be_dropped_on(&fixture, 1));
+    // One that stays in the background is only a tab.
+    fixture.ui.global::<WaylandCompositor>().on_activate(|_| ());
+    fixture.open(toplevel(3));
+    assert!(!can_be_dropped_on(&fixture, 3));
+}
+
+/// Moved away while it is still needed, it would leave black behind.
+fn old_window_stays_in_place_until_it_is_covered() {
+    let (fixture, size) = second_window_just_activated();
+    drag_to(&fixture, fixture.at(2, 50.0, 50.0));
+    assert!(fixture.shows(1) && can_be_dropped_on(&fixture, 1));
+    fixture.change_now(2, |toplevel| resize(toplevel, size));
+    assert!(!fixture.shows(1) && !can_be_dropped_on(&fixture, 1));
+}
+
+fn drag_opens_a_tab() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.click("Full screen");
+    let tab = fixture.find(&title(1)).unwrap();
+    drag_to(&fixture, tab);
+    assert_eq!(rest(&fixture, 600), [], "at once");
+    // It need not be held still.
+    drag_to(&fixture, LogicalPosition::new(tab.x + 3.0, tab.y));
+    assert_eq!(rest(&fixture, 200), [Activate(1)]);
+    fixture.activate(1);
+    assert_eq!(rest(&fixture, REST), [], "the active one");
+
+    // On the way to somewhere else.
+    drag_to(&fixture, fixture.find(&title(2)).unwrap());
+    rest(&fixture, 400);
+    drag_to(&fixture, fixture.at(1, 50.0, 50.0));
+    assert_eq!(rest(&fixture, REST), []);
+    // Without a drag.
+    end_drag(&fixture);
+    fixture.send(WindowEvent::PointerMoved { position: fixture.find(&title(2)).unwrap() });
+    assert_eq!(rest(&fixture, REST), []);
+}
+
+fn drag_opens_the_tab_of_a_minimized_window() {
+    let fixture = Fixture::new(&[1]);
+    fixture.click("Full screen");
+    fixture.minimize(1);
+    drag_to(&fixture, fixture.find(&title(1)).unwrap());
+    assert_eq!(rest(&fixture, REST), [Activate(1)]);
+}
+
+/// Tabs that are scrolled out of the row lie beside it.
+fn drag_opens_no_tab_out_of_sight() {
+    let fixture = Fixture::new(&[1, 2, 3, 4, 5, 6]);
+    fixture.click("Full screen");
+    fixture.ui.window().set_size(LogicalSize::new(800.0, SCREEN.1));
+    fixture.settle();
+    let first = fixture.find(&title(6)).unwrap();
+    // The tabs left of the row are where the heading above the list is.
+    assert_eq!(fixture.find(&title(1)), None);
+    for x in (5..375).step_by(40) {
+        drag_to(&fixture, LogicalPosition::new(x as f32, first.y));
+        assert_eq!(rest(&fixture, REST), [], "at {x}");
+    }
+}
+
+/// The window of an input method can lie over the tabs.
+fn drag_opens_no_tab_below_a_window() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.click("Full screen");
+    let tab = fixture.find(&title(1)).unwrap();
+    fixture.open(WaylandToplevel { server_decorated: false, ..input_method(3) });
+    move_window(&fixture, 3, LogicalPosition::new(tab.x - 20.0, tab.y - 20.0));
+    let start = fixture.at(3, 0.0, 0.0);
+    assert!(start.x < tab.x && start.y < tab.y, "{start:?} does not cover {tab:?}");
+    drag_to(&fixture, tab);
+    assert_eq!(rest(&fixture, REST), []);
+    // The same place without the window.
+    fixture.change(3, |toplevel| toplevel.minimized = true);
+    drag_to(&fixture, LogicalPosition::new(tab.x + 1.0, tab.y));
+    assert_eq!(rest(&fixture, REST), [Activate(1)]);
+}
+
+fn drag_opens_a_minimized_window() {
+    let fixture = Fixture::new(&[1, 2, 3]);
+    fixture.minimize(1);
+    fixture.minimize(2);
+    let entry = fixture.find(&title(1)).unwrap();
+    let below = fixture.find(&title(2)).unwrap();
+    drag_to(&fixture, entry);
+    assert_eq!(rest(&fixture, 600), [], "at once");
+    assert_eq!(rest(&fixture, 200), [Activate(1)]);
+    fixture.activate(1);
+    assert!(fixture.shows(1));
+    // The next entry has moved to where the pointer is.
+    assert_eq!(fixture.find(&title(2)).unwrap(), entry);
+    assert_eq!(rest(&fixture, 2 * REST), []);
+    // It is opened when the pointer comes back for it.
+    drag_to(&fixture, LogicalPosition::new(below.x, below.y + 300.0));
+    drag_to(&fixture, entry);
+    assert_eq!(rest(&fixture, REST), [Activate(2)]);
+}
+
+/// Windows can be moved over the list.
+fn drag_opens_no_minimized_window_below_another() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.minimize(1);
+    let entry = fixture.find(&title(1)).unwrap();
+    move_window(&fixture, 2, LogicalPosition::new(entry.x - 20.0, entry.y - 20.0));
+    let start = fixture.at(2, 0.0, 0.0);
+    assert!(start.x < entry.x && start.y < entry.y, "{start:?} does not cover {entry:?}");
+    drag_to(&fixture, entry);
+    assert_eq!(rest(&fixture, REST), []);
+    // The same place without the window.
+    fixture.remove(2);
+    drag_to(&fixture, LogicalPosition::new(entry.x + 1.0, entry.y));
+    assert_eq!(rest(&fixture, REST), [Activate(1)]);
+}
+
+/// The list of minimized windows shows a few of them and scrolls. Below it are the demos.
+fn drag_opens_no_minimized_window_out_of_sight() {
+    let ids = [1, 2, 3, 4, 5, 6];
+    let fixture = Fixture::new(&ids);
+    for id in ids {
+        fixture.minimize(id);
+    }
+    let (first, second) = (fixture.find(&title(1)).unwrap(), fixture.find(&title(2)).unwrap());
+    assert_eq!(fixture.find(&title(5)), None);
+    let fifth = LogicalPosition::new(first.x, first.y + 4.0 * (second.y - first.y));
+    drag_to(&fixture, fifth);
+    assert_eq!(rest(&fixture, REST), []);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("new_window_is_activated", new_window_is_activated),
     ("new_minimized_window_is_not_activated", new_minimized_window_is_not_activated),
@@ -1410,6 +1623,16 @@ const TESTS: &[(&str, fn())] = &[
     ("minimized_windows_of_a_demo_come_back", minimized_windows_of_a_demo_come_back),
     ("chosen_input_method_window_is_raised", chosen_input_method_window_is_raised),
     ("activations_by_the_compositor_are_told", activations_by_the_compositor_are_told),
+    ("drags_do_not_reach_windows_that_are_only_tabs", drags_do_not_reach_windows_that_are_only_tabs),
+    ("new_window_can_be_dropped_on", new_window_can_be_dropped_on),
+    ("old_window_stays_in_place_until_it_is_covered", old_window_stays_in_place_until_it_is_covered),
+    ("drag_opens_a_tab", drag_opens_a_tab),
+    ("drag_opens_the_tab_of_a_minimized_window", drag_opens_the_tab_of_a_minimized_window),
+    ("drag_opens_no_tab_out_of_sight", drag_opens_no_tab_out_of_sight),
+    ("drag_opens_no_tab_below_a_window", drag_opens_no_tab_below_a_window),
+    ("drag_opens_a_minimized_window", drag_opens_a_minimized_window),
+    ("drag_opens_no_minimized_window_below_another", drag_opens_no_minimized_window_below_another),
+    ("drag_opens_no_minimized_window_out_of_sight", drag_opens_no_minimized_window_out_of_sight),
 ];
 
 fn main() {
