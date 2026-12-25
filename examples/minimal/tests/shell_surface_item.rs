@@ -209,8 +209,8 @@ fn click_and_motion() {
     assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 35.0, 45.0)]);
 
     fixture.move_to(SECOND, 5.0, 6.0);
-    let calls = fixture.take();
-    assert!(calls.contains(&PointerMoved(2, 5.0, 6.0)) && calls.contains(&PointerLeft), "{calls:?}");
+    // No PointerLeft, which would come last and take the pointer from the second one.
+    assert_eq!(fixture.take(), [PointerMoved(2, 5.0, 6.0)]);
     // Where there is no item.
     fixture.move_to(SECOND, 5.0, 300.0);
     assert_eq!(fixture.take(), [PointerLeft]);

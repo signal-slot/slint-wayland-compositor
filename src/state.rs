@@ -178,6 +178,8 @@ struct ToplevelEntry {
     frame: FrameWait,
     /// How many views the UI knows.
     told_views: usize,
+    /// The window geometry and the size the UI was told last, while it shows the toplevel.
+    told_area: Option<(Rectangle<i32, Logical>, Size<i32, Logical>)>,
 }
 
 /// The user is resizing a toplevel at the request of its client.
@@ -429,6 +431,11 @@ pub struct State {
     pointer_origins: [Option<(WlSurface, Point<f64, Logical>)>; 2],
     /// A popup is gone: what is under the pointer has to be looked up again.
     look_under_pointer: bool,
+    /// A toplevel the UI shows has another place or size than before, see `crate::resting_pointer`.
+    pub window_changed: bool,
+    /// The pointer is reported although it did not move, and whether a client was told because
+    /// what it knew was not right anymore.
+    at_rest: Option<bool>,
     /// The buttons that are down. A set, so that a press or release that is reported twice
     /// or not at all cannot leave a move or resize going forever.
     buttons_down: HashSet<u32>,
@@ -581,6 +588,8 @@ impl State {
             pointer_over: None,
             pointer_origins: [None, None],
             look_under_pointer: false,
+            window_changed: false,
+            at_rest: None,
             buttons_down: HashSet::new(),
             pressed_toplevel: None,
             used_with_pointer: Default::default(),
@@ -953,8 +962,12 @@ impl State {
                 let info = self.describe(&self.toplevels[index]);
                 self.toplevels[index].announced = true;
                 self.toplevels[index].told_views = info.views.len();
+                let area = (self.toplevels[index].window.geometry(), self.toplevels[index].told_size());
+                let before = self.toplevels[index].told_area.replace(area);
+                self.window_changed |= before.is_some_and(|before| before != area);
                 self.queue(Event::ToplevelChanged(info));
             } else if std::mem::take(&mut self.toplevels[index].announced) {
+                self.toplevels[index].told_area = None;
                 self.queue(Event::ToplevelRemoved(id));
             }
         }
@@ -1740,7 +1753,8 @@ impl State {
     pub fn set_item_position(&mut self, id: u32, x: f32, y: f32) {
         // Nothing is kept for an id that is not a toplevel, as nothing would forget it.
         if self.entry(id).is_some() {
-            self.item_positions.insert(id, (x, y));
+            let before = self.item_positions.insert(id, (x, y));
+            self.window_changed |= before.is_some_and(|before| before != (x, y));
         }
     }
 
@@ -1817,6 +1831,54 @@ impl State {
         self.move_pointer(focus, location);
     }
 
+    /// The same for a pointer that did not move, after windows did. Nobody is told what is known
+    /// already, also while a menu has the pointer. Returns whether a client was told something.
+    pub fn pointer_rests(&mut self, id: u32, x: f32, y: f32) -> bool {
+        self.at_rest = Some(false);
+        self.pointer_motion(id, x, y);
+        self.at_rest.take() == Some(true)
+    }
+
+    /// Whether no button is down, and nothing is moved or resized.
+    pub fn is_pointer_free(&self) -> bool {
+        self.buttons_down.is_empty() && self.resize.is_none() && !self.toplevels.iter().any(|entry| entry.moving)
+    }
+
+    /// Whether a toplevel is about to change: its client has not answered yet or not drawn in the
+    /// size it was asked for, or the UI is still told a size from before.
+    pub fn is_changing(&self, id: u32) -> bool {
+        self.entry(id).is_some_and(|entry| {
+            let drawn = entry.window.geometry().size;
+            let unanswered = with_states(entry.surface(), |states| {
+                let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return false };
+                let data = data.lock().unwrap();
+                let acked = data.last_acked.as_ref().and_then(|state| state.size);
+                // The last commit answered another size. `keep_size()` changes what was
+                // acknowledged to what is drawn, which is nothing to wait for.
+                !data.pending_configures().is_empty()
+                    || (acked.is_some() && acked != data.current.size && acked != Some(drawn))
+            });
+            unanswered || entry.resize_settling.is_some() || entry.size_before_filling.is_some()
+        })
+    }
+
+    /// Whether the client knows that the pointer is there. It is told positions on the surface.
+    fn knows_pointer(&self, focus: Option<&(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) -> bool {
+        let Some(pointer) = self.seat.get_pointer() else { return true };
+        if self.held_pointer.as_ref().is_some_and(|held| held.motion.is_some()) {
+            return false;
+        }
+        match (focus, &self.pointer_origins[0]) {
+            (None, _) => pointer.current_focus().is_none(),
+            (Some((surface, origin)), Some((known, at))) => {
+                pointer.current_focus().as_ref() == Some(surface)
+                    && known == surface
+                    && location - *origin == pointer.current_location() - *at
+            }
+            _ => false,
+        }
+    }
+
     /// Gives the pointer to what is under it once a popup or a subsurface is gone, without waiting
     /// for it to move. While a button is down it stays with the surface that got the press.
     fn follow_pointer(&mut self) {
@@ -1886,6 +1948,12 @@ impl State {
     }
 
     fn move_pointer(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
+        if self.at_rest.is_some() {
+            if self.knows_pointer(focus.as_ref(), location) {
+                return;
+            }
+            self.at_rest = Some(true);
+        }
         self.pointer_taken_from = None;
         if let Some((surface, stays)) = self.motion_target() {
             let stays = stays || focus.as_ref().is_some_and(|(to, _)| *to == surface);
@@ -3100,6 +3168,7 @@ impl XdgShellHandler for State {
             answered: None,
             frame: FrameWait::default(),
             told_views: 0,
+            told_area: None,
         });
     }
 

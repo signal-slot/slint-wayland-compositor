@@ -1,0 +1,177 @@
+//! Tests of what a client hears of the pointer when windows change under it while it rests.
+
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
+
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model};
+use slint_wayland_compositor::Compositor;
+
+use super::{bound_window, move_to, run_event_loop_for, wait, Client, Grab, Heard, Shared, TestWindow};
+use super::{WaylandCompositor, HEIGHT, ITEM, WIDTH};
+
+/// More than it takes for the pointer to be looked at again after a change.
+const LONG: Duration = Duration::from_millis(500);
+/// A place in the window of the client.
+const PLACE: (f64, f64) = (150.0, 40.0);
+
+fn place() -> (f32, f32) {
+    (ITEM.0 + PLACE.0 as f32, ITEM.1 + PLACE.1 as f32)
+}
+
+fn heard(client: &Shared) -> Vec<Heard> {
+    client.heard.lock().unwrap().clone()
+}
+
+/// What the client is told next, and that this is all.
+fn hears(client: &Shared, expected: &[Heard]) {
+    wait(&format!("{expected:?}"), || heard(client).len() >= expected.len());
+    hears_only(client, expected);
+}
+
+/// Waits for longer than it takes to be told something.
+fn hears_only(client: &Shared, expected: &[Heard]) {
+    run_event_loop_for(LONG);
+    assert_eq!(heard(client), expected);
+    client.heard.lock().unwrap().clear();
+}
+
+fn resize_client(ui: &TestWindow, client: &Shared, width: i32, height: i32) {
+    *client.size.lock().unwrap() = Some((width, height));
+    wait("the new size", || {
+        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+        let shown = toplevels.iter().any(|toplevel| (toplevel.width, toplevel.height) == (width as f32, height as f32));
+        shown
+    });
+}
+
+/// A client with the pointer at `PLACE`, which it knows.
+fn entered(compositor: &Compositor) -> (std::sync::Arc<Shared>, TestWindow) {
+    let client = Client::start(compositor);
+    let ui = bound_window(compositor);
+    move_to(&ui, place());
+    hears(&client, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    (client, ui)
+}
+
+pub fn window_that_moves_under_the_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (client, ui) = entered(&compositor);
+    ui.set_desk_x(-20.0);
+    hears(&client, &[Heard::Motion(PLACE.0 + 20.0, PLACE.1)]);
+    // Steps that follow each other are not told one by one.
+    for step in 1..=10 {
+        ui.set_desk_x(-20.0 + step as f32);
+        run_event_loop_for(Duration::from_millis(10));
+    }
+    wait("the last step", || heard(&client).last() == Some(&Heard::Motion(PLACE.0 + 10.0, PLACE.1)));
+    assert!(heard(&client).len() < 10);
+    client.heard.lock().unwrap().clear();
+    // Away from the pointer.
+    ui.set_desk_x(400.0);
+    hears(&client, &[Heard::Leave]);
+}
+
+pub fn window_that_shrinks_under_the_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (client, ui) = entered(&compositor);
+    // The place on the window stays the same.
+    resize_client(&ui, &client, WIDTH + 50, HEIGHT + 50);
+    hears_only(&client, &[]);
+    resize_client(&ui, &client, 100, HEIGHT);
+    hears(&client, &[Heard::Leave]);
+}
+
+/// The pointer goes to the window that is there now, and only to that one.
+pub fn another_window_comes_under_the_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (first, ui) = entered(&compositor);
+    let second = Client::start(&compositor);
+    wait("the second window", || ui.global::<WaylandCompositor>().get_toplevels().row_count() == 2);
+    // The items are 300 apart.
+    ui.set_desk_x(-300.0);
+    hears(&second, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&first, &[Heard::Leave]);
+    // It has the pointer for good: the next change is told as well.
+    ui.set_desk_x(-310.0);
+    hears(&second, &[Heard::Motion(PLACE.0 + 10.0, PLACE.1)]);
+    hears_only(&first, &[]);
+}
+
+fn press(ui: &TestWindow) {
+    let position = LogicalPosition::new(place().0, place().1);
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+}
+
+fn release(ui: &TestWindow, (x, y): (f32, f32)) {
+    let position = LogicalPosition::new(x, y);
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+}
+
+pub fn nothing_while_a_button_is_down() {
+    let compositor = Compositor::new().unwrap();
+    let (client, ui) = entered(&compositor);
+    press(&ui);
+    hears_only(&client, &[Heard::Button(true)]);
+    ui.set_desk_x(-20.0);
+    resize_client(&ui, &client, WIDTH + 50, HEIGHT);
+    hears_only(&client, &[]);
+    release(&ui, place());
+    hears(&client, &[Heard::Button(false), Heard::Motion(PLACE.0 + 20.0, PLACE.1)]);
+}
+
+pub fn nothing_during_a_drag() {
+    let compositor = Compositor::new().unwrap();
+    let (client, ui) = entered(&compositor);
+    *client.grab.lock().unwrap() = Some(Grab::Drag);
+    press(&ui);
+    wait("the drag", || ui.global::<WaylandCompositor>().get_drag_active());
+    move_to(&ui, (place().0 + 1.0, place().1));
+    wait("the drag to enter", || heard(&client).contains(&Heard::DragEnter));
+    run_event_loop_for(LONG);
+    client.heard.lock().unwrap().clear();
+    ui.set_desk_x(-20.0);
+    resize_client(&ui, &client, WIDTH + 50, HEIGHT);
+    hears_only(&client, &[]);
+}
+
+pub fn nothing_during_a_resize() {
+    let compositor = Compositor::new().unwrap();
+    let (client, ui) = entered(&compositor);
+    *client.grab.lock().unwrap() = Some(Grab::Resize);
+    press(&ui);
+    wait("the pointer to be taken for the resize", || heard(&client).contains(&Heard::Leave));
+    run_event_loop_for(LONG);
+    client.heard.lock().unwrap().clear();
+    for step in 1..=3 {
+        // The client draws in the size it is asked for.
+        let by = 10 * step;
+        move_to(&ui, (place().0 + by as f32, place().1));
+        wait("the size", || {
+            let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+            let shown = toplevels.iter().any(|toplevel| toplevel.width == (WIDTH + by) as f32);
+            shown
+        });
+        ui.set_desk_x(-by as f32);
+    }
+    hears_only(&client, &[]);
+}
+
+/// A client that changes its window so that the pointer is elsewhere on it whenever it is told
+/// where the pointer is.
+pub fn client_that_moves_away_from_the_pointer_comes_to_rest() {
+    let compositor = Compositor::new().unwrap();
+    let (client, ui) = entered(&compositor);
+    client.evasive.store(true, SeqCst);
+    move_to(&ui, (place().0 + 1.0, place().1));
+    // The motion of the user, and three that nobody made.
+    let settles = || {
+        wait("the motions", || heard(&client).len() >= 4);
+        run_event_loop_for(Duration::from_millis(1000));
+        assert_eq!(heard(&client).len(), 4, "it goes on");
+        client.heard.lock().unwrap().clear();
+    };
+    settles();
+    move_to(&ui, (place().0 + 2.0, place().1));
+    settles();
+}

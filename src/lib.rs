@@ -64,6 +64,7 @@ mod popup_order;
 mod popups;
 mod presentation;
 mod receive;
+mod resting_pointer;
 mod state;
 mod text_input;
 mod uncommitted;
@@ -93,6 +94,7 @@ use slint::{Model, VecModel};
 use smithay::reexports::wayland_server::{BindError, Display, ListeningSocket};
 
 use frames::{tick_after, Occasion, TICK};
+use resting_pointer::RestingPointer;
 use state::{ClientState, State};
 pub use text_input::{TextCursor, TextInput, TextInputHints, TextInputPurpose};
 
@@ -424,6 +426,8 @@ struct Inner {
     delivered: std::cell::Cell<bool>,
     /// Makes the window the compositor is bound to render again.
     redraw: RefCell<Option<Box<dyn Fn()>>>,
+    /// Called when a toplevel has another place or size, see `resting_pointer`.
+    window_changed: RefCell<Option<Box<dyn Fn()>>>,
     socket_name: String,
     socket: ListeningSocket,
     /// Duplicates of the file descriptors of the display and the socket, to wait for them.
@@ -472,7 +476,7 @@ impl Drop for Inner {
 impl Inner {
     /// Runs `f` on the compositor state and takes care of everything that results from it.
     fn with<R>(&self, f: impl FnOnce(&mut Display<State>, &mut State) -> R) -> R {
-        let (result, redraw, waiting) = {
+        let (result, redraw, changed, waiting) = {
             let mut core = self.core.borrow_mut();
             let Core { display, state } = &mut *core;
             let result = f(display, state);
@@ -480,7 +484,8 @@ impl Inner {
             state.note_full_sockets();
             // Fails for clients that are gone, which the next dispatch cleans up.
             let _ = display.flush_clients();
-            (result, std::mem::take(&mut state.needs_redraw), state.frames_waiting())
+            let changed = std::mem::take(&mut state.window_changed);
+            (result, std::mem::take(&mut state.needs_redraw), changed, state.frames_waiting())
         };
         if let Some(due) = waiting {
             self.plan_tick(due);
@@ -489,6 +494,11 @@ impl Inner {
         if redraw {
             if let Some(redraw) = &*self.redraw.borrow() {
                 redraw();
+            }
+        }
+        if changed {
+            if let Some(window_changed) = &*self.window_changed.borrow() {
+                window_changed();
             }
         }
         result
@@ -729,6 +739,7 @@ impl Compositor {
             deliveries: std::cell::Cell::new(0),
             delivered: std::cell::Cell::new(false),
             redraw: RefCell::new(None),
+            window_changed: RefCell::new(None),
             socket_name,
             socket,
             display_ready,
@@ -1448,16 +1459,7 @@ impl CursorNudge {
             let Some(nudge) = nudge.upgrade() else { return };
             nudge.pending.set(false);
             let (Some(inner), Some(component)) = (inner.upgrade(), component.upgrade()) else { return };
-            // The callbacks of a component that was bound before keep this alive.
-            if !std::ptr::eq(inner.bound_window.get(), component.window()) {
-                return;
-            }
-            let Some((id, (x, y))) = nudge.pointer.get() else { return };
-            // Not during a drag, a move or a resize, which take the pointer from the client.
-            let on_item = inner.core.borrow().state.pointer_on_item();
-            if on_item.map(|(id, _)| id) != Some(id) {
-                return;
-            }
+            let Some((id, (x, y))) = nudge.position_in(&inner, &component) else { return };
             // The UI may drop the compositor while it handles the motion.
             drop(inner);
             let position = slint::LogicalPosition::new(x, y);
@@ -1465,6 +1467,18 @@ impl CursorNudge {
                 component.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position });
             });
         });
+    }
+
+    /// The toplevel the pointer is on and where that is in the window, if this is the window the
+    /// compositor is bound to.
+    fn position_in<C: slint::ComponentHandle>(&self, inner: &Inner, component: &C) -> Option<(u32, (f32, f32))> {
+        // The callbacks of a component that was bound before keep this alive.
+        if !std::ptr::eq(inner.bound_window.get(), component.window()) {
+            return None;
+        }
+        // Not during a drag, a move or a resize, which take the pointer from the client.
+        let on_item = inner.core.borrow().state.pointer_on_item();
+        self.pointer.get().filter(|(id, _)| on_item.map(|(on, _)| on) == Some(*id))
     }
 
     /// Runs `motion`, and keeps what it reports for the toplevel from its client. That ends
@@ -1488,6 +1502,11 @@ impl CursorNudge {
             return;
         }
         compositor.pointer_motion(id, x, y);
+        self.note_pointer(compositor, id);
+    }
+
+    /// Remembers where the pointer is after it was reported to a toplevel.
+    fn note_pointer(&self, compositor: &Compositor, id: u32) {
         let on_item = compositor.inner.core.borrow().state.pointer_on_item();
         self.pointer.set(on_item.filter(|(on, _)| *on == id));
     }
@@ -1691,6 +1710,10 @@ impl Compositor {
                 cursor_nudge.schedule(&inner, weak.clone());
             }
         })));
+        let resting = Rc::new(RestingPointer::default());
+        let (looking, moving, inner) = (resting.clone(), nudge.clone(), Rc::downgrade(&self.inner));
+        let weak = component.as_weak();
+        self.inner.window_changed.replace(Some(Box::new(move || looking.look_later(&moving, &inner, &weak))));
         let weak = component.as_weak();
         model.text_input.replace(Some(Box::new(move |text_input| {
             let Some(component) = weak.upgrade() else { return };
@@ -1782,8 +1805,8 @@ impl Compositor {
         global.on_item_stacked(move |id, z| c.set_item_stacking(id as u32, z));
         let c = self.clone();
         global.on_resize(move |id, width, height| c.resize(id as u32, width, height));
-        let (c, pointer) = (self.clone(), nudge.clone());
-        global.on_pointer_moved(move |id, x, y| pointer.pointer_moved(&c, id as u32, x, y));
+        let (c, pointer, at_rest) = (self.clone(), nudge.clone(), resting.clone());
+        global.on_pointer_moved(move |id, x, y| at_rest.pointer_moved(&pointer, &c, id as u32, x, y));
         let c = self.clone();
         global.on_pointer_left(move || nudge.pointer_left(&c));
         let c = self.clone();
@@ -1791,7 +1814,10 @@ impl Compositor {
         let c = self.clone();
         global.on_pointer_scrolled(move |dx, dy| c.pointer_axis(dx, dy));
         let c = self.clone();
-        global.on_key(move |text, pressed| c.key(&text, pressed));
+        global.on_key(move |text, pressed| {
+            resting.user_acts();
+            c.key(&text, pressed);
+        });
         let c = self.clone();
         global.on_commit_text(move |text| c.commit_text(&text));
         let c = self.clone();
