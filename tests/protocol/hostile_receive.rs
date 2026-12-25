@@ -16,7 +16,7 @@ const TOO_MANY: usize = 5000;
 const TEXT: &str = "text/plain;charset=utf-8";
 
 /// Two clients with a window each, next to each other. The first one has the keyboard.
-fn two_clients(fixture: &Fixture) -> (Client, Client, u32, u32) {
+pub fn two_clients(fixture: &Fixture) -> (Client, Client, u32, u32) {
     let (first, one) = fixture.client_with_window("one", 100, 100, RED);
     let (second, two) = fixture.client_with_window("two", 100, 100, BLUE);
     fixture.compositor.set_item_position(one.id, 0.0, 0.0);
@@ -61,7 +61,7 @@ fn answer_pings(fixture: &Fixture, client: &Client) {
 }
 
 /// Keeps a client from reading until the sender is dropped.
-fn keep_busy(fixture: &Fixture, client: &Client) -> Sender<()> {
+pub fn keep_busy(fixture: &Fixture, client: &Client) -> Sender<()> {
     let (go, wait) = channel::<()>();
     let (busy, is_busy) = channel();
     client.run(move |_, _| {
@@ -74,7 +74,7 @@ fn keep_busy(fixture: &Fixture, client: &Client) -> Sender<()> {
 
 /// Waits until a client has done everything it was told to before, and the compositor has read
 /// all of its requests.
-fn finish(fixture: &Fixture, client: &Client) {
+pub fn finish(fixture: &Fixture, client: &Client) {
     let (done, is_done) = channel();
     let connection = client.connection.clone();
     client.run(move |_, _| {
@@ -135,7 +135,7 @@ pub fn primary_selection() {
 }
 
 /// Drags something from the first window over the second.
-fn drag(fixture: &Fixture, first: &Client, second: &Client, one: u32) {
+pub fn drag(fixture: &Fixture, first: &Client, second: &Client, one: u32) {
     let compositor = &fixture.compositor;
     compositor.pointer_motion(one, 10.0, 10.0);
     compositor.pointer_button(BTN_LEFT, true);

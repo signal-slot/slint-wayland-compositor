@@ -4110,6 +4110,21 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_files_that_are_not_read_end_only_the_client", hostile_files::that_are_not_read_end_only_the_client),
     ("hostile_files_that_are_not_closed_end_only_the_client", hostile_files::that_are_not_closed_end_only_the_client),
     ("hostile_files_checks_let_files_on_a_disk_be_shown", hostile_files::checks_let_files_on_a_disk_be_shown),
+    (
+        "hostile_files_that_are_not_closed_can_get_the_clipboard",
+        hostile_files::that_are_not_closed_can_get_the_clipboard,
+    ),
+    ("hostile_files_that_are_not_closed_can_be_too_many", hostile_files::that_are_not_closed_can_be_too_many),
+    (
+        "hostile_files_that_are_not_closed_can_get_the_primary_selection",
+        hostile_files::that_are_not_closed_can_get_the_primary_selection,
+    ),
+    ("hostile_files_that_are_not_closed_can_get_a_drag", hostile_files::that_are_not_closed_can_get_a_drag),
+    ("hostile_files_checks_let_sockets_get_the_clipboard", hostile_files::checks_let_sockets_get_the_clipboard),
+    (
+        "hostile_files_checks_let_slow_sockets_get_all_of_the_clipboard",
+        hostile_files::checks_let_slow_sockets_get_all_of_the_clipboard,
+    ),
     ("subsurface_is_a_view_of_its_window", subsurface_is_a_view_of_its_window),
     (
         "subsurface_moves_desynchronized_with_a_commit_of_the_parent",

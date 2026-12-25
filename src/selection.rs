@@ -321,10 +321,14 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
                 return;
             }
         }
+        let is_selection = matches!(request, wl_data_device::Request::SetSelection { .. });
         if let wl_data_device::Request::SetSelection { source, .. } = &request {
             state.offers.selection_asked_for(source.as_ref().map(Resource::id));
         }
         <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, device, request, data, display, data_init);
+        if is_selection {
+            state.offers.selection_told(&display.backend_handle(), client);
+        }
     }
 
     /// Also called when the client disconnects.
@@ -387,12 +391,16 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for State {
         display: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        let is_selection = matches!(request, zwp_primary_selection_device_v1::Request::SetSelection { .. });
         if let zwp_primary_selection_device_v1::Request::SetSelection { source, .. } = &request {
             state.offers.selection_asked_for(source.as_ref().map(Resource::id));
         }
         <PrimarySelectionState as Dispatch<_, _, Self>>::request(
             state, client, device, request, data, display, data_init,
         );
+        if is_selection {
+            state.offers.selection_told(&display.backend_handle(), client);
+        }
     }
 
     /// Also called when the client disconnects.

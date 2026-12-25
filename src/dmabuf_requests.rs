@@ -2,7 +2,8 @@
 //!
 //! smithay 0.7.0 posts an error for a size that is not positive, but goes on with it, and debug
 //! builds panic over what it does then. It asks the file behind a descriptor for its size, which
-//! takes as long as the client likes if that is on a filesystem of its own. It keeps the
+//! takes as long as the client likes if that is on a filesystem of its own. So does closing it,
+//! which is therefore left to `crate::pool_files` for what is not passed on. smithay keeps the
 //! descriptors of planes without a limit, and a reference to every feedback object that was not
 //! destroyed by a request, also after its client is gone.
 //!
@@ -26,6 +27,7 @@ use smithay::reexports::wayland_server::{
 use smithay::wayland::dmabuf::{DmabufData, DmabufFeedbackData, DmabufGlobalData, DmabufParamsData, DmabufState};
 
 use crate::limits::{end_client, identify};
+use crate::pool_files;
 use crate::state::{ClientState, State};
 
 /// How many planes the dmabufs of a client can have together, those included that are not a
@@ -159,9 +161,11 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
                     planes.params.get(&params.id()).is_some_and(|params| params.used)
                 });
                 if is_used == Some(true) {
+                    pool_files::close(fd);
                     return params.post_error(Error::AlreadyUsed, "the parameters were used for a buffer before");
                 }
                 if !is_dmabuf(&fd) {
+                    pool_files::close(fd);
                     with_planes(params, client.id(), |planes| {
                         planes.params.entry(params.id()).or_default().unusable = true;
                     });
@@ -259,9 +263,11 @@ delegate_dispatch!(State: [ZwpLinuxDmabufFeedbackV1: DmabufFeedbackData] => Dmab
 /// involved: what is tested comes before a dmabuf is imported, and nothing is imported here.
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use smithay::backend::allocator::{dmabuf::DmabufFlags, Format, Fourcc, Modifier};
     use smithay::reexports::wayland_server::Display;
@@ -450,6 +456,42 @@ mod tests {
         assert_eq!(answer(&[(offset, 256)], 64, 64, false), [(PARAMS, 1, vec![])]);
         let answer = answer(&[(offset, 256)], 64, 64, true);
         assert_eq!(error(&answer), Some((PARAMS, Error::InvalidWlBuffer as u32)));
+    }
+
+    /// A connection that waits for five seconds when its last descriptor is closed, as the other
+    /// end does not read what is still to be sent.
+    fn lingering() -> (OwnedFd, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        while stream.write(&[0; 1 << 16]).is_ok() {}
+        let linger = libc::linger { l_onoff: 1, l_linger: 5 };
+        let size = size_of::<libc::linger>() as libc::socklen_t;
+        // SAFETY: the option is as large as said, and lives for the call.
+        let set = unsafe {
+            libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), size)
+        };
+        assert_eq!(set, 0);
+        (stream.into(), listener.accept().unwrap().0)
+    }
+
+    #[test]
+    fn planes_that_take_long_to_close_hold_up_nobody() {
+        for is_used in [false, true] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            if is_used {
+                client.add_plane(0, 256);
+                client.create(64, 64, false);
+                assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])]);
+            }
+            let (plane, _other_end) = lingering();
+            client.send(PARAMS, 1, &[0, 0, 256, 0, 0], Some(&plane));
+            drop(plane);
+            let started = Instant::now();
+            server.dispatch(&mut client);
+            assert!(started.elapsed() < Duration::from_secs(2), "took {:?}, {is_used}", started.elapsed());
+        }
     }
 
     #[test]

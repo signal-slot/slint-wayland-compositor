@@ -1,15 +1,20 @@
-//! Files as shared memory that belong to a filesystem in user space, which any user can have and
-//! which need not answer.
+//! Files that belong to a filesystem in user space, which any user can have and which need not
+//! answer: as shared memory, and to have a selection or a drag written into.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 use wayland_client::protocol::wl_shm;
 
+use super::client::Client;
+use super::hostile_receive::{drag, finish, keep_busy, two_clients};
 use super::hostile_requests::Scene;
 use super::*;
 
@@ -164,4 +169,165 @@ pub fn checks_let_files_on_a_disk_be_shown() {
     client.run(move |state, qh| paint_from(&file, state, qh));
     let toplevel = fixture.wait_for_toplevel("one", |t| t.width == 100.0);
     assert_eq!(color_of(&toplevel), BLUE);
+}
+
+/// The type the test client always offers.
+const TEXT: &str = "text/plain;charset=utf-8";
+/// How many requests a client gets that it has not read (`MAX_REQUESTS` in `src/receive.rs`).
+const MAX_REQUESTS: usize = 256;
+
+/// Has a client ask with a file that is not closed, and waits until the compositor has handled
+/// that. It stands still until the filesystem ends if it closes the file itself. Returns whether
+/// there was a filesystem to ask with.
+fn receive_into_file(
+    fixture: &Fixture,
+    client: &Client,
+    receive: impl Fn(&client::State, &str, BorrowedFd) + Send + 'static,
+    mime_type: &'static str,
+    times: usize,
+) -> bool {
+    let Some(filesystem) = Filesystem::new() else { return false };
+    let file = File::options().write(true).open(filesystem.directory.join("pool")).unwrap();
+    let started = Instant::now();
+    let connection = client.connection.clone();
+    let (done, is_done) = std::sync::mpsc::channel();
+    client.run(move |state, _| {
+        for _ in 0..times {
+            receive(state, mime_type, file.as_fd());
+        }
+        connection.roundtrip().expect("the client to be connected");
+        // Closing it here is not what is tested.
+        std::mem::forget(file);
+        done.send(()).unwrap();
+    });
+    fixture.wait("the requests to be handled", || is_done.try_recv().is_ok());
+    fixture.settle();
+    assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+    true
+}
+
+fn receive_clipboard(state: &client::State, mime_type: &str, file: BorrowedFd) {
+    state.offer.as_ref().expect("a clipboard").receive(mime_type.into(), file);
+}
+
+pub fn that_are_not_closed_can_get_the_clipboard() {
+    let fixture = Fixture::new();
+    let (first, second, _, two) = two_clients(&fixture);
+    first.run(|state, qh| state.copy(qh, "from one"));
+    // smithay tells a client about its own selection by itself, without `Source::offer_to()`.
+    fixture.wait("its own text", || first.log(|log| log.clipboard == ["from one"]));
+    let asked = || first.log(|log| log.asked);
+    let before = asked();
+    receive_into_file(&fixture, &first, receive_clipboard, TEXT, 1);
+    fixture.compositor.activate(two);
+    fixture.wait("the text", || second.log(|log| log.clipboard == ["from one"]));
+    // The source is asked, as for any other file.
+    if receive_into_file(&fixture, &second, receive_clipboard, TEXT, 1) {
+        fixture.wait("the source to be asked", || asked() == before + 3);
+    }
+    // One that was not offered is refused by smithay.
+    receive_into_file(&fixture, &second, receive_clipboard, "image/png", 1);
+
+    second.run(|state, _| state.paste_as(vec![TEXT.into()]));
+    fixture.wait("the text once more", || second.log(|log| log.clipboard == ["from one", "from one"]));
+}
+
+/// Beyond the limit the requests are not passed on, and their files are closed all the same.
+pub fn that_are_not_closed_can_be_too_many() {
+    let fixture = Fixture::new();
+    let (first, second, _, two) = two_clients(&fixture);
+    first.run(|state, qh| state.copy(qh, "from one"));
+    fixture.wait("its own text", || first.log(|log| log.clipboard == ["from one"]));
+    fixture.compositor.activate(two);
+    fixture.wait("the text", || second.log(|log| log.clipboard == ["from one"]));
+    fixture.settle();
+    let asked = first.log(|log| log.asked);
+    let busy = keep_busy(&fixture, &first);
+    second.run(|state, _| state.ask_for_clipboard(MAX_REQUESTS));
+    finish(&fixture, &second);
+    receive_into_file(&fixture, &second, receive_clipboard, TEXT, 20);
+    drop(busy);
+    fixture.wait("the requests", || first.log(|log| log.asked >= asked + MAX_REQUESTS - 1));
+    fixture.settle();
+    second.run(|state, _| state.paste_as(vec![TEXT.into()]));
+    fixture.wait("the text once more", || second.log(|log| log.clipboard == ["from one", "from one"]));
+}
+
+pub fn that_are_not_closed_can_get_the_primary_selection() {
+    let fixture = Fixture::new();
+    let (first, second, _, two) = two_clients(&fixture);
+    let receive = |state: &client::State, mime_type: &str, file: BorrowedFd| {
+        state.primary_offer.as_ref().expect("a primary selection").receive(mime_type.into(), file);
+    };
+    first.run(|state, qh| state.select(qh, "selected in one"));
+    fixture.wait("its own text", || first.log(|log| log.primary == ["selected in one"]));
+    receive_into_file(&fixture, &first, receive, TEXT, 1);
+    fixture.compositor.activate(two);
+    fixture.wait("the text", || second.log(|log| log.primary == ["selected in one"]));
+    receive_into_file(&fixture, &second, receive, TEXT, 1);
+}
+
+pub fn that_are_not_closed_can_get_a_drag() {
+    let fixture = Fixture::new();
+    let (first, second, one, _) = two_clients(&fixture);
+    drag(&fixture, &first, &second, one);
+    let receive = |state: &client::State, mime_type: &str, file: BorrowedFd| {
+        state.drag_offer.as_ref().expect("a drag").receive(mime_type.into(), file);
+    };
+    receive_into_file(&fixture, &second, receive, TEXT, 1);
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait("the drop", || second.log(|log| log.dropped == ["dragged"]));
+}
+
+/// What is not known to close at once still gets all that the source writes, and then ends.
+pub fn checks_let_sockets_get_the_clipboard() {
+    let fixture = Fixture::new();
+    let (first, second, _, two) = two_clients(&fixture);
+    first.run(|state, qh| state.copy(qh, "from one"));
+    fixture.wait("its own text", || first.log(|log| log.clipboard == ["from one"]));
+    fixture.compositor.activate(two);
+    fixture.wait("the text", || second.log(|log| log.clipboard == ["from one"]));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = OwnedFd::from(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    let theirs = listener.accept().unwrap().0;
+    theirs.set_nonblocking(true).unwrap();
+    second.run(move |state, _| receive_clipboard(state, TEXT, ours.as_fd()));
+    let text = RefCell::new(Vec::new());
+    fixture.wait("the text and its end", || (&theirs).read_to_end(&mut text.borrow_mut()).is_ok());
+    assert_eq!(*text.borrow(), b"from one");
+}
+
+/// A socket that does not block and is read slowly has room only now and then, which is not the end.
+pub fn checks_let_slow_sockets_get_all_of_the_clipboard() {
+    let fixture = Fixture::new();
+    let (first, second, _, two) = two_clients(&fixture);
+    // Its lines differ, so that a piece that is lost, repeated or misplaced is noticed.
+    let expected: String = (0..1 << 19).map(|line| format!("{line:07}\n")).collect();
+    let copied = expected.clone();
+    first.run(move |state, qh| state.copy(qh, &copied));
+    fixture.wait("its own text", || first.log(|log| log.clipboard.first() == Some(&expected)));
+    fixture.compositor.activate(two);
+    fixture.wait("the text", || second.log(|log| log.clipboard.first() == Some(&expected)));
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    second.run(move |state, _| receive_clipboard(state, TEXT, ours.as_fd()));
+    let text = RefCell::new(Vec::new());
+    // One piece per turn, with time for the socket to fill up in between.
+    fixture.wait("the text and its end", || {
+        let mut piece = vec![0; 1 << 16];
+        match (&theirs).read(&mut piece) {
+            Ok(length) => {
+                text.borrow_mut().extend_from_slice(&piece[..length]);
+                length == 0
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+                false
+            }
+        }
+    });
+    let text = text.into_inner();
+    assert_eq!(text.len(), expected.len());
+    assert!(text == expected.as_bytes(), "the text is not the one that was copied");
 }
