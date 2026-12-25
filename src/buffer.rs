@@ -1,6 +1,7 @@
 //! Conversion of client buffers into `slint::Image`.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use smithay::backend::renderer::utils::{RendererSurfaceState, RendererSurfaceStateUserData};
@@ -9,7 +10,8 @@ use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm, 
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Buffer as BufferCoord, Logical, Point, Rectangle, Size, Transform};
 use smithay::wayland::compositor::{
-    is_sync_subsurface, with_surface_tree_upward, BufferAssignment, SurfaceAttributes, TraversalAction,
+    is_sync_subsurface, with_surface_tree_upward, BufferAssignment, RectangleKind, RegionAttributes, SurfaceAttributes,
+    TraversalAction,
 };
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
@@ -79,6 +81,8 @@ pub struct ShmLayout {
     part: Area,
     /// What the client did to its content, which is undone in the image.
     transform: Transform,
+    /// The client has said that all of the surface is opaque, see [`is_opaque_all_over`].
+    opaque: bool,
 }
 
 impl ShmLayout {
@@ -96,8 +100,42 @@ pub fn shm_layout(surface: &RendererSurfaceState) -> Option<ShmLayout> {
         format: data.format,
         part: shown_part(data.width, data.height, source_in_buffer(surface, (data.width, data.height))),
         transform: surface.buffer_transform(),
+        opaque: is_opaque_all_over(surface),
     })
     .ok()
+}
+
+/// The most rectangles of an opaque region that are added up. smithay cuts those of the client
+/// into ones that do not overlap, which can be far more than the client sent, and this is asked
+/// with every commit. A window whose region comes to more is taken for one that is not opaque.
+const MAX_OPAQUE_RECTANGLES: usize = 4096;
+
+/// Whether the opaque region of a surface covers all of it, so that whatever alpha its pixels
+/// have is not to be seen.
+///
+/// A region that covers only a part, like that of a window with rounded corners or with a shadow,
+/// leaves the alpha alone everywhere, also within the region.
+fn is_opaque_all_over(surface: &RendererSurfaceState) -> bool {
+    let (Some(view), Some(rects)) = (surface.view(), surface.opaque_regions()) else { return false };
+    // smithay has them within the surface and apart from each other, so their areas add up to
+    // that of the surface only if nothing of it is left out.
+    let area = |size: Size<i32, Logical>| i64::from(size.w) * i64::from(size.h);
+    rects.len() <= MAX_OPAQUE_RECTANGLES && rects.iter().map(|rect| area(rect.size)).sum::<i64>() == area(view.dst)
+}
+
+/// The opaque region a surface had when smithay last looked at it, as a hash of it.
+#[derive(Default)]
+struct SeenOpaqueRegion(Mutex<Option<u64>>);
+
+/// Cheap, as it is taken of every region in a tree with every commit. A client that made two of
+/// them collide would only keep its own window from following its region.
+fn region_hash(region: &RegionAttributes) -> u64 {
+    let pair = |a: i32, b: i32| u64::from(a as u32) << 32 | u64::from(b as u32);
+    let mix = |hash: u64, word: u64| (hash.rotate_left(23) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    region.rects.iter().fold(region.rects.len() as u64, |hash, (kind, rect)| {
+        let hash = mix(hash, u64::from(matches!(kind, RectangleKind::Add)));
+        mix(mix(hash, pair(rect.loc.x, rect.loc.y)), pair(rect.size.w, rect.size.h))
+    })
 }
 
 fn is_shm(buffer: &WlBuffer) -> bool {
@@ -165,11 +203,12 @@ fn point_in_buffer(x: f64, y: f64, transform: Transform, size: Size<f64, BufferC
     .into()
 }
 
-/// Has a new transform take effect that a client committed without a new buffer, for the surfaces
-/// smithay is about to look at because of the commit.
+/// Has a new transform or opaque region take effect that a client committed without a new buffer,
+/// for the surfaces smithay is about to look at because of the commit.
 ///
-/// smithay 0.7.0 looks at the transform of a surface only together with a new buffer, while the
-/// protocol has it count from the commit on. So smithay is given the buffer it has once more, which
+/// smithay 0.7.0 looks at the transform of a surface only together with a new buffer, and at its
+/// opaque region only with a new buffer or view, while the protocol has both count from the commit
+/// on. So smithay is given the buffer it has once more, which
 /// it neither releases nor takes for damaged. Buffers on the GPU are left alone.
 pub fn note_transforms(surface: &WlSurface) {
     if is_sync_subsurface(surface) {
@@ -180,11 +219,16 @@ pub fn note_transforms(surface: &WlSurface) {
         (),
         |_, _, _| TraversalAction::DoChildren(()),
         |_, states, _| {
-            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
-            let data = data.lock().unwrap();
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let attributes = attributes.current();
-            if attributes.buffer.is_none() && data.buffer_transform() != attributes.buffer_transform.into() {
+            let region = attributes.opaque_region.as_ref().map(region_hash);
+            states.data_map.insert_if_missing_threadsafe(SeenOpaqueRegion::default);
+            let seen = states.data_map.get::<SeenOpaqueRegion>().expect("inserted above");
+            let region_changed = std::mem::replace(&mut *seen.0.lock().unwrap(), region) != region;
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+            let data = data.lock().unwrap();
+            let turned = data.buffer_transform() != attributes.buffer_transform.into();
+            if attributes.buffer.is_none() && (turned || region_changed) {
                 let shown = data.buffer().filter(|buffer| is_shm(buffer));
                 attributes.buffer = shown.map(|buffer| BufferAssignment::NewBuffer(WlBuffer::clone(buffer)));
             }
@@ -288,6 +332,9 @@ pub fn is_showable(buffer: &WlBuffer) -> bool {
 /// `None` for anything else, and for buffers that, with all their pixels, are larger than
 /// [`MAX_DIMENSION`] or [`MAX_SHM_PIXELS`].
 ///
+/// The image is opaque if the format has no alpha, or if the layout says that the client marked
+/// all of the surface as opaque.
+///
 /// With a previous image, only the damage is read from the buffer and everything else is what
 /// that image shows. With a transform, the damage does not count: smithay 0.7.0 gets damage in
 /// surface coordinates wrong for some of them. The result is a new image in any case: Slint
@@ -296,7 +343,8 @@ pub fn is_showable(buffer: &WlBuffer) -> bool {
 pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option<Previous>) -> Option<Image> {
     let part = layout.part;
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
-        let extent = extent(len, &data)?;
+        let mut extent = extent(len, &data)?;
+        extent.opaque |= layout.opaque;
         let Extent { offset, stride, row, opaque, .. } = extent;
         if part.right > extent.width || part.bottom > extent.height {
             return None;

@@ -36,6 +36,7 @@ mod menu_focus;
 mod menu_pointer;
 mod menu_switch;
 mod old_drags;
+mod opaque;
 mod refusals;
 mod scale;
 mod submenu;
@@ -3286,6 +3287,19 @@ const TESTS: &[(&str, fn())] = &[
     ("window_appears_with_its_content", window_appears_with_its_content),
     ("globals_of_a_seat_are_announced_before_it", globals_order::seat_comes_last),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
+    ("window_that_is_covered_whole_is_opaque", opaque::window_that_is_covered_whole_is_opaque),
+    ("window_of_which_a_part_is_covered_keeps_its_alpha", opaque::window_of_which_a_part_is_covered_keeps_its_alpha),
+    (
+        "opaque_region_that_comes_and_goes_with_little_damage_counts_for_all_of_the_window",
+        opaque::opaque_region_that_comes_and_goes_with_little_damage_counts_for_all_of_the_window,
+    ),
+    ("opaque_region_counts_without_a_new_buffer", opaque::opaque_region_counts_without_a_new_buffer),
+    ("opaque_region_is_in_the_coordinates_of_the_surface", opaque::opaque_region_is_in_the_coordinates_of_the_surface),
+    (
+        "opaque_region_of_a_subsurface_counts_with_the_commit_of_its_parent",
+        opaque::opaque_region_of_a_subsurface_counts_with_the_commit_of_its_parent,
+    ),
+    ("opaque_region_of_the_most_rectangles_is_looked_at", opaque::opaque_region_of_the_most_rectangles_is_looked_at),
     ("late_handler_gets_the_last_frame_of_each_toplevel", late_handler::gets_the_last_frame_of_each_toplevel),
     ("late_handler_gets_nothing_of_a_toplevel_that_is_gone", late_handler::gets_nothing_of_a_toplevel_that_is_gone),
     ("late_handler_gets_how_things_are_and_not_how_they_were", late_handler::gets_how_things_are_and_not_how_they_were),
