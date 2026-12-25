@@ -14,6 +14,7 @@ mod client;
 mod client_size;
 mod cursor_scale;
 mod drag_escape;
+mod drag_feedback;
 mod dropping;
 mod fill_size;
 mod from_ui;
@@ -3707,6 +3708,14 @@ const TESTS: &[(&str, fn())] = &[
         "drag_escape_held_since_before_the_drag_stays_with_its_client",
         drag_escape::held_since_before_the_drag_stays_with_its_client,
     ),
+    ("drag_feedback_follows_the_answers_of_the_target", drag_feedback::follows_the_answers_of_the_target),
+    ("drag_feedback_follows_the_pointer", drag_feedback::follows_the_pointer),
+    ("drag_feedback_of_actions_the_source_does_not_allow", drag_feedback::of_actions_the_source_does_not_allow),
+    ("drag_feedback_over_a_target_with_an_old_device", drag_feedback::over_a_target_with_an_old_device),
+    ("drag_feedback_of_a_source_with_an_old_device", drag_feedback::of_a_source_with_an_old_device),
+    ("drag_feedback_does_not_wait_for_a_busy_source", drag_feedback::does_not_wait_for_a_busy_source),
+    ("drag_feedback_leaves_a_drag_without_a_source_alone", drag_feedback::leaves_a_drag_without_a_source_alone),
+    ("drag_feedback_ends_with_the_drag", drag_feedback::ends_with_the_drag),
     ("hostile_drags_with_the_press_of_another_client", hostile_drags::with_the_press_of_another_client),
     ("hostile_drags_during_the_drag_of_another_client", hostile_drags::during_the_drag_of_another_client),
     ("hostile_drags_twice_with_one_press", hostile_drags::twice_with_one_press),

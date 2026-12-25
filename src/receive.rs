@@ -175,6 +175,9 @@ pub struct Offers {
     dragged: Option<WlDataSource>,
     /// What the source of the drag was last told that the client it is over takes, if anything.
     drag_target: Option<Option<String>>,
+    /// That client has said that it takes none of the types. smithay counts what was not answered
+    /// yet as accepted.
+    drag_refused: bool,
     /// The surface the drag was over when its offers were last looked at.
     drag_over: Option<ObjectId>,
     /// What the client of that surface was offered for the drag.
@@ -280,6 +283,8 @@ impl Offers {
             with_source_metadata(source, |source| source.mime_types.contains(mime_type)).unwrap_or(false)
         };
         let mime_type = mime_type.filter(has);
+        // Whether the source can be told or not.
+        self.drag_refused = mime_type.is_none();
         if self.drag_target.as_ref() == Some(&mime_type) {
             return;
         }
@@ -294,6 +299,7 @@ impl Offers {
         self.drag = source.and_then(|source| Some(Source::new(source.client()?.id(), source.id(), None)));
         self.dragged = source.cloned();
         self.drag_target = None;
+        self.drag_refused = false;
         self.drag_over = None;
         self.drag_offers.clear();
         self.drag_actions = None;
@@ -314,6 +320,19 @@ impl Offers {
         self.drag.is_some()
     }
 
+    /// What would be done with what is dragged if it was dropped now, which is nothing if the drop
+    /// was not taken. `None` without a drag, or for one that has no source.
+    ///
+    /// This is what smithay goes by at the drop: the target must have chosen an action, and not have
+    /// refused the types. That holds for clients of old versions as well: those that know no actions
+    /// are told nothing of a drag (`crate::drag_targets`), and with a source that names none there
+    /// is none to choose.
+    pub fn drop_action(&self) -> Option<DndAction> {
+        self.drag.as_ref()?;
+        let chosen = self.drag_actions.as_ref().filter(|_| !self.drag_refused).map(|actions| actions.action());
+        Some(chosen.unwrap_or(DndAction::empty()))
+    }
+
     /// To be called when smithay has told the client of a surface that a drag is over it. Offers
     /// are only made when that is another surface than before.
     pub fn drag_moved(&mut self, handle: &Handle, surface: Option<&WlSurface>) {
@@ -323,6 +342,7 @@ impl Offers {
         }
         self.drag_over = over;
         self.drag_target = None;
+        self.drag_refused = false;
         self.drag_offers.clear();
         if let Some(actions) = self.drag_actions.take() {
             actions.leave();
@@ -423,6 +443,12 @@ impl DragActions {
     fn new(source: WlDataSource) -> Self {
         let chosen = Chosen { told: DndAction::empty(), held: None, left: false, finished: false };
         Self { source, chosen: Mutex::new(chosen) }
+    }
+
+    /// What the target chose last, also if the source is not told yet.
+    fn action(&self) -> DndAction {
+        let chosen = self.chosen.lock().unwrap();
+        chosen.held.as_ref().map_or(chosen.told, |held| held.action)
     }
 
     /// Whether the source can be told another action, for which it is counted.

@@ -209,7 +209,9 @@ pub enum Event {
     /// cases it can appear again, with the same id. One whose buffer is refused is not the
     /// active one anymore: the one used before it is, if there is one.
     ToplevelRemoved(u32),
-    /// The pointer is to look different while it is over a toplevel.
+    /// The pointer is to look different while it is over a toplevel. While a client drags
+    /// something, this tells whether it can be dropped where it is: the cursor is `"copy"`,
+    /// `"grabbing"` if it would be moved, or `"no-drop"`.
     CursorChanged(Cursor),
     /// Whether a visible client inhibits idling is now different, see
     /// [`Compositor::idle_inhibited`].
