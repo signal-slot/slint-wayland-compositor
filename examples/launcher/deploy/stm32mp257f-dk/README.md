@@ -14,8 +14,8 @@ scripts/slint-demos.sh --cross --features slint/renderer-skia
 
 Copy `launcher` and the demos (`energy-monitor`, `gallery` …) from
 `target/cross/aarch64-unknown-linux-gnu/release` to `/opt/slint-demo` on the board, which has no
-`/opt` at first: the launcher lists the demos it finds next to itself. Then, as root on the board,
-with the unit in the current directory:
+`/opt` at first (`mkdir -p /opt/slint-demo`): the launcher lists the demos it finds next to itself.
+Then, as root on the board, with the unit in the current directory:
 
 ```sh
 cp slint-launcher.service /etc/systemd/system/
@@ -57,8 +57,16 @@ The unit starts a launcher that ended again after five seconds, and gives up aft
 within a minute. Nothing starts Weston then. Once the cause is gone:
 `systemctl reset-failed slint-launcher` and `systemctl start slint-launcher`.
 
-The launcher ends at once when it is stopped, except for two times in over 100 on this board, when
-it hung. The cause is not known. The unit has it killed after five seconds then.
+The unit stops the launcher and the demos with SIGHUP and not, as systemd does by default, with
+SIGTERM: the driver of the GPU (Vivante's libEGL) handles SIGTERM and SIGINT itself and can deadlock
+in `free()` then. The launcher hung that way in 3 of 312 stops with SIGTERM. SIGHUP
+is not handled and ends the launcher and the demos at once: all of 160 stops took 0.2 seconds at the
+most. By hand, too, use `kill -HUP` for a launcher outside of the unit. Should something hang all
+the same, the unit has it killed after five seconds.
+
+After `systemctl stop` systemd leaves the launcher stopped, until the next boot if the unit is
+enabled. A launcher that ended in any other way, also by `kill -HUP`, is started
+again after five seconds.
 
 ## The mode of the display
 
@@ -80,20 +88,32 @@ systemctl disable --now slint-launcher
 rm /etc/systemd/system/slint-launcher.service
 systemctl daemon-reload
 rm -r /opt/slint-demo
+rmdir /opt    # unless something else is in there
 systemctl enable --now weston-graphical-session
 ```
 
 ## What was tried, and what was not
 
-**Starting at boot itself was not tried**: the unit was never enabled, and the board was not
-restarted with it.
+Tried on 2026-12-26 with a 1920x1080 display on HDMI, with the launcher and two demos
+(`energy-monitor`, `gallery`), installed and removed with the commands above:
 
-Tried on 2026-12-25 with a 1920x1080 display on HDMI: the unit in `/run/systemd/system`, with the
-binaries in `/dev/shm` instead of `/opt/slint-demo`. Started and stopped by hand three times, once
-with Weston running and once with the splash screen on the display, with a demo started by a click
-each time and Weston started again after it. Also a killed launcher, a script in its place that
+- **Starting at boot**, twice, with the unit enabled and Weston disabled: the launcher was on the
+  display each time, without a restart by systemd. The unit started it 14 seconds after the kernel
+  began, and it was drawing after 15 to 18 seconds. The boot loaders before that took about another
+  10 seconds.
+- **Restarting the board while the launcher runs**, once with the launcher alone and once with
+  `energy-monitor` redrawing every frame: about 7 seconds from `reboot` to the reset both times.
+  The launcher and the demo ended within 0.6 seconds of that, measured the second time.
+- **Stopping**, 160 times with SIGHUP: 120 times with the launcher and `energy-monitor` redrawing
+  every frame, 20 times with the launcher alone just after its start and 20 times once it had drawn.
+  The longest stop took 0.2 seconds, none needed SIGKILL, and no demo was left.
+- A stopped launcher stayed stopped, and one that was killed with SIGKILL or SIGHUP came back.
+- Weston started while the launcher ran, and the launcher started while Weston ran.
+
+Tried on 2026-12-25 on the same board, when the unit still stopped with SIGTERM: a start with the
+splash screen on the display, demos started by a click, a script in the launcher's place that
 ignored being stopped, a mode the display lacks, and Weston started while the launcher waited for
 its next start.
 
-Also not tried: the commands above for installing and removing, disabling Weston, a display other
-than that one, starting without a display, a touch screen, and shutting down while the launcher runs.
+Not tried: a display other than that one, starting without a display, a touch screen, both units
+enabled at boot, and switching the board off or on instead of restarting it.
