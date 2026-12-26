@@ -717,10 +717,10 @@ async fn pause_accepting(weak: &Weak<Inner>) {
 /// Shutting down disconnects the clients. No event tells about the toplevels that go with the
 /// compositor: an application that shows them without `bind()` removes them itself.
 ///
-/// A compositor that is dropped while a client with a `wl_data_device`, which toolkits make
-/// for the clipboard and drag and drop, is connected leaves its seat in memory, through a
-/// reference cycle in smithay 0.7.0. This matters only to an application that creates and
-/// drops compositors again and again.
+/// Memory can stay behind when a compositor is dropped while its thread panics, as nothing is
+/// cleaned up then, or when the process is out of file descriptors: it takes a few free ones
+/// to let go of the seat after clients that used the clipboard or drag and drop. This matters
+/// only to an application that goes on and creates compositors again.
 ///
 /// Methods that take the id of a toplevel do nothing if there is no toplevel with that id,
 /// for example because it was closed meanwhile.

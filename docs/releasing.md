@@ -253,8 +253,6 @@ None of these holds up publishing.
   (`late_handler_gets_nothing_of_a_toplevel_that_is_gone`) failed now and then.
 - Some protocol tests can fail on a loaded machine (`slow-client-tests`): run them again.
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
-- The documentation of `Compositor` still says that dropping one with a clipboard client connected
-  leaves its seat in memory, which `7a2d6d3` set out to fix.
 - `ci.yml`, unlike `slint-latest.yml`, restricts neither `permissions` nor `persist-credentials`.
 - Nothing recurring notices a broken fresh resolution (the weekly job updates Slint only), an
   advisory, a yanked version or a higher minimum Rust version.
