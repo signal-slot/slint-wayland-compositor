@@ -16,6 +16,10 @@ use smithay::reexports::wayland_server::protocol::wl_output::Transform as WlTran
 use smithay::reexports::wayland_server::Display;
 use smithay::wayland::compositor::BufferAssignment;
 use smithay::wayland::viewporter::ViewportCachedState;
+use wayland_client::globals::{registry_queue_init, GlobalList};
+use wayland_client::protocol::{wl_compositor, wl_subcompositor, wl_subsurface, wl_surface};
+use wayland_client::{delegate_noop, Connection, EventQueue, Proxy as _};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use super::tests::{serve, show, Picture};
 use super::*;
@@ -61,6 +65,14 @@ impl Fixture {
 
     /// A buffer on the GPU, with its first row in memory at the bottom if it is `y_inverted`.
     fn buffer(&mut self, number: u8, y_inverted: bool) -> WlBuffer {
+        let buffer = self.buffer_without_texture();
+        self.make_texture(&buffer, number, y_inverted);
+        buffer
+    }
+
+    /// A buffer on the GPU as it is before Slint renders. If it has no texture by then either, its
+    /// import fails.
+    fn buffer_without_texture(&self) -> WlBuffer {
         let mut dmabuf =
             Dmabuf::builder((WIDTH as i32, HEIGHT as i32), Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
         dmabuf.add_plane(File::open("/dev/null").unwrap().into(), 0, 0, WIDTH * 4);
@@ -68,10 +80,13 @@ impl Fixture {
         let buffer = client.create_resource::<WlBuffer, Dmabuf, State>(&handle, 1, dmabuf.build().unwrap()).unwrap();
         // Or the client, which knows nothing of it, would be told that it is released.
         handle.backend_handle().destroy_object::<State>(&buffer.id()).unwrap();
+        buffer
+    }
+
+    fn make_texture(&mut self, buffer: &WlBuffer, number: u8, y_inverted: bool) {
         let texture = self.texture(number, y_inverted);
         let importer = self.state.importer.as_mut().unwrap();
         importer.add_texture(buffer.id(), texture, (WIDTH, HEIGHT), y_inverted, false);
-        buffer
     }
 
     fn texture(&self, number: u8, y_inverted: bool) -> NonZeroU32 {
@@ -82,13 +97,22 @@ impl Fixture {
 
     /// Commits what `change` says, in the state of the surface and of its viewport.
     fn commit(&mut self, change: impl FnOnce(&mut SurfaceAttributes, &mut ViewportCachedState)) {
-        with_states(&self.surface, |states| {
+        self.commit_to(&self.surface.clone(), change);
+        self.state.refresh();
+    }
+
+    /// The same for any surface, and without telling the UI.
+    fn commit_to(
+        &mut self,
+        surface: &WlSurface,
+        change: impl FnOnce(&mut SurfaceAttributes, &mut ViewportCachedState),
+    ) {
+        with_states(surface, |states| {
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
             let mut viewport = states.cached_state.get::<ViewportCachedState>();
             change(attributes.current(), viewport.current());
         });
-        CompositorHandler::commit(&mut self.state, &self.surface.clone());
-        self.state.refresh();
+        CompositorHandler::commit(&mut self.state, surface);
     }
 
     fn attach(&mut self, buffer: &WlBuffer) {
@@ -407,4 +431,255 @@ fn a_buffer_is_shown_as_it_is_when_it_cannot_be_drawn() {
     assert!(f.shows_whole(&buffer));
     assert!(f.state.refused.is_empty());
     assert_eq!(f.importer().counted(), (0, PIXELS));
+}
+
+delegate_noop!(Picture: wl_subcompositor::WlSubcompositor);
+delegate_noop!(Picture: wl_subsurface::WlSubsurface);
+delegate_noop!(Picture: ignore xdg_wm_base::XdgWmBase);
+delegate_noop!(Picture: ignore xdg_surface::XdgSurface);
+delegate_noop!(Picture: ignore xdg_toplevel::XdgToplevel);
+
+/// A surface as its client and as the compositor know it.
+struct Part {
+    client: wl_surface::WlSurface,
+    server: WlSurface,
+}
+
+/// A window of a client. What it consists of comes from the client, what is in it is made up.
+struct Window {
+    f: Fixture,
+    main: Part,
+    globals: GlobalList,
+    queue: EventQueue<Picture>,
+}
+
+impl Window {
+    /// A window that shows a buffer on the GPU. `None` without OpenGL.
+    fn new() -> Option<Self> {
+        let mut f = Fixture::new()?;
+        f.state.has_handler = true;
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        f.display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        let client = std::thread::spawn(move || {
+            let connection = Connection::from_socket(theirs).unwrap();
+            let (globals, mut queue) = registry_queue_init::<Picture>(&connection).unwrap();
+            let qh = queue.handle();
+            let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+            let shell: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ()).unwrap();
+            let surface = compositor.create_surface(&qh, ());
+            shell.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
+            surface.commit();
+            queue.roundtrip(&mut Picture).unwrap();
+            (globals, queue, surface)
+        });
+        let (globals, queue, client) = serve(&mut f.display, &mut f.state, client);
+        let main = Part { client, server: f.state.toplevels[0].surface().clone() };
+        let buffer = f.buffer(100, false);
+        let mut window = Self { f, main, globals, queue };
+        window.put(&window.main.server.clone(), &buffer);
+        let views = window.told();
+        assert_eq!(views.len(), 1);
+        window.assert_shows(&views[0], &window.main.server, &buffer);
+        Some(window)
+    }
+
+    /// Has the compositor handle what the client asked for, without telling the UI.
+    fn dispatch(&mut self) {
+        self.queue.flush().unwrap();
+        self.f.display.dispatch_clients(&mut self.f.state).unwrap();
+    }
+
+    /// A subsurface without content, on top of the others of its parent.
+    fn subsurface(&mut self, parent: &wl_surface::WlSurface, x: i32, y: i32) -> Part {
+        let qh = self.queue.handle();
+        let compositor: wl_compositor::WlCompositor = self.globals.bind(&qh, 1..=1, ()).unwrap();
+        let subcompositor: wl_subcompositor::WlSubcompositor = self.globals.bind(&qh, 1..=1, ()).unwrap();
+        let client = compositor.create_surface(&qh, ());
+        subcompositor.get_subsurface(&client, parent, &qh, ()).set_position(x, y);
+        parent.commit();
+        self.dispatch();
+        let owner = self.main.server.client().unwrap();
+        let server = owner.object_from_protocol_id(&self.f.display.handle(), client.id().protocol_id()).unwrap();
+        Part { client, server }
+    }
+
+    /// Commits a buffer, without telling the UI.
+    fn put(&mut self, surface: &WlSurface, buffer: &WlBuffer) {
+        self.f.commit_to(surface, |attributes, _| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        });
+    }
+
+    /// Commits the window, which applies what its subsurfaces have committed.
+    fn commit(&mut self) {
+        self.f.commit_to(&self.main.server.clone(), |_, _| ());
+    }
+
+    /// The views in the only update the UI gets, and their surfaces.
+    fn told(&mut self) -> Vec<(ObjectId, View)> {
+        self.f.state.refresh();
+        let mut updates =
+            std::mem::take(&mut self.f.state.events).into_iter().filter_map(|queued| match queued.event {
+                Event::ToplevelChanged(toplevel) => Some((queued.surfaces, toplevel.views)),
+                _ => None,
+            });
+        let (surfaces, views) = updates.next().expect("nothing was told");
+        assert!(updates.next().is_none(), "told more than once");
+        assert_eq!(surfaces.len(), views.len());
+        surfaces.into_iter().zip(views).collect()
+    }
+
+    /// Slint renders. Returns what the UI is told for the frame.
+    fn frame(&mut self) -> Vec<(ObjectId, View)> {
+        self.f.frame();
+        self.told()
+    }
+
+    fn assert_shows(&self, (id, view): &(ObjectId, View), surface: &WlSurface, buffer: &WlBuffer) {
+        assert_eq!(*id, surface.id());
+        assert!(view.image == self.f.importer().image(&buffer.id()).unwrap(), "shows something else");
+    }
+}
+
+fn assert_waits((id, view): &(ObjectId, View), surface: &WlSurface) {
+    assert_eq!(*id, surface.id());
+    assert!(view.image == Image::default(), "has an image already");
+}
+
+fn surfaces(views: &[(ObjectId, View)]) -> Vec<ObjectId> {
+    views.iter().map(|(id, _)| id.clone()).collect()
+}
+
+#[test]
+fn a_new_view_has_a_row_before_its_texture() {
+    let Some(mut w) = Window::new() else { return };
+    w.f.state.set_output_scale(1.5);
+    let new = w.subsurface(&w.main.client.clone(), 3, 2);
+    let first = w.f.buffer_without_texture();
+    w.f.commit_to(&new.server, |attributes, viewport| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(first.clone()));
+        viewport.dst = Some((5, 4).into());
+    });
+    w.commit();
+    let waiting = w.told();
+    assert_eq!(waiting.len(), 2);
+    assert_waits(&waiting[1], &new.server);
+    let place = |(_, view): &(ObjectId, View)| (view.x, view.y, view.width, view.height);
+    assert_eq!(place(&waiting[1]), (3.0, 2.0, 5.0, 4.0));
+    assert!(w.f.state.needs_redraw, "a frame has to come");
+
+    w.f.make_texture(&first, 1, false);
+    let shown = w.frame();
+    w.assert_shows(&shown[1], &new.server, &first);
+    // The same rows, so they are set in place, although the size is now that of whole pixels.
+    assert_eq!(surfaces(&shown), surfaces(&waiting));
+    assert_eq!(place(&shown[1]), (3.0, 2.0, (8.0 / 1.5) as f32, 4.0));
+    // Which is also why the commit counts as presented with this frame.
+    assert!(shown_in_frame(&surfaces(&waiting), &surfaces(&shown)).contains(&new.server.id()));
+
+    // The next buffer waits as well, with the image of the first still there.
+    let second = w.f.buffer_without_texture();
+    w.put(&new.server, &second);
+    w.commit();
+    let views = w.told();
+    w.assert_shows(&views[1], &new.server, &first);
+    w.f.make_texture(&second, 2, false);
+    let views = w.frame();
+    w.assert_shows(&views[1], &new.server, &second);
+}
+
+#[test]
+fn a_view_that_replaces_another_has_its_row_at_once() {
+    let Some(mut w) = Window::new() else { return };
+    let old = w.subsurface(&w.main.client.clone(), 0, 0);
+    let ready = w.f.buffer(1, false);
+    w.put(&old.server, &ready);
+    w.commit();
+    let views = w.told();
+    assert_eq!(surfaces(&views), [w.main.server.id(), old.server.id()]);
+
+    old.client.destroy();
+    let new = w.subsurface(&w.main.client.clone(), 0, 0);
+    let buffer = w.f.buffer_without_texture();
+    w.put(&new.server, &buffer);
+    w.commit();
+    let views = w.told();
+    assert_eq!(surfaces(&views), [w.main.server.id(), new.server.id()]);
+    assert_waits(&views[1], &new.server);
+    w.f.make_texture(&buffer, 2, false);
+    let views = w.frame();
+    w.assert_shows(&views[1], &new.server, &buffer);
+}
+
+#[test]
+fn a_view_that_waits_comes_before_its_child_that_is_ready() {
+    let Some(mut w) = Window::new() else { return };
+    let parent = w.subsurface(&w.main.client.clone(), 0, 0);
+    let child = w.subsurface(&parent.client, 1, 1);
+    let (ready, buffer) = (w.f.buffer(1, false), w.f.buffer_without_texture());
+    w.put(&child.server, &ready);
+    w.put(&parent.server, &buffer);
+    w.commit();
+    let views = w.told();
+    let expected = [&w.main, &parent, &child].map(|part| part.server.id());
+    assert_eq!(surfaces(&views), expected);
+    assert_waits(&views[1], &parent.server);
+    w.assert_shows(&views[2], &child.server, &ready);
+    w.f.make_texture(&buffer, 2, false);
+    let views = w.frame();
+    assert_eq!(surfaces(&views), expected);
+    w.assert_shows(&views[1], &parent.server, &buffer);
+}
+
+#[test]
+fn the_row_goes_when_the_import_fails() {
+    let Some(mut w) = Window::new() else { return };
+    let new = w.subsurface(&w.main.client.clone(), 0, 0);
+    let buffer = w.f.buffer_without_texture();
+    w.put(&new.server, &buffer);
+    w.commit();
+    let views = w.told();
+    assert_waits(&views[1], &new.server);
+    let views = w.frame();
+    assert_eq!(surfaces(&views), [w.main.server.id()]);
+    // Nor does it come back with whatever else the UI is told.
+    w.f.state.mark_all_dirty();
+    assert_eq!(surfaces(&w.told()), [w.main.server.id()]);
+}
+
+/// It does not wait for a texture anymore then, and must not keep an empty row until a frame.
+#[test]
+fn the_row_goes_when_shared_memory_is_refused_instead() {
+    let Some(mut w) = Window::new() else { return };
+    let shm = with_renderer_surface_state(&w.f.surface, |state| WlBuffer::clone(state.buffer().unwrap())).unwrap();
+    w.f.state.set_shm_memory_limit(0);
+    let new = w.subsurface(&w.main.client.clone(), 0, 0);
+    let buffer = w.f.buffer_without_texture();
+    w.put(&new.server, &buffer);
+    w.commit();
+    let views = w.told();
+    assert_waits(&views[1], &new.server);
+    w.put(&new.server, &shm);
+    w.commit();
+    assert_eq!(surfaces(&w.told()), [w.main.server.id()]);
+    assert!(w.f.state.refused.contains_key(&new.server.id()));
+}
+
+/// Without its main surface, a window is not announced.
+#[test]
+fn a_window_is_announced_with_its_first_image() {
+    let Some(mut w) = Window::new() else { return };
+    let main = w.main.server.clone();
+    w.f.commit_to(&main, |attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
+    w.f.state.refresh();
+    let events = std::mem::take(&mut w.f.state.events);
+    assert!(events.iter().any(|queued| matches!(queued.event, Event::ToplevelRemoved(_))));
+    let buffer = w.f.buffer_without_texture();
+    w.put(&main, &buffer);
+    w.f.state.refresh();
+    assert!(w.f.state.pending_imports.contains(&main));
+    assert!(w.f.state.events.is_empty(), "announced without an image");
+    w.f.make_texture(&buffer, 1, false);
+    let views = w.frame();
+    w.assert_shows(&views[0], &main, &buffer);
 }

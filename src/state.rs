@@ -1371,7 +1371,18 @@ impl State {
         ((pixels.width as f64 / self.scale) as f32, (pixels.height as f64 / self.scale) as f32)
     }
 
+    /// Whether a surface shows a buffer on the GPU that gets its texture when Slint renders. One that
+    /// waited and then got a buffer in shared memory is still in `pending_imports`, but not in
+    /// `gpu_buffers`.
+    fn waits_for_texture(&self, surface: &WlSurface) -> bool {
+        self.gpu_buffers.contains_key(&surface.id()) && self.pending_imports.contains(surface)
+    }
+
     /// Hands out the surfaces of a surface tree, bottom most first.
+    ///
+    /// One that has shown nothing yet and waits for its texture has an empty image. The texture is
+    /// made when Slint is about to render, and a row that is added only then has no element in that
+    /// frame, while an image that is set in a row still counts for it.
     fn collect_views(
         &self,
         surface: &WlSurface,
@@ -1390,17 +1401,20 @@ impl State {
                 None => TraversalAction::SkipChildren,
             },
             |surface, states, location| {
-                let (Some(view), Some(shown @ (_, image))) = (view_of(states), self.images.get(&surface.id())) else {
+                let Some(view) = view_of(states) else { return };
+                let shown = self.images.get(&surface.id());
+                if shown.is_none() && !self.waits_for_texture(surface) {
                     return;
-                };
+                }
                 let location = *location + view.offset;
                 let (width, height) = states
                     .data_map
                     .get::<RendererSurfaceStateUserData>()
-                    .map(|data| self.shown_size(&data.lock().unwrap(), &view, shown))
-                    .unwrap_or_default();
-                let view =
-                    View { x: location.x as f32, y: location.y as f32, width, height, image: image.clone(), popup };
+                    .zip(shown)
+                    .map(|(data, shown)| self.shown_size(&data.lock().unwrap(), &view, shown))
+                    .unwrap_or((view.dst.w as f32, view.dst.h as f32));
+                let image = shown.map(|(_, image)| image.clone()).unwrap_or_default();
+                let view = View { x: location.x as f32, y: location.y as f32, width, height, image, popup };
                 add(surface, view);
             },
             |_, _, _| true,
