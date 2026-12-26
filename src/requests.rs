@@ -44,7 +44,7 @@ use crate::MAX_SIZE;
 
 /// Where damage and regions end, in both directions. No surface gets anywhere near it, and what
 /// is within it can still be multiplied by a buffer scale of up to 127 without overflowing.
-const MAX_EXTENT: i32 = 1 << 24;
+pub const MAX_EXTENT: i32 = 1 << 24;
 
 /// Cuts a rectangle down to the part a surface can have: from its origin to [`MAX_EXTENT`].
 /// Returns `false` if nothing is left of it, or if its size is negative.
@@ -114,7 +114,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
     ) {
         use wl_surface::Request;
         if let Request::Damage { x, y, width, height } | Request::DamageBuffer { x, y, width, height } = &mut request {
-            if !clip(x, y, width, height) {
+            if !clip(x, y, width, height) || !limits::take_damage(surface) {
                 return;
             }
         }
