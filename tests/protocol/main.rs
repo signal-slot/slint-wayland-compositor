@@ -83,6 +83,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+mod drag_target_gone;
 mod dropped_seat;
 mod event_handler;
 mod frame_callbacks;
@@ -3745,6 +3746,22 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_feedback_does_not_wait_for_a_busy_source", drag_feedback::does_not_wait_for_a_busy_source),
     ("drag_feedback_leaves_a_drag_without_a_source_alone", drag_feedback::leaves_a_drag_without_a_source_alone),
     ("drag_feedback_ends_with_the_drag", drag_feedback::ends_with_the_drag),
+    ("drag_target_gone_subsurface", drag_target_gone::subsurface),
+    ("drag_target_gone_surface_of_a_subsurface", drag_target_gone::surface_of_a_subsurface),
+    ("drag_target_gone_popup", drag_target_gone::popup),
+    ("drag_target_gone_redrawing_target_is_told_nothing", drag_target_gone::redrawing_target_is_told_nothing),
+    (
+        "drag_target_gone_target_that_moves_its_content_is_told_a_few_times",
+        drag_target_gone::target_that_moves_its_content_is_told_a_few_times,
+    ),
+    (
+        "drag_target_gone_window_of_the_press_leaves_other_buttons",
+        drag_target_gone::window_of_the_press_leaves_other_buttons,
+    ),
+    (
+        "drag_target_gone_subsurface_of_the_press_with_a_busy_source",
+        drag_target_gone::subsurface_of_the_press_with_a_busy_source,
+    ),
     ("drag_goes_on_when_its_client_asks_for_a_move", drag_goes_on::when_its_client_asks_for_a_move),
     ("drag_goes_on_when_its_client_asks_for_a_resize", drag_goes_on::when_its_client_asks_for_a_resize),
     ("drag_goes_on_when_its_client_opens_a_menu", drag_goes_on::when_its_client_opens_a_menu),
