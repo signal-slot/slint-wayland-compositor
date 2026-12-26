@@ -290,6 +290,7 @@ only the two measured demos built, before the launcher's shadows became gradient
   work through its GTK and Qt modules, which talk to it over D-Bus: run it as an ordinary client in
   a D-Bus session and set `GTK_IM_MODULE=fcitx` or `QT_IM_MODULE=fcitx` for the other clients. Their
   text fields then do not use text input, so a keyboard of the user interface does not appear.
+- On-screen keyboards that need layer-shell, as wvkbd and squeekboard do, do not start.
 - While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
 - A menu of a client stays open, and keeps the keyboard, when the user interface is clicked outside
@@ -311,7 +312,8 @@ only the two measured demos built, before the launcher's shadows became gradient
 - Which window a dialog belongs to (`xdg_toplevel.set_parent`) is not told to the user interface, so
   the dialog is neither placed over that window nor kept above it.
 - There is no pointer-constraints or relative-pointer: the pointer cannot be locked, and browsers
-  tell the page that it is.
+  tell the page that it is. Mouse look in games does not work: Slint can neither lock the pointer
+  nor tell how far the mouse moved.
 - A cursor that a client draws itself is part of its `ShellSurfaceItem`, so what the user interface
   puts above that window covers it.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
@@ -321,7 +323,10 @@ only the two measured demos built, before the launcher's shadows became gradient
   letter and every letter of scripts like Cyrillic, and so also the Ctrl and Alt shortcuts typed on
   a Cyrillic layout: set `XKB_DEFAULT_LAYOUT` to the layout of your keyboard. What is composed with
   dead keys, too, arrives only if the keymap has a key for that character, and with Slint's winit
-  backend a dead key followed by space types a space.
+  backend a dead key followed by space types a space. That backend does not report Caps Lock
+  either, so it does not reach clients (a capital typed with it arrives with Shift), and Num Lock
+  never does. Keys of the keypad arrive as the main keys: a digit as that of the top row, Enter as
+  Return.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
   property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
   `Compositor::set_stacking_order()`. A UI that says nothing leaves it to a guess: the window that
