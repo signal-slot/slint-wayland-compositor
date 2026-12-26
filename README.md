@@ -309,7 +309,7 @@ in the list, the demos built with Skia, with an HDMI display connected.
 - Drag and drop needs clients that use version 3 of `wl_data_device_manager`: a drag passes over the
   windows of a client with an older version as if they were not there. Of the programs tried on
   Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind version 1, and their clipboard works.
-  Dragging to an EFL 1.27 test program did not work either.
+  Dragging to an EFL 1.27 test program did not work either; its clipboard does.
 - Popups, like menus, are kept within the window of the user interface when they open or their client
   places them again, if the client allows it and the user interface tells where the windows are, as
   `ShellSurfaceItem` does. They do not follow a window that moves, and they are not kept within what
