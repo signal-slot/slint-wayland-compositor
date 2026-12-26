@@ -11,9 +11,11 @@ where another commit is named. The tests and `launcher.slint` have moved since: 
 content. "Tests" are `tests/protocol/main.rs` unless another file is named. *Tried* means that the
 change was compiled or run in a copy outside of the repository, see [What was tried](#what-was-tried).
 
-The tables of names and [the documentation faults](#documentation-that-is-wrong-or-missing) were
-compared again with commit `3b2ebd5`. Names added since `e5a787f` are in the tables, and what has
-changed since is marked "since". Everything else, the findings included, was not reviewed anew.
+The tables of names were compared again with commit `e811e32`: for Rust with what rustdoc lists
+for the library, for `.slint` with the file. Names added since `e5a787f` are in the tables, and
+where a finding has changed since, it says "since". [The documentation
+faults](#documentation-that-is-wrong-or-missing) name their commits. The findings were not
+reviewed anew, except where they say so.
 
 Cargo treats 0.1 to 0.2 as a breaking step, so nothing here is final after 0.1.0. What a later
 change costs is a 0.2.0 and an edit in every application.
@@ -48,6 +50,8 @@ to be decided before 0.1.0.
 [Q21](#q21-the-area-menus-have-to-stay-in) were added at commit `e584b58`, from reading the sources.
 Of them, what `toplevels` and `ToplevelRemoved` mean for a refused window (Q20) is to be decided
 before 0.1.0.
+
+[Q22](#q22-copy-on-textinput) was added at commit `e811e32`. It is to be decided before 0.1.0.
 
 What Q1 to Q15 cost, each tried alone:
 
@@ -93,7 +97,7 @@ What Q1 to Q15 cost, each tried alone:
 | `Cursor::Image` with `image`, `hotspot_x`, `hotspot_y`, `width`, `height` | Q1 (fields of a variant) |
 | `DragIcon` | Q1, and Q5 for its name |
 | `DragIcon::image`, `offset_x`, `offset_y`, `width`, `height` | keep |
-| `TextInput` | Q1 |
+| `TextInput` | Q1, Q22 |
 | `TextInput::toplevel` | Q3 |
 | `TextInput::enabled`, `cursor`, `purpose`, `hints`, `is_sensitive()` | keep |
 | `TextCursor` with `x`, `y`, `width`, `height` | keep, also without `#[non_exhaustive]`: a rectangle is complete |
@@ -102,6 +106,23 @@ What Q1 to Q15 cost, each tried alone:
 | `TextInputHints` with `completion`, `spellcheck`, `auto_capitalization`, `lowercase`, `uppercase`, `titlecase`, `hidden_text`, `sensitive_data`, `latin`, `multiline` | Q1, Q4 |
 | `Error` with `Display`, `Socket`, `EventLoop` | Q1, Q11 |
 | `MAX_SIZE` | Q10 |
+
+### Rust: trait implementations
+
+Derived and written ones. What the compiler adds by itself is left out: none of the types that hold
+an `Image`, and not `Compositor`, can go to another thread.
+
+| Types | Traits | Verdict |
+|---|---|---|
+| `View`, `Toplevel`, `Event`, `Cursor`, `DragIcon` | `Clone`, `Debug` | keep; `PartialEq` can be added |
+| `BufferRefusal` | `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq` | keep; `Copy` allows no `String` or `Vec` field later, and none is expected here |
+| `RefusalReason` | `Clone`, `Copy`, `Debug`, `PartialEq`, `Eq` | keep; `Hash` can be added |
+| `TextInput` | `Clone`, `Copy`, `Debug`, `Default`, `PartialEq` | Q22 |
+| `TextCursor` | `Clone`, `Copy`, `Debug`, `Default`, `PartialEq` | keep |
+| `TextInputPurpose`, `TextInputHints` | `Clone`, `Copy`, `Debug`, `Default`, `PartialEq`, `Eq` | keep; `Hash` can be added |
+| `TextInputPurpose`, `TextInputHints` | `From` the types of the protocol | Q4 |
+| `Error` | `Debug`, `Display`, `std::error::Error` | keep, see Q11 |
+| `Compositor` | `Clone`, `Debug` | keep |
 
 ### Rust: `Compositor`
 
@@ -139,10 +160,12 @@ What Q1 to Q15 cost, each tried alone:
 | `ui` | Q5 |
 | `ui::WaylandCompositor`, with `get_*`, `set_*`, `on_*` and `invoke_*` for each property and callback below | Q5 |
 | `ui::WaylandToplevel`, `ui::WaylandView` | Q5 |
-| `ui::DragIcon` | Q5 |
+| `ui::DragIcon`, with `new()`, `slint::ComponentHandle`, `slint::Global` and the other traits Slint generates for a component | Q5 |
 | `ui::InnerWaylandCompositor`, `ui::InnerFluentPalette_3`, `ui::wayland_compositorSharedGlobals` | Q5 |
 
-`ShellSurfaceItem` has no Rust type there.
+`ShellSurfaceItem` has no Rust type there. `ui::WaylandView` and `ui::WaylandToplevel` have `Clone`,
+`Debug`, `Default` and `PartialEq`, and `ui::WaylandCompositor` has `slint::Global` for whatever
+component uses it.
 
 ### `.slint`: structs
 
@@ -194,6 +217,8 @@ Keep `in`; the comment in the file already says that applications only read them
 | `ShellSurfaceItem.pressed()` | Q15 |
 | `ShellSurfaceItem.dragged()` | keep |
 | `ShellSurfaceItem.activate()` | keep |
+| `ShellSurfaceItem.width`, `height`, `x`, `y`, built into every element | keep; the item binds its size to the toplevel's, and writes `x` and `y` itself while `move-enabled`, which ends a binding a UI had on them |
+| `ShellSurfaceItem.focus()`, `clear-focus()`, built in and forwarded to the item's `FocusScope` | keep; they move Slint's focus only, `activate()` is what moves the client's keyboard too |
 | `DragIcon` | keep; no properties, callbacks or functions of its own |
 
 ## What breaks whom
@@ -246,8 +271,8 @@ still have `Default`. A `.slint` struct cannot have the attribute: with
 - `set_event_handler()` after `bind()` stops the updates of the UI, without an error.
 - A handler that replaces another does not learn about toplevels that exist. A second handler was
   told about none, until the client drew again (tried). The first handler does get what is current
-  (since `6caf248`), and another `bind()` shows all toplevels (since `aac0606`). No method lists the
-  toplevels.
+  (since `6caf248`), and another `bind()` shows all toplevels (since `aac0606`). Since `997750a` a
+  new handler also gets, in order, what none has received yet. No method lists the toplevels.
 - `bind()` returns nothing. It drops the error of `set_rendering_notifier()` (1020), so an
   application with a notifier of its own is not told about the conflict. With FemtoVG its notifier is
   replaced, with Skia that of the compositor is refused, and clients get no buffers on the GPU (both
@@ -499,8 +524,9 @@ but nobody needs it, as both methods clamp.
 **Proposal.** `pub fn set_output_size(&self, width: f32, height: f32)`, and `pub(crate)` for
 `MAX_SIZE` with the number in the documentation.
 
-**Breaks.** Nothing in `examples/`. `tests/protocol/hostile_xdg.rs`, newer than the review, imports
-`MAX_SIZE` in line 4 and uses it in line 164 (lines of `a3c5167`, tried). The documentation of
+**Breaks.** Nothing in `examples/`. Since `883f064` the documentation of `pointer_axis()` links to
+`MAX_SIZE` as well, and needs the number too. `tests/protocol/hostile_xdg.rs`, newer than the
+review, imports `MAX_SIZE` in line 4 and uses it in line 164 (lines of `a3c5167`, tried). The documentation of
 `set_output_size()` and `resize()` links to `MAX_SIZE`: rustdoc as CI runs it fails until the number
 stands there instead (tried).
 
@@ -643,6 +669,12 @@ before, so it has to remember it: a client that is left to choose may well keep 
 written from the documentation alone asked for 0x0, and its terminal stayed at the maximized size
 (run). Both examples keep the size themselves (`floating-width`, `float-width`).
 
+**Since** `9116ab7`, `width` and `height` stay the size from before for a moment (two ticks of the
+crate's timer) after a client asks to be maximized or fullscreen, so that a UI can save them in a
+`changed` callback even if the client has committed another size along with the request. Since
+`9ea772d` the client is not told of the change until the UI calls `resize()`, or for those two
+ticks. Neither helps a UI that does not remember the size.
+
 **Should the crate do it?** It can: it sees the size before the UI answers, also when the client
 asks by itself. Where the window was stays the UI's business either way, as the crate places
 nothing.
@@ -734,6 +766,22 @@ where the items are to apply it, it works where `set_item_position()` is told, w
 
 **Breaks.** Nothing in `examples/` or the tests. `examples/minimal` could leave out its task bar.
 
+### Q22: `Copy` on `TextInput`
+
+**Problem.** `TextInput` is `Copy`. A field that is not, like the text around the cursor, which the
+client tells and the crate keeps already, or the language, can then only be added by taking `Copy`
+away, which breaks callers even with Q1. A keyboard that suggests words would ask for the former.
+
+**Proposal.** Remove `Copy` before 0.1.0 and keep `Clone`. The other choice is to keep it and give
+such text a method of its own.
+
+**Before 0.1.0?** Yes: `Copy` cannot be taken away later without a break.
+
+**Breaks.** Nothing in `examples/`. The library needs three `.clone()` in `src/text_input.rs`, and
+the tests nine, where they copy the value out of a `RefCell`, in `tests/protocol/main.rs`,
+`gaps_text.rs` and `text_input_old.rs` (tried at `e811e32`: `cargo check --workspace --all-targets
+--all-features`, not run).
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
@@ -741,6 +789,7 @@ where the items are to apply it, it works where `set_item_position()` is told, w
   `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2),
   the area for popups (Q21).
 - A component for the client's cursor, if a UI has to put it in to change anything (Q18).
+- Derived traits: `PartialEq` and `Hash`, see the table of trait implementations.
 - Another constructor with options: the name of the socket, the keyboard layout.
 - `.slint`: fields of the structs, properties and callbacks of the global, return values.
 - Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
@@ -768,6 +817,9 @@ numbers are still those of `e5a787f`.
   `WaylandCompositor` in `ui/wayland-compositor.slint` said that `item-moved` "keeps the position
   for a toplevel that gets the id later". It does not anymore (Q13): like the other callbacks, it
   does nothing for an unknown id.
+- **Open** (at `e811e32`). The documentation of `Toplevel::width`, `height` and of
+  `WaylandToplevel.width`, `height` does not say that they stay the size from before for a moment
+  after a client asks to be maximized or fullscreen (Q17).
 
 ## What was tried
 
