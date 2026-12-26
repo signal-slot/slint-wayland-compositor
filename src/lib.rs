@@ -1177,8 +1177,8 @@ impl Compositor {
     /// toplevel clears it.
     ///
     /// Minimizing a toplevel closes its open menu (a popup with a grab). Minimizing the active
-    /// one also closes a menu of any other toplevel than the one activated in its place.
-    /// Menus of input methods are left open.
+    /// one also closes a menu of any other toplevel than the one activated in its place,
+    /// unless it is a menu of an input method.
     pub fn set_minimized(&self, id: u32, minimized: bool) {
         self.inner.with(|_, state| state.set_minimized(id, minimized));
     }
@@ -1206,7 +1206,8 @@ impl Compositor {
     /// Activating a toplevel, here or in those two cases, closes an open menu (a popup with a
     /// grab), so that keys do not go on to it, unless it is a menu of the toplevel that is
     /// activated. It is closed, too, if there is none to activate in those cases. Menus of
-    /// input methods are left open.
+    /// input methods are left open, except for one of a toplevel that is itself destroyed or
+    /// minimized.
     ///
     /// The toplevels of an input method are an exception ([`Toplevel::input_method`]): they
     /// stop being minimized, and the one that is active and has the keyboard stays that.

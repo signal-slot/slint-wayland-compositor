@@ -1224,8 +1224,9 @@ impl State {
         let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
         pointer.unset_grab(self, serial, time);
         pointer.frame(self);
-        // Its views go with it.
+        // Its views go with it, and the pointer may be on one of them.
         self.mark_all_dirty();
+        self.look_under_pointer = true;
     }
 
     /// Whether a surface is on display: it has content, as has every surface it is a part
@@ -2140,7 +2141,7 @@ impl State {
             return;
         }
         // An application may go on reporting the pointer for a window that is gone from the UI.
-        if !entry.mapped || self.refused.contains_key(&entry.surface().id()) {
+        if !entry.mapped || entry.minimized || self.refused.contains_key(&entry.surface().id()) {
             return self.pointer_leave();
         }
         // Popups and subsurfaces are of the same client.
@@ -2543,15 +2544,17 @@ impl State {
         let ended = self.seat.get_pointer().and_then(|pointer| {
             pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>()?.without_popup()).flatten()
         });
-        if let Some(popup) = ended {
+        if let Some(mut popup) = ended {
             self.end_keyboard_grab(&popup);
+            // The client can have kept a popup whose window is gone, which smithay would still count.
+            popup.ungrab(PopupUngrabStrategy::All);
         }
     }
 
     /// Closes the menu that has the keyboard if this is so for the surface of its toplevel, and
     /// gives the keyboard to the active toplevel. While the menu is open, it ignores a new focus.
     ///
-    /// Menus of input methods never have the keyboard, and are left to the click that closes them.
+    /// Menus of input methods never have the keyboard, and are left open: see `close_menu_of()`.
     fn close_menu_if(&mut self, is_to_close: impl FnOnce(&WlSurface) -> bool) {
         // The keyboard is only ever grabbed for popups. Without that the pointer must not be asked
         // for anything, as it may be its grab that is just ending.
@@ -2561,6 +2564,15 @@ impl State {
         }
         if let Some(popup) = self.open_menu() {
             self.close_menu(popup);
+        }
+    }
+
+    /// Closes the menu that is open if this is so for the surface of its toplevel, also one of an
+    /// input method. Not to be called by a grab of the pointer.
+    fn close_menu_of(&mut self, is_to_close: impl FnOnce(&WlSurface) -> bool) {
+        let Some(menu) = self.open_menu() else { return };
+        if menu.keyboard_grab_start_data().focus.as_ref().is_some_and(is_to_close) {
+            self.close_menu(menu);
         }
     }
 
@@ -2605,6 +2617,16 @@ impl State {
             self.buttons_down.insert(button);
         }
         self.release_pointer();
+        if pressed {
+            // smithay would close it as well, but the press would then get no grab, unlike any other.
+            let focus = pointer.current_focus();
+            let closed = |_, grab: &dyn PointerGrab<Self>| {
+                grab.downcast_ref::<PointerGrabOfPopup>()?.closed_by_press(focus.as_ref())
+            };
+            if let Some(menu) = pointer.with_grab(closed).flatten() {
+                self.close_menu(menu);
+            }
+        }
         if self.buttons_down.is_empty() {
             // This drops what is dragged.
             crate::receive::tell_last_action(&self.display_handle.backend_handle(), self);
@@ -3052,7 +3074,7 @@ impl State {
             let surface = entry.surface().clone();
             self.deactivate(id);
             // One that was not active can have a menu with the keyboard, too.
-            self.close_menu_if(|toplevel| *toplevel == surface);
+            self.close_menu_of(|toplevel| *toplevel == surface);
             self.end_pointer_use(id);
         }
     }
@@ -3100,7 +3122,7 @@ impl State {
             }
         }
         let windows: Vec<WlSurface> = self.toplevels.iter().map(|entry| entry.surface().clone()).collect();
-        self.close_menu_if(|toplevel| !windows.contains(toplevel));
+        self.close_menu_of(|toplevel| !windows.contains(toplevel));
         let with_pointer = [self.pressed_toplevel, self.pointer_over.map(|(id, ..)| id), self.pointer_taken_from];
         for id in with_pointer.into_iter().flatten() {
             if self.entry(id).is_none() {
@@ -3154,10 +3176,7 @@ impl State {
         self.activation_order.retain(|other| *other != id);
         // One that was not active can have a menu, too, and so can one of an input method, whose
         // menus do not have the keyboard.
-        let menu = self.open_menu().filter(|menu| menu.keyboard_grab_start_data().focus.as_ref() == Some(&surface));
-        if let Some(menu) = menu {
-            self.close_menu(menu);
-        }
+        self.close_menu_of(|toplevel| *toplevel == surface);
         let popups: Vec<PopupKind> = PopupManager::popups_for_surface(&surface).map(|(popup, _)| popup).collect();
         for popup in &popups {
             // Fails only if the surface is gone.
@@ -3202,6 +3221,14 @@ impl State {
                 (grab.downcast_ref::<ClickGrab<Self>>().is_some(), grab.downcast_ref::<DnDGrab<Self>>().is_some())
             })
             .unwrap_or_default();
+        let over = self.pointer_over;
+        // After a drag that was given up nobody has the pointer until the button is up.
+        if !is_drag && !self.drag_given_up {
+            // The UI can have reported the pointer to another window last, which would now get it, and
+            // then the release of a press it never saw.
+            self.pointer_leave();
+            self.release_pointer();
+        }
         if is_press {
             // The client must not see the release, which would make a click of this.
             let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
@@ -3212,6 +3239,9 @@ impl State {
             for button in self.buttons_down.clone() {
                 self.pointer_button(button, false);
             }
+            // That window gets the pointer now that no button is down.
+            self.pointer_over = over;
+            self.look_under_pointer = true;
         }
     }
 
@@ -3690,8 +3720,9 @@ impl XdgShellHandler for State {
         if self.has_drag_grab() {
             return surface.send_popup_done();
         }
-        // Which window is active counts below.
+        // Which window is active counts below, and a menu whose window is gone does not.
         self.follow_destroyed();
+        self.end_grab_without_popup();
         let for_typing = surface.wl_surface().client().is_some_and(|client| ClientState::is_input_method(&client));
         // A menu gets the keyboard for as long as it is open. One of a client that the user is
         // not dealing with would take the keys from the window they are meant for. Those of input
@@ -3736,12 +3767,10 @@ impl XdgShellHandler for State {
             self.tell_selections(focus.as_ref().and_then(Resource::client));
             keyboard.set_focus(self, focus, serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
-            // Of the menu this one opens in, if there is one.
-            if let Some(pointer) = &pointer {
-                pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>().map(|grab| grab.hand_over()));
-            }
         }
         if let Some(pointer) = pointer {
+            // Of the menu this one opens in, if there is one, which stays open.
+            pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>().map(|grab| grab.hand_over()));
             pointer.set_grab(self, PointerGrabOfPopup::new(grab), serial, Focus::Keep);
         }
     }
