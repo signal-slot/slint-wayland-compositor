@@ -2,7 +2,7 @@
 //! what is dragged, and what the checks must leave alone.
 
 use std::cell::RefCell;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::channel;
 
 use slint_wayland_compositor::Toplevel;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
@@ -220,23 +220,11 @@ fn told(source: &Client) -> Vec<String> {
     source.log(|log| log.source.clone())
 }
 
-/// Keeps a client from reading until the sender is dropped.
-fn keep_busy(fixture: &Fixture, client: &Client) -> Sender<()> {
-    let (go, wait) = channel::<()>();
-    let (busy, is_busy) = channel();
-    client.run(move |_, _| {
-        busy.send(()).unwrap();
-        let _ = wait.recv();
-    });
-    fixture.wait("the client to be busy", || is_busy.try_recv().is_ok());
-    go
-}
-
 /// The source is not ended, and is told the last action once it reads, without another request.
 pub fn actions_to_a_busy_source() {
     let fixture = Fixture::new();
     let (source, target, _) = drag_over_second(&fixture);
-    let busy = keep_busy(&fixture, &source);
+    let busy = fixture.keep_busy(&source);
     // It ends with moving.
     ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
     drop(busy);
@@ -260,7 +248,7 @@ pub fn actions_to_a_busy_source() {
 pub fn last_action_before_the_drop() {
     let fixture = Fixture::new();
     let (source, target, _) = drag_over_second(&fixture);
-    let busy = keep_busy(&fixture, &source);
+    let busy = fixture.keep_busy(&source);
     ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
     drop_it(&fixture);
     // The compositor has the end of it before the source reads.
@@ -281,7 +269,7 @@ pub fn actions_after_the_drop() {
     let fixture = Fixture::new();
     let (source, target, _) = drag_over_second(&fixture);
     ask(&fixture, &target, |state, _| state.actions_on_drop = CHANGES);
-    let busy = keep_busy(&fixture, &source);
+    let busy = fixture.keep_busy(&source);
     drop_it(&fixture);
     fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
     ask(&fixture, &target, |_, _| ());
@@ -299,7 +287,7 @@ pub fn actions_after_the_drop() {
 pub fn actions_of_a_window_that_is_left() {
     let fixture = Fixture::new();
     let (source, target, one) = drag_over_second(&fixture);
-    let busy = keep_busy(&fixture, &source);
+    let busy = fixture.keep_busy(&source);
     ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
     // Over the window of the source, which copies.
     fixture.compositor.pointer_motion(one.id, 30.0, 40.0);

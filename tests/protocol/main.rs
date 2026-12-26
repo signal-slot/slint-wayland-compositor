@@ -70,10 +70,10 @@ use std::cell::RefCell;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 
-use client::{Client, Damage, PointerEvent};
+use client::{Client, Damage, Held, PointerEvent};
 use slint_wayland_compositor::{
     BufferRefusal, Compositor, Cursor, DragIcon, Event, RefusalReason, TextCursor, TextInput, TextInputHints,
     TextInputPurpose, Toplevel,
@@ -124,6 +124,8 @@ struct Fixture {
     input_method: Rc<RefCell<Vec<bool>>>,
     /// Every change of whether idling is inhibited.
     idle: Rc<RefCell<Vec<bool>>>,
+    /// The clients made with `client()`.
+    clients: RefCell<Vec<client::CatchUp>>,
 }
 
 /// What a UI knows about a drag.
@@ -174,11 +176,14 @@ impl Fixture {
                 Event::BufferRefused(refusal) => refused.borrow_mut().push(refusal),
             }
         });
-        Self { compositor, toplevels, cursor, text_input, drag, refusals, input_method, idle }
+        let clients = RefCell::new(Vec::new());
+        Self { compositor, toplevels, cursor, text_input, drag, refusals, input_method, idle, clients }
     }
 
     fn client(&self) -> Client {
-        Client::connect(self.compositor.socket_name())
+        let client = Client::connect(self.compositor.socket_name());
+        self.clients.borrow_mut().push(client.catch_up_handle());
+        client
     }
 
     /// A client with a window, and that window as the compositor sees it.
@@ -231,9 +236,32 @@ impl Fixture {
         is_done.recv_timeout(Duration::from_secs(5)).expect("the client to be done");
     }
 
-    /// Lets the event loop run for a while, for things that are expected not to happen.
+    /// Keeps a client from reading until the result is dropped, and waits until it is busy.
+    fn keep_busy(&self, client: &Client) -> Held {
+        let (held, is_busy) = client.hold();
+        self.wait("the client to be busy", || is_busy.try_recv().is_ok());
+        held
+    }
+
+    /// Lets the event loop run for a while, for things that are expected not to happen. The
+    /// clients have done what they were told before, and know what came of it after.
     fn settle(&self) {
+        self.catch_up();
         run_event_loop_for(Duration::from_millis(150));
+        self.catch_up();
+    }
+
+    /// Lets the event loop run until the clients of `client()` have run their commands and read
+    /// what the compositor sent them. Those that are held are left out. A client that a command
+    /// keeps busy by other means has to be done within 30 s.
+    fn catch_up(&self) {
+        let mut waiting: Vec<_> = self.clients.borrow().iter().filter_map(client::CatchUp::ask).collect();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !waiting.is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for the clients to catch up");
+            run_event_loop_for(Duration::from_millis(5));
+            waiting.retain(|answer| answer.try_recv() == Err(TryRecvError::Empty));
+        }
     }
 }
 
@@ -3233,6 +3261,7 @@ fn client_without_the_memory_of_its_buffer_is_disconnected() {
     // The client does not send anything after that: it has to be told by itself.
     let (go_on, may_go_on) = channel::<()>();
     let connection = client.connection.clone();
+    let _held = client.mark_held();
     client.run(move |state, qh| {
         state.paint_without_memory(qh, 100, 60);
         connection.flush().unwrap();

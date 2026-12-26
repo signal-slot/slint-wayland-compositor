@@ -1,7 +1,7 @@
 //! Clients that do not read for a while, because they load something or are stopped, while the
 //! user goes on.
 
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use slint_wayland_compositor::Toplevel;
@@ -14,18 +14,6 @@ use crate::{run_event_loop_for, Fixture, BLUE, BTN_LEFT, KEY_A, RED};
 const MANY: usize = 3000;
 const CONTROL: &str = "\u{11}";
 const KEY_LEFTCTRL: u32 = 29;
-
-/// Keeps a client from reading until what this returns is dropped.
-fn keep_busy(fixture: &Fixture, client: &Client) -> Sender<()> {
-    let (go_on, may_go_on) = channel::<()>();
-    let (busy, is_busy) = channel();
-    client.run(move |_, _| {
-        busy.send(()).unwrap();
-        let _ = may_go_on.recv();
-    });
-    fixture.wait("the client to be busy", || is_busy.try_recv().is_ok());
-    go_on
-}
 
 /// A client whose window has the pointer and the keyboard.
 fn client_in_use(fixture: &Fixture) -> (Client, Toplevel) {
@@ -62,7 +50,7 @@ pub fn catches_up_with_everything() {
     let fixture = Fixture::new();
     let compositor = &fixture.compositor;
     let (client, toplevel) = client_in_use(&fixture);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|step| compositor.pointer_motion(toplevel.id, 10.0 + step, 20.0));
     many_times(|_| compositor.pointer_axis(0.0, -60.0));
     many_times(|step| compositor.resize(toplevel.id, 300.0 + step, 200.0));
@@ -99,20 +87,20 @@ pub fn is_told_the_last_of_all_by_itself() {
     let compositor = &fixture.compositor;
     let (client, toplevel) = client_in_use(&fixture);
 
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|step| compositor.pointer_motion(toplevel.id, 10.0 + step, 20.0));
     compositor.pointer_motion(toplevel.id, 12.0, 34.0);
     fixture.settle();
     drop(busy);
     wait_for_pointer(&fixture, &client, PointerEvent::Motion(12.0, 34.0));
 
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|_| compositor.pointer_axis(0.0, -60.0));
     fixture.settle();
     drop(busy);
     fixture.wait("the scrolling", || client.log(|log| scrolled(&log.pointer) == MANY as f64 * 15.0));
 
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|step| compositor.resize(toplevel.id, 300.0 + step, 200.0));
     compositor.resize(toplevel.id, 333.0, 222.0);
     fixture.settle();
@@ -124,7 +112,7 @@ pub fn gets_the_position_before_a_press_and_a_key() {
     let fixture = Fixture::new();
     let compositor = &fixture.compositor;
     let (client, toplevel) = client_in_use(&fixture);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|step| compositor.pointer_motion(toplevel.id, 10.0 + step, 20.0));
     compositor.pointer_motion(toplevel.id, 33.0, 44.0);
     compositor.pointer_button(BTN_LEFT, true);
@@ -151,7 +139,7 @@ pub fn gets_what_was_scrolled_with_a_modifier_before_it_is_released() {
     let fixture = Fixture::new();
     let compositor = &fixture.compositor;
     let (client, _) = client_in_use(&fixture);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|_| compositor.pointer_axis(0.0, -60.0));
     compositor.key(CONTROL, true);
     many_times(|_| compositor.pointer_axis(0.0, 60.0));
@@ -178,7 +166,7 @@ pub fn survives_keys_that_repeat_or_go_elsewhere() {
     let fixture = Fixture::new();
     let compositor = &fixture.compositor;
     let (client, toplevel) = client_in_use(&fixture);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     // A key that is held down is reported again and again.
     many_times(|step| {
         compositor.key("a", true);
@@ -210,7 +198,7 @@ pub fn gets_what_was_scrolled_before_the_pointer_moves_on() {
     let compositor = &fixture.compositor;
     let (client, toplevel) = client_in_use(&fixture);
     let (other, two) = fixture.client_with_window("two", 100, 100, BLUE);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|step| {
         compositor.pointer_motion(toplevel.id, 10.0 + step, 20.0);
         compositor.pointer_axis(0.0, -60.0);
@@ -233,7 +221,7 @@ pub fn keeps_the_pointer_while_a_button_is_down() {
     let fixture = Fixture::new();
     let compositor = &fixture.compositor;
     let (client, toplevel) = client_in_use(&fixture);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     compositor.pointer_button(BTN_LEFT, true);
     many_times(|step| compositor.pointer_motion(toplevel.id, 500.0 + step, 44.0));
     compositor.pointer_motion(toplevel.id, 1499.0, 44.0);
@@ -268,7 +256,7 @@ pub fn catches_up_with_a_drag() {
         // The target has to have said that it takes the text.
         fixture.settle();
 
-        let busy = keep_busy(&fixture, &target);
+        let busy = fixture.keep_busy(&target);
         many_times(|step| {
             compositor.pointer_motion(one.id, 310.0 + step, 20.0);
             // Nobody is told about this during a drag.
@@ -310,7 +298,7 @@ pub fn has_a_menu_open() {
     compositor.pointer_motion(toplevel.id, 30.0, 40.0);
     wait_for_pointer(&fixture, &client, PointerEvent::Enter(10.0, 10.0));
 
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|step| {
         compositor.pointer_motion(toplevel.id, 30.0 + step, 40.0);
         compositor.pointer_axis(0.0, -60.0);
@@ -392,7 +380,7 @@ pub fn is_resized_by_its_edge() {
     wait_for_pointer(&fixture, &client, PointerEvent::Button(BTN_LEFT, true));
     client.run(|state, _| state.start_resize(ResizeEdge::TopLeft));
     fixture.wait_for_toplevel("busy", |t| t.resizing);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     many_times(|step| compositor.resize_drag(toplevel.id, -step, -step));
     compositor.resize_drag(toplevel.id, -33.0, -22.0);
     compositor.pointer_button(BTN_LEFT, false);
@@ -409,7 +397,7 @@ pub fn is_resized_by_its_edge() {
 pub fn window_goes_with_a_client_that_is_ended() {
     let fixture = Fixture::new();
     let (client, _) = client_in_use(&fixture);
-    let busy = keep_busy(&fixture, &client);
+    let busy = fixture.keep_busy(&client);
     for _ in 0..MANY {
         fixture.compositor.key("a", true);
         fixture.compositor.key("a", false);

@@ -213,6 +213,7 @@ pub fn of_a_busy_client_enters_at_the_last_position() {
     let (made, is_made) = channel();
     let (read, may_read) = channel::<()>();
     let connection = client.connection.clone();
+    let held = client.mark_held();
     client.run(move |state, qh| {
         busy.send(()).unwrap();
         may_make.recv().unwrap();
@@ -234,6 +235,7 @@ pub fn of_a_busy_client_enters_at_the_last_position() {
     fixture.wait("the pointer to be made", || is_made.try_recv().is_ok());
     fixture.settle();
     read.send(()).unwrap();
+    drop(held);
     fixture.settle();
 
     assert_eq!(told(&late), [Told::Enter(serial, surface, 33.0, 44.0), Told::Frame]);

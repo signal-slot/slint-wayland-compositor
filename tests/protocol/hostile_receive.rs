@@ -6,6 +6,7 @@ use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
 use super::client::{self, Client, PointerEvent};
+use super::Held;
 use super::{Fixture, BLUE, BTN_LEFT, RED};
 
 /// How many requests a client gets that it has not read (`MAX_REQUESTS` in `src/receive.rs`).
@@ -60,18 +61,6 @@ fn answer_pings(fixture: &Fixture, client: &Client) {
     }
 }
 
-/// Keeps a client from reading until the sender is dropped.
-pub fn keep_busy(fixture: &Fixture, client: &Client) -> Sender<()> {
-    let (go, wait) = channel::<()>();
-    let (busy, is_busy) = channel();
-    client.run(move |_, _| {
-        busy.send(()).unwrap();
-        let _ = wait.recv();
-    });
-    fixture.wait("the client to be busy", || is_busy.try_recv().is_ok());
-    go
-}
-
 /// Waits until a client has done everything it was told to before, and the compositor has read
 /// all of its requests.
 pub fn finish(fixture: &Fixture, client: &Client) {
@@ -86,7 +75,7 @@ pub fn finish(fixture: &Fixture, client: &Client) {
 
 /// Lets the source go on after it was asked too often, and expects it to still be there and to
 /// have been asked as often as it can be.
-fn expect_alive(fixture: &Fixture, source: &Client, busy: Sender<()>, asked_before: usize) {
+fn expect_alive(fixture: &Fixture, source: &Client, busy: Held, asked_before: usize) {
     drop(busy);
     fixture.wait("the requests", || source.log(|log| log.asked >= asked_before + MAX_REQUESTS));
     fixture.settle();
@@ -105,7 +94,7 @@ pub fn clipboard() {
 
     answer_pings(&fixture, &first);
     let asked = first.log(|log| log.asked);
-    let busy = keep_busy(&fixture, &first);
+    let busy = fixture.keep_busy(&first);
     second.run(|state, _| state.ask_for_clipboard(TOO_MANY));
     finish(&fixture, &second);
     expect_alive(&fixture, &first, busy, asked);
@@ -127,7 +116,7 @@ pub fn primary_selection() {
 
     answer_pings(&fixture, &first);
     let asked = first.log(|log| log.asked);
-    let busy = keep_busy(&fixture, &first);
+    let busy = fixture.keep_busy(&first);
     second.run(|state, _| state.ask_for_primary(TOO_MANY));
     finish(&fixture, &second);
     expect_alive(&fixture, &first, busy, asked);
@@ -165,7 +154,7 @@ pub fn drag_before_the_drop() {
     // The source was told which type the target takes.
     answer_pings(&fixture, &first);
 
-    let busy = keep_busy(&fixture, &first);
+    let busy = fixture.keep_busy(&first);
     second.run(|state, _| state.ask_for_drag(TOO_MANY));
     finish(&fixture, &second);
     expect_alive(&fixture, &first, busy, 0);
@@ -190,7 +179,7 @@ pub fn drop_of_a_drag() {
     finish(&fixture, &second);
     answer_pings(&fixture, &first);
     let asked = first.log(|log| log.asked);
-    let busy = keep_busy(&fixture, &first);
+    let busy = fixture.keep_busy(&first);
     fixture.compositor.pointer_button(BTN_LEFT, false);
     fixture.wait("the drop", || second.log(|log| log.drag.iter().filter(|event| *event == "drop").count() == 2));
     finish(&fixture, &second);
@@ -218,7 +207,7 @@ pub fn every_type_of_a_busy_client() {
     fixture.settle();
     answer_pings(&fixture, &first);
 
-    let busy = keep_busy(&fixture, &first);
+    let busy = fixture.keep_busy(&first);
     second.run(move |state, _| state.paste_as(types));
     finish(&fixture, &second);
     drop(busy);
@@ -258,7 +247,7 @@ pub fn long_type() {
     fixture.settle();
 
     let asked = first.log(|log| log.asked);
-    let busy = keep_busy(&fixture, &first);
+    let busy = fixture.keep_busy(&first);
     // More than a connection holds, which is about 200 KiB, and fewer than `MAX_REQUESTS`.
     for _ in 0..12 {
         let types = vec![long.clone(); 20];

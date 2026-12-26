@@ -2,12 +2,12 @@
 //! had accepted one of its types: smithay tells it nothing when the drag goes elsewhere.
 
 use std::cell::Cell;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::channel;
 
 use slint_wayland_compositor::Toplevel;
 
 use crate::client::{Client, Log};
-use crate::{drag_with_icon, Fixture, BLUE, BTN_LEFT, RED};
+use crate::{drag_with_icon, Fixture, Held, BLUE, BTN_LEFT, RED};
 
 /// The type the clients of the tests offer.
 const TEXT: &str = "text/plain;charset=utf-8";
@@ -80,16 +80,9 @@ impl Scene {
         self.source.log(|log| log.targets.clone())
     }
 
-    /// Keeps the source from reading until the sender is dropped.
-    fn keep_source_busy(&self) -> Sender<()> {
-        let (go, wait) = channel::<()>();
-        let (busy, is_busy) = channel();
-        self.source.run(move |_, _| {
-            busy.send(()).unwrap();
-            let _ = wait.recv();
-        });
-        self.fixture.wait("the source to be busy", || is_busy.try_recv().is_ok());
-        go
+    /// Keeps the source from reading until the result is dropped.
+    fn keep_source_busy(&self) -> Held {
+        self.fixture.keep_busy(&self.source)
     }
 
     /// Has the target change its answer until the busy source cannot be told any more. It is told
@@ -110,7 +103,7 @@ impl Scene {
     }
 
     /// Lets the source read, and waits for what it was told last.
-    fn expect_last(&self, busy: Sender<()>, last: Option<&str>) {
+    fn expect_last(&self, busy: Held, last: Option<&str>) {
         drop(busy);
         let last = last.map(String::from);
         self.fixture.wait("the source to read", || {
