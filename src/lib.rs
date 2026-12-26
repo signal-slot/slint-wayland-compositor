@@ -219,8 +219,8 @@ pub enum Event {
     /// active one anymore: the one used before it is, if there is one.
     ToplevelRemoved(u32),
     /// The pointer is to look different while it is over a toplevel. While a client drags
-    /// something, this tells whether it can be dropped where it is: the cursor is `"copy"`,
-    /// `"grabbing"` if it would be moved, or `"no-drop"`.
+    /// something with a data source, this tells whether it can be dropped where it is: the
+    /// cursor is `"copy"`, `"grabbing"` if it would be moved, or `"no-drop"`.
     CursorChanged(Cursor),
     /// Whether a visible client inhibits idling is now different, see
     /// [`Compositor::idle_inhibited`].
@@ -234,7 +234,9 @@ pub enum Event {
     InputMethodConnectedChanged(bool),
     /// A client started or stopped to drag something, or what it looks like changed.
     DragChanged {
-        /// The drag goes on. It lasts until the button is released.
+        /// The drag goes on. It lasts until the button is released, unless it is given up
+        /// before, without a drop: by Escape (see [`Compositor::key`]), or because its client
+        /// or its data source is gone.
         active: bool,
         /// What is to follow the pointer, if the client has something to show.
         icon: Option<DragIcon>,
@@ -1578,7 +1580,7 @@ impl CursorNudge {
         if !std::ptr::eq(inner.bound_window.get(), component.window()) {
             return None;
         }
-        // Not during a drag, a move or a resize, which take the pointer from the client.
+        // Not during a move or a resize, which take the pointer from the client.
         let on_item = inner.core.borrow().state.pointer_on_item();
         self.pointer.get().filter(|(id, _)| on_item.map(|(on, _)| on) == Some(*id))
     }

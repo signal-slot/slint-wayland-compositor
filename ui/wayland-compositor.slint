@@ -83,7 +83,9 @@ export global WaylandCompositor {
     // their windows then. Set it once, in `init`.
     in property <[WaylandToplevel]> toplevels;
     // What clients want the pointer to look like while it is over a toplevel: the CSS
-    // name of a pointer ("none" for no pointer), or nothing when it is cursor-image.
+    // name of a pointer ("none" for no pointer), or nothing when it is cursor-image. While a
+    // client drags something with a data source, it tells instead whether a drop would be
+    // accepted: "copy" (to copy or to ask), "grabbing" (to move), "no-drop" otherwise.
     in property <string> cursor-name: "default";
     // The pointer as the client draws it, in use while cursor-name is empty.
     in property <image> cursor-image;
@@ -115,8 +117,9 @@ export global WaylandCompositor {
     in property <string> text-input-purpose: "normal";
     // The text is a secret: do not show or remember what is typed.
     in property <bool> text-input-sensitive;
-    // A client drags something, which lasts until the button is released. DragIcon shows
-    // what the client wants to follow the pointer meanwhile.
+    // A client drags something, which lasts until the button is released, unless Escape gives it
+    // up before, or its client or its data source is gone: nothing is dropped then. DragIcon
+    // shows what the client wants to follow the pointer meanwhile.
     in property <bool> drag-active;
     // What follows the pointer, with a size of zero if there is nothing to show.
     in property <image> drag-icon;
