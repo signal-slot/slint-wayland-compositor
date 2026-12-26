@@ -9,7 +9,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_positioner::{self, Anchor, Gravity},
-    xdg_toplevel::{self, WmCapabilities, XdgToplevel},
+    xdg_toplevel::{self, ResizeEdge, WmCapabilities, XdgToplevel},
     xdg_wm_base::XdgWmBase,
 };
 
@@ -183,6 +183,200 @@ pub fn changes_are_answered_with_the_size_of_the_ui() {
 
     // The handler has a handle to the compositor.
     fixture.compositor.set_event_handler(|_| {});
+}
+
+/// The UI of a `.slint` file answers in a `changed` callback, which Slint runs after its timers: one
+/// of the compositor that is due by then must not send the change ahead, with the size that goes
+/// with the old state.
+pub fn change_waits_for_an_answer_that_comes_after_a_timer() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+    answer_with(&fixture, |compositor, toplevel| {
+        let (width, height) = if toplevel.maximized { (640.0, 480.0) } else { (300.0, 150.0) };
+        // Longer than a tick, so that the one the request started is due before the answer is.
+        std::thread::sleep(Duration::from_millis(40));
+        answer_later(compositor, toplevel.id, width, height);
+    });
+
+    let configure = configure_for(&fixture, &client, |state, _| state.toplevel().set_maximized());
+    assert_eq!((configure.0, configure.1), (640, 480));
+    assert!(configure.2.contains(&STATE_MAXIMIZED));
+    let configure = configure_for(&fixture, &client, |state, _| state.toplevel().unset_maximized());
+    assert_eq!((configure.0, configure.1), (300, 150));
+    assert!(!configure.2.contains(&STATE_MAXIMIZED));
+
+    // The handler has a handle to the compositor.
+    fixture.compositor.set_event_handler(|_| {});
+}
+
+/// Gives a toplevel its size once the timers that are due have run.
+fn answer_later(compositor: &Compositor, id: u32, width: f32, height: f32) {
+    let compositor = compositor.clone();
+    slint::Timer::single_shot(Duration::ZERO, move || compositor.resize(id, width, height));
+}
+
+/// The window "one", whose client asks to be maximized while something else happens to it.
+struct Held {
+    fixture: Fixture,
+    client: Client,
+    one: u32,
+    two: u32,
+    _other: Client,
+}
+
+impl Held {
+    /// The window "two" is the active one.
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let (client, one) = fixture.client_with_window("one", 200, 100, RED);
+        let (other, two) = fixture.client_with_window("two", 50, 50, BLUE);
+        Self { fixture, client, one: one.id, two: two.id, _other: other }
+    }
+
+    /// Has the user resize the window by its corner.
+    fn start_resize(&self) {
+        let compositor = &self.fixture.compositor;
+        compositor.pointer_motion(self.one, 190.0, 90.0);
+        compositor.pointer_button(BTN_LEFT, true);
+        self.client.run(|state, _| state.start_resize(ResizeEdge::BottomRight));
+        self.fixture.wait_for_toplevel("one", |t| t.resizing);
+        compositor.resize_drag(self.one, 20.0, 10.0);
+    }
+}
+
+/// What happens between the request and the answer must not send the change ahead, and must be told
+/// along with it. That has to come if there is no answer, too. The states are those that come with
+/// `maximized`.
+fn expect_one_configure(
+    prepare: impl Fn(&Held),
+    request: fn(&mut State, &QueueHandle<State>),
+    meanwhile: fn(&Compositor, u32, u32),
+    states: &[u32],
+) {
+    for is_answered in [true, false] {
+        let held = Held::new();
+        prepare(&held);
+        let two = held.two;
+        answer_with(&held.fixture, move |compositor, toplevel| {
+            meanwhile(compositor, toplevel.id, two);
+            if is_answered {
+                answer_later(compositor, toplevel.id, 640.0, 480.0);
+            }
+        });
+        let (width, height, mut told) = configure_for(&held.fixture, &held.client, request);
+        told.sort();
+        let mut expected = [&[STATE_MAXIMIZED], states].concat();
+        expected.sort();
+        assert_eq!(told, expected, "answered: {is_answered}");
+        assert_eq!((width, height) == (640, 480), is_answered, "{width}x{height}");
+        held.fixture.compositor.set_event_handler(|_| {});
+    }
+}
+
+fn maximize(state: &mut State, _: &QueueHandle<State>) {
+    state.toplevel().set_maximized();
+}
+
+pub fn change_waits_when_the_window_is_activated() {
+    expect_one_configure(|_| {}, maximize, |compositor, one, _| compositor.activate(one), &[STATE_ACTIVATED]);
+}
+
+pub fn change_waits_when_another_window_is_activated() {
+    let prepare = |held: &Held| held.fixture.compositor.activate(held.one);
+    expect_one_configure(prepare, maximize, |compositor, _, two| compositor.activate(two), &[]);
+}
+
+pub fn change_waits_when_the_window_is_minimized() {
+    let prepare = |held: &Held| held.fixture.compositor.activate(held.one);
+    expect_one_configure(prepare, maximize, |compositor, one, _| compositor.set_minimized(one, true), &[]);
+}
+
+pub fn change_waits_when_the_decoration_changes() {
+    let request = |state: &mut State, qh: &QueueHandle<State>| {
+        state.toplevel().set_maximized();
+        state.set_decoration(qh, Some(true));
+    };
+    expect_one_configure(|_| {}, request, |_, _, _| {}, &[]);
+}
+
+/// The UI may set the state itself before it gives the size.
+pub fn change_waits_when_the_ui_sets_the_state() {
+    expect_one_configure(|_| {}, maximize, |compositor, one, _| compositor.set_maximized(one, true), &[]);
+}
+
+pub fn change_waits_while_the_window_is_resized() {
+    let meanwhile = |compositor: &Compositor, one, _| compositor.resize_drag(one, 30.0, 20.0);
+    expect_one_configure(Held::start_resize, maximize, meanwhile, &[STATE_RESIZING]);
+}
+
+pub fn change_waits_when_a_resize_ends() {
+    let meanwhile = |compositor: &Compositor, _, _| compositor.pointer_button(BTN_LEFT, false);
+    expect_one_configure(Held::start_resize, maximize, meanwhile, &[]);
+}
+
+pub fn changes_without_an_answer_are_told() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+    let expect = |request: fn(&XdgToplevel), maximized: bool, fullscreen: bool| {
+        let configure = configure_for(&fixture, &client, move |state, _| request(state.toplevel()));
+        assert_eq!(configure.2.contains(&STATE_MAXIMIZED), maximized);
+        assert_eq!(configure.2.contains(&STATE_FULLSCREEN), fullscreen);
+    };
+    expect(|toplevel| toplevel.set_maximized(), true, false);
+    expect(|toplevel| toplevel.set_fullscreen(None), true, true);
+    expect(|toplevel| toplevel.unset_fullscreen(), true, false);
+    expect(|toplevel| toplevel.unset_maximized(), false, false);
+
+    // Asking again and again does not put it off. What is the case by then is answered at once.
+    let before = client.log(|log| log.configures.len());
+    let connection = client.connection.clone();
+    client.run(move |state, _| {
+        for _ in 0..30 {
+            state.toplevel().set_maximized();
+            connection.flush().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    fixture.wait("a configure", || client.log(|log| log.configures.len()) > before);
+    fixture.settle();
+    assert!(client.log(|log| log.configures.len()) > before + 1);
+}
+
+pub fn change_of_a_window_that_goes_leaves_nothing() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+    let before = client.log(|log| log.configures.len());
+    fixture.run_at_once(&client, |state, _| {
+        state.toplevel().set_maximized();
+        state.withhold_content();
+        state.surface().attach(None, 0, 0);
+        state.commit();
+    });
+    fixture.wait("the window to go", || fixture.toplevel("one").is_none());
+    fixture.settle();
+    assert_eq!(client.log(|log| log.configures.len()), before);
+
+    // It comes back like a new one, and what it asks for then is answered.
+    let configure = configure_for(&fixture, &client, |state, _| state.commit());
+    assert_eq!((configure.0, configure.1), (0, 0));
+    assert!(!configure.2.contains(&STATE_MAXIMIZED));
+    client.run(|state, qh| state.paint(qh, 200, 100, RED));
+    fixture.wait_for_toplevel("one", |t| !t.views.is_empty() && !t.maximized);
+    fixture.settle();
+    let configure = configure_for(&fixture, &client, maximize);
+    assert!(configure.2.contains(&STATE_MAXIMIZED));
+
+    // One that is destroyed takes the change along.
+    fixture.run_at_once(&client, |state, _| {
+        state.toplevel().unset_maximized();
+        state.close();
+    });
+    fixture.wait("the window to go", || fixture.toplevel("one").is_none());
+    fixture.settle();
+    client.run(|state, qh| state.show(qh, "two", 50, 50, BLUE));
+    fixture.wait_for_toplevel("two", |t| !t.views.is_empty() && !t.maximized);
+    let configure = configure_for(&fixture, &client, maximize);
+    assert!(configure.2.contains(&STATE_MAXIMIZED));
 }
 
 pub fn change_the_ui_takes_back_is_answered() {
