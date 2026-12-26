@@ -4324,6 +4324,11 @@ const TESTS: &[(&str, fn())] = &[
     ("refused_windows_in_turn_without_an_answer_to_configures", refused_use::in_turn_without_an_answer),
     ("refused_windows_shown_by_freed_memory_without_an_answer", refused_use::shown_by_freed_memory_without_an_answer),
     ("buffer_damage_is_all_that_is_converted", buffer_damage_is_all_that_is_converted),
+    ("damage_of_commits_without_a_buffer_does_not_pile_up", damage_limit::of_commits_without_a_buffer_does_not_pile_up),
+    (
+        "damage_of_commits_without_a_buffer_of_a_subsurface_does_not_pile_up",
+        damage_limit::of_commits_without_a_buffer_of_a_subsurface_does_not_pile_up,
+    ),
     (
         "damage_up_to_the_limit_is_converted_alone_and_beyond_it_all_is",
         damage_limit::up_to_the_limit_is_converted_alone_and_beyond_it_all_is,

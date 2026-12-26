@@ -51,9 +51,10 @@ const MAX_WAITING_RECTANGLES: u64 = 1 << 18;
 /// any other shape one or two per row of pixels.
 const MAX_REGION_RECTANGLES: usize = 4096;
 
-/// How many damage rectangles of a commit are kept. Toolkits send a handful, and those that say
-/// what changed piece by piece, some hundreds. Every one costs time and memory, and a client that
-/// has more gets all of its buffer taken for damaged.
+/// How many damage rectangles of a commit are kept, and of the commits without a buffer that
+/// follow each other. Toolkits send a handful, and those that say what changed piece by piece,
+/// some hundreds. Every one costs time and memory, and a client that has more gets all of its
+/// buffer taken for damaged.
 const MAX_DAMAGE_RECTANGLES: usize = 4096;
 
 /// How many frame callbacks of a surface can wait. Clients ask for one per frame and most wait
@@ -266,6 +267,17 @@ pub fn take_damage(surface: &WlSurface) -> bool {
         damage_all(damage);
         false
     })
+}
+
+/// Puts one rectangle for everything in the place of the damage that was applied to a surface, if
+/// that is too much. smithay 0.7.0 adds the damage of every commit to it until a buffer comes,
+/// which commits without one do not bring.
+pub fn bound_applied_damage(states: &SurfaceData) {
+    let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+    let damage = &mut attributes.current().damage;
+    if damage.len() > MAX_DAMAGE_RECTANGLES {
+        damage_all(damage);
+    }
 }
 
 /// Counts a commit, which is about to be made.

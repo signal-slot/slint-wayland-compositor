@@ -169,3 +169,100 @@ pub fn that_is_not_committed_does_not_pile_up() {
     // All of it would be 8 MB.
     assert!(kept < 2_000_000, "{kept} bytes kept for damage that is not committed");
 }
+
+/// Commits the surface this often with a damaged pixel and no buffer. The window commits after
+/// every `parent_every` of them, if that is not zero.
+fn commit_damage(fixture: &Fixture, client: &Client, surface: &WlSurface, commits: usize, parent_every: usize) {
+    let connection = client.connection.clone();
+    let surface = surface.clone();
+    client.run(move |state, _| {
+        for index in 1..=commits {
+            surface.damage_buffer(10, 10, 1, 1);
+            surface.commit();
+            if parent_every != 0 && index % parent_every == 0 {
+                state.commit();
+            }
+            if index % 64 == 0 {
+                flush(&connection);
+            }
+        }
+        flush(&connection);
+    });
+    wait_until_handled(fixture, client);
+}
+
+fn wait_until_handled(fixture: &Fixture, client: &Client) {
+    // This runs once the compositor has answered what came before.
+    let (send, handled) = std::sync::mpsc::channel();
+    client.run(move |_, _| send.send(()).unwrap());
+    fixture.wait("the commits", || handled.try_recv().is_ok());
+    fixture.settle();
+}
+
+/// smithay keeps the damage of commits without a buffer until a buffer comes.
+pub fn of_commits_without_a_buffer_does_not_pile_up() {
+    const COMMITS: usize = 100_000;
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", SIZE.0, SIZE.1, RED);
+    show(&fixture, &client, 1, vec![Damage::Buffer(0, 0, SIZE.0, SIZE.1)]);
+    let (send, surfaces) = std::sync::mpsc::channel();
+    client.run(move |state, _| send.send(state.surface().clone()).unwrap());
+    wait_until_handled(&fixture, &client);
+    let surface: WlSurface = surfaces.recv().unwrap();
+
+    let before = ALLOCATED.load(Ordering::Relaxed);
+    commit_damage(&fixture, &client, &surface, COMMITS, 0);
+    let kept = ALLOCATED.load(Ordering::Relaxed).saturating_sub(before);
+    // The pixels that were named are too few: all of the buffer counts as damaged now.
+    let toplevel = show(&fixture, &client, 2, vec![Damage::Buffer(20, 20, 1, 1)]);
+    assert!(kept < 1_000_000, "{kept} bytes kept for commits without a buffer");
+    assert_shows(&toplevel, SIZE, drawing(2));
+
+    // As long as the limit is not passed, the damage is kept as it is.
+    commit_damage(&fixture, &client, &surface, 3, 0);
+    let toplevel = show(&fixture, &client, 3, vec![Damage::Buffer(20, 20, 1, 1)]);
+    let named = |x, y| (x, y) == (10, 10) || (x, y) == (20, 20);
+    assert_shows(&toplevel, SIZE, move |x, y| if named(x, y) { drawing(3)(x, y) } else { drawing(2)(x, y) });
+}
+
+/// The same for a synchronized subsurface, whose commits are applied with those of its parent.
+pub fn of_commits_without_a_buffer_of_a_subsurface_does_not_pile_up() {
+    const COMMITS: usize = 100_000;
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", SIZE.0, SIZE.1, RED);
+    let (send, surfaces) = std::sync::mpsc::channel();
+    client.run(move |state, qh| {
+        let (surface, _) = state.empty_subsurface(qh);
+        state.attach_pixels(qh, &surface, SIZE, drawing(1), (0, 0));
+        surface.commit();
+        state.commit();
+        send.send(surface).unwrap();
+    });
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    wait_until_handled(&fixture, &client);
+    let surface: WlSurface = surfaces.recv().unwrap();
+
+    // With the parent committing after many and after every one, and then not at all: only
+    // 4096 commits can wait for it. The first comes first, as the list keeps its room when
+    // smithay empties it.
+    for (number, commits, parent_every) in [(2, COMMITS, 1000), (3, COMMITS, 1), (4, 4000, 0)] {
+        let before = ALLOCATED.load(Ordering::Relaxed);
+        commit_damage(&fixture, &client, &surface, commits, parent_every);
+        let kept = ALLOCATED.load(Ordering::Relaxed).saturating_sub(before);
+        let image = fixture.toplevel("one").expect("the window").views[1].image.clone();
+        let connection = client.connection.clone();
+        let painted = surface.clone();
+        client.run(move |state, qh| {
+            state.attach_pixels(qh, &painted, SIZE, drawing(number), (0, 0));
+            painted.commit();
+            state.commit();
+            flush(&connection);
+        });
+        let mut toplevel = fixture.wait_for_toplevel("one", |t| t.views[1].image != image);
+        // Commits that wait take room besides their damage. All of the damage would be more
+        // than 2 MB.
+        assert!(kept < 2_000_000, "{kept} bytes kept for commits without a buffer");
+        toplevel.views.remove(0);
+        assert_shows(&toplevel, SIZE, drawing(number));
+    }
+}

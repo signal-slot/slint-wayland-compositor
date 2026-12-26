@@ -76,7 +76,7 @@ use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
-use crate::limits::{newly_applied_commits, PoolSums, Regions, SelectionDevices, ShmPools};
+use crate::limits::{bound_applied_damage, newly_applied_commits, PoolSums, Regions, SelectionDevices, ShmPools};
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
@@ -1455,6 +1455,7 @@ impl State {
             (),
             |_, _, _| TraversalAction::DoChildren(()),
             |surface, states, _| {
+                bound_applied_damage(states);
                 let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
                 let data = data.lock().unwrap();
                 let id = surface.id();
