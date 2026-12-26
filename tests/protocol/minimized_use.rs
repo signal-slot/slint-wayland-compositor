@@ -325,7 +325,7 @@ pub fn menu_without_content_gives_the_keyboard_back() {
         }
         two.fixture.wait_for_toplevel("two", |t| t.views.len() == 1);
         expect_window_has_the_keyboard(&two);
-        assert_eq!(two.second.log(|log| log.popups_done), 1);
+        two.fixture.wait("the end of the menu", || two.second.log(|log| log.popups_done) == 1);
     }
 }
 
