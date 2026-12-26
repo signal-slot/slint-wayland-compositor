@@ -229,9 +229,12 @@ Slint's linuxkms backend, see its README.
 - Buffer transforms: what a client has drawn rotated or flipped, and says so with
   `wl_surface.set_buffer_transform`, is shown upright.
 - For buffers on the GPU, such a part or transform takes a copy on the GPU: up to two textures of the
-  size of what is shown for each such surface, which count towards `set_gpu_memory_limit()`. This was
-  tested with Mesa's software rasterizer only, not on a board yet. If OpenGL cannot draw the copy, the
-  buffer is shown whole and the way it is, and that is reported once.
+  size of what is shown for each such surface, which count towards `set_gpu_memory_limit()`. On the
+  Raspberry Pi 5 (V3D 7.1) cropped and turned dmabufs were right with the launcher on Skia and on
+  FemtoVG, at 60 fps for a 1920x1080 picture, the copy taking about 2.2 ms of GPU time per frame
+  (2026-12-25, commit ba9950e, Slint 1.19.0). Drivers with a protocol of their own were not tried, nor
+  was the reTerminal. If OpenGL cannot draw the copy, the buffer is shown whole and the way it is, and
+  that is reported once.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter).
@@ -277,7 +280,9 @@ in the list, the demos built with Skia, with an HDMI display connected.
 ## What does not
 
 - Translucent parts of buffers on the GPU come out too dark, with the FemtoVG and with the Skia
-  renderer: both take borrowed textures for not premultiplied. Buffers in shared memory are right.
+  renderer: both take borrowed textures for not premultiplied. Buffers in shared memory are right. On
+  the Raspberry Pi 5 colours were up to 64 of 255 too dark with both (2026-12-24, commit 3cbe5ee,
+  Slint 1.19.0).
 - The opaque region of a surface (`wl_surface.set_opaque_region`) is not looked at for buffers on
   the GPU. Of a buffer in shared memory, the alpha is ignored only where the region covers all of
   the surface, not where it covers a part.
