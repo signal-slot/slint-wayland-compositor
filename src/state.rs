@@ -2130,7 +2130,8 @@ impl State {
     pub fn pointer_motion(&mut self, mut id: u32, mut x: f32, mut y: f32) {
         self.kept_from_drag = None;
         self.pointer_position = self.item_positions.get(&id).map(|(left, top)| (left + x, top + y));
-        if self.dragging {
+        // What is dragged stays where it is when only what is below it is looked up again.
+        if self.dragging && !self.following {
             self.tell_drag_position();
         }
         // While a button is down, the UI reports the pointer to the toplevel the button
@@ -2218,10 +2219,11 @@ impl State {
         if self.held_pointer.as_ref().is_some_and(|held| held.motion.is_some()) {
             return false;
         }
+        let on = self.motion_target().map(|(surface, _)| surface);
         match (focus, &self.pointer_origins[0]) {
-            (None, _) => pointer.current_focus().is_none(),
+            (None, _) => on.is_none(),
             (Some((surface, origin)), Some((known, at))) => {
-                pointer.current_focus().as_ref() == Some(surface)
+                on.as_ref() == Some(surface)
                     && known == surface
                     && location - *origin == pointer.current_location() - *at
             }
@@ -2231,10 +2233,13 @@ impl State {
 
     /// Gives the pointer to what is under it once something in the window it is on has moved, has
     /// changed or is gone, without waiting for it to move. While a button is down it stays with the
-    /// surface that got the press. If nothing is different, the client is told nothing, and neither
-    /// is one that has changed its window in answer too often, see `MAX_TOLD`.
+    /// surface that got the press. That of a drag belongs to no surface: the target of the drag is
+    /// what is under the pointer, and is told when that is another surface than before. If nothing is
+    /// different, the client is told nothing, and neither is one that has changed its window in
+    /// answer too often, see `MAX_TOLD`.
     fn follow_pointer(&mut self) {
-        if !self.buttons_down.is_empty() || !std::mem::take(&mut self.look_under_pointer) {
+        let stays = !self.buttons_down.is_empty() && !self.has_drag_grab();
+        if stays || !std::mem::take(&mut self.look_under_pointer) {
             return;
         }
         let Some((id, mut x, mut y)) = self.pointer_over else { return };
@@ -2268,10 +2273,10 @@ impl State {
         self.look_under_pointer = true;
     }
 
-    /// Has the pointer looked up again if it is on a surface that is about to be destroyed, or on
-    /// a subsurface below that one, which goes from the window with it.
+    /// Has the pointer looked up again if it, or what is dragged, is on a surface that is about to
+    /// be destroyed, or on a subsurface below that one, which goes from the window with it.
     fn look_again_if_under_pointer(&mut self, gone: &WlSurface) {
-        let mut under = self.seat.get_pointer().and_then(|pointer| pointer.current_focus());
+        let mut under = self.motion_target().map(|(surface, _)| surface);
         while let Some(surface) = under {
             if surface == *gone {
                 self.look_under_pointer = true;
@@ -2309,6 +2314,15 @@ impl State {
 
     fn move_pointer(&mut self, focus: Option<(WlSurface, Point<f64, Logical>)>, location: Point<f64, Logical>) {
         if self.at_rest || self.following {
+            let on = self.motion_target().map(|(surface, _)| surface);
+            let same = on.as_ref() == focus.as_ref().map(|(surface, _)| surface);
+            // The target of a drag is told of another place on the same surface with the next motion
+            // of the user only. Many draw whenever they are told, which would never end.
+            if same && self.has_drag_grab() {
+                // After the drag, the pointer is given the right place.
+                self.look_under_pointer = true;
+                return;
+            }
             if !self.knows_pointer(focus.as_ref(), location) {
                 // What one client was told is not held against the next. The pointer may have been
                 // on nothing in between.
@@ -2317,9 +2331,7 @@ impl State {
                     self.told_at_rest = 0;
                     self.told_client = client;
                 }
-                let on = self.seat.get_pointer().and_then(|pointer| pointer.current_focus());
-                let stays = on.is_some() && on.as_ref() == focus.as_ref().map(|(surface, _)| surface);
-                if stays && self.told_at_rest >= MAX_TOLD {
+                if same && on.is_some() && self.told_at_rest >= MAX_TOLD {
                     // To be told once the user does something.
                     self.look_under_pointer = true;
                     return;
@@ -2618,17 +2630,22 @@ impl State {
         if pressed && self.pressed_toplevel.is_none() && self.buttons_down.contains(&button) {
             self.give_up_drag();
         }
+        // Nobody tells when the button of a drag that was given up goes up if its window is gone, with
+        // the item that would have. Another button that goes down is not to wait for that, and one
+        // that goes down again was up meanwhile: this is a press like any other.
+        if pressed && self.drag_given_up {
+            let untold = self.pressed_toplevel.is_none();
+            for down in self.buttons_down.clone() {
+                if untold || down == button {
+                    self.pointer_button(down, false);
+                }
+            }
+            self.follow_pointer();
+        }
         // Clients are only told about changes.
         let changed = if pressed { self.buttons_down.insert(button) } else { self.buttons_down.remove(&button) };
         if !changed {
-            if !(pressed && self.drag_given_up) {
-                return;
-            }
-            // The button of a drag that was given up goes down again, so it was up meanwhile: the
-            // item that would have told is gone with its window. This is a press like any other.
-            self.pointer_button(button, false);
-            self.follow_pointer();
-            self.buttons_down.insert(button);
+            return;
         }
         self.release_pointer();
         if pressed {
