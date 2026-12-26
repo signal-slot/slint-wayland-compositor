@@ -196,6 +196,12 @@ struct ToplevelEntry {
     /// go back to it. As with `ResizeSettling`, that is in a `changed` callback, so it takes two
     /// ticks of the timer. An answer of the UI does not end it: another callback may not have run.
     size_before_filling: Option<(Size<i32, Logical>, bool)>,
+    /// The client asked to be maximized or fullscreen, or not to be anymore, and the UI has not
+    /// answered with a size yet; whether the timer has seen that. Nothing is sent meanwhile, or the
+    /// client would take the size that goes with the old state for the answer. The UI answers in a
+    /// `changed` callback, too, which may run after a frame was rendered or a timer was due, so it
+    /// takes two ticks of the timer to give up on an answer.
+    unanswered: Option<bool>,
     /// The edges (values of `xdg_toplevel.resize_edge`) that follow the pointer, and after
     /// that until the client has caught up with the last size it was asked for.
     resize_edges: u32,
@@ -291,6 +297,18 @@ impl ToplevelEntry {
 
     fn surface(&self) -> &WlSurface {
         self.toplevel().wl_surface()
+    }
+
+    /// Whether a change waits for the size of the UI. Whatever else is to be told goes with it.
+    fn is_held(&self) -> bool {
+        self.unanswered.is_some() && self.toplevel().has_pending_changes()
+    }
+
+    /// [`send_configure`], if there is anything else to tell and it does not wait for the UI.
+    fn send_pending_configure(&self, output_size: (i32, i32)) {
+        if self.unanswered.is_none() && self.toplevel().has_pending_changes() {
+            send_configure(self.toplevel(), output_size);
+        }
     }
 
     /// Notes with a commit whether the client has drawn in the last size of a resize.
@@ -1909,7 +1927,8 @@ impl State {
             add(entry.frame.due_in(now, follows, entry.minimized));
             add(entry.holds_pictures.then(|| entry.next_pictures.saturating_sub(now)));
             let pending = entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
-            let holding = entry.resize_settling.is_some() || entry.size_before_filling.is_some();
+            let holding =
+                entry.resize_settling.is_some() || entry.size_before_filling.is_some() || entry.unanswered.is_some();
             add((holding || pending).then_some(Duration::ZERO));
         }
         let callbacks = matches!(&self.cursor, CursorImageStatus::Surface(surface) if has_callbacks(surface));
@@ -1986,10 +2005,15 @@ impl State {
             if entry.frame.is_due(time, occasion, self.follows_rendering, entry.minimized) {
                 entry.window.send_frame(&self.output, time, Some(Duration::ZERO), |_, _| Some(self.output.clone()));
             }
+            if let (Occasion::Timer, Some(seen)) = (occasion, &mut entry.unanswered) {
+                if std::mem::replace(seen, true) {
+                    entry.unanswered = None;
+                }
+            }
             // What a client asked for and the UI did not answer with a size of its own, and the
             // last size for one that was behind.
             if entry.toplevel().is_initial_configure_sent() && !is_behind(entry.surface()) {
-                send_pending_configure(entry.toplevel(), self.output_size);
+                entry.send_pending_configure(self.output_size);
             }
             // Not after rendering: the size may have been told just before it, and no callback of
             // the item has run since.
@@ -2648,7 +2672,7 @@ impl State {
         });
         // For a client that is behind, the last size is sent with `send_frames()`.
         if !is_behind(entry.surface()) {
-            send_pending_configure(toplevel, self.output_size);
+            entry.send_pending_configure(self.output_size);
         }
     }
 
@@ -2667,7 +2691,7 @@ impl State {
             state.states.unset(xdg_toplevel::State::Resizing);
             state.size
         });
-        send_pending_configure(toplevel, self.output_size);
+        entry.send_pending_configure(self.output_size);
         // The item showing the toplevel keeps the opposite edges in place until the client has
         // drawn in the last size and the item has moved by it. It may not have, even if the
         // client has the size already.
@@ -2934,7 +2958,7 @@ impl State {
                 self.dirty.insert(entry.id);
             }
             if changed && entry.toplevel().is_initial_configure_sent() {
-                send_pending_configure(entry.toplevel(), self.output_size);
+                entry.send_pending_configure(self.output_size);
             }
             if active {
                 focus = Some(entry.surface().clone());
@@ -2985,11 +3009,11 @@ impl State {
         let size = (width > 0 && height > 0).then(|| (width, height).into());
         entry.toplevel().with_pending_state(|state| state.size = size);
         entry.filled_in = false;
+        entry.unanswered = None;
         entry.keep_filled(output_size);
-        let toplevel = entry.toplevel();
         // For a client that is behind, the last size is sent with `send_frames()`.
-        if toplevel.is_initial_configure_sent() && !is_behind(entry.surface()) {
-            send_pending_configure(toplevel, self.output_size);
+        if entry.toplevel().is_initial_configure_sent() && !is_behind(entry.surface()) {
+            entry.send_pending_configure(self.output_size);
         }
     }
 
@@ -3029,7 +3053,7 @@ impl State {
             return;
         }
         if toplevel.is_initial_configure_sent() {
-            send_pending_configure(toplevel, self.output_size);
+            entry.send_pending_configure(self.output_size);
         }
         self.dirty.insert(id);
         self.activate_next(id);
@@ -3095,7 +3119,7 @@ impl State {
         let surface = entry.surface().clone();
         (entry.moving, entry.maximized, entry.fullscreen, entry.minimized) = (false, false, false, false);
         (entry.resize_edges, entry.resize_settling) = (0, None);
-        entry.size_before_filling = None;
+        (entry.size_before_filling, entry.unanswered) = (None, None);
         // No size is asked for anymore, so none was answered or filled in either.
         (entry.answered, entry.filled_in) = (None, false);
         // It is configured again when the client asks for that with its next commit, and not
@@ -3201,7 +3225,8 @@ impl State {
     }
 
     /// Sets what a toplevel is to be. Without `send` the client learns about it together
-    /// with the size the UI answers with, or with the next frame if there is no answer.
+    /// with the size the UI answers with, or with the second tick of the timer from then on if there
+    /// is no answer. With `send`, it is told right away unless such a request still waits.
     ///
     /// Clients are promised a configure for each of these requests. If nothing is left that it
     /// could go out with, it is sent here: the client asked for what is the case already, or it
@@ -3230,7 +3255,16 @@ impl State {
             .with_pending_state(|state| if on { state.states.set(which) } else { state.states.unset(which) });
         entry.keep_filled(output_size);
         let toplevel = entry.toplevel();
-        let due = if toplevel.has_pending_changes() { send } else { waiting || !send };
+        let is_pending = toplevel.has_pending_changes();
+        let is_changed = (before.0, before.1) != (entry.maximized, entry.fullscreen);
+        if !is_pending {
+            entry.unanswered = None;
+        } else if !send && is_changed && entry.announced && toplevel.is_initial_configure_sent() {
+            // The UI is told, so it can answer. Asking for the same again does not put it off.
+            entry.unanswered = Some(false);
+        }
+        let toplevel = entry.toplevel();
+        let due = if is_pending { send && !entry.is_held() } else { waiting || !send };
         if due && toplevel.is_initial_configure_sent() {
             send_configure(toplevel, self.output_size);
         }
@@ -3358,20 +3392,13 @@ fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input:
 /// leaves it out for older ones and when it has not changed). A UI may leave less room than that,
 /// which the compositor does not know.
 ///
-/// Every configure of a toplevel goes through here or [`send_pending_configure`]. A change of the
-/// bounds alone is not sent: some clients take any configure to change their size, so it waits for
-/// the next one.
+/// Every configure of a toplevel goes through here, most of them by way of
+/// [`ToplevelEntry::send_pending_configure`]. A change of the bounds alone is not sent: some clients
+/// take any configure to change their size, so it waits for the next one.
 fn send_configure(toplevel: &ToplevelSurface, output_size: (i32, i32)) {
     // `set_output_size()` keeps both above zero, which would mean that the bounds are unknown.
     toplevel.with_pending_state(|state| state.bounds = Some(output_size.into()));
     toplevel.send_configure();
-}
-
-/// [`send_configure`], if there is anything else to tell.
-fn send_pending_configure(toplevel: &ToplevelSurface, output_size: (i32, i32)) {
-    if toplevel.has_pending_changes() {
-        send_configure(toplevel, output_size);
-    }
 }
 
 fn root_surface(surface: &WlSurface) -> WlSurface {
@@ -3575,6 +3602,7 @@ impl XdgShellHandler for State {
             minimized: false,
             filled_in: false,
             size_before_filling: None,
+            unanswered: None,
             resize_edges: 0,
             resize_settling: None,
             drawn: Size::default(),
@@ -3801,12 +3829,14 @@ impl State {
     /// Without a mode it is up to the client whether the toplevel is decorated.
     ///
     /// Clients are promised a configure for every request, also for one that changes nothing.
-    /// Only if a change waits for the answer of the UI, that is sent with it and is enough.
+    /// Only if a change waits for the answer of the UI, that is sent with it and is enough, also
+    /// for a mode that is another one.
     pub fn set_decoration_mode(&mut self, toplevel: ToplevelSurface, mode: Option<DecorationMode>) {
         let waiting = toplevel.has_pending_changes();
         let changed = toplevel.with_pending_state(|state| std::mem::replace(&mut state.decoration_mode, mode) != mode);
+        let is_held = self.toplevels.iter().any(|entry| *entry.toplevel() == toplevel && entry.is_held());
         if toplevel.is_initial_configure_sent() {
-            if changed || !waiting {
+            if !is_held && (changed || !waiting) {
                 send_configure(&toplevel, self.output_size);
             }
             limit_configures(&self.display_handle, toplevel.wl_surface());
