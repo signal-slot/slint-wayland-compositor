@@ -1,11 +1,12 @@
 # Publishing 0.1.0
 
-A checklist for the owner, brought up to commit `27bd90d` on 2026-12-25, on Rust 1.100.1. All
-commands of step 2 passed there, and with the lock file update of step 1
-`cargo package --no-verify` printed no warning.
+A checklist for the owner, brought up to commit `567ad3a` on 2026-12-26. There
+`cargo package -p slint-wayland-compositor`, `scripts/check-package.sh` and `scripts/smoke-test.sh`
+passed on Rust 1.100.1; the other commands of step 2 were not repeated for this list.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
-Make the [decisions](#2-decide-before-publishing) first: they can change the code.
+Go through [what to decide or do first](#2-before-publishing): it can change the code. What
+[can wait](#3-can-wait) comes last.
 
 ## 1. Publish and tag
 
@@ -15,7 +16,9 @@ scope (<https://crates.io/settings/tokens>). Trusted Publishing cannot publish t
 ### Step 1: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about five yanked versions in it.
-These are all the warnings it prints (`scripts/check-package.sh` prints the same five):
+These are all the warnings it prints (`scripts/check-package.sh` prints the same five). The
+lock file is as it was, as the agents that prepared this list were not allowed to run
+`cargo update` on it:
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -26,7 +29,8 @@ warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry 
 ```
 
 Users of the library resolve their own versions, so this is about whoever builds this repository.
-Run in this order:
+The commands below left no warning when one tried them at `530050f`; `Cargo.lock` has not changed
+since. Run in this order:
 
 ```sh
 git switch main && git pull --ff-only
@@ -121,140 +125,183 @@ cargo yank --version 0.1.0 slint-wayland-compositor
 - [ ] <https://crates.io/crates/slint-wayland-compositor>: the README, its links, keywords and
       category look right.
 
-## 2. Decide before publishing
+## 2. Before publishing
 
-"Holds up: yes" means that 0.1.0 should not go out before you have decided.
+The steps above include two things to **do**: update the lock file (step 1) and see CI pass on
+GitHub (step 3). CI has never run there with these changes, so wait for a green run of your push.
 
-- **The API review**, [docs/api-review.md](api-review.md#decisions-worth-making-before-publishing):
-  its seven main decisions; the rename of `stacking` ([Q9](api-review.md#q9-stacking-that-cannot-be-taken-back))
+### Decide: Slint's default features
+
+The library depends on `slint` with its default features, so every user gets winit, FemtoVG, the
+software renderer, accessibility and the system tray. **Recommended: change it now.** Afterwards
+it can break users who rely on those defaults, and would need 0.2.0. In `Cargo.toml`, leaving the
+workspace lines to the examples:
+
+```toml
+[dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2"] }
+
+[build-dependencies]
+slint-build = { version = "1.19", default-features = false, features = ["compat-1-18", "experimental-module-builds"] }
+```
+
+Nobody with a plain `slint = "1.19"` notices. All local checks passed with it at `618fe06`; at
+`567ad3a` the library and the workspace still build, with the same `Cargo.lock`. If you take it,
+`README.md` has to say that with `default-features = false` one chooses a backend and a renderer
+oneself.
+
+### Decide: the public API
+
+- [docs/api-review.md](api-review.md#decisions-worth-making-before-publishing): its seven main
+  decisions; the rename of `stacking` ([Q9](api-review.md#q9-stacking-that-cannot-be-taken-back))
   and the type of `pid` ([Q12](api-review.md#q12-starting-programs)), which it wants done before
   0.1.0; and [Q20](api-review.md#q20-a-toplevel-whose-buffer-is-refused), what happens to a window
   whose buffer is refused. For [Q2](api-review.md#q2-bind-and-set_event_handler) you also have to
   decide what a later handler learns about existing windows: `bind()` shows them all and the first
-  handler gets what is current, but a handler that replaces one is not told. *Holds up: yes.*
-- **The surface that gets frozen.** Since `9cd222c` (the move to Slint 1.19), work on text input,
-  input methods, idle inhibition, stacking and drag icons added:
+  handler gets what is current, but a handler that replaces one is not told.
+- Look once at what gets frozen. Since `9cd222cf8ac9` (the move to Slint 1.19) this was added:
   - `Compositor`: `idle_inhibited`, `set_item_stacking`, `set_stacking_order`, `commit_text`,
     `set_preedit_text`, `delete_surrounding_text`, `add_input_method`, `spawn_input_method`,
-    `input_method_connected`.
+    `input_method_connected`, and `impl Debug`.
   - The types `TextInput`, `TextCursor`, `TextInputHints`, `TextInputPurpose` and `DragIcon`, the
     field `Toplevel::input_method`, and of `Event` the variants `IdleInhibitedChanged`,
     `TextInputChanged`, `InputMethodConnectedChanged`, `DragChanged` and `DragMoved`.
+  - `TextInput::is_sensitive`, `TextInputPurpose::name`, and `From` impls that make
+    `TextInputHints` and `TextInputPurpose` from the protocol's types
+    ([Q4](api-review.md#q4-from-for-protocol-types)).
   - `.slint`: the component `DragIcon`, `ShellSurfaceItem.stacking`,
     `WaylandToplevel.input-method`, and in `WaylandCompositor` the properties `idle-inhibited`,
     `input-method-connected`, `text-input-*` and `drag-*` and the callbacks `item-stacked`,
     `commit-text`, `set-preedit-text` and `delete-surrounding-text`.
-  - `impl Debug for Compositor`, `TextInput::is_sensitive`, `TextInputPurpose::name`, and `From`
-    impls that make `TextInputHints` and `TextInputPurpose` from the protocol's types
-    ([Q4](api-review.md#q4-from-for-protocol-types)).
-- **Removed:** the Rust type `ui::ShellSurfaceItem` is gone, with its getters, setters, `on_` and
+- **Removed:** the Rust type `ui::ShellSurfaceItem`, with its getters, setters, `on_` and
   `invoke_` methods and `impl slint::Global<ui::ShellSurfaceItem> for ui::WaylandCompositor`.
-  `ui::DragIcon` is there instead: Slint generates such a type only for the last exported component.
-  Exporting another one after `DragIcon` would change that again
-  ([Q5](api-review.md#q5-the-module-ui)). Publishing freezes what is
-  listed here. *Holds up: yes, look at it once.*
-- **The Slint requirement:** `"1.19"` (also allows 1.20 and later, which may break
-  `experimental-module-builds`) or `"~1.19"` (for `slint`, `slint-build` and
-  `i-slint-backend-testing`; `scripts/test-latest-slint.sh` then fails on purpose once 1.20 is
-  out). Slint's development branch (1.20.0, commit `8c40384`) passed on 2026-12-24 with an earlier
-  commit of this repository; it moves Slint's own licence option from Software License 3.0 to 4.0.
-  *Holds up: yes.*
-- **Closing a client's menu from the desktop needs new API.** A menu stays open and keeps the keys
-  when the user clicks the empty desktop, a title bar or a task bar. `README.md` has a workaround;
-  the proposed `dismiss_popups()`
-  ([Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)) can also come in 0.1.x.
-  *Holds up: no.*
-- **Lowest dependency versions** in `Cargo.toml` could be stated more accurately: those of five
-  direct requirements do not resolve together. The bounds that would: `libc` 0.2.183, `async-io`
-  2.3.2, `wayland-client` 0.31.10, `wayland-protocols` 0.32.8, `wayland-protocols-misc` 0.3.8.
-  *Holds up: no.*
-- **Licence note:** Slint's royalty-free licence does not permit distributing an application that
-  exposes Slint's APIs. `README.md` does not mention this, although it matters to who builds a
-  compositor whose users can extend it with `.slint` code. *Holds up: no.*
-- **Category:** `categories` is `["gui"]`; `"os::linux-apis"` and `"rendering"` are other valid
-  slugs. *Holds up: no.*
+  `ui::DragIcon` is there instead, as Slint generates such a type only for the last exported
+  component. Exporting another one after `DragIcon` would change that again
+  ([Q5](api-review.md#q5-the-module-ui)).
 
-## 3. Known faults and open points
+### Decide: the Slint requirement
 
-In my judgement none has to hold up publishing; the first is the one to weigh. A name like
-`fix-drag-grabs` is an item of plan #745 that had not been merged at the commit above: when it is,
-delete the point.
+`"1.19"` also allows 1.20 and later, which may break `experimental-module-builds`. If you prefer
+`"~1.19"`, `slint-build` and `i-slint-backend-testing` need it too, and the weekly job against the
+newest Slint then fails on purpose as soon as there is a 1.20. Slint's development branch (1.20.0,
+commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository.
 
-### Drags
+### Decide: two drag faults
 
-- A client can drop what it drags on another client while the button is still down, by asking for a
-  move, a resize or a menu during the drag, so data arrives where the user did not drop it
-  (`fix-drag-grabs`). *Holds up: your call.*
-- A drag whose window or menu closes ends at the next pointer motion, with the button still down,
-  and is dropped if a window there accepts it (`fix-drag-grabs`). *Holds up: no.*
-- A drag whose window unmaps, released where no window is, stays on until the next click.
-  *Holds up: no.*
-- Programs with version 1 or 2 of `wl_data_device_manager` take no part in drags with other
-  programs, in either direction (smithay; `README.md` does not say it). *Holds up: no.*
-- smithay sends a `leave` or `drop` to some clients that the drag never entered. *Holds up: no.*
-- The cursor does not show whether a drop would be accepted (`fix-drag-feedback`), and the dragged
-  icon is drawn over it. *Holds up: no.*
-- Non-ASCII text dragged from Qt 6.4 arrives garbled in GTK; the fault is Qt's. *Holds up: no.*
+Fixed in a change that was not yet merged at `567ad3a` (`drag-target-gone` of plan #745); delete
+this if it has landed.
 
-### Clients
+- A drag that rests on a subsurface or popup which goes away is dropped on what is gone.
+- After Escape gave up a drag whose window had closed, other buttons, hovering and scrolling can
+  reach no client until the left button is clicked again.
 
-- One program can stall or use up the compositor: connections are not limited, and a client that
-  sends requests without a break, or keeps making and releasing objects, takes the event loop's
-  time. *Holds up: no, unless you run untrusted programs.*
-- A client that does not read is still ended by many keys, buttons or focus changes. *Holds up: no.*
+### Do: licences
+
+- `README.md` says what licences Slint is offered under. Slint's development branch moves to
+  version 4.0 of its Software License, so check that statement again with the next Slint.
+- Slint's royalty-free licence forbids distributing an application that exposes Slint's APIs,
+  which matters to a compositor whose users can extend it with `.slint` code. `README.md` does not
+  say it: decide whether it should.
+- `wayland-protocols-plasma` 0.3.12, a dependency through Slint's winit, ships protocol XML under
+  LGPL-2.1 or later. It is not part of this package.
+
+### Do, if you have a board: buffers on the GPU
+
+Textures that were deleted while shown, or used with another window's OpenGL context or after the
+display, are fixed, but were tried on Mesa's software renderer only, and no test draws with a real
+Slint renderer. To confirm:
+
+- Any board: a client that destroys the buffer it shows keeps its picture, and resizing and
+  closing windows many times does not make GPU memory grow.
+- STM32MP257F-DK with `bind-wayland-display`: the same for the driver's own buffers; the launcher
+  exits cleanly on linuxkms, best under a memory checker; and about 270 starts of full-size
+  clients no longer use up the buffers.
+
+## 3. Can wait
+
+Nothing here has to be decided or done before publishing.
+
+### Known faults that stay
+
+`README.md` ("What does not") has these: touchpad scrolling moves a quarter as far as it should;
+dialogs are not tied to their windows (`set_parent` needs new API); a menu stays open after a click
+on the desktop (`dismiss_popups()`,
+[Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)); a drag passes over clients
+with less than version 3 of `wl_data_device_manager`; there is no pointer lock although browsers
+claim it; characters without a key in the clients' keymap are lost.
+
+It does not have these:
+
+- Tabs cannot be pulled out of Chrome into a new window (no `xdg_toplevel_drag_v1`).
+- VLC 3.0 and `mpv --vo=gpu` can crash by their own or libva's fault, and `cvlc` shows no window.
+  `mpv --vo=wlshm` and `vlc --no-qt-video-autoresize --vout=wl_shm` worked.
+- A client that does not read is still ended by many keys, buttons or focus changes. Only a larger
+  socket buffer would help, which takes a dependency on `wayland-server`.
 - A client that has the pointer and was clicked into since it came can take the keys with a new
-  menu although another window is active. *Holds up: no.*
-- A key can keep repeating in the client if Shift or AltGr turns it into a dead key while it is
-  held. *Holds up: no.*
-- Characters that the clients' keymap has no key for are dropped, as `README.md` says.
-  *Holds up: no.*
-- Input methods that require the virtual-keyboard protocol, like fcitx5 and phosh-osk-stub, do not
-  become the input method; it can be added later. *Holds up: no.*
-- Firefox, started maximized, was restored 52 pixels larger each way. *Holds up: no.*
-- GTK 4.14 draws blurred cursors on a scaled output, as xdg-output is not offered; it can be added
-  later. Without a cursor theme it shows a shifted arrow everywhere, which is GTK's doing.
-  *Holds up: no.*
-- Several clients that are pasted from while they do not read can together reach the system's limit
-  on file descriptors in flight (often 1024 per user). *Holds up: no.*
-- `mpv --vo=wlshm` may be disconnected at the limit of 512 shared memory pools after a stall of
-  about 11 seconds (extrapolated, not tried). *Holds up: no.*
+  menu although another window is active.
+- Drags: programs with version 1 or 2 of `wl_data_device_manager` cannot drag to other programs
+  either; a drag whose window unmaps, released where no window is, stays on until the next click;
+  smithay sends a `leave` or `drop` to some clients the drag never entered; the dragged icon is
+  drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled in GTK (Qt's fault).
+- A client that sends requests without a break keeps others from being served.
+- A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
+- fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
+  that global on its own.
+- GTK 4.14 draws blurred cursors on a scaled output, as xdg-output is not offered.
+- Several clients that are pasted from while they do not read can together reach the system's
+  limit of file descriptors in flight; `mpv --vo=wlshm` may hit the limit of 512 pools after a
+  stall of about 11 seconds (extrapolated).
 
-### Application side
+### Started programs
 
-- `Compositor::new()` panics, instead of returning an error, when the process cannot start another
-  thread (in `async-io`). *Holds up: no.*
-- On 32-bit targets, clients that share very much memory can use up the addresses of the process
-  and end the compositor (`shm-32bit`); without it, do not use them with untrusted clients. Tried
-  on i686 only. *Holds up: no.*
-- With Slint's software renderers, `gpu_buffers_unavailable_reason()` says "Slint has not started
-  to render" also while it renders. Prepared, not applied: *Holds up: no.*
+Adding to these later breaks nobody; changing what programs inherit does change behaviour.
 
-```diff
---- a/src/state.rs
-+++ b/src/state.rs
-@@ -606 +606 @@
--            gpu_unavailable: Some("Slint has not started to render".into()),
-+            gpu_unavailable: Some("Slint has not started to render, or its renderer does not tell when it does".into()),
-```
+- Whether they go on getting the application's `DISPLAY` and `SLINT_*`.
+- Whether they get a process group of their own: today `kill 0` in a shell command signals the
+  compositor too, but Ctrl+C in the terminal reaches them.
+- A way to start a program from a `std::process::Command`.
 
-- `WaylandCompositor.pointer-button` passes a negative button on as a large number, as its comment
-  says ([Q14](api-review.md#q14-raw-input-in-the-global)). *Holds up: no.*
+### `Cargo.toml`
 
-### Documentation, CI and tests
+- Five direct requirements do not resolve together at their lowest versions. Bounds that would:
+  `libc` 0.2.183, `async-io` 2.3.2, `wayland-client` 0.31.10, `wayland-protocols` 0.32.8,
+  `wayland-protocols-misc` 0.3.8.
+- `categories` is `["gui"]`; `"os::linux-apis"` and `"rendering"` are other valid slugs.
 
-None of these holds up publishing.
+### CI and tests
 
-- The comment on `WaylandToplevel.activated` does not say that `changed` does not fire for a window
-  that is active from the start: raise it in `init` too, as `examples/minimal` does.
-- The examples in the crate's documentation are marked `ignore`, so the doc tests check nothing.
-- A mutation run found 71 changes to the library that no test noticed; 54 have a test now, and the
-  rest are mostly exact limits, memory that is not released and timeouts.
-- CI does not test with `bind-wayland-display` (`ci-libwayland`), where one test
-  (`late_handler_gets_nothing_of_a_toplevel_that_is_gone`) failed now and then.
-- Some protocol tests can fail on a loaded machine (`slow-client-tests`): run them again.
-- Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
-- `ci.yml`, unlike `slint-latest.yml`, restricts neither `permissions` nor `persist-credentials`.
-- Nothing recurring notices a broken fresh resolution (the weekly job updates Slint only), an
+- `ci.yml` could have `permissions: contents: read` and `persist-credentials: false`, as
+  `slint-latest.yml` has.
+- CI does not run the protocol tests with `--all-features` (so not with `bind-wayland-display`).
+- `target/smoke-test` could be uploaded after a failure.
+- No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.
-- To raise upstream, optionally: drafts for smithay and Slint are in the report of
-  `upstream-texts`; smithay's `AI.md` asks not to post generated text, so reword them.
+- A protocol test can fail on a loaded machine (`text_input_old_tells_about_the_text_field` did
+  once): run it again.
+- Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
+- Mutation runs found changes to the library that no test notices.
+
+### Rare faults and later work
+
+- `Compositor::new()` panics when no thread can be made (`async-io`).
+- There is no limit on connections per program.
+- A pool that its client shrank is reported as `RefusalReason::TooLarge`; a reason of its own would
+  be new API.
+- The cost of an event grows with the number of windows, at most about 35 microseconds with twenty.
+- With Slint's software renderers, `gpu_buffers_unavailable_reason()` says "Slint has not started
+  to render" also while it renders (the text is in `src/state.rs`).
+- A second window got no dmabufs on Mesa's software renderer; nobody looked why.
+- `WaylandCompositor.pointer-button` passes a negative button on as a large number, as documented
+  ([Q14](api-review.md#q14-raw-input-in-the-global)).
+- The comment on `WaylandToplevel.activated` does not say that `changed` does not fire for a window
+  that is active from the start.
+- The examples in the crate's documentation are marked `ignore`, so doc tests check nothing.
+- An application that installs a `SIGBUS` handler after a client's first buffer removes smithay's
+  protection against shrunk pools.
+
+### Upstream
+
+Drafts for smithay and Slint are in the report of `upstream-texts`. smithay asks people not to use
+generative AI for the text of issues (its `AI.md`): take the smithay drafts as facts to check and
+rewrite in your own words, not to paste. smithay's main branch fixes much of what this crate works
+around, unreleased, so keep the workarounds for 0.7.x.
