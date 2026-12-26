@@ -118,8 +118,10 @@ cursor).
 
 Programs the compositor starts run with its user and groups. Where it runs as root, or in the groups
 `video`, `render` and `input` for the linuxkms backend, so do they, and they can open those devices.
-They inherit its environment as well, with `WAYLAND_DISPLAY` set to its socket and without
-`WAYLAND_SOCKET`.
+They inherit its environment as well, `DISPLAY` and `SLINT_BACKEND` included, with
+`WAYLAND_DISPLAY` set to its socket and without `WAYLAND_SOCKET`, and its standard input, output
+and error and its process group: `kill 0` in a shell command therefore signals the application too.
+Nothing ends the programs with the compositor.
 
 The names on other distributions:
 
@@ -221,7 +223,8 @@ Slint's linuxkms backend, see its README.
   the first one of a program it starts. Others cannot take it that way. A new window still gets the
   focus, unless `focus-on-create` of its `ShellSurfaceItem` is false.
 - Clipboard, primary selection and drag and drop between clients. What is dragged follows the
-  pointer: put a `DragIcon` on top of everything in the window.
+  pointer: put a `DragIcon` on top of everything in the window. There it also covers a cursor that
+  is an image of the client's.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and, where Slint renders with OpenGL ES on EGL, on the GPU
