@@ -153,8 +153,8 @@ export global WaylandCompositor {
     callback set-maximized(id: int, maximized: bool);
     // Sets what WaylandToplevel.minimized says. Activating the toplevel clears it.
     // Minimizing a toplevel closes its open menu, and minimizing the active one also closes
-    // a menu of any other toplevel than the one activated in its place. Menus of input
-    // methods are left open.
+    // a menu of any other toplevel than the one activated in its place, unless it is
+    // a menu of an input method.
     callback set-minimized(id: int, minimized: bool);
     // Starts a program as a client of the compositor. The arguments reach the program as
     // they are.

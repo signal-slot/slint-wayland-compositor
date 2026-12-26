@@ -92,6 +92,7 @@ mod gaps_more;
 mod gaps_text;
 mod gaps_windows;
 mod globals_order;
+mod grab_left;
 mod hostile_xdg;
 mod hover_menu;
 mod idle_timers;
@@ -4128,6 +4129,27 @@ const TESTS: &[(&str, fn())] = &[
         menu_switch::disconnected_only_window_leaves_the_keys_to_the_next,
     ),
     ("menu_switch_disconnected_windows_hand_on_the_keys", menu_switch::disconnected_windows_hand_on_the_keys),
+    ("grab_left_by_a_move", grab_left::by_a_move),
+    ("grab_left_by_a_resize", grab_left::by_a_resize),
+    ("grab_left_by_a_drag", grab_left::by_a_drag),
+    ("grab_left_by_a_closed_window", grab_left::by_a_closed_window),
+    ("grab_left_by_a_closed_window_without_the_pointer", grab_left::by_a_closed_window_without_the_pointer),
+    ("grab_left_by_a_closed_window_for_the_next_menu", grab_left::by_a_closed_window_for_the_next_menu),
+    ("grab_left_by_a_minimized_input_method", grab_left::by_a_minimized_input_method),
+    ("grab_left_by_a_closed_input_method_window", grab_left::by_a_closed_input_method_window),
+    ("grab_left_to_a_submenu_of_an_input_method", grab_left::to_a_submenu_of_an_input_method),
+    ("grab_left_pointer_leaves_a_menu_without_content", grab_left::pointer_leaves_a_menu_without_content),
+    ("grab_left_minimized_window_is_not_given_the_pointer", grab_left::minimized_window_is_not_given_the_pointer),
+    (
+        "grab_left_press_of_a_minimized_window_is_not_released_elsewhere",
+        grab_left::press_of_a_minimized_window_is_not_released_elsewhere,
+    ),
+    (
+        "grab_left_press_in_the_menu_of_a_minimized_window_is_not_released_elsewhere",
+        grab_left::press_in_the_menu_of_a_minimized_window_is_not_released_elsewhere,
+    ),
+    ("grab_left_press_that_closes_a_menu_gets_its_release", grab_left::press_that_closes_a_menu_gets_its_release),
+    ("grab_left_press_that_closes_a_menu_can_drag", grab_left::press_that_closes_a_menu_can_drag),
     ("last_window_takes_the_keyboard_with_it", last_window_takes_the_keyboard_with_it),
     ("button_reported_twice_is_down_once", button_reported_twice_is_down_once),
     ("client_with_an_impossible_buffer_is_disconnected", client_with_an_impossible_buffer_is_disconnected),

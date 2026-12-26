@@ -12,11 +12,15 @@
 //! before. That one must leave the keyboard alone then: it would take the new grab of the
 //! keyboard for its own if the client names the same serial for both, as it does for a submenu
 //! that opens without another click.
+//!
+//! In every other case, whatever takes the pointer from this grab closes the menu: smithay counts
+//! the open menus of all clients together, and disconnects the next client that opens one while
+//! another is left.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use smithay::backend::input::ButtonState;
-use smithay::desktop::{PopupGrab, PopupPointerGrab};
+use smithay::desktop::{PopupGrab, PopupPointerGrab, PopupUngrabStrategy};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
     GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
@@ -34,7 +38,7 @@ type PointerFocus = Option<(WlSurface, Point<f64, Logical>)>;
 pub struct PointerGrabOfPopup {
     popup: PopupGrab<State>,
     grab: PopupPointerGrab<State>,
-    /// Whether the keyboard is no business of this grab anymore.
+    /// Whether the keyboard and the menu are no business of this grab anymore.
     handed_over: AtomicBool,
 }
 
@@ -43,7 +47,7 @@ impl PointerGrabOfPopup {
         Self { grab: PopupPointerGrab::new(&popup), popup, handed_over: AtomicBool::new(false) }
     }
 
-    /// Leaves the keyboard to the grab that is about to take the place of this one.
+    /// Leaves the keyboard and the open menus to the grab that is about to take the place of this one.
     pub fn hand_over(&self) {
         self.handed_over.store(true, Ordering::Relaxed);
     }
@@ -66,6 +70,15 @@ impl PointerGrabOfPopup {
     /// The grab, to close its popups with, as long as there are any.
     pub fn open_menu(&self) -> Option<PopupGrab<State>> {
         (!self.popup.has_ended()).then(|| self.popup.clone())
+    }
+
+    /// The grab, if a press at this focus closes its menu.
+    pub fn closed_by_press(&self, focus: Option<&WlSurface>) -> Option<PopupGrab<State>> {
+        let is_spared = focus.is_some_and(|surface| {
+            surface.client().is_some_and(|client| ClientState::is_input_method(&client))
+                || self.popup.current_grab().is_some_and(|popup| popup.id().same_client_as(&surface.id()))
+        });
+        self.open_menu().filter(|_| !is_spared)
     }
 
     /// Whether what happens at this focus is none of the grab's business.
@@ -117,6 +130,12 @@ impl PointerGrab<State> for PointerGrabOfPopup {
         }
         state.end_keyboard_grab(&self.popup);
         self.grab.unset(state);
+        // Nothing else would close the menu anymore, and smithay would take the next one, of any
+        // client, for one that was not opened in this.
+        if !self.popup.has_ended() {
+            state.mark_all_dirty();
+        }
+        self.popup.ungrab(PopupUngrabStrategy::All);
     }
 
     // The rest goes to whatever has the pointer.
