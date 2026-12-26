@@ -17,7 +17,10 @@
 //!
 //! Two more things about offers are done here because smithay does not: a device that is made while
 //! its client has the keyboard is told the selection, and the source of a drag is told which type
-//! the client below takes. The latter are events another client causes, too, and count like requests.
+//! the client below takes, also that it takes none once the drag has left it. The latter are events
+//! another client causes, too, and count like requests. What is too much of what the source is to be
+//! told about the type is kept back like an action: only the last, until the source has read, and at
+//! the latest until the drop.
 //!
 //! So do the actions of a drag (`set_actions`), which smithay tells the source whenever the target
 //! chooses another one. What is too much is kept back in [`DragActions`], and only the last one: it
@@ -186,6 +189,10 @@ pub struct Offers {
     dragged: Option<WlDataSource>,
     /// What the source of the drag was last told that the client it is over takes, if anything.
     drag_target: Option<Option<String>>,
+    /// The source was last told of a type, by whichever client.
+    drag_taken: bool,
+    /// What the source is to be told next about the type, once it has read enough for that.
+    drag_held: Option<Option<String>>,
     /// That client has said that it takes none of the types. smithay counts what was not answered
     /// yet as accepted.
     drag_refused: bool,
@@ -295,7 +302,7 @@ impl Offers {
     /// client says so about one of its offers. smithay keeps that to itself.
     ///
     /// Offers of a drag that has left, was dropped or lost its source are not in `drag_offers`. Only
-    /// what is new is told. If the source is too far behind in reading, the next answer is.
+    /// what is new is told.
     fn accepted(&mut self, handle: &Handle, offer: &ObjectId, mime_type: Option<String>) {
         let Some(source) = self.dragged.as_ref().filter(|source| source.is_alive()) else { return };
         if !self.drag_offers.contains(offer) {
@@ -308,19 +315,39 @@ impl Offers {
         // Whether the source can be told or not.
         self.drag_refused = mime_type.is_none();
         if self.drag_target.as_ref() == Some(&mime_type) {
+            // What was to be told in place of it is out of date.
+            self.drag_held = None;
             return;
         }
+        self.tell_target(handle, mime_type);
+    }
+
+    /// Tells the source of the drag which type is taken now, or holds that back if it is too far
+    /// behind in reading.
+    fn tell_target(&mut self, handle: &Handle, mime_type: Option<String>) {
+        let Some(client) = self.dragged.as_ref().and_then(Resource::client) else { return };
         let bytes = mime_type.as_ref().map_or(0, |mime_type| mime_type.len() + 1);
-        if source.client().is_some_and(|client| can_be_sent(handle, client.id(), bytes)) {
-            source.target(mime_type.clone());
-            self.drag_target = Some(mime_type);
+        if can_be_sent(handle, client.id(), bytes) {
+            self.send_target(mime_type);
+        } else {
+            self.drag_held = Some(mime_type);
         }
+    }
+
+    fn send_target(&mut self, mime_type: Option<String>) {
+        self.drag_held = None;
+        let Some(source) = self.dragged.as_ref().filter(|source| source.is_alive()) else { return };
+        source.target(mime_type.clone());
+        self.drag_taken = mime_type.is_some();
+        self.drag_target = Some(mime_type);
     }
 
     pub fn drag_started(&mut self, source: Option<&WlDataSource>) {
         self.drag = source.and_then(|source| Some(Source::new(source.client()?.id(), source.id(), None)));
         self.dragged = source.cloned();
         self.drag_target = None;
+        self.drag_taken = false;
+        self.drag_held = None;
         self.drag_refused = false;
         self.drag_over = None;
         self.drag_offers.clear();
@@ -331,6 +358,7 @@ impl Offers {
     pub fn drag_ended(&mut self) {
         self.drag = None;
         self.dragged = None;
+        self.drag_held = None;
         self.drag_offers.clear();
         // The offers still have it, as the target can choose until it finishes.
         self.drag_actions = None;
@@ -363,6 +391,12 @@ impl Offers {
             return;
         }
         self.drag_over = over;
+        // smithay tells the source nothing when the drag goes elsewhere. To be done before the
+        // next client can answer.
+        self.drag_held = None;
+        if self.drag_taken {
+            self.tell_target(handle, None);
+        }
         self.drag_target = None;
         self.drag_refused = false;
         self.drag_offers.clear();
@@ -666,9 +700,12 @@ impl DragActions {
     }
 }
 
-/// Tells the source of the drag the action that was held back, if it has read enough for that. To be
-/// called when a client has answered a ping.
+/// Tells the source of the drag the type and the action that were held back, as far as it has read
+/// enough for that. To be called when a client has answered a ping.
 pub fn tell_held_action(handle: &Handle, state: &mut State) {
+    if let Some(mime_type) = state.offers.drag_held.take() {
+        state.offers.tell_target(handle, mime_type);
+    }
     let Some(actions) = state.offers.drag_actions.clone() else { return };
     let is_held = actions.chosen.lock().unwrap().held.is_some();
     if is_held && actions.can_be_told(handle) {
@@ -677,8 +714,11 @@ pub fn tell_held_action(handle: &Handle, state: &mut State) {
 }
 
 /// The same whether it has read or not. To be called when the drag is about to be dropped, for which
-/// smithay has to know the action as well.
+/// smithay has to know the action as well, and after which the source is told of no type anymore.
 pub fn tell_last_action(handle: &Handle, state: &mut State) {
+    if let Some(mime_type) = state.offers.drag_held.take() {
+        state.offers.send_target(mime_type);
+    }
     if let Some(actions) = state.offers.drag_actions.clone() {
         actions.tell_held(handle, state);
     }

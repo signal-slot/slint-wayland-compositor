@@ -18,6 +18,7 @@ mod damage_limit;
 mod drag_escape;
 mod drag_feedback;
 mod drag_goes_on;
+mod drag_leave;
 mod dropping;
 mod fill_size;
 mod from_ui;
@@ -3760,6 +3761,14 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_goes_on_without_a_source_until_the_release", drag_goes_on::without_a_source_until_the_release),
     ("drag_goes_on_not_if_it_never_began", drag_goes_on::not_if_it_never_began),
     ("drag_goes_on_not_with_the_wrong_serial", drag_goes_on::not_with_the_wrong_serial),
+    ("drag_leave_for_another_client", drag_leave::for_another_client),
+    ("drag_leave_for_a_client_that_does_not_answer", drag_leave::for_a_client_that_does_not_answer),
+    ("drag_leave_for_no_client", drag_leave::for_no_client),
+    ("drag_leave_not_after_a_refusal", drag_leave::not_after_a_refusal),
+    ("drag_leave_often_with_a_busy_source", drag_leave::often_with_a_busy_source),
+    ("drag_leave_told_once_a_busy_source_reads", drag_leave::told_once_a_busy_source_reads),
+    ("drag_leave_told_before_the_drop_over_nothing", drag_leave::told_before_the_drop_over_nothing),
+    ("drag_leave_overtaken_before_the_drop", drag_leave::overtaken_before_the_drop),
     ("hostile_drags_with_the_press_of_another_client", hostile_drags::with_the_press_of_another_client),
     ("hostile_drags_during_the_drag_of_another_client", hostile_drags::during_the_drag_of_another_client),
     ("hostile_drags_twice_with_one_press", hostile_drags::twice_with_one_press),
