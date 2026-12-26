@@ -38,9 +38,12 @@ StandardOutput=journal
 StandardError=journal
 Restart=always
 RestartSec=5
-# The launcher ends at once when it is asked to, but in rare cases (twice in over 100) it hung in
-# the driver of the GPU instead. It then is killed after this time rather than after 90 seconds,
-# and Weston, which waits for it, can start.
+# Not SIGTERM: the driver of the GPU (Vivante's libEGL) handles SIGTERM and SIGINT itself and can
+# deadlock in free() then, which hung 3 of 312 stops with SIGTERM. It leaves SIGHUP alone. The
+# demos, which are in the control group of the unit, get SIGHUP as well.
+KillSignal=SIGHUP
+# If a program hangs all the same, it is killed after this time rather than after 90 seconds, and
+# Weston, which waits for it, can start.
 TimeoutStopSec=5
 
 [Install]
