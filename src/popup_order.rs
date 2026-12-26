@@ -12,7 +12,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{Logical, Point, Rectangle};
 use smithay::wayland::compositor::{
-    with_states, with_surface_tree_downward, SurfaceAttributes, SurfaceData, TraversalAction,
+    with_states, with_surface_tree_downward, with_surface_tree_upward, SurfaceAttributes, SurfaceData, TraversalAction,
 };
 
 /// A popup, and where its window geometry is relative to that of its toplevel.
@@ -86,19 +86,48 @@ pub fn popup_geometry(popup: &PopupKind) -> Rectangle<i32, Logical> {
     popup.geometry().intersection(covered).filter(|geometry| !geometry.is_empty()).unwrap_or(covered)
 }
 
+/// The rectangle around those surfaces of a tree that are shown, with the root at `origin`. None
+/// if none is. A surface that is not shown can have subsurfaces that are.
+pub fn shown_bounds(
+    root: &WlSurface,
+    origin: Point<i32, Logical>,
+    is_shown: impl Fn(&WlSurface) -> bool,
+) -> Option<Rectangle<i32, Logical>> {
+    let mut bounds: Option<Rectangle<i32, Logical>> = None;
+    with_surface_tree_upward(
+        root,
+        origin,
+        |_, states, location| match shown_area(states, *location) {
+            Some(area) => TraversalAction::DoChildren(area.loc),
+            None => TraversalAction::SkipChildren,
+        },
+        |surface, states, location| {
+            let Some(area) = shown_area(states, *location).filter(|_| is_shown(surface)) else { return };
+            bounds = Some(bounds.map_or(area, |bounds| bounds.merge(area)));
+        },
+        |_, _, _| true,
+    );
+    bounds
+}
+
 /// The surface of a window or its popups that takes the pointer at a position, and where that
 /// surface is, both relative to the main surface. Of those that overlap it is the one that is
-/// drawn on top, among popups as well as among subsurfaces.
+/// drawn on top, among popups as well as among subsurfaces. What `is_shown` denies of a popup
+/// takes nothing: a client can keep a popup whose buffer is refused.
 ///
 /// `Window::surface_under()` takes the lower one of two popups with the same parent, and a
 /// subsurface that is below its parent rather than the parent.
-pub fn surface_under(window: &Window, point: Point<f64, Logical>) -> Option<(WlSurface, Point<i32, Logical>)> {
+pub fn surface_under(
+    window: &Window,
+    point: Point<f64, Logical>,
+    is_shown: impl Fn(&WlSurface) -> bool,
+) -> Option<(WlSurface, Point<i32, Logical>)> {
     let toplevel = window.toplevel()?.wl_surface();
     let in_popup = bottom_to_top(toplevel).into_iter().rev().find_map(|(popup, location)| {
         let origin = window.geometry().loc + location - popup_geometry(&popup).loc;
-        surface_in_tree(popup.wl_surface(), point, origin)
+        surface_in_tree(popup.wl_surface(), point, origin, &is_shown)
     });
-    in_popup.or_else(|| surface_in_tree(toplevel, point, Point::default()))
+    in_popup.or_else(|| surface_in_tree(toplevel, point, Point::default(), &|_| true))
 }
 
 /// The same for a surface at `origin` and its subsurfaces.
@@ -109,6 +138,7 @@ fn surface_in_tree(
     root: &WlSurface,
     point: Point<f64, Logical>,
     origin: Point<i32, Logical>,
+    is_shown: &dyn Fn(&WlSurface) -> bool,
 ) -> Option<(WlSurface, Point<i32, Logical>)> {
     let found = RefCell::new(None);
     with_surface_tree_downward(
@@ -131,7 +161,7 @@ fn surface_in_tree(
                 return;
             }
             let Some(area) = shown_area(states, *location) else { return };
-            if area.to_f64().contains(point) && takes_input(states, point - area.loc.to_f64()) {
+            if area.to_f64().contains(point) && takes_input(states, point - area.loc.to_f64()) && is_shown(surface) {
                 *found.borrow_mut() = Some((surface.clone(), area.loc));
             }
         },

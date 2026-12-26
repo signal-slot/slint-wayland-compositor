@@ -4626,6 +4626,25 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("hostile_sizes_source_without_a_size_is_still_an_error", hostile_sizes::source_without_a_size_is_still_an_error),
     ("hostile_sizes_destination_can_be_unset", hostile_sizes::destination_can_be_unset),
+    ("hostile_sizes_popup_that_is_too_wide_takes_no_input", hostile_sizes::popup_that_is_too_wide_takes_no_input),
+    ("hostile_sizes_popup_that_is_too_high_takes_no_input", hostile_sizes::popup_that_is_too_high_takes_no_input),
+    (
+        "hostile_sizes_popup_counts_again_when_there_is_room_for_it",
+        hostile_sizes::popup_counts_again_when_there_is_room_for_it,
+    ),
+    (
+        "hostile_sizes_popup_that_is_not_shown_counts_for_its_subsurfaces",
+        hostile_sizes::popup_that_is_not_shown_counts_for_its_subsurfaces,
+    ),
+    (
+        "hostile_sizes_subsurface_of_a_popup_that_is_not_shown_takes_no_input",
+        hostile_sizes::subsurface_of_a_popup_that_is_not_shown_takes_no_input,
+    ),
+    (
+        "hostile_sizes_submenu_of_a_menu_that_is_not_shown_counts",
+        hostile_sizes::submenu_of_a_menu_that_is_not_shown_counts,
+    ),
+    ("hostile_sizes_popups_in_popups_end_at_the_limit", hostile_sizes::popups_in_popups_end_at_the_limit),
     ("hostile_objects_as_many_as_allowed_and_one_more", hostile_objects::as_many_as_allowed_and_one_more),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
