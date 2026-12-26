@@ -6,6 +6,7 @@ use std::time::Duration;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model};
 use slint_wayland_compositor::Compositor;
+use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 use super::{bound_window, move_to, run_event_loop_for, wait, Client, Grab, Heard, Shared, TestWindow};
 use super::{Shape, WaylandCompositor, HEIGHT, ITEM, WIDTH};
@@ -138,7 +139,7 @@ pub fn nothing_during_a_drag() {
 pub fn nothing_during_a_resize() {
     let compositor = Compositor::new().unwrap();
     let (client, ui) = entered(&compositor);
-    *client.grab.lock().unwrap() = Some(Grab::Resize);
+    *client.grab.lock().unwrap() = Some(Grab::Resize(ResizeEdge::Right));
     press(&ui);
     wait("the pointer to be taken for the resize", || heard(&client).contains(&Heard::Leave));
     run_event_loop_for(LONG);

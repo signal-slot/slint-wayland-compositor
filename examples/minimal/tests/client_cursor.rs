@@ -2,11 +2,12 @@
 //! the pointer: a compositor bound to a window on Slint's testing backend, which tells what
 //! cursor Slint gave it, and a real Wayland client that names its cursor in answer to motions.
 //! `resting_pointer/` has tests of what such a client hears of the pointer when windows change
-//! under it, which takes the same.
+//! under it, and `resize_frames/` of what the frames show while it is resized, which take the same.
 //!
 //! `cargo test -p minimal --test client_cursor` runs all of them, with `-- <part of a name>`
 //! only those whose name contains the argument.
 
+mod resize_frames;
 mod resting_pointer;
 
 use std::any::Any;
@@ -67,7 +68,7 @@ enum Heard {
 #[derive(Clone, Copy)]
 enum Grab {
     Drag,
-    Resize,
+    Resize(xdg_toplevel::ResizeEdge),
 }
 
 /// What the client got and is to do, for both threads.
@@ -84,6 +85,8 @@ struct Shared {
     heard: Mutex<Vec<Heard>>,
     /// Draw in this size now.
     size: Mutex<Option<(i32, i32)>>,
+    /// The size of the last commit that answered a configure and was sent.
+    committed: Mutex<(i32, i32)>,
     grab: Mutex<Option<Grab>>,
     /// Have the window begin elsewhere on the surface after every motion.
     evasive: AtomicBool,
@@ -243,12 +246,14 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
         xdg_surface: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         _: &(),
-        _: &Connection,
+        connection: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
             client.draw(qh);
+            let _ = connection.flush();
+            *client.shared.committed.lock().unwrap() = client.size;
         }
     }
 }
@@ -284,9 +289,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
                         let surface = client.surface.as_ref().expect("a window");
                         client.data_device.as_ref().unwrap().start_drag(None, surface, None, serial);
                     }
-                    Some(Grab::Resize) => {
+                    Some(Grab::Resize(edge)) => {
                         let seat = client.seat.as_ref().expect("wl_seat");
-                        client.toplevel.as_ref().unwrap().resize(seat, serial, xdg_toplevel::ResizeEdge::Right);
+                        client.toplevel.as_ref().unwrap().resize(seat, serial, edge);
                     }
                     None => {}
                 }
@@ -492,6 +497,8 @@ const TESTS: &[(&str, fn())] = &[
         resting_pointer::client_that_moves_away_from_the_pointer_comes_to_rest,
     ),
     ("another_window_comes_after_too_many_changes", resting_pointer::another_window_comes_after_too_many_changes),
+    ("resize_opposite_corner_stays_in_every_frame", resize_frames::opposite_corner_stays_in_every_frame),
+    ("resize_other_edges_show_the_size_at_once", resize_frames::other_edges_show_the_size_at_once),
 ];
 
 fn main() {
@@ -500,7 +507,7 @@ fn main() {
     std::fs::create_dir_all(&runtime_dir).unwrap();
     // SAFETY: no other thread is running yet.
     unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
-    i_slint_backend_testing::init_integration_test_with_system_time();
+    slint::platform::set_platform(Box::new(resize_frames::Backend::new())).unwrap();
 
     let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
     let mut failed = Vec::new();

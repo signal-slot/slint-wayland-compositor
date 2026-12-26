@@ -1744,8 +1744,12 @@ impl Compositor {
                         state.begin_frame();
                         follow_window(state);
                         // What clients have drawn since the last frame belongs into this
-                        // one, also when the event loop did not get to read it yet.
-                        let _ = display.dispatch_clients(state);
+                        // one, also when the event loop did not get to read it yet. Not while a
+                        // size may come that an item has to move by: it would move too late for
+                        // this frame. The event loop reads it for the next one.
+                        if !state.moves_with_size() {
+                            let _ = display.dispatch_clients(state);
+                        }
                         state.before_rendering();
                         state.note_shown_commits();
                         // Slint is about to render anyway.
