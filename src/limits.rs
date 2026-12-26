@@ -3,7 +3,8 @@
 //! smithay 0.7.0 keeps whatever clients pile up, and walks trees of surfaces with functions that
 //! call themselves. The numbers here are far above what proper clients get to. Who goes beyond
 //! one is disconnected: to leave a request out instead would show the client's content wrong, or
-//! have it wait for an answer that never comes.
+//! have it wait for an answer that never comes. Damage is the exception: more of it than was said
+//! is never wrong, see [`MAX_DAMAGE_RECTANGLES`].
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -19,13 +20,16 @@ use smithay::reexports::wayland_server::backend::protocol::Message;
 use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, ObjectId};
 use smithay::reexports::wayland_server::protocol::{wl_region::WlRegion, wl_surface::WlSurface};
 use smithay::reexports::wayland_server::{DataInit, DisplayHandle, New, Resource};
+use smithay::utils::Rectangle;
 use smithay::wayland::compositor::{
-    get_parent, with_states, with_surface_tree_upward, Cacheable, SurfaceAttributes, SurfaceData, TraversalAction,
+    get_parent, with_states, with_surface_tree_upward, Cacheable, Damage, SurfaceAttributes, SurfaceData,
+    TraversalAction,
 };
 use smithay::wayland::shell::xdg::{XdgPopupSurfaceData, XdgToplevelSurfaceData};
 
 use crate::opaque::OpaquePieces;
 use crate::pool_files;
+use crate::requests::MAX_EXTENT;
 use crate::state::State;
 
 /// How many subsurfaces can be nested in each other. Toolkits use two or three levels.
@@ -46,6 +50,11 @@ const MAX_WAITING_RECTANGLES: u64 = 1 << 18;
 /// How many rectangles a region can be made of. Rounded corners take some dozens, a window of
 /// any other shape one or two per row of pixels.
 const MAX_REGION_RECTANGLES: usize = 4096;
+
+/// How many damage rectangles of a commit are kept. Toolkits send a handful, and those that say
+/// what changed piece by piece, some hundreds. Every one costs time and memory, and a client that
+/// has more gets all of its buffer taken for damaged.
+const MAX_DAMAGE_RECTANGLES: usize = 4096;
 
 /// How many frame callbacks of a surface can wait. Clients ask for one per frame and most wait
 /// for it before they draw the next. A minimized toplevel gets its callbacks once per second,
@@ -206,6 +215,8 @@ pub struct Sent {
     commits: u64,
     /// In the regions of the commits.
     rectangles: u64,
+    /// The damage rectangles of the commits.
+    damage: u64,
     callbacks: u64,
     feedback: u64,
 }
@@ -228,20 +239,58 @@ pub fn has_waiting_commits(surface: &WlSurface) -> bool {
     })
 }
 
+/// Damage for all of any buffer. In pixels of the buffer, as smithay 0.7.0 gets damage in surface
+/// coordinates wrong for some buffer transforms.
+fn all_damaged() -> Damage {
+    Damage::Buffer(Rectangle::from_size((MAX_EXTENT, MAX_EXTENT).into()))
+}
+
+/// Puts one rectangle for everything in the place of the damage.
+fn damage_all(damage: &mut Vec<Damage>) {
+    // A new list: smithay keeps this one with a commit that waits, and whatever it has room for.
+    *damage = vec![all_damaged()];
+}
+
+/// Makes room for another damage rectangle of the commit a client is preparing. Returns `false`
+/// if that is not to be kept, as there are too many and all is damaged instead.
+pub fn take_damage(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        let damage = &mut attributes.pending().damage;
+        if damage.first() == Some(&all_damaged()) {
+            return false;
+        }
+        if damage.len() < MAX_DAMAGE_RECTANGLES {
+            return true;
+        }
+        damage_all(damage);
+        false
+    })
+}
+
 /// Counts a commit, which is about to be made.
 pub fn count_commit(surface: &WlSurface) -> Result<(), &'static str> {
     with_states(surface, |states| {
-        let rectangles = {
-            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            let pending = attributes.pending();
-            let regions = [&pending.opaque_region, &pending.input_region];
-            regions.into_iter().flatten().map(|region| region.rects.len() as u64).sum::<u64>()
-        };
         let mut sent = states.cached_state.get::<Sent>();
         let applied = *sent.current();
         let pending = sent.pending();
+        let (rectangles, damage) = {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let attributes = attributes.pending();
+            // smithay puts the damage of the commits that wait into one list. Once that is full,
+            // each of them brings a single rectangle.
+            let waiting = pending.damage - applied.damage;
+            let own = attributes.damage.len() as u64;
+            if own > 0 && waiting + own > MAX_DAMAGE_RECTANGLES as u64 {
+                damage_all(&mut attributes.damage);
+            }
+            let regions = [&attributes.opaque_region, &attributes.input_region];
+            let rectangles = regions.into_iter().flatten().map(|region| region.rects.len() as u64).sum::<u64>();
+            (rectangles, attributes.damage.len() as u64)
+        };
         pending.commits += 1;
         pending.rectangles += rectangles;
+        pending.damage += damage;
         // The one that is about to be made may be applied right away, but it is one that
         // waits until then.
         if pending.commits - applied.commits > MAX_WAITING_COMMITS {
