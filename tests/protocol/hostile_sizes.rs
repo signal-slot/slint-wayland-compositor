@@ -477,6 +477,28 @@ pub fn popup_counts_again_when_there_is_room_for_it() {
     assert_eq!(scene.enters_at(31.0, 21.0), Some((1.0, 1.0)));
 }
 
+/// Without a word from the UI about the pointer, or from the client.
+pub fn resting_pointer_follows_what_is_shown_of_a_popup() {
+    let scene = WithPopup::new();
+    scene.draw_popup((80, 80), 2);
+    assert_eq!(scene.enters_at(31.0, 21.0), Some((1.0, 1.0)));
+    let enters_after = |bytes: usize, views: usize| {
+        let before = scene.client.log(|log| log.pointer.len());
+        scene.fixture.compositor.set_shm_memory_limit(bytes);
+        scene.fixture.wait_for_toplevel("one", |t| t.views.len() == views);
+        scene.fixture.settle();
+        scene.client.log(|log| {
+            let entered = |event: &PointerEvent| match event {
+                PointerEvent::Enter(x, y) => Some((*x, *y)),
+                _ => None,
+            };
+            log.pointer[before..].iter().filter_map(entered).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(enters_after(30_000, 1), [(31.0, 21.0)], "onto the window");
+    assert_eq!(enters_after(1 << 20, 2), [(1.0, 1.0)], "back onto the popup");
+}
+
 /// Gives the popup a subsurface that shows a buffer of this size.
 fn add_to_popup(scene: &WithPopup, position: (i32, i32), size: (i32, i32)) {
     let popup = scene.popup.clone();

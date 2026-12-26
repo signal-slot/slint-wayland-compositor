@@ -1089,6 +1089,8 @@ impl State {
         self.follow_activation();
         if std::mem::take(&mut self.shm_freed) | std::mem::take(&mut self.gpu_freed) {
             self.retry_refused();
+            // What is shown again may be under the pointer.
+            self.follow_pointer();
         }
         // Before the cursor is told, which changes when the pointer is taken from a window.
         self.leave_what_is_refused();
@@ -1431,6 +1433,8 @@ impl State {
             self.cursor_changed |= self.is_cursor(&surface);
         }
         self.mark_all_dirty();
+        // What is not shown anymore does not keep the pointer.
+        self.look_under_pointer = true;
         // Dropping a large buffer can make room for a smaller one that was refused before.
         self.shm_freed |= more || self.shm_memory.total() < used;
     }
@@ -1605,6 +1609,7 @@ impl State {
 
     /// Converts the buffer of a surface into its image, unless that is what it shows.
     fn update_image(&mut self, surface: &WlSurface) {
+        let was_shown = self.images.contains_key(&surface.id());
         let Self {
             images,
             importer,
@@ -1752,6 +1757,9 @@ impl State {
             None => {}
         }
         self.forget_unused_copies(&surface.id());
+        // A popup takes the pointer only while it is shown, and this can change without a
+        // commit: its texture was made, or there is room for it again.
+        self.look_under_pointer |= was_shown != self.images.contains_key(&surface.id());
     }
 
     /// Lets go of the copies of a surface whose image is none of them, or that has no image. They
@@ -1868,6 +1876,7 @@ impl State {
             // The textures go, and with them what the images refer to.
             self.drop_importer();
             self.mark_all_dirty();
+            self.look_under_pointer = true;
             self.cursor_changed = true;
             self.drag_changed |= self.drag_icon.is_some();
             self.gpu_unavailable = Some("Slint has stopped to render".into());

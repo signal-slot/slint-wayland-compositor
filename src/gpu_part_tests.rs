@@ -147,6 +147,131 @@ impl Fixture {
     }
 }
 
+/// The client of the test of popups: a window of 4x4 pixels with a popup at its corner that it
+/// draws nothing in.
+mod menu {
+    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    use wayland_client::globals::{registry_queue_init, GlobalListContents};
+    use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+    use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+    use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
+    use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
+
+    pub struct Menu;
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Menu {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Menu {
+        fn event(
+            _: &mut Self,
+            surface: &xdg_surface::XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                surface.ack_configure(serial);
+            }
+        }
+    }
+
+    delegate_noop!(Menu: ignore wl_compositor::WlCompositor);
+    delegate_noop!(Menu: ignore wl_surface::WlSurface);
+    delegate_noop!(Menu: ignore wl_shm::WlShm);
+    delegate_noop!(Menu: ignore wl_shm_pool::WlShmPool);
+    delegate_noop!(Menu: ignore wl_buffer::WlBuffer);
+    delegate_noop!(Menu: ignore xdg_wm_base::XdgWmBase);
+    delegate_noop!(Menu: ignore xdg_positioner::XdgPositioner);
+    delegate_noop!(Menu: ignore xdg_toplevel::XdgToplevel);
+    delegate_noop!(Menu: ignore xdg_popup::XdgPopup);
+
+    pub fn show(stream: UnixStream) -> EventQueue<Menu> {
+        let connection = Connection::from_socket(stream).unwrap();
+        let (globals, mut queue) = registry_queue_init::<Menu>(&connection).unwrap();
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let shell: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ()).unwrap();
+
+        let window = compositor.create_surface(&qh, ());
+        let window_role = shell.get_xdg_surface(&window, &qh, ());
+        window_role.get_toplevel(&qh, ());
+        window.commit();
+        queue.roundtrip(&mut Menu).unwrap();
+        // SAFETY: plain libc calls on a file descriptor that is owned right away.
+        let fd = unsafe {
+            let fd = libc::memfd_create(c"test-window".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "memfd_create failed");
+            assert_eq!(libc::ftruncate(fd, 64), 0, "ftruncate failed");
+            OwnedFd::from_raw_fd(fd)
+        };
+        let pool = shm.create_pool(fd.as_fd(), 64, &qh, ());
+        window.attach(Some(&pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &qh, ())), 0, 0);
+        window.commit();
+
+        let positioner = shell.create_positioner(&qh, ());
+        positioner.set_size(8, 6);
+        positioner.set_anchor_rect(0, 0, 1, 1);
+        positioner.set_anchor(Anchor::TopLeft);
+        positioner.set_gravity(Gravity::BottomRight);
+        let popup = compositor.create_surface(&qh, ());
+        let popup_role = shell.get_xdg_surface(&popup, &qh, ());
+        popup_role.get_popup(Some(&window_role), &positioner, &qh, ());
+        popup.commit();
+        queue.roundtrip(&mut Menu).unwrap();
+        // Where the popup is counts from here on.
+        popup.commit();
+        queue.roundtrip(&mut Menu).unwrap();
+        queue
+    }
+}
+
+/// Its texture is made and gone without a commit of the client, and the pointer may rest there all
+/// the while.
+#[test]
+fn a_resting_pointer_gets_a_popup_that_is_shown_later() {
+    let Some(mut f) = Fixture::new() else { return };
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    f.display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+    let client = std::thread::spawn(move || menu::show(theirs));
+    let _client = serve(&mut f.display, &mut f.state, client);
+    f.state.refresh();
+    let (id, window) = (f.state.toplevels[0].id, f.state.toplevels[0].surface().clone());
+    let popup = crate::popup_order::bottom_to_top(&window)[0].0.wl_surface().clone();
+    let under_pointer = |f: &Fixture| f.state.seat.get_pointer().unwrap().current_focus();
+    f.state.pointer_motion(id, 1.0, 1.0);
+    assert_eq!(under_pointer(&f), Some(window.clone()));
+
+    f.surface = popup.clone();
+    let buffer = f.buffer(1, false);
+    f.commit(|attributes, _| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        // Which takes a copy, so that it waits for the frame.
+        attributes.buffer_transform = WlTransform::_180;
+    });
+    assert_eq!(f.state.pending_imports, std::slice::from_ref(&popup));
+    assert_eq!(under_pointer(&f), Some(window.clone()));
+    f.frame();
+    assert_eq!(under_pointer(&f), Some(popup));
+
+    f.state.rendering_teardown();
+    f.state.refresh();
+    assert_eq!(under_pointer(&f), Some(window));
+}
+
 fn source(x: f64, y: f64, width: f64, height: f64) -> Option<Rectangle<f64, Logical>> {
     Some(Rectangle::new((x, y).into(), (width, height).into()))
 }

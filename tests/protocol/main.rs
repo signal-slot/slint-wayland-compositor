@@ -4633,6 +4633,10 @@ const TESTS: &[(&str, fn())] = &[
         hostile_sizes::popup_counts_again_when_there_is_room_for_it,
     ),
     (
+        "hostile_sizes_resting_pointer_follows_what_is_shown_of_a_popup",
+        hostile_sizes::resting_pointer_follows_what_is_shown_of_a_popup,
+    ),
+    (
         "hostile_sizes_popup_that_is_not_shown_counts_for_its_subsurfaces",
         hostile_sizes::popup_that_is_not_shown_counts_for_its_subsurfaces,
     ),
