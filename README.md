@@ -182,8 +182,10 @@ away while an input method client is connected, which is expected to bring a key
 `--input-method <command>` starts one.
 
 [`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
-the demos it starts are Wayland clients that show up inside it. It also runs without a windowing
-system on Slint's linuxkms backend, see its README.
+the demos it starts are Wayland clients that show up inside it. Its on-screen keyboard can be put
+away, types into programs without text fields of their own when its button calls it up, and repeats
+Backspace and the arrows while they are held. The launcher also runs without a windowing system on
+Slint's linuxkms backend, see its README.
 
 ## What works
 
@@ -260,14 +262,13 @@ windowing system on:
 | Board | GPU | Result |
 |---|---|---|
 | Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1280x720 and 1920x1080 for the launcher alone and with a Slint demo as client, with FemtoVG and with Skia |
-| STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; 42 with a Slint demo animating with Skia in a window, 39 to 46 in full screen mode, 29 to 30 with that demo on FemtoVG. 1920x1080: 30 alone and with the Skia demo in a window, 22 in full screen mode |
-| reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel): 60 fps with the launcher on Skia and a Slint demo as client; with the launcher on FemtoVG and a demo redrawing every frame, 40 to 45 in full screen mode and 59 in a window; with touch; can be set up to boot into the launcher |
+| STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; with a Slint demo drawing with Skia and redrawing every frame, 42 to 47 in a window and 39 to 60 in full screen mode; 34 and 30 with energy-monitor on FemtoVG. 1920x1080 with energy-monitor on Skia: 30 in a window, 23 in full screen mode |
+| reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel), launcher on Skia: 59 fps with one Slint demo, at scale factors 1 and 1.5; with three demos redrawing, 59 to 60 at 1 and 39 at 1.5. Launcher on FemtoVG: 59 in full screen mode; one window 59 at 1 and 48 to 50 at 1.5. Touch was tried with uinput only, not with a finger; can be set up to boot into the launcher |
 
 All with Slint 1.19.0. Raspberry Pi 5: 2026-12-25, commit 79af26a, nine demos in the launcher's
-list, the demo in full screen mode. STM32MP257F-DK: 2026-12-24 by its clock, commit 883f064, ten
-entries in the list, except for the full screen rates at 1280x720, which are of commit 8d50ed8 with
-only the two measured demos built, before the launcher's shadows became gradients. reTerminal:
-2026-12-24, with an HDMI display driven as well.
+list, the demo in full screen mode. STM32MP257F-DK: 2026-12-25, commit 18f8187, ten entries in the
+list (three demos and seven placeholder scripts). reTerminal: 2026-12-25, commit 27bd90d, ten demos
+in the list, the demos built with Skia, with an HDMI display connected.
 
 ## What does not
 
@@ -282,7 +283,8 @@ only the two measured demos built, before the launcher's shadows became gradient
   down, but it can cost one: a press during which a second finger stays down for more than half a
   second ends without a click, and so does a tap when the second finger is on something that is not
   the window of a client. If the first finger is still down when the second lifts after that half
-  second, it counts as a new press. This was checked with simulated touches only, not on a touch screen.
+  second, it counts as a new press. This was checked with simulated touches, on the reTerminal with a
+  uinput device in place of its touch screen, and never with fingers.
 - Input methods that compose text from the keys of a keyboard, such as fcitx5 and IBus, do not work
   over input-method-v2: their popups (`zwp_input_popup_surface_v2`), like lists of candidates, are
   not shown, a keyboard grab gets no keys (they go on to the focused client), and there is no
@@ -317,6 +319,8 @@ only the two measured demos built, before the launcher's shadows became gradient
   nor tell how far the mouse moved.
 - A cursor that a client draws itself is part of its `ShellSurfaceItem`, so what the user interface
   puts above that window covers it.
+- With Slint's linuxkms backend, every cursor a client asks for by name, like that of a text field,
+  is drawn as the same arrow (seen on the STM32MP257F-DK).
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
   The keymap clients get is xkbcommon's default, a US layout unless `XKB_DEFAULT_LAYOUT` and its
   neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor, and only its first layout is
