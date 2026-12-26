@@ -290,7 +290,8 @@ only the two measured demos built, before the launcher's shadows became gradient
   work through its GTK and Qt modules, which talk to it over D-Bus: run it as an ordinary client in
   a D-Bus session and set `GTK_IM_MODULE=fcitx` or `QT_IM_MODULE=fcitx` for the other clients. Their
   text fields then do not use text input, so a keyboard of the user interface does not appear.
-- On-screen keyboards that need layer-shell, as wvkbd and squeekboard do, do not start.
+- On-screen keyboards that need layer-shell do not start. wvkbd and squeekboard do, and need
+  virtual-keyboard as well, which is not offered either.
 - While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
 - A menu of a client stays open, and keeps the keyboard, when the user interface is clicked outside
