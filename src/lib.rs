@@ -865,6 +865,8 @@ impl Compositor {
                 inner.tick();
             }
         });
+        // Noted, or the first request for a frame callback would start the countdown anew.
+        inner.next_tick.set(Some(Instant::now() + TICK));
 
         Ok(Self { inner })
     }
