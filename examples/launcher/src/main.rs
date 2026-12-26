@@ -28,6 +28,7 @@ slint::include_modules!();
 mod window_name;
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use slint_wayland_compositor::ui::WaylandToplevel;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -284,6 +285,12 @@ impl Starting {
     }
 }
 
+/// Removes the ids of toplevels that are gone from a list of ids, and keeps the order of the
+/// others.
+fn forget_closed(ids: &mut Vec<i32>, toplevels: &impl Model<Data = WaylandToplevel>) {
+    ids.retain(|id| toplevels.iter().any(|toplevel| toplevel.id == *id));
+}
+
 /// Brings the windows of a demo to the front, and remembers in which order windows were used
 /// to do that: the one used last ends up on top.
 struct Windows {
@@ -303,6 +310,11 @@ impl Windows {
         used.push(id);
     }
 
+    /// Without this the list would grow with every window that was ever used.
+    fn forget_closed(&self, ui: &LauncherWindow) {
+        forget_closed(&mut self.used.borrow_mut(), &ui.global::<WaylandCompositor>().get_toplevels());
+    }
+
     fn activate(&self, id: i32) {
         self.record(id);
         self.compositor.activate(id as u32);
@@ -311,8 +323,8 @@ impl Windows {
     /// Raises all toplevels of a process, brings back those that are minimized, and gives the
     /// keyboard to the one used last. Returns false if it has none.
     fn raise(&self, ui: &LauncherWindow, pid: u32) -> bool {
+        self.forget_closed(ui);
         let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
-        self.used.borrow_mut().retain(|id| toplevels.iter().any(|toplevel| toplevel.id == *id));
 
         let mut ids: Vec<i32> =
             toplevels.iter().filter(|toplevel| toplevel.pid == pid as i32).map(|toplevel| toplevel.id).collect();
@@ -445,12 +457,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The callback `bind()` set does no more than to activate: this also notes the order in
     // which windows are used.
     let windows = Rc::new(Windows::new(compositor.clone()));
-    let used = windows.clone();
-    ui.global::<WaylandCompositor>().on_activate(move |id| used.activate(id));
+    let (used, weak) = (windows.clone(), ui.as_weak());
+    ui.global::<WaylandCompositor>().on_activate(move |id| {
+        used.forget_closed(&weak.unwrap());
+        used.activate(id);
+    });
     // The compositor activates windows by itself, too: after one is closed, or when a client asks
     // for it.
-    let used = windows.clone();
-    launcher.on_activated(move |id| used.record(id));
+    let (used, weak) = (windows.clone(), ui.as_weak());
+    launcher.on_activated(move |id| {
+        used.forget_closed(&weak.unwrap());
+        used.record(id);
+    });
 
     // The process each entry was started as, to switch to it instead of starting another.
     let running = RefCell::new(HashMap::<&str, Process>::new());
@@ -541,6 +559,18 @@ mod tests {
 
     fn after(seconds: u64, start: Instant) -> Instant {
         start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn forgets_closed_windows_and_keeps_the_order_of_the_others() {
+        let toplevels =
+            |ids: &[i32]| VecModel::from_iter(ids.iter().map(|&id| WaylandToplevel { id, ..Default::default() }));
+        let mut used = vec![4, 1, 3, 2];
+        // The model is in the order the windows were made, not that of their use.
+        forget_closed(&mut used, &toplevels(&[1, 2, 4, 5]));
+        assert_eq!(used, [4, 1, 2]);
+        forget_closed(&mut used, &toplevels(&[]));
+        assert!(used.is_empty());
     }
 
     #[test]
