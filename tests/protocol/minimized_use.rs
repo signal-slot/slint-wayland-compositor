@@ -118,6 +118,9 @@ fn ends(pressed: bool, begin: impl Fn(&Two)) {
                 compositor.pointer_button(BTN_LEFT, false);
             }
             two.expect_first_gets_a_click();
+            // The first client having its click says nothing about how far the second one has read.
+            two.fixture
+                .wait("the pointer to leave", || two.second.log(|log| log.pointer.contains(&PointerEvent::Leave)));
             two.fixture.settle();
             // No scrolling, and no release that would make a click of the press. A motion to where the
             // pointer is does no harm: smithay sends one when the pointer is taken away during a press.
@@ -165,8 +168,10 @@ pub fn leaves_its_drag_going() {
                 // Like a UI, which reports the pointer to the window the button went down in.
                 compositor.pointer_motion(two.two.id, 50.0 - LEFT, 60.0);
                 two.fixture.wait("the drag over the target", || two.first.log(|log| !log.drag.is_empty()));
-                // The target answers by saying that it takes the text.
-                two.fixture.settle();
+                // The target answers by saying that it takes the text, and then that it copies it.
+                // Without that the release is no drop, so wait for the source to be told.
+                let is_taken = || two.second.log(|log| log.source.last().is_some_and(|told| told == "action 1"));
+                two.fixture.wait("the target to take the text", is_taken);
             };
             if is_over_target {
                 move_to_target();
@@ -190,11 +195,15 @@ fn gets_no_pointer_after_a_drag(how: Hiding) {
     for version in [1, 3] {
         let two = Two::new();
         let compositor = &two.fixture.compositor;
-        two.second.run(move |state, qh| state.use_data_device_version(qh, version));
+        // The requests are on their way when this returns, so the compositor reads them as it settles.
+        two.fixture.run_at_once(&two.second, move |state, qh| state.use_data_device_version(qh, version));
         two.fixture.settle();
         two.start_drag(&two.first, &two.one);
         compositor.pointer_motion(two.one.id, LEFT + 50.0, 60.0);
         two.fixture.settle();
+        if version > 1 {
+            two.fixture.wait("the drag over the window", || two.second.log(|log| !log.drag.is_empty()));
+        }
         assert_eq!(two.second.log(|log| log.drag.len()), if version == 1 { 0 } else { 1 });
 
         two.hide_second(how);
@@ -325,7 +334,8 @@ pub fn menu_without_content_gives_the_keyboard_back() {
         }
         two.fixture.wait_for_toplevel("two", |t| t.views.len() == 1);
         expect_window_has_the_keyboard(&two);
-        assert_eq!(two.second.log(|log| log.popups_done), 1);
+        // The keyboard is given back first, so the client can have read that and not yet this.
+        two.fixture.wait("the menu to be closed", || two.second.log(|log| log.popups_done == 1));
     }
 }
 
