@@ -22,6 +22,20 @@ Arguments name demos to start right away, `--fill` starts in full screen mode:
 cargo run --release -p launcher -- --fill printerdemo
 ```
 
+The switch above the demos chooses between floating windows and full screen mode, where one
+window at a time fills the space beside the list and the tabs above it switch between windows
+and close them. A minimized window comes back by its entry below the switch, or in full screen
+mode by its tab. Choosing a demo that runs brings all its windows to the front, minimized ones
+too, and gives the keyboard to the one used last. A tab gives its window the keyboard, also when
+that window is the active one already.
+
+A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's
+menu. A menu may reach out of a window that fills the area, over the tabs, the list and the title
+bar. A popup that leaves the text field in use, like a list of completions, is cut off at such a
+window while its content is moved up for that field. Something a client drags that rests for 0.7
+seconds on the entry of a minimized window, or on the tab of a window that is not the active one,
+opens that window. Only one window opens from the entries until the drag has left them.
+
 An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has a text field
 that takes text, for devices with only a touch screen. Windows make room for it, and it stays
 away while an input method client is connected. `--input-method <command>` starts a shell command
@@ -36,12 +50,19 @@ tap moves the text cursor.
 It comes by itself for clients with the protocol text-input-v3 or text-input-v1. Slint has the
 former, and so were GTK 3, GTK 4 and Qt 6.12 seen to have; Qt 6.4 has the latter, Qt 5.15 and
 weston-terminal have neither. For those the Keyboard button calls it up: the button is there
-whenever a window is in use and the keyboard is not. The keyboard then sends keys, and has a row
-more with Esc, Tab, Ctrl (for the next key only) and the arrows. It does so only while the window
-it was called up for is in use, and until Hide.
+whenever a window is in use and the keyboard is not, unless an input method client is connected.
+The keyboard then sends keys, and has a row more with Esc, Tab, Ctrl (for the next key only) and
+the arrows. It does so only while the window it was called up for is in use, and until Hide. On a
+low screen in full screen mode the window covers the tabs while keys are typed, for a program
+like a terminal to have its prompt above the keyboard. Hide brings the tabs back.
 
 Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the
 other keys, and an arrow or Backspace after Ctrl, type once.
+
+A window of an input method client floats above the others, also in full screen mode. It
+appears at the bottom, beside the list if it fits there, and gets no keys. It is moved by its
+title bar, which the launcher draws unless the client draws its own decoration. Minimized, it
+comes back like any other window.
 
 ## On a board, without a windowing system
 
