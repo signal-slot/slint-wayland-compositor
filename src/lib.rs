@@ -130,6 +130,11 @@ pub struct View {
     pub height: f32,
     /// What the client drew, usually larger than the logical size when the output is scaled.
     ///
+    /// It is empty for a moment when a subsurface or popup is new and its client drew it into a
+    /// buffer on the GPU: that can be shown only from the next frame on. Another
+    /// [`Event::ToplevelChanged`] just before that frame has the image, or leaves out the view if
+    /// the buffer cannot be shown. A view that has an image keeps it until the next one is there.
+    ///
     /// If the client drew it into a buffer on the GPU, the image is only borrowed: it is good
     /// only as long as the compositor reports it, so until the next [`Event`] that says
     /// something else about the toplevel, and only in the window the compositor is bound to.

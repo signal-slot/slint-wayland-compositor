@@ -10,6 +10,7 @@ export struct WaylandView {
     y: length,
     width: length,
     height: length,
+    // Empty until the next frame for a new subsurface or popup drawn into a buffer on the GPU.
     image: image,
     // The surface belongs to a popup like a menu, and not to the window itself.
     popup: bool,
