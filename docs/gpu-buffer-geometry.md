@@ -1,9 +1,9 @@
 # Cropping, rotating and flipping buffers on the GPU
 
 Option (b), a pass on the GPU by this crate, is implemented. It needed no change of the public API, so
-nothing has to be decided about `View` or `WaylandView` for this before 0.1.0. A Raspberry Pi 5 still has
-to confirm it. The rest of this document is how that was chosen; [As built](#as-built) has what is
-different from it.
+nothing has to be decided about `View` or `WaylandView` for this before 0.1.0. A
+[Raspberry Pi 5 has confirmed it](#on-the-raspberry-pi-5) with dmabufs. The rest of this document is how that
+was chosen; [As built](#as-built) has what is different from it.
 
 **The problem.** A client can show a part of its buffer (`wp_viewport.set_source`, in surface
 coordinates, in steps of 1/256) and say that the content is turned or flipped
@@ -128,14 +128,30 @@ worth a proposal to Slint.
 - Tests: the mapping and the counting without OpenGL, and `src/gpu_part_tests.rs` from the commit to the
   pixels with Mesa's software rasterizer, with an ordinary texture in place of a dmabuf.
 
-**The Raspberry Pi 5 has to confirm**, with FemtoVG and Skia and a client whose dmabuf has four different
-corners:
+### On the Raspberry Pi 5
 
-1. the transforms, a whole and a fractional source, and both together, by pixel values, also `y_inverted`
-   and without alpha;
-2. a client that draws into one buffer again and again, and one that changes only the source;
-3. that text, shadows and windows fading in are undisturbed, without OpenGL errors;
-4. the frame rate at 1920x1080 with and without the pass, with a commit for every frame;
-5. that the memory is given back after many such windows.
+Confirmed on 2026-12-25 at commit ba9950e, compared with its parent e858d10, which has no pass: V3D 7.1,
+Mesa 26.2.2, Slint 1.19.0, 1920x1080 at 60 Hz, the launcher on Skia and on FemtoVG. The buffers were
+XRGB8888, except the translucent ones below.
 
-Open after that: the reTerminal, and speed and driver buffers on the STM32MP257F-DK.
+- **Pixels:** all eight transforms, whole and fractional sources, both together, a buffer scale of 2 and
+  `y_inverted` dmabufs were right by pixel values with both renderers (within 2 of 255). The exceptions are
+  the smoothed edges of an enlarged picture, which are the same without the pass, and one column of pixels
+  where a source begins at half a pixel, which is rounded outwards as described above.
+- **Changes:** a client that draws into one buffer again and again, and clients that change only the source
+  or only the transform, never showed a torn, old or wrong picture in 120 pictures per run.
+- **The rest of the picture:** text, shadows, a popup, a cursor and a drag icon next to such a surface were
+  unchanged, a window that fades in over one was blended right, and with `MESA_DEBUG=1` the launcher printed
+  no OpenGL error.
+- **Speed:** 60 flips per second with and without the pass, for a client that commits a 1920x1080 picture 60
+  times per second, shown in 1542x1028 because the launcher keeps its list visible. The pass costs about 2.1
+  to 2.2 ms of GPU time per frame there (with a crop, Skia 2.63 to 4.74 ms, FemtoVG 4.10 to 6.23 ms).
+  Surfaces without crop or transform cost the same as before.
+- **Memory:** file descriptors and dmabufs were given back after 100 clients. After many changes of size, up
+  to about 195 MB of GPU memory stayed in use while idle and fell to about 75 MB once another window had
+  opened and closed. The likely cause is Mesa's cache of freed buffers; this was not traced.
+- **Translucency:** translucent dmabufs have the same values with the pass as without it, so they are still
+  too dark, as with every borrowed texture.
+
+Not tried: the reTerminal, and drivers with a buffer protocol of their own, like that of the STM32MP257F-DK,
+where the speed of the pass was not measured either.
