@@ -312,6 +312,11 @@ only the two measured demos built, before the launcher's shadows became gradient
   the dialog is neither placed over that window nor kept above it.
 - There is no pointer-constraints or relative-pointer: the pointer cannot be locked, and browsers
   tell the page that it is.
+- There is no tearing-control: Vulkan programs get the present modes FIFO and MAILBOX, not IMMEDIATE.
+- Shared memory has to be in memory, as with `memfd_create()` or a tmpfs, or in a file on a mount
+  that the compositor sees and that is not FUSE. A client that makes a pool of a file on a FUSE
+  filesystem, or of another mount namespace, is disconnected: such a filesystem could stop the
+  compositor for good.
 - A cursor that a client draws itself is part of its `ShellSurfaceItem`, so what the user interface
   puts above that window covers it.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
