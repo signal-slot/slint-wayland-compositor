@@ -1,0 +1,244 @@
+//! Tests of what each frame shows of a window that is resized by its client. They need a window
+//! that renders as far as [`Compositor::bind`] can tell: [`Window::draw_contents`] of Slint, which
+//! runs the `changed` callbacks first, and the rendering notifier in it, as Slint's renderers have
+//! it. What a frame shows is read where they would draw it.
+//!
+//! [`Window::draw_contents`]: WindowInner::draw_contents
+
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+use i_slint_core::api::{RenderingNotifier, SetRenderingNotifierError};
+use i_slint_core::item_tree::ItemRc;
+use i_slint_core::items::{ClippedImage, ImageItem};
+use i_slint_core::platform::EventLoopProxy;
+use i_slint_core::renderer::{Renderer, RendererSealed};
+use i_slint_core::window::WindowInner;
+use i_slint_core::{InternalToken, SlintContextWeak};
+use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, GraphicsAPI, LogicalPosition, Model, PhysicalSize, PlatformError, RenderingState};
+use slint_wayland_compositor::Compositor;
+use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
+
+use super::{bound_window, move_to, wait, Client, Grab, Shared, TestWindow};
+use super::{WaylandCompositor, HEIGHT, ITEM, PATIENCE, WIDTH};
+
+/// Where the button goes down in the window of the client.
+const PLACE: (f32, f32) = (5.0, 5.0);
+
+thread_local! {
+    /// The next window is a [`RenderingWindow`], which goes here.
+    static WANTED: Cell<bool> = const { Cell::new(false) };
+    static MADE: RefCell<Option<Rc<RenderingWindow>>> = const { RefCell::new(None) };
+}
+
+/// Slint's testing backend, whose windows never call a rendering notifier, with windows that do for
+/// the tests here.
+pub struct Backend(TestingBackend);
+
+impl Backend {
+    pub fn new() -> Self {
+        Self(TestingBackend::new(TestingBackendOptions { mock_time: false, threading: true }))
+    }
+}
+
+impl Platform for Backend {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        if !WANTED.take() {
+            return self.0.create_window_adapter();
+        }
+        let window = Rc::new_cyclic(|weak: &Weak<RenderingWindow>| RenderingWindow {
+            window: slint::Window::new(weak.clone()),
+            this: weak.clone(),
+            notifier: RefCell::new(None),
+        });
+        MADE.set(Some(window.clone()));
+        Ok(window)
+    }
+
+    fn bind_context(&self, context: SlintContextWeak, token: InternalToken) {
+        self.0.bind_context(context, token);
+    }
+
+    fn run_event_loop(&self) -> Result<(), PlatformError> {
+        self.0.run_event_loop()
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        self.0.new_event_loop_proxy()
+    }
+
+    fn duration_since_start(&self) -> Duration {
+        self.0.duration_since_start()
+    }
+}
+
+/// Where the picture of the client is in the window.
+#[derive(Debug, PartialEq)]
+struct Shown {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+struct RenderingWindow {
+    window: slint::Window,
+    this: Weak<Self>,
+    notifier: RefCell<Option<Box<dyn RenderingNotifier>>>,
+}
+
+impl RenderingWindow {
+    /// Renders a frame, which draws nothing, and tells what it would have shown.
+    fn frame(&self) -> Shown {
+        let window = WindowInner::from_pub(&self.window);
+        let notify = |state| {
+            let api = GraphicsAPI::NativeOpenGL { get_proc_address: &|_| std::ptr::null() };
+            self.notifier.borrow_mut().as_mut().expect("a bound compositor").notify(state, &api);
+        };
+        let shown = window.draw_contents(|_, _| {
+            notify(RenderingState::BeforeRendering);
+            let shown = picture_in(&ItemRc::new_root(window.component()));
+            notify(RenderingState::AfterRendering);
+            shown
+        });
+        shown.flatten().expect("the picture of the client")
+    }
+}
+
+/// The first picture among an item and what is in it.
+fn picture_in(item: &ItemRc) -> Option<Shown> {
+    if item.downcast::<ImageItem>().is_some() || item.downcast::<ClippedImage>().is_some() {
+        let geometry = item.geometry();
+        let origin = item.map_to_window(geometry.origin);
+        let (right, bottom) = (origin.x + geometry.width(), origin.y + geometry.height());
+        return Some(Shown { left: origin.x, top: origin.y, right, bottom });
+    }
+    std::iter::successors(item.first_child(), ItemRc::next_sibling).find_map(|child| picture_in(&child))
+}
+
+impl WindowAdapter for RenderingWindow {
+    fn window(&self) -> &slint::Window {
+        &self.window
+    }
+
+    fn size(&self) -> PhysicalSize {
+        PhysicalSize::new(1000, 600)
+    }
+
+    fn renderer(&self) -> &dyn Renderer {
+        self
+    }
+}
+
+impl RendererSealed for RenderingWindow {
+    fn set_rendering_notifier(&self, notifier: Box<dyn RenderingNotifier>) -> Result<(), SetRenderingNotifierError> {
+        self.notifier.replace(Some(notifier));
+        Ok(())
+    }
+
+    fn set_window_adapter(&self, _: &Rc<dyn WindowAdapter>) {}
+
+    fn window_adapter(&self) -> Option<Rc<dyn WindowAdapter>> {
+        self.this.upgrade().map(|window| window as _)
+    }
+
+    fn supports_transformations(&self) -> bool {
+        true
+    }
+}
+
+/// A client whose window is being resized with the mouse.
+struct Resized {
+    client: std::sync::Arc<Shared>,
+    ui: TestWindow,
+    window: Rc<RenderingWindow>,
+    _compositor: Compositor,
+}
+
+impl Resized {
+    fn by(edge: ResizeEdge) -> Self {
+        let compositor = Compositor::new().unwrap();
+        let client = Client::start(&compositor);
+        WANTED.set(true);
+        let ui = bound_window(&compositor);
+        let window = MADE.take().expect("a window that renders");
+        *client.grab.lock().unwrap() = Some(Grab::Resize(edge));
+        let resized = Self { client, ui, window, _compositor: compositor };
+        resized.drag(0.0, 0.0);
+        resized.button(true);
+        wait("the resize", || resized.toplevel(|toplevel| toplevel.resizing));
+        assert_eq!(resized.window.frame(), shown_with(ITEM.0, ITEM.1, WIDTH as f32, HEIGHT as f32));
+        resized
+    }
+
+    fn toplevel(&self, is: impl Fn(&slint_wayland_compositor::ui::WaylandToplevel) -> bool) -> bool {
+        self.ui.global::<WaylandCompositor>().get_toplevels().iter().any(|toplevel| is(&toplevel))
+    }
+
+    fn drag(&self, x: f32, y: f32) {
+        move_to(&self.ui, (ITEM.0 + PLACE.0 + x, ITEM.1 + PLACE.1 + y));
+    }
+
+    fn button(&self, down: bool) {
+        let position = LogicalPosition::new(ITEM.0 + PLACE.0, ITEM.1 + PLACE.1);
+        let button = PointerEventButton::Left;
+        self.ui.window().dispatch_event(if down {
+            WindowEvent::PointerPressed { position, button }
+        } else {
+            WindowEvent::PointerReleased { position, button }
+        });
+    }
+
+    /// Waits until the client has committed this size, without the event loop, in which the
+    /// compositor would read it: the next frame begins before it does.
+    fn wait_for_commit(&self, width: f32, height: f32) {
+        let deadline = Instant::now() + PATIENCE;
+        while *self.client.committed.lock().unwrap() != (width as i32, height as i32) {
+            assert!(Instant::now() < deadline, "timed out waiting for the client to draw");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_for_size(&self, width: f32, height: f32) {
+        wait("the new size", || self.toplevel(|toplevel| (toplevel.width, toplevel.height) == (width, height)));
+    }
+}
+
+fn shown_with(left: f32, top: f32, width: f32, height: f32) -> Shown {
+    Shown { left, top, right: left + width, bottom: top + height }
+}
+
+/// A size that arrives after the `changed` callbacks of a frame have run must not be in that frame,
+/// or the item is larger there and has not moved yet.
+pub fn opposite_corner_stays_in_every_frame() {
+    let resized = Resized::by(ResizeEdge::TopLeft);
+    let (right, bottom) = (ITEM.0 + WIDTH as f32, ITEM.1 + HEIGHT as f32);
+    let steps = [(-20.0, -10.0), (-50.0, -30.0), (-10.0, -40.0), (30.0, 20.0), (-14.0, -8.0)];
+    for (step, (x, y)) in steps.into_iter().enumerate() {
+        let (width, height) = (WIDTH as f32 - x, HEIGHT as f32 - y);
+        resized.drag(x, y);
+        if step == steps.len() - 1 {
+            // The client draws in the last size when the button is up.
+            resized.button(false);
+        }
+        resized.wait_for_commit(width, height);
+        let shown = resized.window.frame();
+        assert_eq!((shown.right, shown.bottom), (right, bottom), "in the frame after step {step}");
+        resized.wait_for_size(width, height);
+        assert_eq!(resized.window.frame(), shown_with(right - width, bottom - height, width, height));
+    }
+    wait("the end of the resize", || resized.toplevel(|toplevel| toplevel.resize_edges == 0));
+    assert_eq!(resized.window.frame(), shown_with(ITEM.0 - 14.0, ITEM.1 - 8.0, 214.0, 108.0));
+}
+
+/// Nothing has to move for the other edges: what the client has drawn is in the frame that begins,
+/// also if the event loop did not get to read it.
+pub fn other_edges_show_the_size_at_once() {
+    let resized = Resized::by(ResizeEdge::BottomRight);
+    resized.drag(20.0, 10.0);
+    resized.wait_for_commit(220.0, 110.0);
+    assert_eq!(resized.window.frame(), shown_with(ITEM.0, ITEM.1, 220.0, 110.0));
+}

@@ -2589,6 +2589,13 @@ impl State {
         }
     }
 
+    /// Whether an item moves by what the size of its toplevel changes, to keep the opposite edge in
+    /// place. It does so in `changed` callbacks. Slint runs them before it calls the notifier with
+    /// `BeforeRendering`, so a size the UI is told in there is shown before the item has moved.
+    pub fn moves_with_size(&self) -> bool {
+        self.toplevels.iter().any(|entry| entry.resize_edges & (EDGE_TOP | EDGE_LEFT) != 0)
+    }
+
     fn end_resize(&mut self) {
         let Some(grab) = self.resize.take() else { return };
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == grab.id) else { return };
