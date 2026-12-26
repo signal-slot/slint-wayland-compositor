@@ -181,6 +181,12 @@ has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all the
 away while an input method client is connected, which is expected to bring a keyboard of its own:
 `--input-method <command>` starts one.
 
+It is a small example. The windows it decorates cannot be resized by their borders, its task bar
+covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too. The
+keyboard can also appear over SDL programs, which turn text input on. A window without a title bar
+of the example, such as one that draws its own decoration, cannot be closed or minimized by the
+example.
+
 [`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
 the demos it starts are Wayland clients that show up inside it. Its on-screen keyboard can be put
 away, types into programs without text fields of their own when its button calls it up, and repeats
@@ -310,14 +316,20 @@ in the list, the demos built with Skia, with an HDMI display connected.
   windows of a client with an older version as if they were not there. Of the programs tried on
   Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind version 1, and their clipboard works.
   Dragging to an EFL 1.27 test program did not work either; its clipboard does.
+- The user interface is not told the minimum or maximum size of a window, so maximizing a window of
+  a fixed size moves it without resizing it. See [docs/api-review.md](docs/api-review.md).
 - Popups, like menus, are kept within the window of the user interface when they open or their client
   places them again, if the client allows it and the user interface tells where the windows are, as
   `ShellSurfaceItem` does. They do not follow a window that moves, and they are not kept within what
   the user interface leaves free, so a task bar can cover the end of a menu.
 - Scrolling with a touchpad moves clients a quarter as far as it should, because Slint does not say
   whether a wheel scrolled.
+- With Slint's winit backend on X11, one notch of a wheel made with XTEST, as `xdotool` does, can
+  scroll twice: winit reports it twice.
 - Which window a dialog belongs to (`xdg_toplevel.set_parent`) is not told to the user interface, so
   the dialog is neither placed over that window nor kept above it.
+  The examples place it like any new window, and one that was opened before its main window ends up
+  behind it (seen with VLC). See [docs/api-review.md](docs/api-review.md).
 - There is no pointer-constraints or relative-pointer: the pointer cannot be locked, and browsers
   tell the page that it is. Mouse look in games does not work: Slint can neither lock the pointer
   nor tell how far the mouse moved.
@@ -325,6 +337,11 @@ in the list, the demos built with Skia, with an HDMI display connected.
   puts above that window covers it.
 - With Slint's linuxkms backend, every cursor a client asks for by name, like that of a text field,
   is drawn as the same arrow (seen on the STM32MP257F-DK).
+- Media keys do not reach clients, as Slint has no name for them, and neither do F13 to F24: the
+  keymap clients get has no key for them with the US layout.
+- With Slint's winit backend, a keypad 5 that is held while Num Lock is switched off is not released
+  for the client, which may go on repeating it: winit and Slint have no name for what the key is
+  then, and the release is lost.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
   The keymap clients get is xkbcommon's default, a US layout unless `XKB_DEFAULT_LAYOUT` and its
   neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor, and only its first layout is
