@@ -107,6 +107,7 @@ mod selection_told;
 mod several_windows;
 mod shell_answers;
 mod stale_keys;
+mod view_rows;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -4511,6 +4512,14 @@ const TESTS: &[(&str, fn())] = &[
     ("late_faults_client_gets_its_answer", late_faults::client_gets_its_answer_from_a_ui_that_sets_the_same_state),
     ("bound_ui_rows_are_updated_in_place", bound_ui::rows_are_updated_in_place),
     ("bound_ui_row_goes_with_its_window", bound_ui::row_goes_with_its_window),
+    ("view_rows_added_at_the_bottom", view_rows::added_at_the_bottom),
+    ("view_rows_added_in_the_middle", view_rows::added_in_the_middle),
+    ("view_rows_added_on_top", view_rows::added_on_top),
+    ("view_rows_added_below_a_popup", view_rows::added_below_a_popup),
+    ("view_rows_two_added_at_once", view_rows::two_added_at_once),
+    ("view_rows_removed_in_the_middle", view_rows::removed_in_the_middle),
+    ("view_rows_replaced_by_another", view_rows::replaced_by_another),
+    ("view_rows_in_a_new_order", view_rows::in_a_new_order),
     ("bound_ui_rows_tell_what_the_window_is_like", bound_ui::rows_tell_what_the_window_is_like),
     ("bound_ui_callbacks_reach_the_clients", bound_ui::callbacks_reach_the_clients),
     ("bound_ui_negative_numbers_for_text_fields", bound_ui::negative_numbers_for_text_fields),

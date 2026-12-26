@@ -82,6 +82,7 @@ use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
 use crate::resting_pointer::MAX_TOLD;
 use crate::text_input::TextInputs;
+use crate::view_rows::shown_in_frame;
 use crate::waiting_buffers::{self, WaitingBuffers};
 use crate::xdg_requests::limit_configures;
 use crate::{BufferRefusal, Cursor, DragIcon, Event, RefusalReason, Toplevel, View};
@@ -200,10 +201,17 @@ struct ToplevelEntry {
     drawn: Size<i32, Logical>,
     answered: Option<Size<i32, Logical>>,
     frame: FrameWait,
-    /// How many views the UI knows.
-    told_views: usize,
+    /// The surfaces of the views the UI knows, one for each row of its model.
+    told_views: Vec<ObjectId>,
     /// The window geometry and the size the UI was told last, while it shows the toplevel.
     told_area: Option<(Rectangle<i32, Logical>, Size<i32, Logical>)>,
+}
+
+/// An event for the UI, with what only [`crate::Compositor::bind`] gets to know.
+pub struct QueuedEvent {
+    pub event: Event,
+    /// The surface of each view of an [`Event::ToplevelChanged`], and nothing for other events.
+    pub surfaces: Vec<ObjectId>,
 }
 
 /// What a picture that is to be converted takes compared with the one that is shown.
@@ -542,7 +550,7 @@ pub struct State {
     /// All toplevels are to be taken for `dirty`.
     all_dirty: bool,
     /// Events waiting to be delivered to the UI, filled by [`State::queue`].
-    pub events: Vec<Event>,
+    pub events: Vec<QueuedEvent>,
     /// A handler has been set. Until then only what is current is kept of the events.
     pub has_handler: bool,
 }
@@ -751,18 +759,23 @@ impl State {
     /// no [`Event::ToplevelRemoved`]. With a handler, nothing is dropped: events that are
     /// queued while it runs are all for it to get.
     fn queue(&mut self, event: Event) {
+        self.queue_with_surfaces(QueuedEvent { event, surfaces: Vec::new() });
+    }
+
+    fn queue_with_surfaces(&mut self, event: QueuedEvent) {
         if self.has_handler {
             return self.events.push(event);
         }
         // Takes the place of the queued event that matches, or goes to the end.
-        let in_place = |events: &mut Vec<Event>, event: Event, matches: &dyn Fn(&Event) -> bool| match events
-            .iter_mut()
-            .find(|queued| matches(queued))
-        {
-            Some(queued) => *queued = event,
-            None => events.push(event),
-        };
-        match &event {
+        let in_place =
+            |events: &mut Vec<QueuedEvent>, event: QueuedEvent, matches: &dyn Fn(&Event) -> bool| match events
+                .iter_mut()
+                .find(|queued| matches(&queued.event))
+            {
+                Some(queued) => *queued = event,
+                None => events.push(event),
+            };
+        match &event.event {
             // In its place, so that toplevels stay in the order they appeared in, ahead of
             // what names them.
             Event::ToplevelChanged(new) => {
@@ -774,12 +787,14 @@ impl State {
                 );
             }
             Event::ToplevelRemoved(id) => {
-                return self.events.retain(|queued| !matches!(queued, Event::ToplevelChanged(old) if old.id == *id));
+                return self
+                    .events
+                    .retain(|queued| !matches!(&queued.event, Event::ToplevelChanged(old) if old.id == *id));
             }
             // In its place, so that it stays ahead of where the drag is.
             Event::DragChanged { active, .. } => {
                 if !active {
-                    self.events.retain(|queued| !matches!(queued, Event::DragMoved { .. }));
+                    self.events.retain(|queued| !matches!(&queued.event, Event::DragMoved { .. }));
                 }
                 return in_place(&mut self.events, event, &|queued| matches!(queued, Event::DragChanged { .. }));
             }
@@ -790,17 +805,18 @@ impl State {
             | Event::TextInputChanged(_)
             | Event::InputMethodConnectedChanged(_)
             | Event::DragMoved { .. } => {
-                let kind = std::mem::discriminant(&event);
-                self.events.retain(|queued| std::mem::discriminant(queued) != kind);
+                let kind = std::mem::discriminant(&event.event);
+                self.events.retain(|queued| std::mem::discriminant(&queued.event) != kind);
             }
             // This tells what happened. Clients can have it happen without end, so the same
             // one is kept once, and of different ones only the latest.
             Event::BufferRefused(new) => {
                 let new = *new;
-                self.events.retain(|queued| !matches!(queued, Event::BufferRefused(old) if *old == new));
-                let refusals = self.events.iter().filter(|queued| matches!(queued, Event::BufferRefused(_))).count();
+                self.events.retain(|queued| !matches!(&queued.event, Event::BufferRefused(old) if *old == new));
+                let refusals =
+                    self.events.iter().filter(|queued| matches!(&queued.event, Event::BufferRefused(_))).count();
                 if refusals >= MAX_KEPT_REFUSALS {
-                    if let Some(oldest) = self.events.iter().position(|q| matches!(q, Event::BufferRefused(_))) {
+                    if let Some(oldest) = self.events.iter().position(|q| matches!(&q.event, Event::BufferRefused(_))) {
                         self.events.remove(oldest);
                     }
                 }
@@ -1061,15 +1077,16 @@ impl State {
             let Some(index) = self.toplevels.iter().position(|t| t.id == id) else { continue };
             let mapped = self.images.contains_key(&self.toplevels[index].surface().id());
             if mapped {
-                let info = self.describe(&self.toplevels[index]);
+                let (info, surfaces) = self.describe(&self.toplevels[index]);
                 self.toplevels[index].announced = true;
-                self.toplevels[index].told_views = info.views.len();
+                self.toplevels[index].told_views.clone_from(&surfaces);
                 let area = (self.toplevels[index].window.geometry(), self.toplevels[index].told_size());
                 let before = self.toplevels[index].told_area.replace(area);
                 self.window_changed |= before.is_some_and(|before| before != area);
-                self.queue(Event::ToplevelChanged(info));
+                self.queue_with_surfaces(QueuedEvent { event: Event::ToplevelChanged(info), surfaces });
             } else if std::mem::take(&mut self.toplevels[index].announced) {
                 self.toplevels[index].told_area = None;
+                self.toplevels[index].told_views.clear();
                 self.queue(Event::ToplevelRemoved(id));
             }
         }
@@ -1197,7 +1214,8 @@ impl State {
         Some((entry.id, location - crate::popup_order::popup_geometry(&popup).loc))
     }
 
-    fn describe(&self, entry: &ToplevelEntry) -> Toplevel {
+    /// What the UI is told about a toplevel, and the surface of each of its views.
+    fn describe(&self, entry: &ToplevelEntry) -> (Toplevel, Vec<ObjectId>) {
         let toplevel = entry.toplevel();
         let surface = toplevel.wl_surface();
         let geometry = entry.window.geometry();
@@ -1205,8 +1223,12 @@ impl State {
 
         // Everything is positioned relative to the origin of the window geometry, so that
         // client side shadows end up outside of the item showing the toplevel.
-        let mut views = Vec::new();
-        self.collect_views(surface, Point::default() - geometry.loc, false, &mut |_, view| views.push(view));
+        let (mut views, mut surfaces) = (Vec::new(), Vec::new());
+        let mut add = |surface: &WlSurface, view| {
+            views.push(view);
+            surfaces.push(surface.id());
+        };
+        self.collect_views(surface, Point::default() - geometry.loc, false, &mut add);
         // Where the item takes the pointer: one rectangle around the window geometry, the popups,
         // the subsurfaces and what the input region of the main surface adds, within the surface.
         // Clients that decorate themselves have the edges to resize the window by outside of the
@@ -1234,7 +1256,7 @@ impl State {
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
             let popup_geometry = crate::popup_order::popup_geometry(&popup);
             let origin = location - popup_geometry.loc;
-            self.collect_views(popup.wl_surface(), origin, true, &mut |_, view| views.push(view));
+            self.collect_views(popup.wl_surface(), origin, true, &mut add);
             input = input.merge(Rectangle::new(location, popup_geometry.size));
         }
 
@@ -1250,7 +1272,7 @@ impl State {
         });
         let current = toplevel.current_state();
 
-        Toplevel {
+        let told = Toplevel {
             id: entry.id,
             pid: entry.pid,
             title,
@@ -1271,7 +1293,8 @@ impl State {
             input_width: input.size.w as f32,
             input_height: input.size.h as f32,
             views,
-        }
+        };
+        (told, surfaces)
     }
 
     /// [`State::shown_size()`] of what a surface shows, if it shows anything.
@@ -1828,14 +1851,14 @@ impl State {
         self.popups.cleanup();
         let mut shown = Vec::new();
         for entry in self.toplevels.iter().filter(|entry| entry.frame.in_frame && !entry.minimized) {
-            // In the order of describe(): views have no identity but their place in it.
+            // In the order of describe().
             let mut surfaces = Vec::new();
             let mut add = |surface: &WlSurface, _| surfaces.push(surface.id());
             self.collect_views(entry.surface(), Point::default(), false, &mut add);
             for (popup, _) in crate::popup_order::bottom_to_top(entry.surface()) {
                 self.collect_views(popup.wl_surface(), Point::default(), true, &mut add);
             }
-            shown.extend(surfaces.into_iter().take(entry.told_views));
+            shown.extend(shown_in_frame(&entry.told_views, &surfaces));
         }
         if let (true, CursorImageStatus::Surface(surface)) = (self.presentation.cursor_in_frame, &self.cursor) {
             shown.extend(self.images.contains_key(&surface.id()).then(|| surface.id()));
@@ -3501,7 +3524,7 @@ impl XdgShellHandler for State {
             drawn: Size::default(),
             answered: None,
             frame: FrameWait::default(),
-            told_views: 0,
+            told_views: Vec::new(),
             told_area: None,
         });
     }
