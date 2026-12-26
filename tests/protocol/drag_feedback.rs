@@ -1,8 +1,6 @@
 //! The pointer shows whether what is dragged can be dropped where it is. Clients cannot do that, as
 //! none has the pointer during a drag.
 
-use std::sync::mpsc::channel;
-
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 
 use super::client::{Client, PointerEvent};
@@ -183,19 +181,13 @@ pub fn does_not_wait_for_a_busy_source() {
     scene.start_drag();
     scene.move_to(LEFT + 50.0);
     scene.expect(ACCEPTED);
-    let (go, wait) = channel::<()>();
-    let (busy, is_busy) = channel();
-    scene.source.run(move |_, _| {
-        busy.send(()).unwrap();
-        let _ = wait.recv();
-    });
-    scene.fixture.wait("the source to be busy", || is_busy.try_recv().is_ok());
+    let busy = scene.fixture.keep_busy(&scene.source);
     // The last one is to move.
     scene.target.run(|state, _| state.change_drag_action(1000));
     scene.expect(MOVED);
     scene.target.run(|state, _| state.accept_drag(None));
     scene.expect(REFUSED);
-    drop(go);
+    drop(busy);
     scene.fixture.settle();
     assert!(scene.source.is_connected() && scene.target.is_connected());
 }

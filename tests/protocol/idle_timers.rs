@@ -52,6 +52,7 @@ pub fn slow_client_gets_the_rest() {
     let (go_on, may_go_on) = channel();
     let (told, is_told) = channel();
     let connection = client.connection.clone();
+    let _held = client.mark_held();
     client.run(move |_, _| {
         told.send(0).unwrap();
         let expected = may_go_on.recv().unwrap();

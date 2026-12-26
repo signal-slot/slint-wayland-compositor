@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use wayland_client::protocol::wl_shm;
 
 use super::client::Client;
-use super::hostile_receive::{drag, finish, keep_busy, two_clients};
+use super::hostile_receive::{drag, finish, two_clients};
 use super::hostile_requests::Scene;
 use super::*;
 
@@ -276,7 +276,7 @@ pub fn that_are_not_closed_can_be_too_many() {
     fixture.wait("the text", || second.log(|log| log.clipboard == ["from one"]));
     fixture.settle();
     let asked = first.log(|log| log.asked);
-    let busy = keep_busy(&fixture, &first);
+    let busy = fixture.keep_busy(&first);
     second.run(|state, _| state.ask_for_clipboard(MAX_REQUESTS));
     finish(&fixture, &second);
     receive_into_file(&fixture, &second, receive_clipboard, TEXT, 20);

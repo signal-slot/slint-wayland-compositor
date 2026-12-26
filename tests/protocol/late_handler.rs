@@ -20,6 +20,7 @@ fn without_handler() -> Fixture {
         refusals: Default::default(),
         input_method: Default::default(),
         idle: Default::default(),
+        clients: Default::default(),
     }
 }
 

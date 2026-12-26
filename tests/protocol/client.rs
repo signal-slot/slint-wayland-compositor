@@ -3,8 +3,9 @@
 
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use wayland_client::backend::WaylandError;
@@ -211,6 +212,8 @@ pub struct State {
     subsurface: Option<wl_surface::WlSurface>,
     /// The subsurface that one is in, if it is not in the window itself.
     outer_subsurface: Option<wl_surface::WlSurface>,
+    /// Who waits to be told that this client is up to date.
+    catching_up: Vec<Sender<()>>,
 }
 
 /// The surfaces besides the window that [`State::paint_part`] draws.
@@ -1188,9 +1191,48 @@ type Command = Box<dyn FnOnce(&mut State, &QueueHandle<State>) + Send>;
 
 /// The handle a test has on a client.
 pub struct Client {
-    commands: Sender<Command>,
+    /// Shared only with `CatchUp`, weakly: the thread of the client ends with this handle.
+    commands: Arc<Sender<Command>>,
+    /// Whether the test keeps the client busy, see `hold()`.
+    held: Arc<AtomicBool>,
     pub connection: Connection,
     pub log: Arc<Mutex<Log>>,
+}
+
+/// Asks a client whether it is up to date.
+pub struct CatchUp {
+    commands: Weak<Sender<Command>>,
+    held: Arc<AtomicBool>,
+}
+
+impl CatchUp {
+    /// The answer comes, or the channel closes, once the client has run all it was told to do
+    /// before, and has read all the compositor sent until it handled that. `None` if the client was
+    /// dropped, or is held, as it cannot answer then.
+    pub fn ask(&self) -> Option<Receiver<()>> {
+        if self.held.load(Ordering::Relaxed) {
+            return None;
+        }
+        let commands = self.commands.upgrade()?;
+        let (answer, answered) = channel();
+        // Fails if the thread of the client has ended, which closes the channel.
+        let _ =
+            commands.send(Box::new(move |state: &mut State, _: &QueueHandle<State>| state.catching_up.push(answer)));
+        Some(answered)
+    }
+}
+
+/// Keeps a client busy until this is dropped.
+pub struct Held {
+    /// Dropping it ends the command of `hold()` that waits for it.
+    _go_on: Option<Sender<()>>,
+    held: Arc<AtomicBool>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.held.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Client {
@@ -1264,6 +1306,7 @@ impl Client {
             subsurface_role: None,
             subsurface: None,
             outer_subsurface: None,
+            catching_up: Vec::new(),
         };
         std::thread::spawn(move || {
             let mut queue = connection.new_event_queue::<State>();
@@ -1276,6 +1319,16 @@ impl Client {
                     return;
                 }
                 state.in_flight.clear();
+                if !state.catching_up.is_empty() {
+                    // Once more, for what was sent in answer to what the client just said.
+                    if queue.roundtrip(&mut state).is_err() {
+                        return;
+                    }
+                    for answer in state.catching_up.drain(..) {
+                        // The test may have stopped waiting.
+                        let _ = answer.send(());
+                    }
+                }
                 if let (None, Some(manager), Some(seat)) = (&state.data_device, &state.data_device_manager, &state.seat)
                 {
                     state.data_device = Some(manager.get_data_device(seat, &qh, ()));
@@ -1294,7 +1347,33 @@ impl Client {
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
-        Self { commands, connection: handle, log }
+        Self { commands: Arc::new(commands), held: Default::default(), connection: handle, log }
+    }
+
+    /// What `CatchUp::ask()` needs, without keeping the client.
+    pub fn catch_up_handle(&self) -> CatchUp {
+        CatchUp { commands: Arc::downgrade(&self.commands), held: self.held.clone() }
+    }
+
+    /// For a command that keeps the client busy by itself, until the test says so: nobody waits
+    /// for the client to catch up until the result is dropped.
+    pub fn mark_held(&self) -> Held {
+        self.held.store(true, Ordering::Relaxed);
+        Held { _go_on: None, held: self.held.clone() }
+    }
+
+    /// Keeps the client busy, not reading what the compositor sends, until the result is dropped.
+    /// The receiver has something once it is.
+    pub fn hold(&self) -> (Held, Receiver<()>) {
+        let mut held = self.mark_held();
+        let (go_on, may_go_on) = channel::<()>();
+        let (busy, is_busy) = channel();
+        held._go_on = Some(go_on);
+        self.run(move |_, _| {
+            let _ = busy.send(());
+            let _ = may_go_on.recv();
+        });
+        (held, is_busy)
     }
 
     /// Runs something on the thread of the client.
