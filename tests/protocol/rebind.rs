@@ -130,3 +130,36 @@ pub fn component_learns_about_everything_that_goes_on() {
     assert_eq!(global.get_cursor_name(), "none");
     assert!(!global.get_drag_active() && !global.get_idle_inhibited());
 }
+
+/// The order of the windows is that in which they appeared, not that in which they were made.
+pub fn keeps_the_order_the_windows_appeared_in() {
+    let fixture = Fixture::new();
+    let ui = component(300, 200);
+    bind(&fixture.compositor, &ui, &[]);
+
+    let early = fixture.client();
+    early.run(|state, qh| {
+        state.show(qh, "early", 50, 50, RED);
+        state.withhold_content();
+    });
+    let late = fixture.client();
+    late.run(|state, qh| state.show(qh, "late", 60, 60, BLUE));
+    fixture.wait("the window made last", || titles(&ui) == ["late"]);
+    early.run(|state, qh| state.paint(qh, 50, 50, RED));
+    fixture.wait("the window made first", || titles(&ui).len() == 2);
+    bind(&fixture.compositor, &ui, &["late", "early"]);
+
+    // A window that was hidden appears anew.
+    late.run(|state, _| {
+        state.withhold_content();
+        state.surface().attach(None, 0, 0);
+        state.commit();
+    });
+    fixture.wait("the window to hide", || titles(&ui) == ["early"]);
+    let configures = late.log(|log| log.configures.len());
+    late.run(|state, _| state.commit());
+    fixture.wait("the configure", || late.log(|log| log.configures.len()) > configures);
+    late.run(|state, qh| state.paint(qh, 60, 60, BLUE));
+    fixture.wait("the window to be back", || titles(&ui).len() == 2);
+    bind(&fixture.compositor, &ui, &["early", "late"]);
+}

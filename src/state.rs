@@ -168,6 +168,9 @@ struct ToplevelEntry {
     mapped: bool,
     /// The UI has been told about this toplevel, which happens once it has content.
     announced: bool,
+    /// When the UI was first told about it, or told again after it was gone from there: the
+    /// UI shows the toplevels in this order. Counts only while `announced`.
+    appeared: u64,
     /// The toplevel was left because its buffer is refused, and its client was not looked at for
     /// that since, see `leave_what_is_refused()`.
     left_refused: bool,
@@ -527,6 +530,8 @@ pub struct State {
 
     toplevels: Vec<ToplevelEntry>,
     next_id: u32,
+    /// The `ToplevelEntry::appeared` of the next toplevel that appears.
+    next_appearance: u64,
     /// Contents of every surface that has a buffer.
     images: HashMap<ObjectId, (Source, Image)>,
     /// Surfaces that were committed and whose images are still those from before, in the
@@ -682,6 +687,7 @@ impl State {
             scrolled: (None, [0.0; 2]),
             toplevels: Vec::new(),
             next_id: 1,
+            next_appearance: 0,
             images: HashMap::new(),
             committed: Default::default(),
             shm_memory: ShmMemory::default(),
@@ -1072,13 +1078,20 @@ impl State {
             self.dirty.extend(self.toplevels.iter().map(|t| t.id));
         }
         let mut dirty: Vec<u32> = self.dirty.drain().collect();
-        dirty.sort_unstable();
+        // In the order they appeared in, which `tell_everything()` has to keep. Those that
+        // appear now come last, in the order they were made.
+        dirty.sort_by_cached_key(|&id| {
+            (self.entry(id).filter(|entry| entry.announced).map_or(u64::MAX, |entry| entry.appeared), id)
+        });
         for id in dirty {
             let Some(index) = self.toplevels.iter().position(|t| t.id == id) else { continue };
             let mapped = self.images.contains_key(&self.toplevels[index].surface().id());
             if mapped {
                 let (info, surfaces) = self.describe(&self.toplevels[index]);
-                self.toplevels[index].announced = true;
+                if !std::mem::replace(&mut self.toplevels[index].announced, true) {
+                    self.toplevels[index].appeared = self.next_appearance;
+                    self.next_appearance += 1;
+                }
                 self.toplevels[index].told_views.clone_from(&surfaces);
                 let area = (self.toplevels[index].window.geometry(), self.toplevels[index].told_size());
                 let before = self.toplevels[index].told_area.replace(area);
@@ -3510,6 +3523,7 @@ impl XdgShellHandler for State {
             input_method,
             mapped: false,
             announced: false,
+            appeared: 0,
             left_refused: false,
             next_pictures: Duration::ZERO,
             holds_pictures: false,
