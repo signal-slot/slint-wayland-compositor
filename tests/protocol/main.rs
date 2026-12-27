@@ -104,6 +104,7 @@ mod pointer_order;
 mod popup_edges;
 mod popup_order;
 mod program_start;
+mod random_requests;
 mod rebind;
 mod resize_drift;
 mod scrolling;
@@ -3346,6 +3347,7 @@ fn dropped_compositor_frees_its_socket() {
 const TESTS: &[(&str, fn())] = &[
     ("window_appears_with_its_content", window_appears_with_its_content),
     ("globals_of_a_seat_are_announced_before_it", globals_order::seat_comes_last),
+    ("random_requests", random_requests::random_requests),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
     ("window_that_is_covered_whole_is_opaque", opaque::window_that_is_covered_whole_is_opaque),
     ("window_of_which_a_part_is_covered_keeps_its_alpha", opaque::window_of_which_a_part_is_covered_keeps_its_alpha),
