@@ -137,6 +137,7 @@ impl WaitingBuffers {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
+    use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
     use smithay::backend::allocator::dmabuf::Dmabuf;
     use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
@@ -311,6 +312,19 @@ mod tests {
         parent: wl_surface::WlSurface,
         child: wl_surface::WlSurface,
         subsurface: wl_subsurface::WlSubsurface,
+    }
+
+    /// Dropping a display calls no `destroyed()`, and only there does smithay let go of the
+    /// buffers of the surfaces, stand-ins and their file descriptors included. So the client goes
+    /// first, or what a test holds would stay open until the process ends.
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Not after a failure, where a second panic would end the whole test run.
+            if !std::thread::panicking() {
+                let _ = self.socket.shutdown(std::net::Shutdown::Both);
+                let _ = self.display.dispatch_clients(&mut self.server);
+            }
+        }
     }
 
     impl Fixture {
@@ -774,9 +788,50 @@ mod tests {
         assert_eq!(f.server.stand_ins.len(), 0);
     }
 
+    /// For a test with hundreds of stand-ins, each of which has a file descriptor: to be taken
+    /// before anything is opened and kept until everything is closed again. These tests run one at
+    /// a time, with the limit of open files of the process raised as far as they can use it.
+    /// Without enough descriptors there is no stand-in, which would only show as wrong counts.
+    fn many_files() -> MutexGuard<'static, ()> {
+        /// The most such a test holds is twice `MAX_STAND_INS`; the rest is for the other tests,
+        /// which run in the same process.
+        const NEEDED: libc::rlim_t = 768;
+        const WANTED: libc::rlim_t = 4096;
+        static RAISE: Once = Once::new();
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+        let limit = || {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            // SAFETY: the pointer is that of a structure of the right type.
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0, "getrlimit failed");
+            limit
+        };
+        RAISE.call_once(|| {
+            let mut raised = limit();
+            let wanted = WANTED.min(raised.rlim_max);
+            // Never lowered: other tests may count on what there was.
+            if raised.rlim_cur < wanted {
+                raised.rlim_cur = wanted;
+                // SAFETY: as above. If it fails, the check below tells.
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) };
+            }
+        });
+        // A test that failed leaves nothing behind that the next one could trip over.
+        let guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = limit();
+        assert!(
+            limit.rlim_cur >= NEEDED,
+            "this test needs a limit of {NEEDED} open files (RLIMIT_NOFILE, `ulimit -n`); it is {}, the hard limit {}",
+            limit.rlim_cur,
+            limit.rlim_max,
+        );
+        guard
+    }
+
     /// Every stand-in has a file descriptor.
     #[test]
     fn no_more_stand_ins_are_made_than_there_is_room_for() {
+        let _files = many_files();
         let mut f = Fixture::new();
         f.server.hold_as = Some((6, 4));
         let qh = f.queue.handle();
@@ -842,6 +897,7 @@ mod tests {
 
     /// Shows so many stand-ins and has single commits replace all of them.
     fn replace_all_at_once(count: usize) {
+        let _files = many_files();
         let mut f = Fixture::new();
         let parent = f.parent.clone();
         f.server.hold_as = Some((6, 4));
@@ -878,6 +934,7 @@ mod tests {
     #[test]
     fn stand_ins_that_stay_make_no_room() {
         const MAX: usize = crate::gpu::MAX_STAND_INS;
+        let _files = many_files();
         let mut f = Fixture::new();
         let parent = f.parent.clone();
         let elsewhere = f.compositor.create_surface(&f.queue.handle(), ());
@@ -922,6 +979,7 @@ mod tests {
     #[test]
     fn stand_ins_replaced_by_buffers_that_exist_or_none_make_room() {
         const MAX: usize = crate::gpu::MAX_STAND_INS;
+        let _files = many_files();
         let mut f = Fixture::new();
         let parent = f.parent.clone();
         f.server.hold_as = Some((6, 4));
