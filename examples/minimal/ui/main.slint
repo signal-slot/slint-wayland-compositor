@@ -37,6 +37,19 @@ component Frame inherits Rectangle {
     property <length> client-width: toplevel.width;
     property <length> client-height: toplevel.height;
     property <bool> resizing: toplevel.resizing;
+    // Where the cascade put the window.
+    property <length> cascade;
+    // It started filling the screen and has not had a floating size yet to be placed by.
+    property <bool> unplaced;
+
+    // A new window that would reach over the right or bottom edge of the desk begins further
+    // left and up, as far as its title bar stays on the screen.
+    function place-new() {
+        root.floating-x = max(0px, min(root.cascade, root.desk-width - toplevel.width));
+        root.floating-y = max(0px, min(root.cascade, root.desk-height - toplevel.height - root.bar-height));
+        root.x = root.floating-x;
+        root.y = root.floating-y;
+    }
 
     function note-filled(size: FilledSize) {
         if size != root.filled[0] {
@@ -44,20 +57,26 @@ component Frame inherits Rectangle {
                 root.filled[4], root.filled[5], root.filled[6]];
         }
     }
-    pure function is-within(size: FilledSize, width: length, height: length) -> bool {
-        return width <= size.width && size.width - width < size.slack
-            && height <= size.height && size.height - height < size.slack;
+    // `most` limits the slack that counts.
+    pure function is-within(size: FilledSize, width: length, height: length, most: length) -> bool {
+        return width <= size.width && size.width - width < min(size.slack, most)
+            && height <= size.height && size.height - height < min(size.slack, most);
     }
-    pure function is-filled(width: length, height: length) -> bool {
-        return is-within(root.filled[0], width, height) || is-within(root.filled[1], width, height)
-            || is-within(root.filled[2], width, height) || is-within(root.filled[3], width, height)
-            || is-within(root.filled[4], width, height) || is-within(root.filled[5], width, height)
-            || is-within(root.filled[6], width, height) || is-within(root.filled[7], width, height);
+    pure function is-filled(width: length, height: length, most: length) -> bool {
+        return is-within(root.filled[0], width, height, most) || is-within(root.filled[1], width, height, most)
+            || is-within(root.filled[2], width, height, most) || is-within(root.filled[3], width, height, most)
+            || is-within(root.filled[4], width, height, most) || is-within(root.filled[5], width, height, most)
+            || is-within(root.filled[6], width, height, most) || is-within(root.filled[7], width, height, most);
     }
     // What the client makes of it may be anything, and only that size counts.
     function note-drawn() {
         if root.filling {
             root.note-filled({ width: toplevel.width, height: toplevel.height, slack: 1px });
+        } else if root.unplaced && !root.resizing && !root.is-filled(toplevel.width, toplevel.height, 1px) {
+            // Only an exact size of filling is passed over here: a window near the size of
+            // the desk is the very one to move.
+            root.unplaced = false;
+            root.place-new();
         }
     }
 
@@ -83,14 +102,17 @@ component Frame inherits Rectangle {
         }
         // Assigned once instead of bound: the index of a window changes when an earlier one
         // goes away, which is not to move it.
-        root.x = 48px + Math.mod(root.place, 8) * 36px;
-        root.y = 48px + Math.mod(root.place, 8) * 36px;
+        root.cascade = 48px + Math.mod(root.place, 8) * 36px;
         if root.filling {
-            root.floating-x = root.x;
-            root.floating-y = root.y;
+            // The size it floats with is not known before it does.
+            root.unplaced = true;
+            root.floating-x = root.cascade;
+            root.floating-y = root.cascade;
             root.x = 0;
             root.y = 0;
             root.fill();
+        } else {
+            root.place-new();
         }
     }
     changed filling => {
@@ -98,7 +120,7 @@ component Frame inherits Rectangle {
             root.floating-x = root.x;
             root.floating-y = root.y;
             // Without a new size from the client, what was remembered before stays.
-            if !root.is-filled(toplevel.width, toplevel.height) {
+            if !root.is-filled(toplevel.width, toplevel.height, 32px) {
                 root.floating-width = toplevel.width;
                 root.floating-height = toplevel.height;
             }
@@ -119,6 +141,7 @@ component Frame inherits Rectangle {
     // Who drags an edge of a floating window chooses its size, whatever it was before.
     changed resizing => {
         if root.resizing && !root.filling {
+            root.unplaced = false;
             root.filled = [];
         }
     }
@@ -165,6 +188,7 @@ component Frame inherits Rectangle {
             moved => {
                 // A window that fills the screen stays where it is.
                 if !root.filling {
+                    root.unplaced = false;
                     root.x += self.mouse-x - self.pressed-x;
                     root.y += self.mouse-y - self.pressed-y;
                 }
@@ -240,6 +264,7 @@ component Frame inherits Rectangle {
         // Clients with a title bar of their own ask to be moved even when they are maximized.
         dragged(delta-x, delta-y) => {
             if !root.filling {
+                root.unplaced = false;
                 root.x += delta-x;
                 root.y += delta-y;
             }
