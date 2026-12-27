@@ -381,6 +381,11 @@ in the list, the demos built with Skia, with an HDMI display connected.
   hardware decoder, and with `videoconvert` in between it plays at 1 to 4 fps, as slowly as under
   Weston. `glimagesink`, with `GST_GL_WINDOW=wayland GST_GL_PLATFORM=egl GST_GL_API=gles2`, played
   720p at 28 to 30 fps (2026-12-25, commit 033f585).
+- Where clients have to use shared memory, as with Slint rendering with GLX on X11, start mpv with
+  `mpv --vo=wlshm FILE` and VLC 3.0 with `vlc --no-qt-video-autoresize --vout=wl_shm FILE`; `cvlc`
+  shows no window. Their usual video outputs can fail there for reasons outside this crate (libva before
+  2.21 crashes, `mpv --vo=gpu` refuses a software renderer), and VLC 3.0.20 can crash at random, which
+  the command above avoided in 12 of 12 runs but cannot rule out.
 - No layer-shell, no XWayland, one output.
   X11 programs can be used today through an X server that is a Wayland client:
   xwayland-satellite (tried with 0.8.3) shows each X11 window as a window of its own, with menus,
