@@ -217,7 +217,8 @@ commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository
 
 - Slint's royalty-free licence says it does not permit distributing an application that exposes
   Slint's APIs, which may matter to a compositor whose users can extend it with `.slint` code.
-  `README.md` does not mention it. This is an agent's reading, not legal advice.
+  It is in section 3, "Limitations". `README.md` does not mention it. This is an agent's reading,
+  not legal advice.
 - `README.md` says what licences Slint is offered under. Slint's development branch moves to
   version 4.0 of its Software License, so check that statement again with the next Slint.
 - `wayland-protocols-plasma` 0.3.12, a dependency through Slint's winit, ships protocol XML under
@@ -239,8 +240,6 @@ claim it; characters without a key in the clients' keymap are lost.
 It does not have these:
 
 - Tabs cannot be pulled out of Chrome into a new window (no `xdg_toplevel_drag_v1`).
-- VLC 3.0 and `mpv --vo=gpu` can crash by their own or libva's fault, and `cvlc` shows no window.
-  `mpv --vo=wlshm` and `vlc --no-qt-video-autoresize --vout=wl_shm` worked.
 - A client that does not read is still ended by many keys, buttons or focus changes. Only a larger
   socket buffer would help, which takes a dependency on `wayland-server`.
 - A client that has the pointer and was clicked into since it came can take the keys with a new
@@ -295,8 +294,6 @@ It does not have these:
 - A second window got no dmabufs on Mesa's software renderer; nobody looked why.
 - `WaylandCompositor.pointer-button` passes a negative button on as a large number, as documented
   ([Q14](api-review.md#q14-raw-input-in-the-global)).
-- The comment on `WaylandToplevel.activated` does not say that `changed` does not fire for a window
-  that is active from the start.
 - The examples in the crate's documentation are marked `ignore`, so doc tests check nothing.
 - An application that installs a `SIGBUS` handler after a client's first buffer removes smithay's
   protection against shrunk pools.
