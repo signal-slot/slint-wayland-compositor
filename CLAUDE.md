@@ -15,6 +15,7 @@ cargo fmt --check                                                      # clean; 
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor   # clean; every public item is documented
 
 cargo test --lib                         # unit tests of the library
+cargo test --lib --features bind-wayland-display   # also those for drivers' own buffers; CI does not run them
 cargo test --test protocol               # the compositor against a real Wayland client, no screen needed
 cargo test --test protocol -- pointer    # only the tests whose name contains "pointer"
 cargo test -p minimal --test shell_surface_item   # the logic of ShellSurfaceItem, no screen needed
@@ -26,7 +27,7 @@ cargo run --release -p launcher                # lists the Slint demos it finds 
 cargo run --release -p launcher -- --fill printerdemo   # full screen mode, start a demo right away
 
 # Features of the library and of examples/launcher
-cargo build -p launcher --features bind-wayland-display            # needs the system's libwayland-server
+cargo build -p launcher --features bind-wayland-display            # needs libwayland-server to run, not to build
 cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
 ```
 
