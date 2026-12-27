@@ -437,6 +437,7 @@ impl TextInputs {
 
     /// Nothing is typed into anymore. A text input of the older protocol is told.
     pub fn deactivate(&mut self) {
+        self.send_typed();
         if let Some(ActiveTextInput { object: TextInputObject::V1(object), .. }) = &self.active {
             object.leave();
         }
@@ -447,6 +448,7 @@ impl TextInputs {
     pub fn end(&mut self) {
         self.active = None;
         self.old.forget_pending();
+        self.old.forget_typed();
         self.input_method.update(None, false);
     }
 
@@ -551,9 +553,18 @@ impl TextInputs {
         active.expect(&edit);
     }
 
-    /// Does what an input method has committed. It counts in bytes as the client does, but may
-    /// delete no more than what the client told is there.
+    /// Does what an input method has committed, for a client of the older protocol by the end of
+    /// the turn.
     pub fn apply_typed(&mut self, typed: Typed) {
+        match self.active.as_ref().map(|active| &active.object) {
+            Some(TextInputObject::V1(_)) => self.keep_typed(typed),
+            _ => self.apply_typed_now(typed),
+        }
+    }
+
+    /// An input method counts in bytes as the client does, but may delete no more than what the
+    /// client told is there.
+    pub fn apply_typed_now(&mut self, typed: Typed) {
         let surrounding = self.active.as_ref().and_then(|active| active.surrounding.as_ref());
         let (delete_before, delete_after) = surrounding.map_or((0, 0), |surrounding| {
             surrounding.deletable(typed.delete_before as usize, typed.delete_after as usize)

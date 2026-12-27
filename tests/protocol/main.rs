@@ -3681,6 +3681,11 @@ const TESTS: &[(&str, fn())] = &[
     ("text_input_old_deletes_the_way_qt_counts", text_input_old::deletes_the_way_qt_counts),
     ("text_input_old_takes_text_of_an_input_method", text_input_old::takes_text_of_an_input_method),
     ("text_input_old_reset_voids_what_is_being_typed", text_input_old::reset_voids_what_is_being_typed),
+    ("text_input_old_typed_text_has_the_serial_that_was_read", text_input_old::typed_text_has_the_serial_that_was_read),
+    (
+        "text_input_old_reset_voids_what_was_typed_in_the_same_turn",
+        text_input_old::reset_voids_what_was_typed_in_the_same_turn,
+    ),
     ("text_input_old_makes_way_for_version_3", text_input_old::makes_way_for_version_3),
     ("text_input_old_follows_a_menu", text_input_old::follows_a_menu),
     ("text_input_old_surface_is_destroyed", text_input_old::surface_is_destroyed),
