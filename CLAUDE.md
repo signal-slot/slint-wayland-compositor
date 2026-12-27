@@ -19,6 +19,7 @@ cargo test --test protocol               # the compositor against a real Wayland
 cargo test --test protocol -- pointer    # only the tests whose name contains "pointer"
 cargo test -p minimal --test shell_surface_item   # the logic of ShellSurfaceItem, no screen needed
 cargo test -p minimal --test client_cursor        # the cursor a client asks for, no screen needed
+cargo test -p minimal --test windows              # the window handling of examples/minimal, no screen needed
 cargo test -p launcher                   # the logic of examples/launcher, no screen needed
 
 cargo run -p minimal -- weston-terminal        # arguments are shell commands started as clients
@@ -30,7 +31,7 @@ cargo build -p launcher --features bind-wayland-display            # needs the s
 cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
 ```
 
-`.github/workflows/ci.yml` runs fmt, clippy, the unit and protocol tests, the tests of `ShellSurfaceItem`, of the client's cursor and of the launcher, rustdoc, `scripts/check-package.sh` and `scripts/smoke-test.sh` (see Tests) on Ubuntu 24.04 with these commands. It sets `REQUIRE_GPU_PASS_TESTS` for the unit tests, so that those of `src/gpu_pass.rs`, which draw with an OpenGL ES context without a screen (Mesa's software rasterizer will do), fail where they would otherwise be skipped.
+`.github/workflows/ci.yml` runs fmt, clippy, the unit and protocol tests, the tests of `ShellSurfaceItem`, of the client's cursor, of the windows of `examples/minimal` and of the launcher, rustdoc, `scripts/check-package.sh` and `scripts/smoke-test.sh` (see Tests) on Ubuntu 24.04 with these commands. It sets `REQUIRE_GPU_PASS_TESTS` for the unit tests, so that those of `src/gpu_pass.rs`, which draw with an OpenGL ES context without a screen (Mesa's software rasterizer will do), fail where they would otherwise be skipped.
 
 - `scripts/check-package.sh` packages the library, builds the documentation of the unpacked package, then builds a crate outside of the workspace that imports `@wayland_compositor` and starts it on an Xvfb of its own (the script names the packages it needs). `cargo package` refuses uncommitted changes without `--allow-dirty`. Output goes to `target/check-package`.
 - `scripts/test-latest-slint.sh` builds the workspace and runs the protocol tests against the newest published Slint, and puts `Cargo.lock` back afterwards. `.github/workflows/slint-latest.yml` runs it weekly. It needs `curl` and `jq`.
@@ -51,7 +52,9 @@ It has its own runner (`harness = false`) because the testing backend can be set
 
 `examples/minimal/tests/client_cursor.rs` tests that `ShellSurfaceItem` shows the cursor a client names without another movement of the pointer (`CursorNudge`). It binds a compositor to a window on Slint's testing backend, asks that backend which cursor Slint gave the window, and has a real Wayland client on another thread that names shapes with cursor-shape. Its module `resting_pointer/` tests what such a client is told when windows change under a pointer that rests (`src/resting_pointer.rs`). It has its own runner, with the list of tests in `TESTS`.
 
-`cargo test -p minimal` runs both of these.
+`examples/minimal/tests/windows.rs` tests how `examples/minimal/ui/main.slint` handles windows: made-up toplevels are given to the real `MainWindow` on Slint's testing backend. It covers where new windows open (large ones are moved onto the screen, also once a window that started maximized floats), that a window does not jump later, that a new active window is raised, the dialogs of a full screen window and the floating size of a slow client. It has its own runner, with the list of tests in `TESTS`.
+
+`cargo test -p minimal` runs all three.
 
 `cargo test -p launcher` runs the tests of `examples/launcher`, which need no screen, compositor or client either. In those of `tests/` there, made-up toplevels and text fields are given to the real `LauncherWindow` on Slint's testing backend, and what it calls in `WaylandCompositor` is compared with what it should. `tests/windows.rs` there covers activating and raising, title bars, moving and resizing, minimized windows and the way back, the tabs and sizes of full screen mode, the old window staying until the new one covers it, the size a window floats with again, clients that leave full screen there, the windows of input methods, presses on the launcher that close menus and menus that reach over the tabs, where the keys go when windows close or are chosen, the tabs covered on low screens, and which windows a drag reaches and opens. `tests/keyboard.rs` covers the on-screen keyboard: when it is there, its pages and keys, the keyboard that is called up and sends keys, putting it away, the room windows make for it, also with a menu or another popup open, several fingers, held keys that repeat, where the keys go when the window or its text field changes, and drags over the keyboard and its button. Each of the two has its own runner, with the list of tests in `TESTS`. Unit tests in `src/main.rs` cover what the launcher says while a demo starts.
 

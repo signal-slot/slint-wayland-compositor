@@ -1,0 +1,370 @@
+//! Tests of how the example handles windows, without a screen, a compositor or a client: the
+//! toplevels are made up, window events are sent to the example's window on Slint's testing
+//! backend, and what it calls in `WaylandCompositor` is compared with what it should.
+//!
+//! `cargo test -p minimal --test windows` runs all of them, with `-- <part of a name>` only
+//! those whose name contains the argument.
+//!
+//! Nothing answers what the example asks for by itself: a test says when a toplevel becomes
+//! active or maximized, and when its client draws in another size.
+
+slint::include_modules!();
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+use i_slint_backend_testing::mock_elapsed_time;
+use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::item_tree::ItemRc;
+use i_slint_core::window::WindowInner;
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc, VecModel};
+use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
+
+/// The size of the example's window. Its desk ends above the task bar, which is 44 high.
+const SCREEN: (f32, f32) = (1280.0, 800.0);
+const DESK: (f32, f32) = (SCREEN.0, SCREEN.1 - 44.0);
+/// The height of the title bar of a window that does not draw its own.
+const BAR: f32 = 28.0;
+
+/// A toplevel of this size that the example draws a title bar for.
+fn toplevel(id: i32, width: f32, height: f32) -> WaylandToplevel {
+    let mut toplevel =
+        WaylandToplevel { id, title: format!("Client {id}").into(), server_decorated: true, ..Default::default() };
+    resize(&mut toplevel, width, height);
+    toplevel
+}
+
+/// The client draws in this size.
+fn resize(toplevel: &mut WaylandToplevel, width: f32, height: f32) {
+    let view = WaylandView { width, height, ..Default::default() };
+    (toplevel.width, toplevel.height) = (width, height);
+    (toplevel.input_width, toplevel.input_height) = (width, height);
+    toplevel.views = ModelRc::new(VecModel::from(vec![view]));
+}
+
+struct Fixture {
+    ui: MainWindow,
+    toplevels: Rc<VecModel<WaylandToplevel>>,
+    /// Where the content of each toplevel is in the window, as told last.
+    positions: Rc<RefCell<HashMap<i32, (f32, f32)>>>,
+    /// Higher is nearer to the user.
+    stacking: Rc<RefCell<HashMap<i32, i32>>>,
+    /// The sizes asked for.
+    resizes: Rc<RefCell<Vec<(i32, f32, f32)>>>,
+    /// The toplevels the pointer was told to be on.
+    pointed: Rc<RefCell<Vec<i32>>>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let ui = MainWindow::new().unwrap();
+        let toplevels = Rc::new(VecModel::<WaylandToplevel>::default());
+        let (positions, stacking) = (Rc::<RefCell<HashMap<_, _>>>::default(), Rc::<RefCell<HashMap<_, _>>>::default());
+        let (resizes, pointed) = (Rc::<RefCell<Vec<_>>>::default(), Rc::<RefCell<Vec<_>>>::default());
+
+        let global = ui.global::<WaylandCompositor>();
+        let told = positions.clone();
+        global.on_item_moved(move |id, x, y| {
+            told.borrow_mut().insert(id, (x, y));
+        });
+        let told = stacking.clone();
+        global.on_item_stacked(move |id, z| {
+            told.borrow_mut().insert(id, z);
+        });
+        let told = resizes.clone();
+        global.on_resize(move |id, width, height| told.borrow_mut().push((id, width, height)));
+        let told = pointed.clone();
+        global.on_pointer_moved(move |id, _, _| told.borrow_mut().push(id));
+
+        global.set_toplevels(ModelRc::from(toplevels.clone()));
+        ui.window().set_size(LogicalSize::new(SCREEN.0, SCREEN.1));
+        ui.show().unwrap();
+        ui.window().dispatch_event(WindowEvent::WindowActiveChanged(true));
+
+        let fixture = Self { ui, toplevels, positions, stacking, resizes, pointed };
+        fixture.settle();
+        fixture
+    }
+
+    /// Has Slint create items and run `changed` callbacks.
+    fn settle(&self) {
+        // One callback can change what another one waits for.
+        for _ in 0..3 {
+            mock_elapsed_time(Duration::ZERO);
+        }
+    }
+
+    fn row(&self, id: i32) -> usize {
+        self.toplevels.iter().position(|toplevel| toplevel.id == id).unwrap()
+    }
+
+    /// Changes a toplevel the way the compositor does: its row is replaced, the item stays.
+    fn change(&self, id: i32, change: impl FnOnce(&mut WaylandToplevel)) {
+        let row = self.row(id);
+        let mut toplevel = self.toplevels.row_data(row).unwrap();
+        change(&mut toplevel);
+        self.toplevels.set_row_data(row, toplevel);
+        self.settle();
+    }
+
+    /// A new window, which is the active one, as the compositor has it.
+    fn open(&self, mut toplevel: WaylandToplevel) {
+        for other in self.toplevels.iter().filter(|other| other.activated).collect::<Vec<_>>() {
+            self.change(other.id, |other| other.activated = false);
+        }
+        toplevel.activated = true;
+        self.toplevels.push(toplevel);
+        self.settle();
+    }
+
+    /// The client draws in this size.
+    fn draw(&self, id: i32, width: f32, height: f32) {
+        self.change(id, |toplevel| resize(toplevel, width, height));
+    }
+
+    fn maximize(&self, id: i32, maximized: bool) {
+        self.change(id, |toplevel| toplevel.maximized = maximized);
+    }
+
+    /// Where the top left corner of the frame of a decorated window is.
+    fn frame(&self, id: i32) -> (f32, f32) {
+        let (x, y) = self.positions.borrow()[&id];
+        (x, y - BAR)
+    }
+
+    fn last_resize(&self) -> (i32, f32, f32) {
+        *self.resizes.borrow().last().expect("no size was asked for")
+    }
+
+    fn send(&self, event: WindowEvent) {
+        self.ui.window().dispatch_event(event);
+        self.settle();
+    }
+
+    fn pointer(&self, x: f32, y: f32) {
+        self.send(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+    }
+
+    fn press(&self, x: f32, y: f32) {
+        self.pointer(x, y);
+        let position = LogicalPosition::new(x, y);
+        self.send(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+    }
+
+    fn release(&self, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        self.send(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    }
+
+    fn click(&self, x: f32, y: f32) {
+        self.press(x, y);
+        self.release(x, y);
+    }
+
+    /// Clicks on the entry of a toplevel in the task bar.
+    fn click_task(&self, id: i32) {
+        fn find(item: ItemRc, label: &str, bottom: f32) -> Option<(f32, f32)> {
+            if item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label) {
+                let middle = item.map_to_window(item.geometry().center());
+                if middle.y > bottom {
+                    return Some((middle.x, middle.y));
+                }
+            }
+            let mut child = item.first_child();
+            while let Some(item) = child {
+                child = item.next_sibling();
+                if let Some(found) = find(item, label, bottom) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let root = ItemRc::new_root(WindowInner::from_pub(self.ui.window()).component());
+        let (x, y) = find(root, &format!("Client {id}"), DESK.1).expect("the toplevel is not in the task bar");
+        self.click(x, y);
+    }
+
+    fn above(&self, upper: i32, lower: i32) -> bool {
+        let stacking = self.stacking.borrow();
+        stacking[&upper] > stacking[&lower]
+    }
+}
+
+/// scripts/smoke-test.sh goes by this place.
+fn small_first_window() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    assert_eq!(fixture.frame(1), (48.0, 48.0));
+    // The cascade goes on for the next one.
+    fixture.open(toplevel(2, 320.0, 240.0));
+    assert_eq!(fixture.frame(2), (84.0, 84.0));
+}
+
+fn large_window_is_moved_inside() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 1260.0, 700.0));
+    assert_eq!(fixture.frame(1), (DESK.0 - 1260.0, DESK.1 - 700.0 - BAR));
+    // One that only reaches over the bottom edge keeps its place from left to right.
+    fixture.open(toplevel(2, 320.0, 700.0));
+    assert_eq!(fixture.frame(2), (84.0, DESK.1 - 700.0 - BAR));
+    // Without a title bar of ours there is none to count.
+    let mut own = toplevel(3, 1250.0, 750.0);
+    own.server_decorated = false;
+    fixture.open(own);
+    assert_eq!(fixture.positions.borrow()[&3], (30.0, 6.0));
+}
+
+fn window_larger_than_the_desk() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 1500.0, 900.0));
+    assert_eq!(fixture.frame(1), (0.0, 0.0));
+}
+
+fn a_window_does_not_jump() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    // By itself.
+    fixture.draw(1, 1260.0, 700.0);
+    assert_eq!(fixture.frame(1), (48.0, 48.0));
+
+    // Moved by the user, by its title bar.
+    fixture.draw(1, 320.0, 240.0);
+    fixture.press(100.0, 62.0);
+    fixture.pointer(600.0, 362.0);
+    fixture.release(600.0, 362.0);
+    assert_eq!(fixture.frame(1), (548.0, 348.0));
+    fixture.draw(1, 1260.0, 700.0);
+    assert_eq!(fixture.frame(1), (548.0, 348.0));
+
+    // It goes back to where it was after filling the screen.
+    fixture.maximize(1, true);
+    assert_eq!(fixture.frame(1), (0.0, 0.0));
+    fixture.draw(1, DESK.0, DESK.1 - BAR);
+    fixture.maximize(1, false);
+    fixture.draw(1, 1260.0, 700.0);
+    assert_eq!(fixture.frame(1), (548.0, 348.0));
+}
+
+fn window_that_starts_maximized() {
+    for (natural, expected) in [((1260.0, 700.0), (20.0, 28.0)), ((320.0, 240.0), (48.0, 48.0))] {
+        let fixture = Fixture::new();
+        // The client is told the size of the output before the example has heard of it.
+        let mut maximized = toplevel(1, SCREEN.0, SCREEN.1);
+        maximized.maximized = true;
+        fixture.open(maximized);
+        assert_eq!(fixture.frame(1), (0.0, 0.0));
+        assert_eq!(fixture.last_resize(), (1, DESK.0, DESK.1 - BAR));
+        fixture.draw(1, DESK.0, DESK.1 - BAR);
+
+        fixture.maximize(1, false);
+        assert_eq!(fixture.last_resize(), (1, 0.0, 0.0));
+        fixture.draw(1, natural.0, natural.1);
+        assert_eq!(fixture.frame(1), expected, "{natural:?}");
+
+        // Once placed it stays.
+        fixture.draw(1, 1000.0, 740.0);
+        assert_eq!(fixture.frame(1), expected, "{natural:?}");
+    }
+}
+
+/// The same, with the client drawing its floating size along with leaving the maximized state.
+fn window_that_starts_maximized_and_draws_at_once() {
+    let fixture = Fixture::new();
+    let mut maximized = toplevel(1, DESK.0, DESK.1 - BAR);
+    maximized.maximized = true;
+    fixture.open(maximized);
+    fixture.change(1, |toplevel| {
+        toplevel.maximized = false;
+        resize(toplevel, 1260.0, 700.0);
+    });
+    assert_eq!(fixture.frame(1), (20.0, 28.0));
+}
+
+/// b0c2914: a window that is active from the start never changes to being active.
+fn new_active_window_is_raised() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    fixture.open(toplevel(2, 320.0, 240.0));
+    assert!(fixture.above(2, 1));
+
+    // Nor does one that is asked for in the task bar while it is active already.
+    fixture.click(380.0, 340.0);
+    fixture.click(60.0, 62.0);
+    assert!(fixture.above(1, 2));
+    fixture.click_task(2);
+    assert!(fixture.above(2, 1));
+}
+
+/// 1dac812: a full screen window covers the task bar, but not its dialogs.
+fn dialogs_of_a_full_screen_window() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    fixture.change(1, |toplevel| toplevel.fullscreen = true);
+    assert_eq!(fixture.last_resize(), (1, SCREEN.0, SCREEN.1));
+    fixture.draw(1, SCREEN.0, SCREEN.1);
+    assert!(fixture.stacking.borrow()[&1] > 1_000_000, "the task bar is above the full screen window");
+
+    fixture.open(toplevel(2, 320.0, 240.0));
+    assert!(fixture.above(2, 1));
+    fixture.pointed.borrow_mut().clear();
+    fixture.pointer(200.0, 200.0);
+    assert_eq!(fixture.pointed.borrow().last(), Some(&2));
+}
+
+/// 0e4136e: a window that fills the screen again before its client has drawn in the floating size
+/// does not remember the filled size as that.
+fn floating_size_of_a_slow_client() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 400.0, 300.0));
+    fixture.maximize(1, true);
+    fixture.draw(1, DESK.0, DESK.1 - BAR);
+    fixture.maximize(1, false);
+    assert_eq!(fixture.last_resize(), (1, 400.0, 300.0));
+    // Still in the filled size.
+    fixture.maximize(1, true);
+    fixture.maximize(1, false);
+    assert_eq!(fixture.last_resize(), (1, 400.0, 300.0));
+}
+
+const TESTS: &[(&str, fn())] = &[
+    ("small_first_window", small_first_window),
+    ("large_window_is_moved_inside", large_window_is_moved_inside),
+    ("window_larger_than_the_desk", window_larger_than_the_desk),
+    ("a_window_does_not_jump", a_window_does_not_jump),
+    ("window_that_starts_maximized", window_that_starts_maximized),
+    ("window_that_starts_maximized_and_draws_at_once", window_that_starts_maximized_and_draws_at_once),
+    ("new_active_window_is_raised", new_active_window_is_raised),
+    ("dialogs_of_a_full_screen_window", dialogs_of_a_full_screen_window),
+    ("floating_size_of_a_slow_client", floating_size_of_a_slow_client),
+];
+
+fn main() {
+    // Nothing here needs the event loop: the time and what depends on it go on when a test says so.
+    i_slint_backend_testing::init_no_event_loop();
+
+    let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
+    let mut failed = Vec::new();
+    let mut count = 0;
+    for (name, test) in TESTS {
+        if !filter.is_empty() && !filter.iter().any(|part| name.contains(part.as_str())) {
+            continue;
+        }
+        count += 1;
+        match std::panic::catch_unwind(test) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(_) => {
+                println!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+
+    println!("\n{} passed, {} failed", count - failed.len(), failed.len());
+    if !failed.is_empty() {
+        println!("failed: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+}
