@@ -3,6 +3,8 @@
 // import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
 
 // One surface of a toplevel: its main surface, a subsurface or a popup.
+// The image of a buffer on the GPU is only borrowed, here as in cursor-image and drag-icon:
+// do not keep it for longer than the compositor shows it.
 export struct WaylandView {
     // Position relative to the top left corner of the toplevel, which is that of the window:
     // shadows the client draws have a negative position.
@@ -30,9 +32,11 @@ export struct WaylandToplevel {
     width: length,
     height: length,
     // The toplevel is the one that got activated last.
-    // This also happens without a click on its item, from a task bar or by a client handing
-    // over the focus. The keyboard goes to it, after an open menu has closed. A UI whose
-    // windows overlap is to raise it then (`changed` on a property bound to this).
+    // This also happens without a click on its item: from a task bar, by a client handing over
+    // the focus, or when the active one goes or is minimized. The keyboard goes to it, after an
+    // open menu has closed. A UI whose windows overlap is to raise it then (`changed` on a
+    // property bound to this), and in `init` too: `changed` does not run for a window that is
+    // active from the start.
     activated: bool,
     // The toplevel is that of a client that was started or added as an input method, like an
     // on-screen keyboard, whether or not it is the one in use. Input methods type into the
@@ -58,7 +62,8 @@ export struct WaylandToplevel {
     resizing: bool,
     // The edges that are dragged meanwhile: 1 top, 2 bottom, 4 left, 8 right, and their
     // sums, otherwise zero. ShellSurfaceItem keeps the opposite edges where they are. This
-    // stays set after resizing ended until the client has caught up with the last size.
+    // stays set after resizing ended until the client has caught up with the last size, or for
+    // half a second.
     resize-edges: int,
     // The area in which pointer events are of interest: one rectangle around the window, its
     // popups, what its subsurfaces take input in and, if the client set an input region, what
@@ -90,7 +95,8 @@ export global WaylandCompositor {
     in property <string> cursor-name: "default";
     // The pointer as the client draws it, in use while cursor-name is empty.
     in property <image> cursor-image;
-    // The pixel of the image that is where the pointer is.
+    // Where the pointer is in the image, from its top left corner, with the image drawn in the
+    // size below.
     in property <length> cursor-hotspot-x;
     in property <length> cursor-hotspot-y;
     // The size to draw the image in.
@@ -129,7 +135,8 @@ export global WaylandCompositor {
     // Where the top left corner of the image is relative to the pointer.
     in property <length> drag-icon-offset-x;
     in property <length> drag-icon-offset-y;
-    // Where the pointer is in the window during a drag, whatever is there.
+    // Where the pointer is in the window during a drag, whatever is there. Told only if
+    // item-moved says where the items are, as ShellSurfaceItem does.
     in property <length> drag-x;
     in property <length> drag-y;
 
@@ -147,12 +154,13 @@ export global WaylandCompositor {
     // to keep the size it has, or to be as large as the output if it has none yet, and that is
     // taken back when both states end.
     callback resize(id: int, width: length, height: length);
-    // Tells the client that a toplevel fills the screen, upon which clients usually drop
-    // their decoration. The size to fill is asked for with resize().
+    // Sets what WaylandToplevel.fullscreen says and tells the client, upon which clients
+    // usually drop their decoration. The size to fill is asked for with resize().
     callback set-fullscreen(id: int, fullscreen: bool);
     // The same for a toplevel that is maximized, which keeps its decoration.
     callback set-maximized(id: int, maximized: bool);
-    // Sets what WaylandToplevel.minimized says. Activating the toplevel clears it.
+    // Sets what WaylandToplevel.minimized says. Activating the toplevel clears it, while false
+    // here does not activate it. Minimizing the active one activates the one used before, if any.
     // Minimizing a toplevel closes its open menu, and minimizing the active one also closes
     // a menu of any other toplevel than the one activated in its place, unless it is
     // a menu of an input method.
@@ -184,13 +192,15 @@ export global WaylandCompositor {
     // Shows text at the cursor that is still being composed, in place of the last one. An
     // empty text ends that. The cursor in it is counted in characters, negative for none.
     callback set-preedit-text(text: string, cursor: int);
-    // Deletes characters before and after the cursor, if the client tells what is there. Not
-    // all do: for a Backspace key, use key(Key.Backspace, true) and key(Key.Backspace, false).
-    // A negative number counts as zero.
+    // Deletes characters before and after the cursor, or around the selection, which stays, if
+    // the client tells what is there. Not all do, and one with the older text-input-v1 deletes
+    // nothing while something is selected: for a Backspace key, use key(Key.Backspace, true) and
+    // key(Key.Backspace, false). A negative number counts as zero.
     callback delete-surrounding-text(before: int, after: int);
 
     // The item that shows a toplevel is at this position in the window. This is what lets
-    // something that is dragged out of one toplevel arrive in another.
+    // something that is dragged out of one toplevel arrive in another, gives drag-x and drag-y,
+    // and keeps a menu on the screen when it opens.
     callback item-moved(id: int, x: length, y: length);
     // The item that shows a toplevel is this near to the user: of two that overlap, the
     // one with the higher z is on top, which is where something that is dragged arrives.
@@ -199,7 +209,7 @@ export global WaylandCompositor {
     // The keyboard is busy elsewhere from now on: no key is down anymore.
     callback keys-released();
     // The pointer moved while the toplevel is resizing. The distance is how far the
-    // pointer is from where the button went down.
+    // pointer is from where the button went down, in the window: the item can move meanwhile.
     callback resize-dragged(id: int, delta-x: length, delta-y: length);
 }
 
@@ -237,10 +247,11 @@ global PointerOn {
 
 // Shows a toplevel and lets the user interact with it.
 //
-// The item has the size of the toplevel. It takes the keyboard focus when it is clicked
-// (unless the toplevel is that of an input method, which leaves the focus where it is),
-// follows the pointer when the client asks for the window to be moved, and keeps the
-// edges in place that are not dragged when the client asks for the window to be resized.
+// The item has the size of the toplevel. It takes the keyboard focus when it is clicked,
+// when it is created (see focus-on-create) and when the toplevel gets activated (never for
+// that of an input method, which leaves the focus where it is). It follows the pointer when
+// the client asks for the window to be moved, and keeps the edges in place that are not
+// dragged when the client asks for the window to be resized.
 // Maximized, fullscreen and minimized toplevels are for the user of the item to deal with.
 //
 // While the pointer is over it, the item shows the cursor the client asks for, so a UI that
@@ -249,7 +260,8 @@ global PointerOn {
 export component ShellSurfaceItem {
     // What to show, an element of WaylandCompositor.toplevels.
     in property <WaylandToplevel> toplevel;
-    // Call activate() when the item is created.
+    // Call activate() when the item is created. Without this, an item made for a toplevel that
+    // is active already does not take the keyboard until it is clicked or activate() is called.
     in property <bool> focus-on-create: true;
     // Follow the pointer when the client asks for the window to be moved, which is what
     // dragging a title bar drawn by the client does, and keep the other edges in place when
@@ -270,7 +282,8 @@ export component ShellSurfaceItem {
     // The user pressed a button on the toplevel, which is a good moment to raise it.
     callback pressed();
     // The item is to be moved by this much: the client wants the window to be moved with
-    // the pointer, or its top left corner moves as the window is resized.
+    // the pointer, or its top left corner moves as the window is resized. With move-enabled,
+    // the item moves itself.
     // A move a client asks for is passed on whatever the state of the window, also when it is
     // maximized or fullscreen: look at toplevel.maximized and toplevel.fullscreen, and set
     // move-enabled to false for the item to stay where it is then.
