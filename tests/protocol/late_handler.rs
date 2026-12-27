@@ -20,7 +20,6 @@ fn without_handler() -> Fixture {
         refusals: Default::default(),
         input_method: Default::default(),
         idle: Default::default(),
-        clients: Default::default(),
     }
 }
 
@@ -84,7 +83,8 @@ pub fn gets_nothing_of_a_toplevel_that_is_gone() {
     let one = open(&fixture, "one", RED);
     let two = open(&fixture, "two", BLUE);
     one.run(|state, _| state.close());
-    drop(two);
+    // Without a handler nothing here tells when the window is gone.
+    fixture.disconnect(two);
     fixture.settle();
 
     let events = set_handler(&fixture);

@@ -210,7 +210,8 @@ pub fn ui_that_sets_a_state_in_every_event_comes_to_rest() {
         let count = answer_every_change(&fixture, set);
         client.run(|state, _| state.set_title("renamed"));
         fixture.wait("the event", || count.get() > 0);
-        fixture.settle();
+        // Long enough for events that go on with the timer.
+        fixture.settle_for_ticks();
         // The title, the state, and what the client draws in answer to that.
         assert!(count.get() <= 10, "{} events with a UI that sets {name}", count.get());
         // Or the handler would keep the compositor.
@@ -235,7 +236,8 @@ pub fn client_gets_its_answer_from_a_ui_that_sets_the_same_state() {
         let before = told().len();
         client.run(move |state, _| request(state.toplevel()));
         fixture.wait("a configure", || told().len() > before);
-        fixture.settle();
+        // The timer may tell more once it gives up on an answer of the UI.
+        fixture.settle_for_ticks();
         let (_, _, states) = told().pop().unwrap();
         assert!(states.contains(&STATE_MAXIMIZED) && !states.contains(&STATE_FULLSCREEN), "{states:?}");
     }
