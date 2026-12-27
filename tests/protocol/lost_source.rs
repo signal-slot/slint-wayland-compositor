@@ -261,9 +261,10 @@ fn owner_without_window() -> (Fixture, Client, Client, Toplevel) {
 }
 
 /// The first client destroys both sources and stays, or goes without doing that.
-fn lose_both(first: Client, disconnect: bool) -> Option<Client> {
+fn lose_both(fixture: &Fixture, first: Client, disconnect: bool) -> Option<Client> {
     if disconnect {
-        drop(first);
+        // The caller may expect that nothing comes of it, which says nothing before it is noticed.
+        fixture.disconnect(first);
         return None;
     }
     BOTH.iter().for_each(|kind| kind.destroy_first_source(&first));
@@ -273,7 +274,7 @@ fn lose_both(first: Client, disconnect: bool) -> Option<Client> {
 fn expect_both_empty(disconnect: bool) {
     let (fixture, first, second, _) = owner_without_window();
     let before = BOTH.map(|kind| kind.told(&second).1);
-    let _first = lose_both(first, disconnect);
+    let _first = lose_both(&fixture, first, disconnect);
     fixture.wait("both selections to be empty", || {
         BOTH.iter().zip(before).all(|(kind, before)| kind.told(&second).1 > before)
     });
@@ -314,7 +315,7 @@ fn expect_newer_kept(by_third: bool, disconnect: bool) {
     fixture.settle();
     let before = BOTH.map(|kind| kind.told(&second));
 
-    let _first = lose_both(first, disconnect);
+    let _first = lose_both(&fixture, first, disconnect);
     fixture.settle();
     assert_eq!(BOTH.map(|kind| kind.told(&second)), before);
     // Whoever comes next is offered them, too.
