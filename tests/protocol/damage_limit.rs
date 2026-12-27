@@ -195,7 +195,13 @@ fn wait_until_handled(fixture: &Fixture, client: &Client) {
     // This runs once the compositor has answered what came before.
     let (send, handled) = std::sync::mpsc::channel();
     client.run(move |_, _| send.send(()).unwrap());
-    fixture.wait("the commits", || handled.try_recv().is_ok());
+    // Not `Fixture::wait()`: 100000 commits take more than its 5 s in a debug build, and with
+    // libwayland-server the event loop gets a turn before all of them are handled.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while handled.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "timed out waiting for the commits");
+        run_event_loop_for(Duration::from_millis(5));
+    }
     fixture.settle();
 }
 

@@ -123,6 +123,10 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
                 return end_client(display, surface, message);
             }
         }
+        // Before smithay marks it as gone: with libwayland-server nobody can be told of it then.
+        if let Request::Destroy = &request {
+            state.leave_drag_target(surface);
+        }
         let is_callback = matches!(request, Request::Frame { .. });
         let is_commit = matches!(request, Request::Commit);
         let opaque_region = match &request {
