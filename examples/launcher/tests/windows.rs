@@ -502,6 +502,56 @@ fn resized_window_stays_in_reach() {
     assert_eq!((fixture.at(1, 0.0, 0.0).x, fixture.at(1, 0.0, 0.0).y), (start.x, 0.0));
 }
 
+/// The buttons in the title bar of the only window can be seen as a whole, and do what they are for.
+fn assert_buttons_on_screen(fixture: &Fixture, id: i32, width: f32) {
+    let client = fixture.toplevels.row_data(fixture.row(id)).unwrap().width;
+    let what = format!("{id}, {client} wide, at {width}");
+    let close = fixture.find("Close").unwrap_or_else(|| panic!("no Close of {what}"));
+    let minimize = fixture.find("Minimize").unwrap_or_else(|| panic!("no Minimize of {what}"));
+    // Each is 48 pixels wide.
+    assert!(minimize.x >= 24.0 && close.x + 24.0 <= width, "{minimize:?} and {close:?} of {what}");
+    assert_eq!(fixture.click("Minimize"), [SetMinimized(id, true)], "{what}");
+    assert_eq!(fixture.click("Close"), [Close(id)], "{what}");
+}
+
+/// Where the list leaves too little room for a title bar, a window begins over the list: its buttons
+/// have to be on the screen. Elsewhere it begins where one without a title bar does.
+fn new_window_has_its_buttons_on_a_narrow_screen() {
+    let launcher = |width: f32| {
+        let fixture = Fixture::new(&[]);
+        fixture.ui.window().set_size(LogicalSize::new(width, 1000.0));
+        fixture
+    };
+    let open = |fixture: &Fixture, id, server_decorated| {
+        fixture.open(WaylandToplevel { server_decorated, ..toplevel(id) });
+        fixture.activate(id);
+    };
+    // 576, 480 and 411 are a screen of 720x1280 at scale factors of 1.25, 1.5 and 1.75. The title bar
+    // of a client that is narrower than 144 pixels is wider than the client.
+    for width in [720.0, 594.0, 576.0, 480.0, 411.0] {
+        for client in [20.0, 100.0, 144.0, 320.0, SIZE.0] {
+            let fixture = launcher(width);
+            // Each begins a step further than the one before it, also when that is gone.
+            for id in 1..=6 {
+                let mut toplevel = WaylandToplevel { server_decorated: true, ..toplevel(id) };
+                resize(&mut toplevel, (client, 200.0));
+                fixture.open(toplevel);
+                fixture.activate(id);
+                assert_buttons_on_screen(&fixture, id, width);
+                fixture.remove(id);
+            }
+        }
+    }
+    for width in [SCREEN.0, 853.0, 720.0] {
+        let (decorated, other) = (launcher(width), launcher(width));
+        for id in [1, 2, 3] {
+            open(&decorated, id, true);
+            open(&other, id, false);
+            assert_eq!(decorated.at(id, 0.0, 0.0).x, other.at(id, 0.0, 0.0).x, "{id} at {width}");
+        }
+    }
+}
+
 /// The tab of the active window and its close button are inside of the row.
 fn assert_tab_in_row(fixture: &Fixture, id: i32, width: f32) {
     let tab = fixture.find(&title(id)).unwrap_or_else(|| panic!("no tab of {id}"));
@@ -605,6 +655,24 @@ fn menu_reaches_over_the_tabs() {
     fixture.click_at(fixture.at(1, 50.0, -25.0));
     let calls = fixture.take();
     assert!(calls.contains(&PointerMoved(1)) && calls.contains(&PointerButton(true)), "{calls:?}");
+}
+
+/// When the keyboard takes the window to the place of the tabs, a menu that would leave the screen is
+/// closed, to have room when it is opened again. One that still fits stays.
+fn menu_is_not_cut_off_by_the_keyboard() {
+    for (y, closes) in [(-40.0, true), (20.0, false)] {
+        let fixture = Fixture::new(&[1, 2]);
+        fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+        fixture.click("Full screen");
+        let calls = fixture.calls.clone();
+        fixture.ui.global::<WaylandCompositor>().on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+        open_menu(&fixture, 2, y);
+        assert!(fixture.at(2, 0.0, y).y >= 0.0 && fixture.shows(MENU));
+        let calls = fixture.click("Keyboard");
+        assert_eq!(fixture.at(2, 0.0, 0.0).y, 0.0, "the tabs are not covered");
+        let close = [PointerLeft, PointerButton(true), PointerButton(false)];
+        assert_eq!(calls.windows(3).any(|calls| calls == close), closes, "a menu at {y}: {calls:?}");
+    }
 }
 
 /// The window is moved up for its text field, below the tabs. What opens while typing, like a list of
@@ -965,6 +1033,20 @@ fn input_method_window_floats_in_full_screen_mode() {
     }
 }
 
+/// Its title bar can be wider than itself, like that of any other window.
+fn input_method_window_has_its_buttons_on_a_narrow_screen() {
+    for width in [SCREEN.0, 594.0, 480.0, 411.0] {
+        for client in [20.0, 100.0, 144.0, 320.0, SIZE.0] {
+            let fixture = Fixture::new(&[]);
+            fixture.ui.window().set_size(LogicalSize::new(width, 1000.0));
+            let mut window = input_method(1);
+            resize(&mut window, (client, 200.0));
+            fixture.open(window);
+            assert_buttons_on_screen(&fixture, 1, width);
+        }
+    }
+}
+
 /// The title bar moves it in full screen mode, too.
 fn input_method_window_can_be_moved() {
     let fixture = Fixture::new(&[1]);
@@ -1155,6 +1237,49 @@ fn tabs_are_back_after_a_change_of_the_window() {
     fixture.remove(2);
     fixture.activate(1);
     assert_tabs_in_sight(&fixture, 1);
+}
+
+/// A new window takes the keys, which uncovers the tabs. It is below them from the start, and is not
+/// moved there from the place that the window before it had.
+fn new_window_does_not_slide_over_the_tabs() {
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    assert_eq!(fixture.find(&title(2)), None, "a tab is to be seen");
+    activate_at_once(&fixture);
+    fixture.toplevels.push(toplevel(3));
+    let drawn_at = || {
+        let items = fixture.visible_items();
+        let image = items.iter().find(|item| {
+            item.downcast::<ImageItem>().is_some_and(|image| image.as_pin_ref().source().size().width == 3)
+        });
+        let image = image.expect("the new window is not to be seen");
+        image.map_to_window(image.geometry().origin).y
+    };
+    fixture.run_callbacks();
+    let first = drawn_at();
+    // The compositor goes by what it is told.
+    assert_eq!(fixture.at(3, 0.0, 0.0).y, first);
+    assert_tabs_in_sight(&fixture, 3);
+    mock_elapsed_time(Duration::from_millis(100));
+    assert_eq!(drawn_at(), first);
+    fixture.settle();
+    assert_eq!(drawn_at(), first);
+    assert_eq!(fixture.at(3, 0.0, 0.0).y, first);
+}
+
+/// An input method takes the place of the keyboard, which goes a moment after it has connected. Its
+/// window is at the bottom of the screen all the same, and not above the keyboard over the tabs.
+fn input_method_window_opens_in_the_place_of_the_keyboard() {
+    let fixture = typed_into_with_keys(LOW_SCREEN);
+    fixture.ui.global::<WaylandCompositor>().set_input_method_connected(true);
+    let mut window = input_method(3);
+    resize(&mut window, (400.0, 200.0));
+    fixture.toplevels.push(window);
+    fixture.run_callbacks();
+    assert!(fixture.find("Space").is_some(), "the keyboard is gone already");
+    fixture.settle();
+    assert_eq!(fixture.find("Space"), None, "the keyboard is still there");
+    assert_eq!(fixture.at(3, 0.0, 200.0).y, LOW_SCREEN.1);
+    assert_tabs_in_sight(&fixture, 2);
 }
 
 fn keys_leave_the_tabs_alone_where_there_is_room() {
@@ -1698,10 +1823,12 @@ const TESTS: &[(&str, fn())] = &[
     ("windows_have_a_name_of_one_line", windows_have_a_name_of_one_line),
     ("tiny_window_can_be_moved", tiny_window_can_be_moved),
     ("resized_window_stays_in_reach", resized_window_stays_in_reach),
+    ("new_window_has_its_buttons_on_a_narrow_screen", new_window_has_its_buttons_on_a_narrow_screen),
     ("active_tab_stays_in_sight", active_tab_stays_in_sight),
     ("wheel_scrolls_the_tabs", wheel_scrolls_the_tabs),
     ("press_on_the_launcher_closes_a_menu", press_on_the_launcher_closes_a_menu),
     ("menu_reaches_over_the_tabs", menu_reaches_over_the_tabs),
+    ("menu_is_not_cut_off_by_the_keyboard", menu_is_not_cut_off_by_the_keyboard),
     ("tabs_stay_in_reach_while_typing_with_a_popup", tabs_stay_in_reach_while_typing_with_a_popup),
     ("client_that_leaves_full_screen_is_sent_back", client_that_leaves_full_screen_is_sent_back),
     ("minimized_window_is_hidden", minimized_window_is_hidden),
@@ -1718,6 +1845,7 @@ const TESTS: &[(&str, fn())] = &[
     ("old_window_is_forgotten_with_the_mode", old_window_is_forgotten_with_the_mode),
     ("old_window_is_covered_above_the_keyboard", old_window_is_covered_above_the_keyboard),
     ("input_method_window_floats_in_full_screen_mode", input_method_window_floats_in_full_screen_mode),
+    ("input_method_window_has_its_buttons_on_a_narrow_screen", input_method_window_has_its_buttons_on_a_narrow_screen),
     ("input_method_window_can_be_moved", input_method_window_can_be_moved),
     ("input_method_window_stays_on_top", input_method_window_stays_on_top),
     ("input_method_window_is_minimized_and_comes_back", input_method_window_is_minimized_and_comes_back),
@@ -1729,6 +1857,8 @@ const TESTS: &[(&str, fn())] = &[
     ("tabs_are_back_for_a_text_field", tabs_are_back_for_a_text_field),
     ("tabs_are_back_after_a_mode_switch", tabs_are_back_after_a_mode_switch),
     ("tabs_are_back_after_a_change_of_the_window", tabs_are_back_after_a_change_of_the_window),
+    ("new_window_does_not_slide_over_the_tabs", new_window_does_not_slide_over_the_tabs),
+    ("input_method_window_opens_in_the_place_of_the_keyboard", input_method_window_opens_in_the_place_of_the_keyboard),
     ("keys_leave_the_tabs_alone_where_there_is_room", keys_leave_the_tabs_alone_where_there_is_room),
     ("keys_go_to_the_list_after_the_last_window", keys_go_to_the_list_after_the_last_window),
     ("typing_after_the_last_window_starts_nothing", typing_after_the_last_window_starts_nothing),

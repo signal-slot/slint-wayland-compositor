@@ -409,7 +409,8 @@ component ClientWindow inherits Rectangle {
     // The buttons at the right end of the title bar.
     property <length> buttons-width: 96px;
     // A floating window is no narrower than its buttons and a part to drag it by.
-    property <length> least-width: root.bar-height > 0 && !root.fill ? root.buttons-width + 48px : 0px;
+    property <length> least-bar-width: root.buttons-width + 48px;
+    property <length> least-width: root.bar-height > 0 && !root.fill ? root.least-bar-width : 0px;
     // Where the title bar ends to the eye: the buttons stay in the window of the launcher, as
     // long as there is room for them and for a part to drag the window by.
     property <length> bar-width: clamp(root.drag-right - root.x, min(root.width, 120px + root.buttons-width), root.width);
@@ -502,6 +503,14 @@ component ClientWindow inherits Rectangle {
             root.lift-below-menu = root.wanted-fill-lift;
         }
         root.reveal-cursor();
+    }
+    // A menu stays where it is in its window. When that goes up to the place of the tabs, a menu
+    // whose beginning would leave the screen is closed: opened again, it is put where it has room.
+    // A shadow counts as a part of the menu, as nothing tells where that ends.
+    changed area-y => {
+        if root.fill && root.menu-open && root.area-y + surface.y + toplevel.input-y < 0 {
+            Menus.close();
+        }
     }
     // The text field in use is in this window or in a popup of it.
     property <bool> has-text-field: WaylandCompositor.text-input-active && WaylandCompositor.text-input-toplevel == toplevel.id;
@@ -622,7 +631,10 @@ component ClientWindow inherits Rectangle {
     //
     // A binding, so that the frame in which `fill` changes is part of the transition
     // already: `changed` handlers run only after that frame.
-    property <bool> settled-fill;
+    //
+    // The binding is for a new window, until `init` ends it: the item within activates the window
+    // before that, which can move the area, and that is no switch.
+    property <bool> settled-fill: root.fill;
     property <bool> settling;
     property <bool> transitioning: root.fill != root.settled-fill || root.settling;
     property <duration> move-duration: root.transitioning ? 300ms : 0ms;
@@ -723,18 +735,26 @@ component ClientWindow inherits Rectangle {
             root.float-width = toplevel.width;
             root.float-height = toplevel.height;
         }
+        // With the title bar it floats with, which can be wider than the client's part.
+        let width = max(toplevel.width, toplevel.server-decorated ? root.least-bar-width : 0px);
         let height = toplevel.height + (toplevel.server-decorated ? 48px : 0px);
         if toplevel.input-method {
             // Like the keyboard of the launcher: at the bottom, beside the list if there is room.
             let room = root.drag-right - root.area-x;
-            root.float-x = toplevel.width <= room ? root.area-x + (room - toplevel.width) / 2 : max(0px, root.drag-right - toplevel.width);
-            root.float-y = max(0px, root.drag-bottom - height);
+            root.float-x = width <= room ? root.area-x + (room - width) / 2 : max(0px, root.drag-right - width);
+            // The keyboard is about to go when an input method connects, but is still there.
+            let bottom = WaylandCompositor.input-method-connected ? root.screen-height : root.drag-bottom;
+            root.float-y = max(0px, bottom - height);
             return;
         }
         let place = root.next-place();
-        let columns = clamp(floor((root.drag-right - toplevel.width - root.area-x - 16px) / 40px) + 1, 1, 6);
+        let columns = clamp(floor((root.drag-right - width - root.area-x - 16px) / 40px) + 1, 1, 6);
         let rows = clamp(floor((root.drag-bottom - height - 40px) / 48px) + 1, 1, 6);
-        root.float-x = max(root.area-x, min(root.area-x + 16px + mod(place, columns) * 40px, root.drag-right - toplevel.width));
+        // Beside the list, but where that leaves too little room for the title bar as it is seen
+        // (see `bar-width`), over the list: its buttons have to be on the screen.
+        let bar = min(width, 120px + root.buttons-width);
+        let left = toplevel.server-decorated ? min(root.area-x, max(0px, root.drag-right - bar)) : root.area-x;
+        root.float-x = max(left, min(root.area-x + 16px + mod(place, columns) * 40px, root.drag-right - width));
         root.float-y = max(0px, min(40px + mod(place, rows) * 48px, root.drag-bottom - height));
     }
 
@@ -749,6 +769,9 @@ component ClientWindow inherits Rectangle {
             root.apply-mode();
         }
         root.refuse-area();
+        // The item has told where it was before all this, and a position that changes before the
+        // `changed` handlers have run once is not told.
+        WaylandCompositor.item-moved(toplevel.id, surface.absolute-position.x, surface.absolute-position.y);
     }
     // Clients drop their decoration for the mode, and get it back when it ends.
     changed fill-mode => {
@@ -1479,6 +1502,13 @@ export component LauncherWindow inherits Window {
         // the list is not to jump.
         if keyboard.available: Rectangle {
             height: 48px;
+
+            // When the keyboard comes up by itself, a finger may be on its way to the control. That
+            // is no tap on the background, which would take the keys from the window.
+            TapArea {
+                x: 0;
+                width: 120px;
+            }
         }
     }
 

@@ -1015,6 +1015,33 @@ fn tap_on_the_launcher_does_not_end_hiding() {
     assert!(!fixture.shown(), "the keyboard is back");
 }
 
+/// The button goes when the keyboard comes up by itself, maybe right below a finger. A tap where it was
+/// leaves the keys of a real keyboard to the window, and closes a menu like one on the launcher.
+fn tap_where_the_button_was_leaves_the_keys_to_the_window() {
+    let fixture = Fixture::new();
+    let calls = fixture.calls.clone();
+    fixture.compositor().on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+    let button = fixture.position_of("Keyboard");
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown() && fixture.find("Keyboard").is_none());
+    for menu in [false, true] {
+        if menu {
+            fixture.open_popup(1);
+            fixture.settle();
+        }
+        fixture.take();
+        fixture.click_at(button);
+        let close = [PointerLeft, PointerButton(true), PointerButton(false)];
+        let calls = fixture.take();
+        assert_eq!(calls.ends_with(&close), menu, "{calls:?}");
+        assert_eq!(calls.contains(&PointerButton(true)), menu, "{calls:?}");
+        fixture.send(WindowEvent::KeyPressed { text: "a".into() });
+        fixture.send(WindowEvent::KeyReleased { text: "a".into() });
+        assert_eq!(fixture.take(), letter("a"), "the window has lost the keys");
+    }
+}
+
 /// What is below Hide must not get the rest of the touch, and neither what is below the button
 /// that brings the keyboard back.
 fn hide_and_back_with_a_finger() {
@@ -1646,6 +1673,7 @@ const TESTS: &[(&str, fn())] = &[
     ("second_finger_beside_the_keyboard", second_finger_beside_the_keyboard),
     ("second_finger_on_the_launcher", second_finger_on_the_launcher),
     ("tap_on_the_launcher_does_not_end_hiding", tap_on_the_launcher_does_not_end_hiding),
+    ("tap_where_the_button_was_leaves_the_keys_to_the_window", tap_where_the_button_was_leaves_the_keys_to_the_window),
     ("hide_and_back_with_a_finger", hide_and_back_with_a_finger),
     ("held_backspace_is_down_until_the_finger_is_lifted", held_backspace_is_down_until_the_finger_is_lifted),
     ("other_keys_do_not_repeat", other_keys_do_not_repeat),
