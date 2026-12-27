@@ -21,6 +21,7 @@ mod drag_goes_on;
 mod drag_leave;
 mod dropping;
 mod fill_size;
+mod fixed_size;
 mod from_ui;
 mod hostile_configures;
 mod hostile_devices;
@@ -3873,6 +3874,10 @@ const TESTS: &[(&str, fn())] = &[
     ("fill_size_from_before_the_request_is_told_with_it", fill_size::size_from_before_the_request_is_told_with_it),
     ("fill_size_of_the_ui_wins", fill_size::size_of_the_ui_wins),
     ("fill_no_size_of_the_ui_is_not_zero", fill_size::no_size_of_the_ui_is_not_zero),
+    ("fixed_size_is_not_maximized_by_the_ui", fixed_size::is_not_maximized_by_the_ui),
+    ("fixed_size_needs_both_directions", fixed_size::needs_both_directions),
+    ("fixed_size_client_that_asks_is_answered", fixed_size::client_that_asks_is_answered),
+    ("fixed_size_while_maximized_can_end_it", fixed_size::while_maximized_can_end_it),
     ("clients_draw_for_the_scale_of_the_output", clients_draw_for_the_scale_of_the_output),
     ("scale_rounded_buffer_is_shown_one_to_one", scale::rounded_buffer_is_shown_one_to_one),
     ("scale_leaves_other_buffers_at_their_logical_size", scale::other_buffers_keep_their_logical_size),

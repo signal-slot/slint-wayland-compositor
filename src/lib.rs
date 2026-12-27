@@ -1174,6 +1174,9 @@ impl Compositor {
     /// As with [`Compositor::set_fullscreen`], the size goes with [`Compositor::resize`].
     /// What a client asks for itself shows in [`Toplevel::maximized`] and needs no call of
     /// this in return: [`Compositor::resize`] answers it.
+    ///
+    /// A request to maximize a window that allows one size only (its minimum and maximum size
+    /// are the same in both directions) is ignored. Ending the state always works.
     pub fn set_maximized(&self, id: u32, maximized: bool) {
         self.inner.with(|_, state| state.set_maximized(id, maximized));
     }

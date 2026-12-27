@@ -3115,7 +3115,12 @@ impl State {
 
     /// The same for a toplevel that fills what is left of the screen, upon which clients
     /// keep their decoration but drop shadows and rounded corners.
+    ///
+    /// A window of one fixed size is not maximized, as its client would not take the size.
     pub fn set_maximized(&mut self, id: u32, maximized: bool) {
+        if maximized && self.toplevels.iter().any(|t| t.id == id && has_fixed_size(t.surface())) {
+            return;
+        }
         self.set_toplevel_state(id, xdg_toplevel::State::Maximized, maximized, true);
     }
 
@@ -3421,6 +3426,17 @@ impl State {
     fn id_of(&self, toplevel: &ToplevelSurface) -> Option<u32> {
         self.toplevels.iter().find(|t| t.toplevel() == toplevel).map(|t| t.id)
     }
+}
+
+/// Whether the client of a toplevel committed a minimum and a maximum size that allow one size only.
+/// Zero means no limit.
+fn has_fixed_size(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        let mut cached = states.cached_state.get::<SurfaceCachedState>();
+        let current = cached.current();
+        let (min, max) = (current.min_size, current.max_size);
+        min == max && min.w > 0 && min.h > 0
+    })
 }
 
 /// Whether a surface has a buffer, be it shown, refused or still to be converted.

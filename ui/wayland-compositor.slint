@@ -157,7 +157,8 @@ export global WaylandCompositor {
     // Sets what WaylandToplevel.fullscreen says and tells the client, upon which clients
     // usually drop their decoration. The size to fill is asked for with resize().
     callback set-fullscreen(id: int, fullscreen: bool);
-    // The same for a toplevel that is maximized, which keeps its decoration.
+    // The same for a toplevel that is maximized, which keeps its decoration. A request to
+    // maximize a window of one fixed size (equal minimum and maximum) is ignored.
     callback set-maximized(id: int, maximized: bool);
     // Sets what WaylandToplevel.minimized says. Activating the toplevel clears it, while false
     // here does not activate it. Minimizing the active one activates the one used before, if any.
