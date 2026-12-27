@@ -1,103 +1,15 @@
 # Publishing 0.1.0
 
-A checklist for the owner, brought up to commit `567ad3a` on 2026-12-26. There
-`cargo package -p slint-wayland-compositor`, `scripts/check-package.sh` and `scripts/smoke-test.sh`
-passed on Rust 1.100.1; the other commands of step 2 were not repeated for this list.
+The owner's list, checked against commit `7a0ade5` on 2026-12-27 with Rust 1.100.1.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
-Go through [what to decide or do first](#2-before-publishing): it can change the code. What
-[can wait](#3-can-wait) comes last.
+Run the commands of section 1 only when section 2 is done: its decisions can change the code.
 
 ## 1. Publish and tag
 
 You need a crates.io account with a verified email address and an API token with the `publish-new`
 scope (<https://crates.io/settings/tokens>). Trusted Publishing cannot publish the first version.
-
-### Step 1: update the lock file
-
-`Cargo.lock` ships in the package, and `cargo package` warns about five yanked versions in it.
-These are all the warnings it prints (`scripts/check-package.sh` prints the same five). The
-lock file is as it was, as the agents that prepared this list were not allowed to run
-`cargo update` on it:
-
-```text
-warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
-warning: package `serde v1.0.229` in Cargo.lock is yanked in registry `crates-io`
-warning: package `serde_derive v1.0.229` in Cargo.lock is yanked in registry `crates-io`
-warning: package `owned_ttf_parser v0.25.1` in Cargo.lock is yanked in registry `crates-io`
-warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`
-```
-
-Users of the library resolve their own versions, so this is about whoever builds this repository.
-The commands below left no warning when one tried them at `530050f`; `Cargo.lock` has not changed
-since. Run in this order:
-
-```sh
-git switch main && git pull --ff-only
-cargo update -p ab_glyph@0.2.32 --precise 0.2.33          # also moves owned_ttf_parser
-cargo update -p pin-project-lite@0.2.17 --precise 0.2.19
-cargo update -p serde@1.0.229 --precise 1.0.230
-cargo update -p serde_json@1.0.154 --precise 1.0.157      # RUSTSEC-2026-0649, -0650, -0659
-cargo update -p url@2.5.8 --precise 2.5.9                 # RUSTSEC-2026-0592
-cargo update -p bindgen@0.73.2 --precise 0.73.2           # last: brings bindgen back to syn 3
-sed -n '/^name = "bindgen"$/,/^]/p' Cargo.lock | grep syn # "syn 3.x", not 2.x
-grep -A1 '^name = "prettyplease"$' Cargo.lock             # 0.3.0
-git commit -m "Update yanked dependencies in Cargo.lock" Cargo.lock
-```
-
-The `bindgen` update prints no "Updating" line but is needed: the others move bindgen to `syn` 2,
-which does not compile with `prettyplease` 0.3. Do not update `owned_ttf_parser` alone:
-`ab_glyph` 0.2.32 stays and does not compile with it.
-
-### Step 2: check
-
-Rust 1.96 or newer. Debian packages: those of the "System libraries" step in
-[`ci.yml`](../.github/workflows/ci.yml), a C compiler and `pkg-config`, plus what the scripts name
-at their top. `cargo package` refuses uncommitted changes.
-
-```sh
-cargo build --workspace
-cargo fmt --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --lib
-cargo test --test protocol                     # takes several minutes
-cargo test -p minimal
-cargo test -p launcher
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
-cargo package -p slint-wayland-compositor      # no "warning:" lines after step 1
-scripts/check-package.sh
-scripts/smoke-test.sh
-```
-
-### Step 3: push and see GitHub pass
-
-```sh
-git push origin main
-gh workflow run slint-latest.yml --ref main
-```
-
-- [ ] The run of "CI" for this commit is green (Actions tab).
-- [ ] The run of "Newest Slint" you just started is green.
-- [ ] The repository is public: the links in `README.md`, which is also the page on crates.io,
-      point there.
-
-### Step 4: two last looks
-
-- The name is free if <https://index.crates.io/sl/in/slint-wayland-compositor> answers 404 (it did
-  on 2026-12-25).
-- A new release of any dependency can raise the minimum Rust version. Without a lock file, this
-  built on 1.96 on 2026-12-25 (Slint 1.19.1, smithay 0.7.1). In a clone that is thrown away:
-
-```sh
-git clone https://github.com/signal-slot/slint-wayland-compositor fresh && cd fresh
-rm Cargo.lock
-rustup toolchain install 1.96
-cargo +1.96 build -p slint-wayland-compositor -p minimal
-```
-
-### Step 5: publish and tag
-
-In the checkout of step 1, not in `fresh`:
+In your checkout, not in the `fresh` clone of section 2:
 
 ```sh
 git switch main
@@ -118,7 +30,7 @@ To withdraw the version (`--undo` reverses it). The code stays downloadable and 
 cargo yank --version 0.1.0 slint-wayland-compositor
 ```
 
-### After publishing
+Then look:
 
 - [ ] <https://docs.rs/crate/slint-wayland-compositor/0.1.0/builds> shows a successful build, and
       <https://docs.rs/slint-wayland-compositor/0.1.0> has the documentation.
@@ -127,8 +39,110 @@ cargo yank --version 0.1.0 slint-wayland-compositor
 
 ## 2. Before publishing
 
-The steps above include two things to **do**: update the lock file (step 1) and see CI pass on
-GitHub (step 3). CI has never run there with these changes, so wait for a green run of your push.
+### Do: update the lock file
+
+`Cargo.lock` ships in the package, and `cargo package` warns about five yanked versions in it.
+These are all the warnings it prints (`scripts/check-package.sh` prints the same five). The
+lock file is as it was:
+
+```text
+warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
+warning: package `serde v1.0.229` in Cargo.lock is yanked in registry `crates-io`
+warning: package `serde_derive v1.0.229` in Cargo.lock is yanked in registry `crates-io`
+warning: package `owned_ttf_parser v0.25.1` in Cargo.lock is yanked in registry `crates-io`
+warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`
+```
+
+Users of the library resolve their own versions, so this is about whoever builds this repository.
+With the commands below, run in a scratch clone at `7a0ade5`, `cargo package` printed no warning and
+the checks below passed. Run in this order:
+
+```sh
+git switch main && git pull --ff-only
+cargo update -p ab_glyph@0.2.32 --precise 0.2.33          # also moves owned_ttf_parser
+cargo update -p pin-project-lite@0.2.17 --precise 0.2.19
+cargo update -p serde@1.0.229 --precise 1.0.230
+cargo update -p serde_json@1.0.154 --precise 1.0.157      # RUSTSEC-2026-0649, -0650, -0659
+cargo update -p url@2.5.8 --precise 2.5.9                 # RUSTSEC-2026-0592
+cargo update -p bindgen@0.73.2 --precise 0.73.2           # last: brings bindgen back to syn 3
+sed -n '/^name = "bindgen"$/,/^]/p' Cargo.lock | grep syn # "syn 3.x", not 2.x
+grep -A1 '^name = "prettyplease"$' Cargo.lock             # 0.3.0
+git commit -m "Update yanked dependencies in Cargo.lock" Cargo.lock
+```
+
+The `bindgen` update prints no "Updating" line but is needed: the others move bindgen to `syn` 2,
+which does not compile with `prettyplease` 0.3. Do not update `owned_ttf_parser` alone:
+`ab_glyph` 0.2.32 stays and does not compile with it.
+
+### Do: check
+
+Rust 1.96 or newer. Debian packages: those of the "System libraries" step in
+[`ci.yml`](../.github/workflows/ci.yml), a C compiler and `pkg-config`, plus what the scripts name
+at their top. `cargo package` refuses uncommitted changes.
+
+```sh
+ulimit -n 8192                                 # cargo test --lib fails with 1024
+cargo build --workspace
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --lib
+cargo test --test protocol                     # takes about ten minutes
+cargo test -p minimal
+cargo test -p launcher
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
+cargo package -p slint-wayland-compositor      # no "warning:" lines after the lock file update
+scripts/check-package.sh
+scripts/smoke-test.sh
+```
+
+### Do: push and see GitHub pass
+
+"CI" passed on GitHub for `e811e32`, the last commit that changes code, and for `1364d57` after it.
+The runs for `2d21bd4` and `7a0ade5`, which change documents only, were still queued. It has to pass
+for what you publish. "Newest Slint" has never run there.
+
+```sh
+git push origin main
+gh workflow run slint-latest.yml --ref main
+```
+
+- [ ] The run of "CI" for this commit is green (Actions tab).
+- [ ] The run of "Newest Slint" you just started is green.
+
+### Do: two last looks
+
+- The name is free if <https://index.crates.io/sl/in/slint-wayland-compositor> answers 404 (it did
+  on 2026-12-27).
+- A new release of any dependency can raise the minimum Rust version. Without a lock file, this
+  built on 1.96 on 2026-12-27 (Slint 1.19.1, smithay 0.7.1). In a clone that is thrown away:
+
+```sh
+git clone https://github.com/signal-slot/slint-wayland-compositor fresh && cd fresh
+rm Cargo.lock
+rustup toolchain install 1.96
+cargo +1.96 build -p slint-wayland-compositor -p minimal
+```
+
+### Do, if you have a board: buffers on the GPU
+
+Textures that were deleted while shown, or used with another window's OpenGL context or after the
+display, are fixed. No test draws buffers on the GPU with a real Slint renderer. On the
+STM32MP257F-DK a destroyed buffer of the driver's own protocol was since seen to stay visible
+(commit `8b2c440`). `CLAUDE.md` records no board check made to confirm these:
+
+- A dmabuf client that destroys the buffer it shows keeps its picture.
+- Resizing and closing windows many times does not make GPU memory grow without end. `CLAUDE.md`
+  has GPU memory figures of the Raspberry Pi 5 (`54abfbf`, `ba9950e`), not a test of this.
+- STM32MP257F-DK with `bind-wayland-display`: the launcher exits cleanly on linuxkms, best under a
+  memory checker, and about 270 starts of full-size clients no longer use up the buffers.
+
+### Not verified
+
+Nothing was run on a board or a GPU for this list. The latest board checks `CLAUDE.md` records are
+of new views: at `4483e77` on the STM32MP257F-DK (there in the frame of their commit, on Skia and
+FemtoVG), at `567ad3a` on the Raspberry Pi 5 (new subsurfaces and popups, presentation feedback,
+replaced subsurfaces). It records no board check of other late fixes, or of anything after these
+commits, such as the damage limit (`e811e32`). "Newest Slint" has not run on GitHub.
 
 ### Decide: Slint's default features
 
@@ -146,9 +160,8 @@ slint-build = { version = "1.19", default-features = false, features = ["compat-
 ```
 
 Nobody with a plain `slint = "1.19"` notices. All local checks passed with it at `618fe06`; at
-`567ad3a` the library and the workspace still build, with the same `Cargo.lock`. If you take it,
-`README.md` has to say that with `default-features = false` one chooses a backend and a renderer
-oneself.
+`7a0ade5` the library and the workspace still build with it. If you take it, `README.md` has to say
+that with `default-features = false` one chooses a backend and a renderer oneself.
 
 ### Decide: the public API
 
@@ -156,13 +169,19 @@ oneself.
   decisions; the rename of `stacking` ([Q9](api-review.md#q9-stacking-that-cannot-be-taken-back))
   and the type of `pid` ([Q12](api-review.md#q12-starting-programs)), which it wants done before
   0.1.0; and [Q20](api-review.md#q20-a-toplevel-whose-buffer-is-refused), what happens to a window
-  whose buffer is refused. For [Q2](api-review.md#q2-bind-and-set_event_handler) you also have to
-  decide what a later handler learns about existing windows: `bind()` shows them all and the first
-  handler gets what is current, but a handler that replaces one is not told.
-- Look once at what gets frozen. Since `9cd222cf8ac9` (the move to Slint 1.19) this was added:
+  whose buffer is refused. It also wants [Q22](api-review.md#q22-copy-on-textinput), `Copy` on
+  `TextInput`, decided before 0.1.0. For [Q2](api-review.md#q2-bind-and-set_event_handler) you also
+  have to decide what a later handler learns about existing windows: `bind()` shows them all and the
+  first handler gets what is current, but a handler that replaces one is not told.
+- The work that prepared this release (plan #745) began after `2b969d2`. Its packaging,
+  documentation and test commits leave behaviour alone. Its later fixes change behaviour but not the
+  public API. Its only API addition is `impl Debug for Compositor`, from a documentation commit.
+  Other work landed meanwhile and is in the list below, such as `input_method_connected`
+  (`8a9bada`).
+- Look once at what gets frozen. Since `9cd222cf8ac9` (the move to Slint 1.19) other work added:
   - `Compositor`: `idle_inhibited`, `set_item_stacking`, `set_stacking_order`, `commit_text`,
     `set_preedit_text`, `delete_surrounding_text`, `add_input_method`, `spawn_input_method`,
-    `input_method_connected`, and `impl Debug`.
+    `input_method_connected`.
   - The types `TextInput`, `TextCursor`, `TextInputHints`, `TextInputPurpose` and `DragIcon`, the
     field `Toplevel::input_method`, and of `Event` the variants `IdleInhibitedChanged`,
     `TextInputChanged`, `InputMethodConnectedChanged`, `DragChanged` and `DragMoved`.
@@ -186,38 +205,25 @@ oneself.
 newest Slint then fails on purpose as soon as there is a 1.20. Slint's development branch (1.20.0,
 commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository.
 
-### Decide: two drag faults
+### Decide: started programs
 
-Fixed in a change that was not yet merged at `567ad3a` (`drag-target-gone` of plan #745); delete
-this if it has landed.
+- Whether the programs the compositor starts should get `DISPLAY` and `SLINT_*` removed from their
+  environment. Today they inherit both, and changing that after publishing changes behaviour.
+- Whether they should get a process group of their own. Today `kill 0` in a shell command signals
+  the compositor too, but Ctrl+C in the terminal reaches them.
+- Whether a method that takes a `std::process::Command` is wanted. Adding it later breaks nothing.
 
-- A drag that rests on a subsurface or popup which goes away is dropped on what is gone.
-- After Escape gave up a drag whose window had closed, other buttons, hovering and scrolling can
-  reach no client until the left button is clicked again.
+### To look at: licences
 
-### Do: licences
-
+- Slint's royalty-free licence says it does not permit distributing an application that exposes
+  Slint's APIs, which may matter to a compositor whose users can extend it with `.slint` code.
+  `README.md` does not mention it. This is an agent's reading, not legal advice.
 - `README.md` says what licences Slint is offered under. Slint's development branch moves to
   version 4.0 of its Software License, so check that statement again with the next Slint.
-- Slint's royalty-free licence forbids distributing an application that exposes Slint's APIs,
-  which matters to a compositor whose users can extend it with `.slint` code. `README.md` does not
-  say it: decide whether it should.
 - `wayland-protocols-plasma` 0.3.12, a dependency through Slint's winit, ships protocol XML under
   LGPL-2.1 or later. It is not part of this package.
 
-### Do, if you have a board: buffers on the GPU
-
-Textures that were deleted while shown, or used with another window's OpenGL context or after the
-display, are fixed, but were tried on Mesa's software renderer only, and no test draws with a real
-Slint renderer. To confirm:
-
-- Any board: a client that destroys the buffer it shows keeps its picture, and resizing and
-  closing windows many times does not make GPU memory grow.
-- STM32MP257F-DK with `bind-wayland-display`: the same for the driver's own buffers; the launcher
-  exits cleanly on linuxkms, best under a memory checker; and about 270 starts of full-size
-  clients no longer use up the buffers.
-
-## 3. Can wait
+## 3. Open for later
 
 Nothing here has to be decided or done before publishing.
 
@@ -252,15 +258,6 @@ It does not have these:
   limit of file descriptors in flight; `mpv --vo=wlshm` may hit the limit of 512 pools after a
   stall of about 11 seconds (extrapolated).
 
-### Started programs
-
-Adding to these later breaks nobody; changing what programs inherit does change behaviour.
-
-- Whether they go on getting the application's `DISPLAY` and `SLINT_*`.
-- Whether they get a process group of their own: today `kill 0` in a shell command signals the
-  compositor too, but Ctrl+C in the terminal reaches them.
-- A way to start a program from a `std::process::Command`.
-
 ### `Cargo.toml`
 
 - Five direct requirements do not resolve together at their lowest versions. Bounds that would:
@@ -272,7 +269,12 @@ Adding to these later breaks nobody; changing what programs inherit does change 
 
 - `ci.yml` could have `permissions: contents: read` and `persist-credentials: false`, as
   `slint-latest.yml` has.
-- CI does not run the protocol tests with `--all-features` (so not with `bind-wayland-display`).
+- CI compiles the unit tests of `src/gpu.rs` with clippy but does not run them, which would take
+  `cargo test --lib --features bind-wayland-display`. It does not run the protocol tests with that
+  feature either.
+- Some stand-in tests in `src/waiting_buffers.rs` fail with the usual limit of 1024 open files
+  (three to five, from run to run), hence the `ulimit` in the checks of section 2. The tests should
+  raise the limit themselves or take fewer.
 - `target/smoke-test` could be uploaded after a failure.
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.
