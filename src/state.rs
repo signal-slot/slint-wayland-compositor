@@ -1090,6 +1090,8 @@ impl State {
         self.follow_activation();
         if std::mem::take(&mut self.shm_freed) | std::mem::take(&mut self.gpu_freed) {
             self.retry_refused();
+            // What is shown again may be under the pointer.
+            self.follow_pointer();
         }
         // Before the cursor is told, which changes when the pointer is taken from a window.
         self.leave_what_is_refused();
@@ -1300,7 +1302,14 @@ impl State {
             let popup_geometry = crate::popup_order::popup_geometry(&popup);
             let origin = location - popup_geometry.loc;
             self.collect_views(popup.wl_surface(), origin, true, &mut add);
-            input = input.merge(Rectangle::new(location, popup_geometry.size));
+            // Only as far as there is something to see of it, and that within the limits, as
+            // popups in popups can get ever further away.
+            let shown =
+                crate::popup_order::shown_bounds(popup.wl_surface(), origin, |s| self.images.contains_key(&s.id()));
+            let area = Rectangle::new(location, popup_geometry.size);
+            if let Some(area) = shown.and_then(|shown| area.intersection(shown)).and_then(within_limits) {
+                input = input.merge(area);
+            }
         }
 
         let (title, app_id) = with_states(surface, |states| {
@@ -1439,6 +1448,8 @@ impl State {
             self.cursor_changed |= self.is_cursor(&surface);
         }
         self.mark_all_dirty();
+        // What is not shown anymore does not keep the pointer.
+        self.look_under_pointer = true;
         // Dropping a large buffer can make room for a smaller one that was refused before.
         self.shm_freed |= more || self.shm_memory.total() < used;
     }
@@ -1614,6 +1625,7 @@ impl State {
 
     /// Converts the buffer of a surface into its image, unless that is what it shows.
     fn update_image(&mut self, surface: &WlSurface) {
+        let was_shown = self.images.contains_key(&surface.id());
         let Self {
             images,
             importer,
@@ -1761,6 +1773,14 @@ impl State {
             None => {}
         }
         self.forget_unused_copies(&surface.id());
+        // A popup takes the pointer only while it is shown, and this can change without a
+        // commit: its texture was made, or there is room for it again. Only for the toplevel the
+        // pointer is on: the first image of the icon of a drag, say, would otherwise have the drag
+        // told of its target before the pointer moved.
+        if was_shown != self.images.contains_key(&surface.id()) {
+            let toplevel = self.toplevel_of(surface);
+            self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| toplevel == Some(over));
+        }
     }
 
     /// Lets go of the copies of a surface whose image is none of them, or that has no image. They
@@ -1877,6 +1897,7 @@ impl State {
             // The textures go, and with them what the images refer to.
             self.drop_importer();
             self.mark_all_dirty();
+            self.look_under_pointer = true;
             self.cursor_changed = true;
             self.drag_changed |= self.drag_icon.is_some();
             self.gpu_unavailable = Some("Slint has stopped to render".into());
@@ -2170,8 +2191,9 @@ impl State {
         // The UI works relative to the window geometry, smithay relative to the surface.
         let offset = entry.window.geometry().loc.to_f64();
         let location = Point::<f64, Logical>::from((x as f64, y as f64));
-        let focus = crate::popup_order::surface_under(&entry.window, location + offset)
-            .map(|(surface, origin)| (surface, origin.to_f64() - offset));
+        let focus =
+            crate::popup_order::surface_under(&entry.window, location + offset, |s| self.images.contains_key(&s.id()))
+                .map(|(surface, origin)| (surface, origin.to_f64() - offset));
         self.pointer_over = Some((id, x, y));
         self.move_pointer(focus, location);
     }
@@ -3406,6 +3428,15 @@ fn has_content(surface: &WlSurface) -> bool {
     with_renderer_surface_state(surface, |state| state.buffer().is_some()).unwrap_or(false)
 }
 
+/// The part of an area that is within [`crate::MAX_SIZE`] in either direction, if it is any.
+fn within_limits(area: Rectangle<i32, Logical>) -> Option<Rectangle<i32, Logical>> {
+    let limit = |x: i32| x.clamp(-crate::MAX_SIZE, crate::MAX_SIZE);
+    let end = area.loc + Point::from((area.size.w, area.size.h));
+    let start = Point::<i32, Logical>::from((limit(area.loc.x), limit(area.loc.y)));
+    let size = Size::from((limit(end.x) - start.x, limit(end.y) - start.y));
+    Some(Rectangle::new(start, size)).filter(|area| !area.is_empty())
+}
+
 /// Makes the area in which a toplevel takes the pointer large enough for its subsurfaces: what
 /// each takes input in, which is all of it without an input region and nothing with an empty one.
 /// `origin` is where the main surface is in the area's coordinates.
@@ -3419,7 +3450,6 @@ fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input:
     let view_of = |states: &SurfaceData| {
         states.data_map.get::<RendererSurfaceStateUserData>().and_then(|data| data.lock().unwrap().view())
     };
-    let limit = |x: i32| x.clamp(-crate::MAX_SIZE, crate::MAX_SIZE);
     with_surface_tree_upward(
         surface,
         origin,
@@ -3435,13 +3465,7 @@ fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input:
             let Some(view) = view_of(states) else { return };
             let location = *location + view.offset;
             // The part of a rectangle of the surface that is within the limits, if it is any.
-            let placed = |area: Rectangle<i32, Logical>| {
-                let start = location + area.loc;
-                let end = start + Point::from((area.size.w, area.size.h));
-                let start = Point::<i32, Logical>::from((limit(start.x), limit(start.y)));
-                let size = Size::from((limit(end.x) - start.x, limit(end.y) - start.y));
-                Some(Rectangle::new(start, size)).filter(|area| !area.is_empty())
-            };
+            let placed = |area: Rectangle<i32, Logical>| within_limits(Rectangle::new(location + area.loc, area.size));
             let bounds = Rectangle::from_size(view.dst);
             // Nothing in a surface that is within the area makes that larger, so that the
             // rectangles of those inside of the window, like videos, are not looked at.

@@ -1,7 +1,7 @@
 //! Sizes no surface needs, claimed with the window geometry of a popup or with the destination of a
 //! viewport. Both are valid, so nobody is disconnected for them: they are cut down.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use slint_wayland_compositor::{Cursor, MAX_SIZE};
 use wayland_client::protocol::wl_output::Transform;
@@ -280,7 +280,8 @@ pub fn destination_of_other_surfaces_is_cut_down() {
         let (window, input) = match kind {
             // Without a window geometry, the window is all that its surfaces cover.
             Kind::Subsurface => (around, around),
-            Kind::Popup => ((200.0, 100.0), around),
+            // What a popup adds ends at the limit, wherever it is.
+            Kind::Popup => ((200.0, 100.0), (FAR, FAR)),
             _ => ((200.0, 100.0), (200.0, 100.0)),
         };
         assert_eq!((toplevel.width, toplevel.height), window, "window with {kind:?}");
@@ -292,7 +293,8 @@ pub fn destination_of_other_surfaces_is_cut_down() {
     }
 }
 
-/// The two together: the surface is as large as the limit, and the geometry cannot add to it.
+/// The two together: the surface is as large as the limit, and neither the geometry nor where it
+/// is can add to it.
 pub fn destination_and_geometry_of_a_popup() {
     let scene = WithPopup::new();
     let popup = scene.popup.clone();
@@ -301,7 +303,7 @@ pub fn destination_and_geometry_of_a_popup() {
         state.new_viewport(qh, surface).set_destination(i32::MAX, i32::MAX);
     });
     let toplevel = scene.set_geometry((0, 0, i32::MAX, i32::MAX));
-    assert_eq!(input_of(&toplevel), (0.0, 0.0, FAR + POPUP.0 as f32, FAR + POPUP.1 as f32));
+    assert_eq!(input_of(&toplevel), (0.0, 0.0, FAR, FAR));
 }
 
 /// Which part of the buffer is shown, and which way up, has nothing to do with the limit.
@@ -418,4 +420,173 @@ pub fn destination_can_be_unset() {
     window.fixture.settle();
     assert_eq!(window.size(), Some((80.0, FAR)));
     window.expect_no_error();
+}
+
+/// The input area of the window alone, and with the popup.
+const ALONE: (f32, f32, f32, f32) = (0.0, 0.0, 60.0, 50.0);
+const WITH_POPUP: (f32, f32, f32, f32) = (0.0, 0.0, 80.0, 60.0);
+/// Wider and higher than anything that is shown, in 80000 bytes.
+const TOO_WIDE: (i32, i32) = (20000, 1);
+const TOO_HIGH: (i32, i32) = (1, 20000);
+
+impl WithPopup {
+    /// Draws in the popup, and waits until the UI is told of so many views.
+    fn draw_popup(&self, size: (i32, i32), views: usize) -> Toplevel {
+        let popup = self.popup.clone();
+        self.client.run(move |state, qh| state.paint_on(qh, &popup.get().unwrap().0, size, |_, _| BLUE));
+        self.fixture.wait_for_toplevel("one", |t| t.views.len() == views)
+    }
+}
+
+/// The client is told nothing that makes it take such a popup away, so it keeps it. What is not
+/// shown takes no pointer from what is behind the window.
+fn popup_that_is_too_large(size: (i32, i32)) {
+    let scene = WithPopup::new();
+    assert_eq!(input_of(&scene.fixture.toplevel("one").unwrap()), WITH_POPUP);
+    let toplevel = scene.draw_popup(size, 1);
+    assert_eq!(input_of(&toplevel), ALONE, "input area with {size:?}");
+    // The window gets what the popup would have had.
+    assert_eq!(scene.enters_at(31.0, 21.0), Some((31.0, 21.0)));
+
+    let toplevel = scene.draw_popup((POPUP.2, POPUP.3), 2);
+    assert_eq!(input_of(&toplevel), WITH_POPUP);
+    assert_eq!(scene.enters_at(31.0, 21.0), Some((1.0, 1.0)));
+    assert!(scene.client.connection.protocol_error().is_none());
+}
+
+pub fn popup_that_is_too_wide_takes_no_input() {
+    popup_that_is_too_large(TOO_WIDE);
+}
+
+pub fn popup_that_is_too_high_takes_no_input() {
+    popup_that_is_too_large(TOO_HIGH);
+}
+
+pub fn popup_counts_again_when_there_is_room_for_it() {
+    let scene = WithPopup::new();
+    // A popup of 25600 bytes next to the window of 12000, and room for the window only.
+    scene.draw_popup((80, 80), 2);
+    scene.fixture.compositor.set_shm_memory_limit(30_000);
+    let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 1);
+    assert_eq!(input_of(&toplevel), ALONE);
+    assert_eq!(scene.enters_at(31.0, 21.0), Some((31.0, 21.0)));
+
+    scene.fixture.compositor.set_shm_memory_limit(1 << 20);
+    let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    assert_eq!(input_of(&toplevel), (0.0, 0.0, 110.0, 100.0));
+    assert_eq!(scene.enters_at(31.0, 21.0), Some((1.0, 1.0)));
+}
+
+/// Without a word from the UI about the pointer, or from the client.
+pub fn resting_pointer_follows_what_is_shown_of_a_popup() {
+    let scene = WithPopup::new();
+    scene.draw_popup((80, 80), 2);
+    assert_eq!(scene.enters_at(31.0, 21.0), Some((1.0, 1.0)));
+    let enters_after = |bytes: usize, views: usize| {
+        let before = scene.client.log(|log| log.pointer.len());
+        scene.fixture.compositor.set_shm_memory_limit(bytes);
+        scene.fixture.wait_for_toplevel("one", |t| t.views.len() == views);
+        scene.fixture.settle();
+        scene.client.log(|log| {
+            let entered = |event: &PointerEvent| match event {
+                PointerEvent::Enter(x, y) => Some((*x, *y)),
+                _ => None,
+            };
+            log.pointer[before..].iter().filter_map(entered).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(enters_after(30_000, 1), [(31.0, 21.0)], "onto the window");
+    assert_eq!(enters_after(1 << 20, 2), [(1.0, 1.0)], "back onto the popup");
+}
+
+/// Gives the popup a subsurface that shows a buffer of this size.
+fn add_to_popup(scene: &WithPopup, position: (i32, i32), size: (i32, i32)) {
+    let popup = scene.popup.clone();
+    scene.client.run(move |state, qh| {
+        let popup = &popup.get().unwrap().0;
+        let (surface, _) = state.subsurface_in(qh, popup, position);
+        state.paint_on(qh, &surface, size, |_, _| RED);
+        popup.commit();
+    });
+    scene.fixture.settle();
+}
+
+/// The subsurface is drawn all the same, so it takes the pointer.
+pub fn popup_that_is_not_shown_counts_for_its_subsurfaces() {
+    let scene = WithPopup::new();
+    scene.draw_popup(TOO_WIDE, 1);
+    add_to_popup(&scene, (10, 15), (30, 30));
+    let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    assert_eq!(view(&toplevel, 1), (40.0, 35.0, 30.0, 30.0));
+    assert_eq!(input_of(&toplevel), (0.0, 0.0, 70.0, 65.0));
+    assert_eq!(scene.enters_at(41.0, 37.0), Some((1.0, 2.0)));
+    // Beside it, where the popup itself would be.
+    assert_eq!(scene.enters_at(35.0, 22.0), Some((35.0, 22.0)));
+}
+
+pub fn subsurface_of_a_popup_that_is_not_shown_takes_no_input() {
+    let scene = WithPopup::new();
+    add_to_popup(&scene, (10, 15), TOO_WIDE);
+    let toplevel = scene.fixture.toplevel("one").expect("the window");
+    assert_eq!(toplevel.views.len(), 2);
+    assert_eq!(input_of(&toplevel), WITH_POPUP);
+    // Where the subsurface would be above the popup, and beyond it.
+    assert_eq!(scene.enters_at(41.0, 35.0), Some((11.0, 15.0)));
+    assert_eq!(scene.enters_at(85.0, 35.0), None);
+}
+
+/// Opens popups, each in the one before and the first in the popup of the scene, at a position
+/// relative to their parent, and draws in them.
+fn add_submenus(scene: &WithPopup, count: usize, (x, y): (i32, i32)) {
+    let popup = scene.popup.clone();
+    let made = Arc::new(Mutex::new(Vec::new()));
+    let surfaces = made.clone();
+    scene.client.run(move |state, qh| {
+        use wayland_protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
+        let mut parent = popup.get().unwrap().1.clone();
+        for _ in 0..count {
+            let positioner = state.positioner(qh);
+            positioner.set_size(20, 20);
+            positioner.set_anchor_rect(x, y, 1, 1);
+            positioner.set_anchor(Anchor::TopLeft);
+            positioner.set_gravity(Gravity::BottomRight);
+            let (surface, xdg_surface) = state.new_xdg_surface(qh);
+            state.make_popup_at(qh, &xdg_surface, Some(&parent), &positioner);
+            surface.commit();
+            surfaces.lock().unwrap().push(surface);
+            parent = xdg_surface;
+        }
+    });
+    // Where a popup is counts from its first commit after it was told. The one of the scene is
+    // among them.
+    scene.fixture.wait("their places", || scene.client.log(|log| log.popup_places.len() == count + 1));
+    scene.client.run(move |state, qh| {
+        for surface in made.lock().unwrap().iter() {
+            state.paint_on(qh, surface, (20, 20), |_, _| RED);
+        }
+    });
+    scene.fixture.settle();
+}
+
+pub fn submenu_of_a_menu_that_is_not_shown_counts() {
+    let scene = WithPopup::new();
+    scene.draw_popup(TOO_HIGH, 1);
+    add_submenus(&scene, 1, (40, 30));
+    let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    assert_eq!(view(&toplevel, 1), (70.0, 50.0, 20.0, 20.0));
+    assert_eq!(input_of(&toplevel), (0.0, 0.0, 90.0, 70.0));
+    assert_eq!(scene.enters_at(71.0, 52.0), Some((1.0, 2.0)));
+}
+
+/// Each of them is small and no further from its parent than a positioner can say, and together
+/// they get further than any surface is wide.
+pub fn popups_in_popups_end_at_the_limit() {
+    const STEP: i32 = 21830;
+    let scene = WithPopup::new();
+    add_submenus(&scene, 4, (STEP, STEP));
+    let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 6);
+    // They are drawn where they are.
+    assert_eq!(view(&toplevel, 5).0, (POPUP.0 + 4 * STEP) as f32);
+    // The third submenu reaches across the limit, and the fourth is beyond it.
+    assert_eq!(input_of(&toplevel), (0.0, 0.0, FAR, (POPUP.1 + 3 * STEP + 20) as f32));
 }
