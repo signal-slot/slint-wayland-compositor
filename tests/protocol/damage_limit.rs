@@ -191,10 +191,16 @@ fn commit_damage(fixture: &Fixture, client: &Client, surface: &WlSurface, commit
     wait_until_handled(fixture, client);
 }
 
-/// Waits until the compositor has answered what the client has sent. So many commits can take longer
-/// than `Fixture::wait()` waits: with libwayland-server, or on a machine that is busy.
+/// Waits until the compositor has answered what the client has sent. So many commits take seconds,
+/// more with libwayland-server, and more than half a minute on a machine that is busy.
 fn wait_until_handled(fixture: &Fixture, client: &Client) {
-    assert!(client.is_connected());
+    let (send, handled) = std::sync::mpsc::channel();
+    client.run(move |_, _| send.send(()).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while handled.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "timed out waiting for the commits");
+        run_event_loop_for(Duration::from_millis(5));
+    }
     fixture.settle();
 }
 
