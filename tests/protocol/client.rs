@@ -1,11 +1,13 @@
 //! A Wayland client for the tests. It lives on a thread of its own, does what the test
 //! tells it to and writes down what the compositor tells it.
 
+use std::cell::RefCell;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use wayland_client::backend::WaylandError;
@@ -1197,10 +1199,27 @@ pub struct Client {
     held: Arc<AtomicBool>,
     pub connection: Connection,
     pub log: Arc<Mutex<Log>>,
+    thread: JoinHandle<()>,
+}
+
+thread_local! {
+    /// Every client this thread has made, for `ask_all()`.
+    static CLIENTS: RefCell<Vec<CatchUp>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Asks all clients that are left whether they are up to date, see `CatchUp::ask()`. Also returns
+/// whether that is all of them, or some are held and were not asked.
+pub fn ask_all() -> (Vec<Receiver<()>>, bool) {
+    CLIENTS.with_borrow_mut(|clients| {
+        clients.retain(|client| client.commands.strong_count() > 0);
+        let answers: Vec<_> = clients.iter().filter_map(CatchUp::ask).collect();
+        let all = answers.len() == clients.len();
+        (answers, all)
+    })
 }
 
 /// Asks a client whether it is up to date.
-pub struct CatchUp {
+struct CatchUp {
     commands: Weak<Sender<Command>>,
     held: Arc<AtomicBool>,
 }
@@ -1209,7 +1228,7 @@ impl CatchUp {
     /// The answer comes, or the channel closes, once the client has run all it was told to do
     /// before, and has read all the compositor sent until it handled that. `None` if the client was
     /// dropped, or is held, as it cannot answer then.
-    pub fn ask(&self) -> Option<Receiver<()>> {
+    fn ask(&self) -> Option<Receiver<()>> {
         if self.held.load(Ordering::Relaxed) {
             return None;
         }
@@ -1308,10 +1327,12 @@ impl Client {
             outer_subsurface: None,
             catching_up: Vec::new(),
         };
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let mut queue = connection.new_event_queue::<State>();
             let qh = queue.handle();
             connection.display().get_registry(&qh, ());
+            // What came while the client had nothing to do.
+            let mut next: Option<Command> = None;
             // Ends when the compositor is gone or the test dropped its handle.
             loop {
                 // First of all this is what makes the globals known.
@@ -1337,6 +1358,9 @@ impl Client {
                 {
                     state.primary_device = Some(manager.get_device(seat, &qh, ()));
                 }
+                if let Some(command) = next.take() {
+                    command(&mut state, &qh);
+                }
                 loop {
                     match receiver.try_recv() {
                         Ok(command) => command(&mut state, &qh),
@@ -1344,15 +1368,24 @@ impl Client {
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                     }
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                // A command ends the pause, and runs after the next round trip like all others.
+                match receiver.recv_timeout(Duration::from_millis(2)) {
+                    Ok(command) => next = Some(command),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
             }
         });
-        Self { commands: Arc::new(commands), held: Default::default(), connection: handle, log }
+        let client = Self { commands: Arc::new(commands), held: Default::default(), connection: handle, log, thread };
+        let catch_up = CatchUp { commands: Arc::downgrade(&client.commands), held: client.held.clone() };
+        CLIENTS.with_borrow_mut(|clients| clients.push(catch_up));
+        client
     }
 
-    /// What `CatchUp::ask()` needs, without keeping the client.
-    pub fn catch_up_handle(&self) -> CatchUp {
-        CatchUp { commands: Arc::downgrade(&self.commands), held: self.held.clone() }
+    /// Lets go of the client like dropping it does. Its connection is closed once the thread that
+    /// is returned has finished, unless the test has kept something of it.
+    pub fn leave(self) -> JoinHandle<()> {
+        self.thread
     }
 
     /// For a command that keeps the client busy by itself, until the test says so: nobody waits

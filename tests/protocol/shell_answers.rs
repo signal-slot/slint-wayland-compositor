@@ -30,12 +30,13 @@ fn configure_for(
     request: impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static,
 ) -> Configure {
     // Nothing of what was before is still on its way.
-    fixture.settle();
+    fixture.settle_for_ticks();
     let before = client.log(|log| log.configures.len());
     client.run(request);
     fixture.wait("a configure", || client.log(|log| log.configures.len()) > before);
-    // More would come right away, or with the timer that stands in for frames.
-    fixture.settle();
+    // More would come right away, or with the timer that stands in for frames, which gives up on
+    // an answer of the UI with its second tick.
+    fixture.settle_for_ticks();
     let configures = client.log(|log| log.configures[before..].to_vec());
     assert_eq!(configures.len(), 1, "{configures:?}");
     configures[0].clone()
@@ -353,7 +354,8 @@ pub fn change_of_a_window_that_goes_leaves_nothing() {
         state.commit();
     });
     fixture.wait("the window to go", || fixture.toplevel("one").is_none());
-    fixture.settle();
+    // The change would be told without an answer by then.
+    fixture.settle_for_ticks();
     assert_eq!(client.log(|log| log.configures.len()), before);
 
     // It comes back like a new one, and what it asks for then is answered.
@@ -372,7 +374,7 @@ pub fn change_of_a_window_that_goes_leaves_nothing() {
         state.close();
     });
     fixture.wait("the window to go", || fixture.toplevel("one").is_none());
-    fixture.settle();
+    fixture.settle_for_ticks();
     client.run(|state, qh| state.show(qh, "two", 50, 50, BLUE));
     fixture.wait_for_toplevel("two", |t| !t.views.is_empty() && !t.maximized);
     let configure = configure_for(&fixture, &client, maximize);

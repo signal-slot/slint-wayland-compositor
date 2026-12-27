@@ -127,8 +127,6 @@ struct Fixture {
     input_method: Rc<RefCell<Vec<bool>>>,
     /// Every change of whether idling is inhibited.
     idle: Rc<RefCell<Vec<bool>>>,
-    /// The clients made with `client()`.
-    clients: RefCell<Vec<client::CatchUp>>,
 }
 
 /// What a UI knows about a drag.
@@ -179,14 +177,11 @@ impl Fixture {
                 Event::BufferRefused(refusal) => refused.borrow_mut().push(refusal),
             }
         });
-        let clients = RefCell::new(Vec::new());
-        Self { compositor, toplevels, cursor, text_input, drag, refusals, input_method, idle, clients }
+        Self { compositor, toplevels, cursor, text_input, drag, refusals, input_method, idle }
     }
 
     fn client(&self) -> Client {
-        let client = Client::connect(self.compositor.socket_name());
-        self.clients.borrow_mut().push(client.catch_up_handle());
-        client
+        Client::connect(self.compositor.socket_name())
     }
 
     /// A client with a window, and that window as the compositor sees it.
@@ -211,7 +206,7 @@ impl Fixture {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            run_event_loop_for(Duration::from_millis(5));
+            run_event_loop_for(Duration::from_millis(1));
         }
     }
 
@@ -246,25 +241,55 @@ impl Fixture {
         held
     }
 
-    /// Lets the event loop run for a while, for things that are expected not to happen. The
-    /// clients have done what they were told before, and know what came of it after.
-    fn settle(&self) {
+    /// Has a client disconnect, and waits until the compositor has noticed. For tests that look at
+    /// what does not happen then: `settle()` knows nothing of clients that were dropped.
+    fn disconnect(&self, client: Client) {
+        let thread = client.leave();
+        self.wait("the client to close its connection", || thread.is_finished());
+        // The compositor looks at all connections at once. By the time it has answered a client
+        // that asks from now on, it has seen that this one is closed.
+        let witness = self.client();
         self.catch_up();
-        run_event_loop_for(Duration::from_millis(150));
+        drop(witness);
+    }
+
+    /// Lets the event loop run for things that are expected not to happen. The clients have done
+    /// what they were told before, and know what came of it after. So does the compositor: what
+    /// it leaves to the next tick of its timer is done as well, but not what takes more than one
+    /// tick, see `settle_for_ticks()`.
+    fn settle(&self) {
+        // More than the 16 ms from one tick to the next. Nobody knows when a client that is held
+        // would be done, so there is a longer pause for that.
+        const TICK: Duration = Duration::from_millis(20);
+        const WHILE_HELD: Duration = Duration::from_millis(150);
+        // Twice, as a client may answer what it reads with requests of its own.
+        let all = self.catch_up() && self.catch_up();
+        run_event_loop_for(if all { TICK } else { WHILE_HELD });
         self.catch_up();
     }
 
-    /// Lets the event loop run until the clients of `client()` have run their commands and read
-    /// what the compositor sent them. Those that are held are left out. A client that a command
-    /// keeps busy by other means has to be done within 30 s.
-    fn catch_up(&self) {
-        let mut waiting: Vec<_> = self.clients.borrow().iter().filter_map(client::CatchUp::ask).collect();
+    /// The same for what the compositor does with the second tick of its timer or later: the edges
+    /// of a resize that is over are forgotten, and changes the UI has not answered are told, along
+    /// with the size a window had before.
+    fn settle_for_ticks(&self) {
+        self.settle();
+        // Three ticks.
+        run_event_loop_for(Duration::from_millis(50));
+        self.settle();
+    }
+
+    /// Lets the event loop run until the clients have run their commands and read what the
+    /// compositor sent them. Those that are held are left out, and then this returns `false`. A
+    /// client that a command keeps busy by other means has to be done within 30 s.
+    fn catch_up(&self) -> bool {
+        let (mut waiting, all) = client::ask_all();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !waiting.is_empty() {
             assert!(Instant::now() < deadline, "timed out waiting for the clients to catch up");
-            run_event_loop_for(Duration::from_millis(5));
+            run_event_loop_for(Duration::from_millis(1));
             waiting.retain(|answer| answer.try_recv() == Err(TryRecvError::Empty));
         }
+        all
     }
 }
 
@@ -1521,8 +1546,7 @@ fn input_method_that_is_connected_is_told() {
     // One that is turned away changes nothing, also when it goes.
     let second = input_method_client(&fixture);
     wait_for_input_method(&fixture, &second, &["unavailable"]);
-    drop(second);
-    fixture.settle();
+    fixture.disconnect(second);
     assert!(fixture.compositor.input_method_connected());
     assert_eq!(*fixture.input_method.borrow(), [true]);
 

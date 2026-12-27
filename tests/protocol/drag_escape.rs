@@ -176,6 +176,8 @@ pub fn gives_up_a_drag_without_a_source() {
     compositor.set_item_position(one.id, 0.0, 0.0);
     compositor.activate(one.id);
     fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
+    // The client draws in answer to being active. After the press, the drag would enter where it began.
+    fixture.settle();
     compositor.pointer_motion(one.id, 10.0, 10.0);
     compositor.pointer_button(BTN_LEFT, true);
     fixture.wait("the button", || buttons(&client).len() == 1);

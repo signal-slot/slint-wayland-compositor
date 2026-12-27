@@ -177,8 +177,8 @@ pub fn starts_the_window_over() {
     two.fixture.settle();
     let configures = two.second.log(|log| log.configures.len());
     two.hide_second();
-    two.fixture.settle();
-    // Nothing to configure before the client asks for it.
+    two.fixture.settle_for_ticks();
+    // Nothing to configure before the client asks for it, not by the timer either.
     assert_eq!(two.second.log(|log| log.configures.len()), configures);
 
     let again = map_again(&two.fixture, &two.second, "two");
@@ -248,10 +248,11 @@ pub fn ends_a_move_and_a_resize() {
         });
         two.fixture.wait_for_toplevel("two", |t| t.moving || t.resizing);
         two.hide_second();
-        two.fixture.settle();
+        // The timer ends what is left of a resize.
+        two.fixture.settle_for_ticks();
         let configures = two.second.log(|log| log.configures.len());
         two.fixture.compositor.resize_drag(two.two.id, 60.0, 40.0);
-        two.fixture.settle();
+        two.fixture.settle_for_ticks();
         assert_eq!(two.second.log(|log| log.configures.len()), configures);
 
         let again = map_again(&two.fixture, &two.second, "two");

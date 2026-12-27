@@ -28,7 +28,8 @@ fn wait_to_be_told(fixture: &Fixture, client: &Client, expected: (i32, i32, bool
     fixture.wait(&format!("a configure of {expected:?}"), || {
         client.log(|log| log.configures.last().is_some_and(|c| told(c) == expected))
     });
-    fixture.settle();
+    // Another one could follow once the timer gives up on an answer of the UI.
+    fixture.settle_for_ticks();
     assert_eq!(last_of(client), expected);
     client.log(|log| assert_sizes(&log.configures));
 }
@@ -125,7 +126,7 @@ pub fn states_before_the_first_size_come_with_that_of_the_output() {
             made.send(toplevel).unwrap();
         });
         fixture.wait("a configure", || !noted.lock().unwrap().is_empty());
-        fixture.settle();
+        fixture.settle_for_ticks();
         let configures = noted.lock().unwrap().clone();
         assert_sizes(&configures);
         assert_eq!(told(configures.last().unwrap()), (800, 600, !fullscreen, fullscreen));
@@ -211,7 +212,8 @@ pub fn size_from_before_the_request_is_told_with_it() {
         }
         // What the client has made of it follows.
         fixture.wait("the size of the client", || told.borrow().last() == Some(&after));
-        fixture.settle();
+        // The size from before is told until the second tick of the timer.
+        fixture.settle_for_ticks();
         assert_eq!(told.borrow().last(), Some(&after));
     }
 }
