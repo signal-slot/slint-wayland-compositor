@@ -41,7 +41,10 @@ impl Scene {
     /// Presses in the first window, whose client hides the pointer.
     fn press(&self) {
         self.move_to(10.0);
-        self.fixture.wait("the pointer", || self.source.log(|log| !log.pointer.is_empty()));
+        // The last one, as there may be some of a drag before. A client that has not read that the
+        // pointer is back names a serial that is too old.
+        let entered = Some(PointerEvent::Enter(10.0, 60.0));
+        self.fixture.wait("the pointer", || self.source.log(|log| log.pointer.last().cloned()) == entered);
         self.source.run(|state, qh| state.set_cursor(qh, None));
         self.fixture.wait("the pointer to be hidden", || matches!(self.cursor(), Some(Cursor::Hidden)));
         self.fixture.compositor.pointer_button(BTN_LEFT, true);
