@@ -66,6 +66,14 @@ fn activate(client: &Client, object: &ZwpTextInputV1) {
     client.run(move |state, _| object.activate(state.seat(), state.surface()));
 }
 
+/// An input method that `Fixture::settle()` waits for as well. Without that, a test that expects
+/// nothing to come of what it says could look before it has said it.
+fn typist(fixture: &Fixture) -> Client {
+    let typist = input_method_client(fixture);
+    fixture.clients.borrow_mut().push(typist.catch_up_handle());
+    typist
+}
+
 /// Sends requests of a text input from the thread of its client, in one go.
 fn say(
     fixture: &Fixture,
@@ -144,7 +152,7 @@ pub fn needs_the_keyboard() {
     fixture.settle();
     first.log.lock().unwrap().text_input.clear();
 
-    let typist = input_method_client(&fixture);
+    let typist = typist(&fixture);
     wait_for_input_method(&fixture, &typist, &["activate", "type 7 Normal", "done"]);
     // The window in the background takes nothing from the one in use.
     activate(&second, &object);
@@ -358,7 +366,7 @@ pub fn deletes_the_way_qt_counts() {
 pub fn takes_text_of_an_input_method() {
     let fixture = Fixture::new();
     let (client, _, object) = client_with_old_field(&fixture);
-    let typist = input_method_client(&fixture);
+    let typist = typist(&fixture);
     wait_for_input_method(&fixture, &typist, &["activate", "type 7 Normal", "done"]);
 
     // The state is told as a whole.
@@ -407,7 +415,7 @@ pub fn takes_text_of_an_input_method() {
 /// Two text fields of one window look the same to the compositor, except for the reset.
 pub fn reset_voids_what_is_being_typed() {
     let fixture = Fixture::new();
-    let typist = input_method_client(&fixture);
+    let typist = typist(&fixture);
     let (client, _, object) = client_with_old_field(&fixture);
     wait_for_input_method(&fixture, &typist, &["activate", "type 7 Normal", "done"]);
     say(&fixture, &client, &object, |object| object.reset());
