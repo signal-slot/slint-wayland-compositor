@@ -16,6 +16,9 @@
 //! - Not every client says when it is done with telling its state (Chromium never does): that
 //!   counts from `commit_state` or `reset` on, and otherwise from the end of the turn.
 //! - Every string is applied at once, there is no `done`.
+//! - Clients may ignore a string whose serial is older than what they did since (weston-editor
+//!   does after `reset` and `enter`). What an input method types therefore waits until the end of
+//!   the turn, for a newer state that is there to be read already.
 //! - Objects are never destroyed before their client disconnects. That is why only those that
 //!   are activated are kept.
 
@@ -34,6 +37,7 @@ use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 
+use crate::input_method::Typed;
 use crate::state::State;
 use crate::text_input::{
     char_boundary, pieces, ActiveTextInput, Edit, Pending, SurroundingText, TextInputObject, TextInputs, MAX_TEXT,
@@ -56,6 +60,8 @@ pub struct OldTextInputs {
     activated: Vec<(ZwpTextInputV1, WlSurface)>,
     /// What the client of the active one said since its state was applied.
     pending: Option<Pending>,
+    /// What an input method typed into the active one in this turn, oldest first.
+    typed: Vec<Typed>,
     /// Its surface is gone, which it is still to be told.
     left: Option<ZwpTextInputV1>,
 }
@@ -69,6 +75,10 @@ impl OldTextInputs {
 
     pub fn forget_pending(&mut self) {
         self.pending = None;
+    }
+
+    pub fn forget_typed(&mut self) {
+        self.typed.clear();
     }
 
     pub fn surface_destroyed(&mut self, surface: &WlSurface) {
@@ -191,6 +201,7 @@ impl TextInputs {
     }
 
     fn enter_old(&mut self, object: ZwpTextInputV1, surface: &WlSurface) {
+        self.send_typed();
         self.old.tell_left();
         object.enter(surface);
         self.old.forget_pending();
@@ -224,9 +235,36 @@ impl TextInputs {
     pub fn settle_old(&mut self) {
         self.old.tell_left();
         self.apply_old();
+        self.send_typed();
+    }
+
+    /// Keeps what an input method typed for `send_typed()`.
+    pub fn keep_typed(&mut self, mut typed: Typed) {
+        if self.active.as_ref().is_some_and(|active| active.surrounding.is_none()) {
+            // Nobody knew what is there to be deleted, whatever the client says meanwhile.
+            (typed.delete_before, typed.delete_after) = (0, 0);
+        }
+        self.old.typed.push(typed);
+    }
+
+    /// Sends what an input method typed, with the serial of the last state that was read.
+    pub fn send_typed(&mut self) {
+        for typed in std::mem::take(&mut self.old.typed) {
+            self.apply_typed_now(typed);
+        }
+    }
+
+    /// Whether the client says that there is another text than the one that was typed into.
+    fn has_other_text(&self) -> bool {
+        let known = self.active.as_ref().and_then(|active| active.surrounding.as_ref());
+        let said = self.old.pending.as_ref().and_then(|pending| pending.surrounding.as_ref());
+        known.is_some() && said.is_some_and(|said| said.as_ref() != known)
     }
 
     fn apply_old(&mut self) {
+        if self.has_other_text() {
+            self.send_typed();
+        }
         let Some(mut pending) = self.old.pending.take() else { return };
         // The client does not say who changed its text. If it is what was typed, it is as
         // expected.
@@ -244,7 +282,14 @@ impl TextInputs {
             // There is one seat.
             Request::Activate { surface, .. } => return self.activate_old(object, surface),
             Request::Deactivate { .. } => return self.deactivate_old(object),
-            Request::CommitState { serial } => data.serial.store(serial, Relaxed),
+            Request::CommitState { serial } => {
+                // What was typed into another text goes with the serial of that one, by which the
+                // client can tell.
+                if self.is_active(object) && self.has_other_text() {
+                    self.send_typed();
+                }
+                data.serial.store(serial, Relaxed);
+            }
             // No other client sends this without being told to by its user.
             Request::SetPreferredLanguage { .. } => data.is_qt.store(true, Relaxed),
             _ => {}
@@ -270,6 +315,8 @@ impl TextInputs {
             Request::CommitState { .. } => self.apply_old(),
             // Also between two text fields of one window, which Qt does not tell otherwise.
             Request::Reset => {
+                // It was typed into the text field as it was before.
+                self.old.forget_typed();
                 self.apply_old();
                 self.restart();
             }

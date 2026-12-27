@@ -1,5 +1,7 @@
 //! Text fields of clients that only know text-input-v1, like those of Qt 6.4 to 6.6.
 
+use std::time::Duration;
+
 use slint_wayland_compositor::{TextCursor, TextInput, TextInputHints, TextInputPurpose, Toplevel};
 use wayland_client::backend::protocol::{Argument, Message};
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -12,7 +14,8 @@ use wayland_protocols::wp::text_input::zv1::client::{
 use crate::client::{Client, State};
 use crate::hostile_requests::Scene;
 use crate::{
-    client_with_text_field, input_method_client, take_text_input, wait_for_input_method, Fixture, BLUE, BTN_LEFT, RED,
+    client_with_text_field, input_method_client, run_event_loop_for, take_text_input, wait_for_input_method, Fixture,
+    BLUE, BTN_LEFT, RED,
 };
 
 delegate_noop!(State: ignore ZwpTextInputManagerV1);
@@ -441,6 +444,96 @@ pub fn reset_voids_what_is_being_typed() {
         state.input_methods[0].commit(2);
     });
     take_text_input(&fixture, &client, &[]);
+}
+
+/// Gets something out of the thread of a client.
+fn ask<T: Send + 'static>(fixture: &Fixture, client: &Client, get: impl FnOnce(&State) -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    client.run(move |state, _| sender.send(get(state)).unwrap());
+    let got = std::cell::OnceCell::new();
+    fixture.wait("an answer of the client", || receiver.try_recv().is_ok_and(|answer| got.set(answer).is_ok()));
+    got.into_inner().unwrap()
+}
+
+/// Has the compositor read in one turn what an input method types and, after that, what the client
+/// of the text field says: both are sent before it looks. The threads of the clients are kept from
+/// sending anything of their own, which would decide who is read first.
+fn in_one_turn(fixture: &Fixture, (typist, typed): (&Client, impl FnOnce()), (client, said): (&Client, impl FnOnce())) {
+    fixture.settle();
+    let held = [fixture.keep_busy(typist), fixture.keep_busy(client)];
+    // Whatever they sent before.
+    run_event_loop_for(Duration::from_millis(20));
+    typed();
+    typist.connection.flush().unwrap();
+    said();
+    client.connection.flush().unwrap();
+    run_event_loop_for(Duration::from_millis(20));
+    drop(held);
+    fixture.settle();
+}
+
+/// weston-editor ignores a string with a serial from before it was told `enter`, which it answers
+/// with its state. What an input method types must not be lost because it is as fast as that.
+pub fn typed_text_has_the_serial_that_was_read() {
+    let fixture = Fixture::new();
+    let (client, _, object) = client_with_old_field(&fixture);
+    let typist = typist(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 7 Normal", "done"]);
+    let input_method = ask(&fixture, &typist, |state| state.input_methods[0].clone());
+    let seat = ask(&fixture, &client, |state| state.seat().clone());
+    let typed = |text: &str, serial| {
+        input_method.delete_surrounding_text(1, 0);
+        input_method.commit_string(text.into());
+        input_method.commit(serial);
+    };
+    let state = |text: &str, cursor, serial| {
+        object.set_surrounding_text(text.into(), cursor, cursor);
+        object.commit_state(serial);
+    };
+
+    // The first state. The input method did not know the text, so nothing of it is deleted.
+    in_one_turn(&fixture, (&typist, || typed("a", 1)), (&client, || state("xy", 1, 1)));
+    take_text_input(&fixture, &client, &["commit a serial 1"]);
+    let first = ["surrounding \"xy\" 1 1", "cause InputMethod", "type 7 Normal", "done"];
+    wait_for_input_method(&fixture, &typist, &first);
+    // What it says next is as expected, "xa|y", and has another serial.
+    in_one_turn(&fixture, (&typist, || typed("b", 2)), (&client, || state("xay", 2, 2)));
+    take_text_input(&fixture, &client, &["delete -1 1", "commit b serial 2"]);
+    let second = ["surrounding \"xay\" 2 2", "cause InputMethod", "type 7 Normal", "done"];
+    wait_for_input_method(&fixture, &typist, &second);
+
+    // Another text than the one it was typed into: the serial tells, and the client decides.
+    in_one_turn(&fixture, (&typist, || typed("c", 3)), (&client, || state("other", 5, 3)));
+    take_text_input(&fixture, &client, &["delete -1 1", "commit c serial 2"]);
+    let other = ["surrounding \"other\" 5 5", "cause Other", "type 7 Normal", "done"];
+    wait_for_input_method(&fixture, &typist, &other);
+
+    // It arrives before the client is told that the text field is left.
+    in_one_turn(&fixture, (&typist, || typed("d", 4)), (&client, || object.deactivate(&seat)));
+    take_text_input(&fixture, &client, &["delete -1 1", "commit d serial 3", "leave"]);
+}
+
+/// What was typed may be for another text field than the one there is after the reset, also if
+/// it was read before that.
+pub fn reset_voids_what_was_typed_in_the_same_turn() {
+    let fixture = Fixture::new();
+    let (client, _, object) = client_with_old_field(&fixture);
+    let typist = typist(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 7 Normal", "done"]);
+    let input_method = ask(&fixture, &typist, |state| state.input_methods[0].clone());
+    let typed = |text: &str, serial| {
+        input_method.commit_string(text.into());
+        input_method.commit(serial);
+    };
+    let said = || {
+        object.set_surrounding_text("second".into(), 6, 6);
+        object.reset();
+        object.commit_state(1);
+    };
+    in_one_turn(&fixture, (&typist, || typed("for the first", 1)), (&client, said));
+    take_text_input(&fixture, &client, &[]);
+    typed("for the second", 3);
+    take_text_input(&fixture, &client, &["commit for the second serial 1"]);
 }
 
 pub fn makes_way_for_version_3() {
