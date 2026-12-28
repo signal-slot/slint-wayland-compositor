@@ -118,6 +118,7 @@ mod several_windows;
 mod shell_answers;
 mod stale_keys;
 mod view_rows;
+mod window_measure;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -3798,6 +3799,7 @@ const TESTS: &[(&str, fn())] = &[
         resize_drift::own_size_after_the_item_moved_before_the_release_is_read,
     ),
     ("resize_drift_size_that_never_comes_moves_nothing", resize_drift::size_that_never_comes_moves_nothing),
+    ("resize_drift_subsurfaces_that_swap_sizes_move_nothing", resize_drift::subsurfaces_that_swap_sizes_move_nothing),
     ("late_client_ends_its_resize_with_the_last_size_twice", resize_drift::late_client_with_the_last_size_twice),
     ("late_client_ends_its_resize_with_a_new_last_size", resize_drift::late_client_with_a_new_last_size),
     ("late_client_ends_its_resize_within_the_limit", resize_drift::late_client_that_never_gets_there),
@@ -5019,6 +5021,11 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_receive_of_a_drop", hostile_receive::drop_of_a_drag),
     ("hostile_receive_every_type_of_a_busy_client", hostile_receive::every_type_of_a_busy_client),
     ("hostile_receive_again_and_again", hostile_receive::again_and_again),
+    ("window_measure_subsurfaces_swap_sizes", window_measure::subsurfaces_swap_sizes),
+    ("window_measure_swapped_size_is_asked_for", window_measure::swapped_size_is_asked_for),
+    ("window_measure_size_with_new_content_is_asked_for", window_measure::size_with_new_content_is_asked_for),
+    ("window_measure_refused_subsurface_changes_nothing", window_measure::refused_subsurface_changes_nothing),
+    ("window_measure_press_nobody_was_given_ends", window_measure::press_nobody_was_given_ends),
     ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),
 ];
 

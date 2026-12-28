@@ -909,9 +909,11 @@ impl State {
         match buffer_type(buffer) {
             Some(BufferType::Shm) => {
                 let size = shm_layout(&data).and_then(|layout| layout.bytes()).filter(|_| is_small_enough(buffer));
-                size.is_some_and(|size| {
-                    self.shm_memory.of_others(surface).saturating_add(size) <= self.shm_memory_limit
-                })
+                // Others may be about to need less, as with the same commit, so what they take now says
+                // little. One that is refused after all is taken out by `measure_again()`. If it was
+                // refused before, it may well be again, and every commit would look like a new size.
+                let others = if self.refused.contains_key(&id) { self.shm_memory.of_others(surface) } else { 0 };
+                size.is_some_and(|size| others.saturating_add(size) <= self.shm_memory_limit)
             }
             Some(BufferType::SinglePixel) => true,
             _ => self.importer.is_some() && !self.refused.contains_key(&id),
@@ -3604,13 +3606,20 @@ impl State {
         }
     }
 
-    /// Takes the pointer from a toplevel that is minimized, hidden, refused or gone, and ends the press that was
-    /// given to it: the item that got it is gone as well, so the UI may never tell that the button is
-    /// up, and the next press would be taken for this one. If it does tell, that changes nothing.
+    /// Takes the pointer from a toplevel that is minimized, hidden, refused or gone, and ends the
+    /// press that was given to it, or to nobody where it takes no input: the item that got it is gone
+    /// as well, so the UI may never tell that the button is up, and the next press would be taken for
+    /// this one. If it does tell, that changes nothing.
     ///
     /// A drag that began with the press goes on, and needs its release.
     fn end_pointer_use(&mut self, id: u32) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        // A press where the toplevel takes no input was given to nobody, but its item got it all the same.
+        let is_untold = self.pressed_toplevel.is_none()
+            && self.pointer_over.is_some_and(|(over, ..)| over == id)
+            && !self.buttons_down.is_empty()
+            && !self.has_drag_grab()
+            && !self.drag_given_up;
         // First, so that the grab of the press does not give the pointer back when it ends.
         // One that is left out of a drag would get the pointer when the drag is over.
         if [self.pointer_over, self.kept_from_drag].iter().flatten().any(|(over, ..)| *over == id) {
@@ -3625,7 +3634,7 @@ impl State {
         if self.pointer_taken_from == Some(id) {
             self.pointer_taken_from = None;
         }
-        if self.pressed_toplevel != Some(id) {
+        if self.pressed_toplevel != Some(id) && !is_untold {
             return;
         }
         self.pressed_toplevel = None;

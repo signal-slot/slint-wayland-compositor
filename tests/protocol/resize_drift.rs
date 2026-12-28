@@ -4,6 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use slint::ComponentHandle;
@@ -233,6 +234,43 @@ pub fn size_that_never_comes_moves_nothing() {
     shown.fixture.wait("the late size", || shown.size() == (220.0, 110.0));
     shown.fixture.settle();
     assert_eq!(shown.moved(), (0.0, 0.0));
+}
+
+/// Two subsurfaces wider than the window swap their widths in one commit, near the limit on shared
+/// memory: the window is as wide as before, so neither its size nor its place changes.
+pub fn subsurfaces_that_swap_sizes_move_nothing() {
+    let shown = Shown::resized_by(ResizeEdge::TopLeft);
+    let subsurfaces = Arc::new(OnceLock::new());
+    let made = subsurfaces.clone();
+    shown.fixture.run_at_once(&shown.client, move |state, qh| {
+        state.follow_size = false;
+        let new = |width| {
+            let (surface, _) = state.subsurface_in(qh, state.surface(), (0, 0));
+            state.paint_on(qh, &surface, (width, 10), |_, _| BLUE);
+            surface
+        };
+        assert!(made.set([new(300), new(10)]).is_ok());
+        state.commit();
+    });
+    shown.fixture.wait("the wide subsurface", || shown.size() == (300.0, 100.0));
+    shown.fixture.settle();
+    let moved = shown.moved();
+    // 80000 bytes of the window, 12000 and 400.
+    shown.fixture.compositor.set_shm_memory_limit(100_000);
+    let widths = Rc::new(RefCell::new(Vec::new()));
+    let tell = widths.clone();
+    *shown.told.borrow_mut() = Box::new(move |toplevel| tell.borrow_mut().push(toplevel.width));
+    shown.fixture.run_at_once(&shown.client, move |state, qh| {
+        let [first, second] = subsurfaces.get().unwrap();
+        state.paint_on(qh, first, (10, 10), |_, _| BLUE);
+        state.paint_on(qh, second, (300, 10), |_, _| BLUE);
+        state.commit();
+    });
+    shown.fixture.wait("the swap", || !widths.borrow().is_empty());
+    shown.fixture.settle();
+    assert!(shown.item.get_resizing());
+    assert!(widths.borrow().iter().all(|width| *width == 300.0), "widths: {:?}", widths.borrow());
+    assert_eq!((shown.size(), shown.moved()), ((300.0, 100.0), moved));
 }
 
 /// How long a client has for the last size, or for its next answer, in the compositor.
