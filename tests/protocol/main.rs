@@ -4890,6 +4890,31 @@ const TESTS: &[(&str, fn())] = &[
         hostile_sizes::submenu_of_a_menu_that_is_not_shown_counts,
     ),
     ("hostile_sizes_popups_in_popups_end_at_the_limit", hostile_sizes::popups_in_popups_end_at_the_limit),
+    (
+        "hostile_sizes_popup_is_not_moved_by_a_subsurface_that_is_not_shown",
+        hostile_sizes::popup_is_not_moved_by_a_subsurface_that_is_not_shown,
+    ),
+    (
+        "hostile_sizes_subsurface_that_is_not_shown_takes_no_input",
+        hostile_sizes::subsurface_that_is_not_shown_takes_no_input,
+    ),
+    (
+        "hostile_sizes_subsurface_that_is_not_shown_makes_no_window_larger",
+        hostile_sizes::subsurface_that_is_not_shown_makes_no_window_larger,
+    ),
+    ("hostile_sizes_window_geometry_ends_with_what_is_shown", hostile_sizes::window_geometry_ends_with_what_is_shown),
+    (
+        "hostile_sizes_window_follows_the_limit_that_hides_its_subsurface",
+        hostile_sizes::window_follows_the_limit_that_hides_its_subsurface,
+    ),
+    (
+        "hostile_sizes_subsurface_in_one_that_is_not_shown_counts",
+        hostile_sizes::subsurface_in_one_that_is_not_shown_counts,
+    ),
+    (
+        "hostile_sizes_subsurface_that_is_not_shown_changes_no_size_that_is_asked_for",
+        hostile_sizes::subsurface_that_is_not_shown_changes_no_size_that_is_asked_for,
+    ),
     ("hostile_objects_as_many_as_allowed_and_one_more", hostile_objects::as_many_as_allowed_and_one_more),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),

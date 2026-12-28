@@ -425,6 +425,12 @@ pub fn is_showable(buffer: &WlBuffer) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether a wl_shm buffer is small enough to be shown, from what the client said about it. Unlike
+/// [`is_showable`] this does not touch its memory, so that no client is ended for it.
+pub fn is_small_enough(buffer: &WlBuffer) -> bool {
+    with_buffer_contents(buffer, |_, len, data: BufferData| extent(len, &data).is_some()).unwrap_or(false)
+}
+
 /// Copies the part of a wl_shm buffer that its layout names into an image, upright. Returns
 /// `None` for anything else, and for buffers that, with all their pixels, are larger than
 /// [`MAX_DIMENSION`] or [`MAX_SHM_PIXELS`].

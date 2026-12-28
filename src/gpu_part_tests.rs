@@ -772,6 +772,76 @@ fn the_row_goes_when_the_import_fails() {
     assert_eq!(surfaces(&w.told()), [w.main.server.id()]);
 }
 
+/// Without a window geometry, the window is as large as its surfaces. That is the case from the commit
+/// on, and not once with the commit and again with the frame. Only what is there takes the pointer.
+#[test]
+fn a_window_has_its_size_before_the_texture_of_a_subsurface() {
+    let Some(mut w) = Window::new() else { return };
+    let (width, height) = (WIDTH as i32, HEIGHT as i32);
+    let measure = |w: &Window| {
+        let entry = &w.f.state.toplevels[0];
+        let (geometry, input) = (entry.window.geometry(), w.f.state.input_area(entry));
+        ((geometry.loc.x, geometry.size.w, geometry.size.h), (input.loc.x, input.size.w, input.size.h))
+    };
+    let id = w.f.state.toplevels[0].id;
+    let under_pointer = |w: &mut Window| {
+        w.f.state.pointer_motion(id, 1.0, 1.0);
+        w.f.state.seat.get_pointer().unwrap().current_focus()
+    };
+    let new = w.subsurface(&w.main.client.clone(), -3, 0);
+    let large = (-3, width + 3, height);
+    assert_eq!(measure(&w).0, (0, width, height));
+
+    let buffer = w.f.buffer_without_texture();
+    w.put(&new.server, &buffer);
+    w.commit();
+    assert_waits(&w.told()[1], &new.server);
+    assert_eq!(measure(&w), (large, (0, width + 3, height)));
+    assert_eq!(under_pointer(&mut w), None, "of what is not there yet");
+    w.f.make_texture(&buffer, 1, false);
+    w.frame();
+    assert_eq!(measure(&w), (large, (0, width + 3, height)));
+    assert_eq!(under_pointer(&mut w), Some(new.server.clone()));
+
+    // The next buffer waits with the image of the first still there.
+    let without_texture = w.f.buffer_without_texture();
+    w.put(&new.server, &without_texture);
+    w.commit();
+    w.told();
+    assert_eq!(measure(&w).0, large);
+    // It cannot be imported, and so there is nothing left.
+    w.frame();
+    assert_eq!(measure(&w).0, (0, width, height));
+    assert_eq!(under_pointer(&mut w), Some(w.main.server.clone()));
+}
+
+/// With a window geometry a subsurface outside of it adds to the input area once it is shown.
+#[test]
+fn a_border_takes_input_with_its_texture() {
+    let Some(mut w) = Window::new() else { return };
+    let (width, height) = (WIDTH as i32, HEIGHT as i32);
+    let main = w.main.server.clone();
+    with_states(&main, |states| {
+        // Applied with the commits below.
+        states.cached_state.get::<SurfaceCachedState>().pending().geometry =
+            Some(Rectangle::from_size((width, height).into()));
+    });
+    let measure = |w: &Window| {
+        let entry = &w.f.state.toplevels[0];
+        (entry.window.geometry(), w.f.state.input_area(entry))
+    };
+    let window = Rectangle::from_size((width, height).into());
+    let border = w.subsurface(&w.main.client.clone(), -3, 0);
+    let buffer = w.f.buffer_without_texture();
+    w.put(&border.server, &buffer);
+    w.commit();
+    w.told();
+    assert_eq!(measure(&w), (window, window));
+    w.f.make_texture(&buffer, 1, false);
+    w.frame();
+    assert_eq!(measure(&w), (window, Rectangle::new((-3, 0).into(), (width + 3, height).into())));
+}
+
 /// It does not wait for a texture anymore then, and must not keep an empty row until a frame.
 #[test]
 fn the_row_goes_when_shared_memory_is_refused_instead() {

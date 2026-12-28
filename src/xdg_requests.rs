@@ -123,7 +123,8 @@ impl Dispatch<XdgSurface, XdgSurfaceUserData> for State {
         data_init: &mut DataInit<'_, Self>,
     ) {
         // An extreme geometry needs no limit: it is cut down to what the surfaces cover, with sums
-        // that cannot overflow, by smithay for a toplevel and by `popup_geometry()` for a popup.
+        // that cannot overflow, by `MeasuredWindow::geometry()` for a toplevel and by
+        // `popup_geometry()` for a popup.
         if let xdg_surface::Request::SetWindowGeometry { width, height, .. } = request {
             if width <= 0 || height <= 0 {
                 surface.post_error(xdg_surface::Error::InvalidSize, "the size of the window geometry is not positive");
