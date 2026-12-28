@@ -2691,6 +2691,7 @@ version = "0.1.0"
 dependencies = [
  "i-slint-backend-testing",
  "i-slint-core",
+ "libc",
  "slint",
  "slint-build",
  "slint-wayland-compositor",
