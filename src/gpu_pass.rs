@@ -144,7 +144,7 @@ impl Matrix {
 
     /// What Cr adds to red, what Cb and what Cr take from green, and what Cb adds to blue, with
     /// the brightness from 0 to 1 and Cb and Cr from -0.5 to 0.5.
-    fn coefficients(self) -> [f32; 4] {
+    pub fn coefficients(self) -> [f32; 4] {
         // The shares of red and blue in the brightness, from the standards.
         let (red, blue) = match self {
             Self::Bt601 => (0.299, 0.114),

@@ -776,6 +776,12 @@ impl ShmPools {
         Ok(())
     }
 
+    /// The bytes of a pool, which are those smithay has mapped of it. `None` if there is no such
+    /// pool.
+    pub fn pool_size(&self, pool: &ObjectId) -> Option<usize> {
+        self.pools.get(pool).map(|pool| pool.size.load(Ordering::Relaxed))
+    }
+
     pub fn pool_destroyed(&mut self, pool: &ObjectId) {
         self.pools.remove(pool);
     }

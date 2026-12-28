@@ -18,6 +18,10 @@ use smithay::wayland::compositor::{
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
+/// Buffers in NV12, which get here as ones in a format that stands in for it.
+#[path = "nv12_shm.rs"]
+pub mod nv12_shm;
+
 /// The shm formats that [`image_from_buffer`] understands.
 ///
 /// Do not add others without knowing what clients do with them. With Rgb565 or one of the
@@ -425,6 +429,15 @@ fn extent(len: usize, data: &BufferData) -> Option<Extent> {
     (end <= len).then_some(Extent { width, height, offset, stride, row, end, opaque, red_first })
 }
 
+/// The end of the bytes that are read of a wl_shm buffer in a pool of `len` bytes, or `None` if
+/// such a buffer is not shown.
+fn end_of_shown(len: usize, data: &BufferData) -> Option<usize> {
+    if data.format == nv12_shm::STAND_IN {
+        return nv12_shm::end(len, data);
+    }
+    extent(len, data).map(|extent| extent.end)
+}
+
 /// Whether a wl_shm buffer would be shown if there was room for its copy: it is not too large,
 /// and it can be read.
 ///
@@ -432,11 +445,11 @@ fn extent(len: usize, data: &BufferData) -> Option<Extent> {
 /// its end. smithay ends the client then, as it does when it finds out while converting.
 pub fn is_showable(buffer: &WlBuffer) -> bool {
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
-        let Some(extent) = extent(len, &data) else { return false };
+        let Some(end) = end_of_shown(len, &data) else { return false };
         // SAFETY: smithay keeps the pool mapped for the duration of the callback and `end`,
         // which is not zero, was checked against `len`. The client can change the byte at any
         // time, so it is read as volatile and not looked at.
-        unsafe { ptr.add(extent.end - 1).read_volatile() };
+        unsafe { ptr.add(end - 1).read_volatile() };
         true
     })
     .unwrap_or(false)
@@ -445,7 +458,7 @@ pub fn is_showable(buffer: &WlBuffer) -> bool {
 /// Whether a wl_shm buffer is small enough to be shown, from what the client said about it. Unlike
 /// [`is_showable`] this does not touch its memory, so that no client is ended for it.
 pub fn is_small_enough(buffer: &WlBuffer) -> bool {
-    with_buffer_contents(buffer, |_, len, data: BufferData| extent(len, &data).is_some()).unwrap_or(false)
+    with_buffer_contents(buffer, |_, len, data: BufferData| end_of_shown(len, &data).is_some()).unwrap_or(false)
 }
 
 /// Copies the part of a wl_shm buffer that its layout names into an image, upright. Returns
@@ -463,6 +476,12 @@ pub fn is_small_enough(buffer: &WlBuffer) -> bool {
 pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option<Previous>) -> Option<Image> {
     let part = layout.part;
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
+        if data.format == nv12_shm::STAND_IN {
+            // SAFETY: smithay keeps the pool mapped for the duration of the callback, and what is
+            // read of it is checked against `len`.
+            let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+            return nv12_shm::image(src, &data, part, layout.transform);
+        }
         let mut extent = extent(len, &data)?;
         extent.opaque |= layout.opaque;
         if part.right > extent.width || part.bottom > extent.height {
