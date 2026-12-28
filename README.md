@@ -153,12 +153,13 @@ rustflags = ["-C", "target-feature=-crt-static"]
 Without it the build does not find `-lxkbcommon` and `-lfontconfig`. A statically linked compositor
 is no option, as it cannot load the libraries of the window system.
 
-On 32-bit targets, where a process has few addresses, the shared memory pools of one client may
-take 512 MiB and those of all clients 1 GiB, a client that asks for more is disconnected, and the
-default of `Compositor::set_shm_memory_limit()` is 512 MiB instead of 1 GiB.
-
-Of 32-bit targets only i686 was run, on a 64-bit kernel, with the unit and protocol tests of the
-library: nothing was run there with a Slint renderer or a GPU driver, and nothing on 32-bit ARM.
+On 32-bit targets, where a process has few addresses, the shared memory pools of one connection may
+take 512 MiB and those of all connections 1 GiB, and one that asks for more is disconnected (so two
+can take all of it, and others that then ask are disconnected while the compositor goes on); the
+default of `Compositor::set_shm_memory_limit()` is 512 MiB instead of 1 GiB, and an application
+that raises it can still run out of addresses. Of these targets only i686 was run, on a 64-bit
+kernel, with the unit and protocol tests of the library, without a Slint renderer, a GPU driver or
+`bind-wayland-display`; armv7 was only type-checked, and nothing was run on 32-bit hardware.
 
 ## Slint versions
 
