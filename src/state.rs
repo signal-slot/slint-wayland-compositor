@@ -1344,6 +1344,21 @@ impl State {
             self.queue(Event::InputMethodConnectedChanged(connected));
         }
         self.note_gone_driver_buffers();
+        self.answer_without_content();
+    }
+
+    /// Tells toplevels that still have no content at the end of the turn what they asked to be. The
+    /// UI does not know them, so nobody else answers, and a client may take the size it has been
+    /// told by the end of its next round trip for that of its first content, as SDL 2 does. What is
+    /// asked for along with the first content waits for the UI: it has content by now.
+    fn answer_without_content(&mut self) {
+        for entry in self.toplevels.iter_mut().filter(|entry| !entry.mapped) {
+            entry.unanswered = None;
+            // For a client that is behind, `send_frames()` does it.
+            if entry.toplevel().is_initial_configure_sent() && !is_behind(entry.surface()) {
+                entry.send_pending_configure(self.output_size);
+            }
+        }
     }
 
     /// Keys and the pointer must not go on into what cannot be seen, because its buffer is
@@ -3687,7 +3702,8 @@ impl State {
 
     /// Sets what a toplevel is to be. Without `send` the client learns about it together
     /// with the size the UI answers with, or with the second tick of the timer from then on if there
-    /// is no answer. With `send`, it is told right away unless such a request still waits.
+    /// is no answer. With `send`, it is told right away unless such a request still waits. A toplevel
+    /// without content is told at the end of the turn, see [`State::answer_without_content`].
     ///
     /// Clients are promised a configure for each of these requests. If nothing is left that it
     /// could go out with, it is sent here: the client asked for what is the case already, or it

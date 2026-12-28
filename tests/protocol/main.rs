@@ -3980,6 +3980,7 @@ const TESTS: &[(&str, fn())] = &[
     ("shell_change_waits_when_the_ui_sets_the_state", shell_answers::change_waits_when_the_ui_sets_the_state),
     ("shell_change_waits_while_the_window_is_resized", shell_answers::change_waits_while_the_window_is_resized),
     ("shell_change_waits_when_a_resize_ends", shell_answers::change_waits_when_a_resize_ends),
+    ("shell_change_before_the_first_content_is_answered", shell_answers::change_before_the_first_content_is_answered),
     ("shell_changes_without_an_answer_are_told", shell_answers::changes_without_an_answer_are_told),
     ("shell_change_of_a_window_that_goes_leaves_nothing", shell_answers::change_of_a_window_that_goes_leaves_nothing),
     ("shell_change_the_ui_takes_back_is_answered", shell_answers::change_the_ui_takes_back_is_answered),
