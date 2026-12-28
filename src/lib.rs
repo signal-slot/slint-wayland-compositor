@@ -773,9 +773,10 @@ impl Compositor {
     pub fn new() -> Result<Self, Error> {
         let io_error = |e: std::io::Error| Error::Display(e.to_string());
         // With `bind-wayland-display`, creating the display loads libwayland-server and lets it
-        // open descriptors. Without enough of them wayland-sys remembers for good that the
-        // library cannot be loaded, and wayland-backend panics. Fail here instead: these two
-        // pairs are four descriptors.
+        // open descriptors. Either can fail for lack of them: wayland-sys remembers a failed
+        // attempt to load the library for good, so no later compositor could be made, and
+        // wayland-backend panics when the loaded library cannot create a display. Fail here
+        // instead: these two pairs are four descriptors.
         let spare = (UnixStream::pair().map_err(io_error)?, UnixStream::pair().map_err(io_error)?);
         drop(spare);
         let mut display = Display::<State>::new().map_err(|e| Error::Display(e.to_string()))?;
