@@ -395,6 +395,9 @@ mod tests {
     const PARAMS: u32 = 4;
     const NEXT: u32 = 5;
 
+    /// Offered besides the linear modifier.
+    const TILED: Modifier = Modifier::Broadcom_vc4_t_tiled;
+
     thread_local! {
         /// Has the files of the tests on this thread pass for dmabufs, which cannot be made
         /// everywhere.
@@ -425,11 +428,20 @@ mod tests {
 
     impl Server {
         fn new() -> Self {
+            Self::with_device(Some(0))
+        }
+
+        fn with_device(device: Option<libc::dev_t>) -> Self {
             let display = Display::new().unwrap();
-            let mut state = State::new(display.handle());
-            let format = Format { code: Fourcc::Xrgb8888, modifier: Modifier::Linear };
-            state.offer_dmabufs(0, vec![format]).unwrap();
-            Self { display, state }
+            let state = State::new(display.handle());
+            let mut server = Self { display, state };
+            server.offer(device);
+            server
+        }
+
+        fn offer(&mut self, device: Option<libc::dev_t>) {
+            let format = |modifier| Format { code: Fourcc::Xrgb8888, modifier };
+            self.state.offer_dmabufs(device, vec![format(Modifier::Linear), format(TILED)]).unwrap();
         }
 
         /// A client with an object for the parameters of a buffer.
@@ -438,6 +450,14 @@ mod tests {
         }
 
         fn connect_with_version(&mut self, version: u32) -> TestClient {
+            let (client, _, events) = self.bind(version);
+            // What is offered is told by feedback from version 4 on.
+            assert!(version < 4 || events.is_empty(), "{events:?}");
+            client
+        }
+
+        /// The same, with the version of the global and what the client is told when it binds it.
+        fn bind(&mut self, version: u32) -> (TestClient, u32, Vec<Message>) {
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
             let client = self.display.handle().insert_client(server, Arc::new(ClientState::default())).unwrap();
@@ -451,8 +471,8 @@ mod tests {
             let bind = [&[global.2[0], interface.len() as u32][..], &words, &[version, DMABUF]].concat();
             client.send(REGISTRY, 0, &bind, None);
             client.send(DMABUF, 1, &[PARAMS], None);
-            assert_eq!(self.dispatch(&mut client), []);
-            client
+            let told = self.dispatch(&mut client);
+            (client, *global.2.last().unwrap(), told)
         }
 
         /// Has the requests handled and returns the answers to this client.
@@ -834,6 +854,125 @@ mod tests {
         client.send(PARAMS, 0, &[], None);
         assert_eq!(error(&server.dispatch(&mut client)), None);
         assert_eq!(client.planes(|planes| planes.params.len()), 0);
+    }
+
+    #[test]
+    fn without_a_device_version_3_tells_the_formats() {
+        let format = Fourcc::Xrgb8888 as u32;
+        let modifier = |modifier| {
+            let modifier = u64::from(modifier);
+            (DMABUF, 1, vec![format, (modifier >> 32) as u32, modifier as u32])
+        };
+        // From version 3 on a client is told the modifiers, before that only the format.
+        let told = [
+            (1, vec![(DMABUF, 0, vec![format])]),
+            (3, vec![modifier(Modifier::Linear), modifier(TILED)]),
+            (4, vec![]),
+            (5, vec![]),
+        ];
+        for (device, version) in [(None, 3), (Some(0), 5)] {
+            let mut server = Server::with_device(device);
+            assert_eq!(server.state.dmabuf_feedback.is_some(), device.is_some());
+            for (bound, expected) in told.iter().filter(|(bound, _)| *bound <= version) {
+                let (_, announced, events) = server.bind(*bound);
+                assert_eq!((announced, &events), (version, expected), "{device:?}, version {bound}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_dmabufs_are_reported_once() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let no = |reason: &str| Err(reason.to_string());
+
+        // This can be asked for.
+        assert_eq!(state.note_gpu_support(no("one"), no("other")), None);
+        assert_eq!(state.gpu_unavailable.as_deref(), Some("no dmabufs (one), no protocol of the driver (other)"));
+
+        assert_eq!(state.note_gpu_support(Ok(()), no("other")), None);
+        assert_eq!(state.gpu_unavailable, None);
+
+        let message = state.note_gpu_support(no("the reason"), Ok(())).unwrap();
+        assert!(message.ends_with(": the reason"), "{message}");
+        assert_eq!(state.gpu_unavailable, None);
+        assert_eq!(state.note_gpu_support(no("the reason"), Ok(())), None);
+    }
+
+    #[test]
+    fn requests_are_checked_the_same_without_a_device() {
+        type Planes<'a> = &'a [(u32, u32, Modifier)];
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let linear = Modifier::Linear;
+        let (rgb, nv12, none) = (Fourcc::Xrgb8888, Fourcc::Nv12, DmabufFlags::empty());
+        let cases: [(Planes, _, _, _, _); 8] = [
+            (&[(0, 0, linear)], (0, 64), rgb, none, Error::InvalidDimensions),
+            (&[(0, 0, linear)], (64, -1), rgb, none, Error::InvalidDimensions),
+            (&[], (64, 64), rgb, none, Error::Incomplete),
+            (&[(1, 0, linear)], (64, 64), rgb, none, Error::Incomplete),
+            (&[(0, 0, linear), (0, 0, linear)], (64, 64), rgb, none, Error::PlaneSet),
+            (&[(0, 2 << 20, linear)], (64, 64), rgb, none, Error::OutOfBounds),
+            (&[(0, 0, linear)], (64, 64), Fourcc::Abgr8888, none, Error::InvalidFormat),
+            (&[(0, 0, linear), (1, 0, linear)], (64, 64), nv12, DmabufFlags::INTERLACED, Error::InvalidWlBuffer),
+        ];
+        for (device, version) in [(None, 3), (Some(0), 5)] {
+            for (planes, (width, height), format, flags, expected) in cases {
+                let mut server = Server::with_device(device);
+                let mut client = server.connect_with_version(version);
+                for (number, offset, modifier) in planes {
+                    client.add_numbered_plane(*number, *offset, 256, *modifier);
+                }
+                client.create_with(width, height, format, flags, true);
+                let answer = error(&server.dispatch(&mut client));
+                assert_eq!(answer, Some((PARAMS, expected as u32)), "{device:?}, {planes:?}, {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_that_is_no_dmabuf_is_refused_without_a_device() {
+        let mut server = Server::with_device(None);
+        let mut client = server.connect_with_version(3);
+        client.add_plane(0, 256);
+        client.create(64, 64, false);
+        assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])]);
+    }
+
+    #[test]
+    fn feedback_cannot_be_asked_for_without_a_device() {
+        let mut server = Server::with_device(None);
+        let mut client = server.connect_with_version(3);
+        client.send(DMABUF, 2, &[NEXT], None);
+        // `wl_display.invalid_method`, for which the implementations name different objects.
+        assert_eq!(error(&server.dispatch(&mut client)).map(|(_, code)| code), Some(1));
+        // The others are still served.
+        assert_eq!(server.bind(3).1, 3);
+    }
+
+    #[test]
+    fn global_can_change_its_version_with_the_context() {
+        for (before, after) in [(None, None), (None, Some(0)), (Some(0), None)] {
+            let version = |device: Option<_>| if device.is_some() { 5 } else { 3 };
+            let mut server = Server::with_device(before);
+            let mut early = server.connect_with_version(version(before));
+            server.state.rendering_teardown();
+            server.offer(after);
+            let (mut late, announced, _) = server.bind(version(after));
+            assert_eq!(announced, version(after));
+
+            // Who has bound the global that is gone may still use it.
+            for (client, device) in [(&mut early, before), (&mut late, after)] {
+                server.dispatch(client);
+                if device.is_some() {
+                    client.send(DMABUF, 2, &[NEXT], None);
+                    // The event `done`.
+                    assert_eq!(server.dispatch(client).last(), Some(&(NEXT, 0, vec![])), "{before:?}, {after:?}");
+                }
+                client.add_plane(0, 256);
+                client.create(64, 64, false);
+                assert_eq!(server.dispatch(client), [(PARAMS, 1, vec![])], "{before:?}, {after:?}");
+            }
+        }
     }
 
     #[test]
