@@ -33,7 +33,7 @@ pub struct Layout<'a> {
 }
 
 /// Why a dmabuf is not taken.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Refusal {
     /// It is not NV12.
     Format,
@@ -43,6 +43,8 @@ pub enum Refusal {
     Modifier,
     /// The rows of a plane overlap.
     Stride,
+    /// A texel of the chroma plane, of two bytes, would begin in the middle of another one.
+    Alignment,
     /// There is less memory behind a plane than it needs, or nobody knows how much.
     Memory,
 }
@@ -72,7 +74,12 @@ pub fn layout(dmabuf: &Dmabuf) -> Result<Layout<'_>, Refusal> {
     Ok(Layout { luma: next(width, height, 1)?, chroma: next(width.div_ceil(2), height.div_ceil(2), 2)? })
 }
 
-/// Checks that a plane is within its memory.
+/// Checks that a plane is made of whole texels and is within its memory.
+///
+/// Its offset and its stride have to be multiples of the size of a texel: two bytes for chroma, so
+/// that those of luma can be anything. No more is asked for, although a driver can want more: that of
+/// the STM32MP257F-DK wants offsets that are multiples of 64, and an import it fails is answered as a
+/// refused buffer anyway.
 ///
 /// Every row counts with the whole stride, also the last one, of which only the pixels are needed:
 /// what a driver reads beyond them is not known, smithay 0.7.0 asks the same of the first plane, and
@@ -82,6 +89,9 @@ fn check_plane(plane: Plane<'_>, bytes_per_texel: u64) -> Result<Plane<'_>, Refu
     let stride = u64::from(plane.stride);
     if stride < u64::from(plane.width) * bytes_per_texel {
         return Err(Refusal::Stride);
+    }
+    if u64::from(plane.offset) % bytes_per_texel != 0 || stride % bytes_per_texel != 0 {
+        return Err(Refusal::Alignment);
     }
     let needed = stride.checked_mul(plane.height.into()).and_then(|bytes| bytes.checked_add(plane.offset.into()));
     // The kernel tells the size of every dmabuf. If it does not, nothing says that the memory is
@@ -202,6 +212,148 @@ mod tests {
         assert_eq!(check((63, 32), 63, 63), Some(Refusal::Stride));
     }
 
+    /// In one file and in two, with far more memory than is needed.
+    fn refusals(size: (i32, i32), luma: Place, chroma: Place) -> [Option<Refusal>; 2] {
+        let bytes = 1 << 20;
+        [refusal(&in_one_file(size, bytes, luma, chroma)), refusal(&in_two_files(size, (bytes, bytes), luma, chroma))]
+    }
+
+    #[test]
+    fn nv12_chroma_at_an_odd_offset_is_refused() {
+        for offset in [1, 63, 2561, 4095] {
+            assert_eq!(refusals((64, 32), (0, 80), (offset, 80)), [Some(Refusal::Alignment); 2], "{offset}");
+        }
+        // Two is all that is asked for.
+        for offset in [2, 66, 2562, 4094] {
+            assert_eq!(refusals((64, 32), (0, 80), (offset, 80)), [None; 2], "{offset}");
+        }
+    }
+
+    #[test]
+    fn nv12_chroma_with_an_odd_stride_is_refused() {
+        for stride in [65, 81, 4095] {
+            assert_eq!(refusals((64, 32), (0, 80), (2560, stride)), [Some(Refusal::Alignment); 2], "{stride}");
+        }
+        for stride in [64, 66, 4094] {
+            assert_eq!(refusals((64, 32), (0, 80), (2560, stride)), [None; 2], "{stride}");
+        }
+    }
+
+    #[test]
+    fn nv12_luma_can_have_an_odd_offset_and_stride() {
+        for luma in [(1, 80), (0, 65), (63, 81)] {
+            assert_eq!(refusals((64, 32), luma, (4096, 80)), [None; 2], "{luma:?}");
+        }
+    }
+
+    #[test]
+    fn nv12_of_odd_size_with_an_even_chroma_stride_is_taken() {
+        for size in [(1, 1), (3, 3), (63, 31), (65, 33)] {
+            let chroma_stride = (size.0 as u32).next_multiple_of(2);
+            assert_eq!(refusals(size, (0, size.0 as u32), (4096, chroma_stride)), [None; 2], "{size:?}");
+        }
+    }
+
+    /// Pseudo-random numbers (SplitMix64), the same in every run.
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        /// A number close to one of these.
+        fn near(&mut self, values: &[u32]) -> u32 {
+            let value = values[(self.next() % values.len() as u64) as usize];
+            value.saturating_add_signed((self.next() % 5) as i32 - 2)
+        }
+
+        /// A width or a height.
+        fn side(&mut self) -> i32 {
+            let limits = [3, 64, 1280, MAX_DIMENSION as u32, i32::MAX as u32];
+            self.near(&limits).clamp(1, i32::MAX as u32) as i32
+        }
+
+        /// The offset and the stride of a plane whose rows have this many bytes.
+        fn place(&mut self, row: u32) -> Place {
+            let offset = self.near(&[0, 64, 4096, 1 << 31, u32::MAX]);
+            // Mostly long enough, or little else than the stride would be looked at.
+            let stride = self.near(&[row, row + 2, row + 64, row.max(1 << 16), u32::MAX, 0]);
+            // Half of them even, so that many get as far as their memory.
+            let even = |value: u32, random: &mut Self| if random.next().is_multiple_of(2) { value & !1 } else { value };
+            (even(offset, self), even(stride, self))
+        }
+    }
+
+    /// What [`layout`] is to say about a linear NV12 buffer with two planes, worked out in integers
+    /// that nothing here overflows.
+    fn expected(size: (i32, i32), places: [Place; 2], bytes: [u64; 2]) -> Option<Refusal> {
+        let (width, height) = (size.0 as u128, size.1 as u128);
+        let planes = [(width, height, 1), (width.div_ceil(2), height.div_ceil(2), 2)];
+        for (((width, rows, texel), (offset, stride)), bytes) in planes.into_iter().zip(places).zip(bytes) {
+            let (offset, stride) = (u128::from(offset), u128::from(stride));
+            if stride < width * texel {
+                return Some(Refusal::Stride);
+            }
+            if !offset.is_multiple_of(texel) || !stride.is_multiple_of(texel) {
+                return Some(Refusal::Alignment);
+            }
+            if offset + stride * rows > u128::from(bytes) {
+                return Some(Refusal::Memory);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn nv12_memory_check_agrees_with_one_in_wider_integers() {
+        let mut random = Random(0x4e56_3132);
+        // The same files for all layouts, at another size each time.
+        let files = [memory(0), memory(0)];
+        // What came out, in one file and in two.
+        let mut seen = [[0u32; 4]; 2];
+        for _ in 0..4000 {
+            let size = (random.side(), random.side());
+            let places = [random.place(size.0 as u32), random.place((size.0 as u32).div_ceil(2) * 2)];
+            // Where each plane ends. No file can be longer than an `i64` says.
+            let ends = [(places[0], size.1 as u64), (places[1], (size.1 as u64).div_ceil(2))].map(
+                |((offset, stride), rows)| {
+                    let end = u128::from(offset) + u128::from(stride) * u128::from(rows);
+                    end.min(i64::MAX as u128) as u64
+                },
+            );
+            let end = ends[0].max(ends[1]);
+            let one = [[end; 2], [end.saturating_sub(1); 2]];
+            let two = [ends, [ends[0].saturating_sub(1), ends[1]], [ends[0], ends[1].saturating_sub(1)]];
+            for (count, cases) in [(1, &one[..]), (2, &two[..])] {
+                for &bytes in cases {
+                    for (file, bytes) in files.iter().zip(bytes).take(count) {
+                        file.set_len(bytes).unwrap();
+                    }
+                    let planes = (0..2).map(|plane| (files[plane % count].try_clone().unwrap().into(), places[plane]));
+                    let buffer = dmabuf_with(size, Modifier::Linear, planes.collect());
+                    let refusal = layout(&buffer).err();
+                    let case = format!("{size:?}, {places:?}, {count} files of {bytes:?} bytes");
+                    assert_eq!(refusal, expected(size, places, bytes), "{case}");
+                    let outcome = match refusal {
+                        None => 0,
+                        Some(Refusal::Stride) => 1,
+                        Some(Refusal::Alignment) => 2,
+                        Some(Refusal::Memory) => 3,
+                        Some(other) => panic!("{other:?}: {case}"),
+                    };
+                    seen[count - 1][outcome] += 1;
+                }
+            }
+        }
+        // Each of them came up often.
+        assert!(seen.iter().flatten().all(|&times| times > 500), "{seen:?}");
+    }
+
     #[test]
     fn nv12_of_odd_size_has_chroma_for_the_last_column_and_row() {
         for (size, chroma_size) in
@@ -209,17 +361,19 @@ mod tests {
         {
             let (luma_stride, chroma_stride) = (size.0 as u32, chroma_size.0 * 2);
             let (luma, chroma) = (luma_stride * size.1 as u32, chroma_stride * chroma_size.1);
-            let one = |bytes: u32| in_one_file(size, bytes.into(), (0, luma_stride), (luma, chroma_stride));
+            // In one file, chroma begins at the next even byte after luma.
+            let start = luma.next_multiple_of(2);
+            let one = |bytes: u32| in_one_file(size, bytes.into(), (0, luma_stride), (start, chroma_stride));
             let two = |luma: u32, chroma: u32| {
                 in_two_files(size, (luma.into(), chroma.into()), (0, luma_stride), (0, chroma_stride))
             };
-            for buffer in [one(luma + chroma), two(luma, chroma)] {
+            for buffer in [one(start + chroma), two(luma, chroma)] {
                 assert_eq!(refusal(&buffer), None, "{size:?}");
                 let Layout { luma, chroma } = layout(&buffer).unwrap();
                 assert_eq!((luma.width, luma.height), (size.0 as u32, size.1 as u32));
                 assert_eq!((chroma.width, chroma.height), chroma_size);
             }
-            for buffer in [one(luma + chroma - 1), two(luma - 1, chroma), two(luma, chroma - 1)] {
+            for buffer in [one(start + chroma - 1), two(luma - 1, chroma), two(luma, chroma - 1)] {
                 assert_eq!(refusal(&buffer), Some(Refusal::Memory), "{size:?}");
             }
         }
@@ -228,14 +382,16 @@ mod tests {
     #[test]
     fn nv12_offsets_and_strides_do_not_overflow() {
         let max = u32::MAX;
+        // The largest offset and stride that chroma can have.
+        let even = max - 1;
         for size in [(1, 1), (64, 32), (MAX_DIMENSION as i32, MAX_DIMENSION as i32)] {
-            let side = size.0 as u32 + 1;
+            let side = (size.0 as u32 + 1).next_multiple_of(2);
             for (luma, chroma) in [
                 ((max, side), (0, side)),
-                ((0, side), (max, side)),
+                ((0, side), (even, side)),
                 ((0, max), (0, side)),
-                ((0, side), (0, max)),
-                ((max, max), (max, max)),
+                ((0, side), (0, even)),
+                ((max, max), (even, even)),
             ] {
                 let bytes = 1 << 30;
                 let case = format!("{size:?}, {luma:?}, {chroma:?}");
@@ -245,13 +401,14 @@ mod tests {
             }
         }
         // Nothing is cut off, either: a file can be that large.
-        let end = u64::from(max) * 2;
-        assert_eq!(refusal(&in_two_files((1, 1), (end, end), (max, max), (max, max))), None);
-        assert_eq!(refusal(&in_two_files((1, 1), (end - 1, end), (max, max), (max, max))), Some(Refusal::Memory));
-        assert_eq!(refusal(&in_two_files((1, 1), (end, end - 1), (max, max), (max, max))), Some(Refusal::Memory));
+        let (luma, chroma) = (u64::from(max) * 2, u64::from(even) * 2);
+        let check = |bytes| refusal(&in_two_files((1, 1), bytes, (max, max), (even, even)));
+        assert_eq!(check((luma, chroma)), None);
+        assert_eq!(check((luma - 1, chroma)), Some(Refusal::Memory));
+        assert_eq!(check((luma, chroma - 1)), Some(Refusal::Memory));
 
         // Far beyond the size that is admitted.
-        let huge = in_one_file((i32::MAX, i32::MAX), 1 << 30, (max, max), (max, max));
+        let huge = in_one_file((i32::MAX, i32::MAX), 1 << 30, (max, max), (even, even));
         assert_eq!(layout(&huge).err(), Some(Refusal::Memory));
     }
 
