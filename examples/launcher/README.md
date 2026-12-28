@@ -30,28 +30,30 @@ too, and gives the keyboard to the one used last. A tab gives its window the key
 that window is the active one already.
 
 A window that would float larger than the launcher's own, when it opens or when full screen mode
-ends, is asked to be no larger, title bar included: what is below the screen cannot be dragged
-into it. A window can still be partly off the screen to a side, and is dragged by its title bar to
-see that. A client with a minimum size may draw larger all the same, or, like Slint programs, cut
-off its own content.
+ends, is asked to be no larger, title bar included: what is below the screen cannot be dragged into
+it. A window can still be partly off the screen to a side, and is dragged by its title bar to see
+that. A client with a minimum size may draw larger all the same, or, like Slint programs, cut off its
+own content. A floating window that is typed into moves to the side by itself where its text cursor
+would be off the screen, and goes back when the keyboard goes.
 
-In full screen mode a client may not get as small as the space it is to fill. While that is so for
-the active window, its tab shows ↔, and each tap on that tab moves on by one part of the window: to
-the right, then to the rows below, and after the last part back to the beginning. A text field that
-comes into use, or is typed into, is brought into sight again; without the launcher's keyboard, typing
-is not followed to a line in another row. In a part other than the first, a menu is cut off where it
-would reach over the list or the tabs. What is dragged there does not reach the hidden parts of the
-window. Slint programs cut off their own content instead of drawing larger: they get no mark, and
-nothing leads to the rest.
+In full screen mode a client may not get as small as the space it is to fill. On a narrow screen it
+is not asked to either: it is asked to be 340 pixels wide at least, or as wide as the screen if that
+is less. While that is so for the active window, its tab shows ↔, and each tap on that tab moves on
+by one part of the window: to the right, then to the rows below, and after the last part back to the
+beginning. A text field that comes into use, or is typed into, is brought into sight again; without
+the launcher's keyboard, typing is not followed to a line in another row. In a part other than the
+first, a menu is cut off where it would reach over the list or the tabs. What is dragged there does
+not reach the hidden parts of the window. Slint programs cut off their own content instead of drawing
+larger: they get no mark, and nothing leads to the rest.
 
-A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's
-menu. The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen
-with its window, which can move up or down for the keyboard. A menu may reach out of a window that
-fills the area, over the tabs, the list and the title bar. A popup that leaves the text field in use,
-like a list of completions, is cut off at such a window while its content is moved up for that field.
-Something a client drags that rests for 0.7 seconds on the entry of a minimized window, or on the
-tab of a window that is not the active one, opens that window. Only one window opens from the entries
-until the drag has left them.
+A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's menu.
+The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen with
+its window, which can move up, down or to a side for the keyboard. A menu may reach out of a window
+that fills the area, over the tabs, the list and the title bar. A popup that leaves the text field in
+use, like a list of completions, is cut off at such a window while its content is moved up for that
+field. Something a client drags that rests for 0.7 seconds on the entry of a minimized window, or on
+the tab of a window that is not the active one, opens that window. Only one window opens from the
+entries until the drag has left them.
 
 A menu that is opened in the window, and would be behind the keyboard that sends keys, makes that go
 until it is closed. A popup that is opened with a key, or that the keyboard is called up over, is moved
