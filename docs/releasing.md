@@ -1,7 +1,8 @@
 # Publishing 0.1.0
 
-The owner's list, checked against commit `20f27f8` on 2026-12-28 with Rust 1.100.1. A statement
-with an older commit or date was not checked again.
+The owner's list. On 2026-12-28 the warnings of `cargo package` and the known faults that changed were
+checked at commit `5068b90` with Rust 1.100.1. A statement with an older commit or date was not
+checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
 Run the commands of section 1 only when section 2 is done: its decisions can change the code.
@@ -40,11 +41,10 @@ Then look:
 
 ## 2. Before publishing
 
-### Do: update the lock file
+### Decide: update the lock file
 
-`Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it.
-These are all the warnings it prints (`scripts/check-package.sh` prints the same six). The
-lock file is as it was:
+`Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
+are all the warnings it prints (`5068b90`, clean checkout):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -55,9 +55,17 @@ warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry 
 warning: package `field-offset v0.3.6` in Cargo.lock is yanked in registry `crates-io`
 ```
 
-Users of the library resolve their own versions, so this is about whoever builds this repository.
-With the commands below, run in a scratch clone at `20f27f8`, `cargo package` printed no warning and
-the checks below passed. Run in this order:
+The choice is yours, and no agent updates the lock file:
+
+- **Publish as it is.** These are warnings, and users of the library resolve their own versions.
+  Whoever builds this repository keeps the yanked versions, and those of `serde_json` and `url`
+  with advisories.
+- **Update first** (recommended), with the commands below. The first removes the warning about
+  `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
+  each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
+
+Run in a scratch clone at `20f27f8` (the lock file has not changed since), the commands left
+`cargo package` without a warning and the checks below passed. Run them in this order:
 
 ```sh
 git switch main && git pull --ff-only
@@ -93,7 +101,7 @@ cargo test --test protocol --features bind-wayland-display   # as CI does
 cargo test -p minimal
 cargo test -p launcher
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
-cargo package -p slint-wayland-compositor      # no "warning:" lines after the lock file update
+cargo package -p slint-wayland-compositor      # no "warning:" lines if you updated the lock file
 scripts/check-package.sh
 scripts/smoke-test.sh
 ```
@@ -179,10 +187,9 @@ that with `default-features = false` one chooses a backend and a renderer onesel
 - The work that prepared this release (plan #745) began after `2b969d2`. Its packaging,
   documentation and test commits leave behaviour alone. Its later fixes change behaviour. It adds to
   the public API `impl Debug for Compositor`, from a documentation commit, and the in-out property
-  `WaylandCompositor.pointer-is-finger`, from a fix (`e260866`), which
-  [docs/api-review.md](api-review.md) does not cover: a UI that calls `pointer-moved` by itself is
-  to set it. Other work landed meanwhile and is in the list below, such as `input_method_connected`
-  (`8a9bada`).
+  `WaylandCompositor.pointer-is-finger`, from a fix (`e260866`): a UI that calls `pointer-moved` by
+  itself is to set it. Other work landed meanwhile and is in the list below, such as
+  `input_method_connected` (`8a9bada`).
 - Look once at what gets frozen. Since `9cd222cf8ac9` (the move to Slint 1.19) other work added:
   - `Compositor`: `idle_inhibited`, `set_item_stacking`, `set_stacking_order`, `commit_text`,
     `set_preedit_text`, `delete_surrounding_text`, `add_input_method`, `spawn_input_method`,
@@ -233,6 +240,11 @@ commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository
 
 Nothing here has to be decided or done before publishing.
 
+### Questions for you
+
+- Should shared memory pools in regular files be refused? Reading them can wait for the disk.
+- Is 8192x8192 pixels a good limit for shared memory buffers?
+
 ### Known faults that stay
 
 `README.md` ("What does not") has these: touchpad scrolling moves a quarter as far as it should;
@@ -242,33 +254,29 @@ on the desktop (`dismiss_popups()`,
 with less than version 3 of `wl_data_device_manager`; there is no pointer lock although browsers
 claim it; characters without a key in the clients' keymap are lost; a tab dragged out of Chrome
 gets its window only when the button is released, as smithay 0.7.0 does not implement
-`xdg_toplevel_drag_v1`.
+`xdg_toplevel_drag_v1`; dragging to an EFL 1.27 test program did not work (not tried again).
 
 It does not have these:
 
 - A client that does not read is still ended by many keys, buttons or focus changes. Only a larger
   socket buffer would help, which takes a dependency on `wayland-server`.
-- A client that has the pointer and was clicked into since it came can take the keys with a new
-  menu although another window is active.
+- A client that was clicked into while another window is active, and that the UI does not activate
+  for that, can take the keys with a new menu.
 - Drags: programs with version 1 or 2 of `wl_data_device_manager` cannot drag to other programs
   either; a drag whose window unmaps, released where no window is, stays on until the next click,
   which ends it without a drop; smithay sends a `leave` or `drop` to some clients the drag never
   entered; the dragged icon is drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled
   in GTK (Qt's fault).
-- A key pressed after the button and before the client starts the drag, such as Ctrl, can leave no
-  drag at all: Thunar (GTK 3) then names the serial of the key in `start_drag`, and the request is
-  ignored (seen with `WAYLAND_DEBUG=1`, 2026-12-28).
 - Ctrl held during a drag does not make it a copy: with Thunar, a file dragged onto a folder with
   Ctrl held was still moved.
 - After a drag that ends where no window is, the pointer can keep the shape it had until it moves.
-- A compositor that stopped answering as a drag started: an agent's handoff note puts it down to the
-  compositor's thread waiting for pages of memory (`filemap_fault` in `/proc/<pid>/stack`), on a
-  machine short of memory or with a slow disk, not to the drag. Its full report was not found, and
-  the stall was not reproduced. Open from that: whether to refuse shared memory pools in regular
-  files, and whether 8192x8192 is the right limit for shared memory buffers.
+- A compositor once stopped answering as a drag started. An agent's handoff note puts it down to
+  waiting for pages of memory (`filemap_fault` in `/proc/<pid>/stack`) on a machine short of memory
+  or with a slow disk, not to the drag. It was not reproduced.
 - Firefox was reported to open 200 pixels high. Six starts of Firefox 162 did not show it
   (2026-12-28), and no cause is known.
-- A client that sends requests without a break keeps others from being served.
+- A client that sends requests without a break keeps the compositor from serving anybody else while
+  it does: the read loop of wayland-backend 0.3.17 has no limit.
 - On 32-bit targets two clients together can take the 1 GiB of shared memory pools there is, and
   the next client that asks for some is disconnected. An application that raises
   `set_shm_memory_limit()` there can still have Slint panic for want of addresses.
@@ -283,8 +291,9 @@ It does not have these:
 
 - 32-bit: nothing was run on ARM; on i686 there was no run with a Slint renderer, a GPU driver's
   buffers or `bind-wayland-display`.
-- Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate in a Wayland session, and
-  none without a font on Slint's linuxkms backend.
+- No run in a Wayland session on a distribution other than Ubuntu.
+- Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate without a font on Slint's
+  linuxkms backend.
 
 ### `Cargo.toml`
 
