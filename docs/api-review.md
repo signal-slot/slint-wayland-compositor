@@ -17,6 +17,9 @@ where a finding has changed since, it says "since". [The documentation
 faults](#documentation-that-is-wrong-or-missing) name their commits. The findings were not
 reviewed anew, except where they say so.
 
+The names were compared once more at `49b2163`, the same way. Only
+`WaylandCompositor.pointer-is-finger` (`e260866`) was missing.
+
 Cargo treats 0.1 to 0.2 as a breaking step, so nothing here is final after 0.1.0. What a later
 change costs is a 0.2.0 and an edit in every application.
 
@@ -192,10 +195,12 @@ component uses it.
 | `text-input-active`, `text-input-toplevel`, `text-input-x`, `text-input-y`, `text-input-width`, `text-input-height`, `text-input-sensitive` | keep |
 | `text-input-purpose` | Q15 |
 | `drag-active`, `drag-icon`, `drag-icon-width`, `drag-icon-height`, `drag-icon-offset-x`, `drag-icon-offset-y`, `drag-x`, `drag-y` | keep |
+| `pointer-is-finger` (added since `e5a787f`) | keep; `in-out`, as `ShellSurfaceItem` sets it, like the callbacks of Q14 that only an item calls |
 
-All of them are `in`, so `.slint` code of an application can overwrite them (tried). `out` would
-prevent that, but makes the setters in Rust private, and `bind()` no longer compiles (tried).
-Keep `in`; the comment in the file already says that applications only read them.
+All of them but `pointer-is-finger` are `in`, so `.slint` code of an application can overwrite
+those too (tried). `out` would prevent that, but makes the setters in Rust private, and `bind()` no
+longer compiles (tried). Keep `in`; the comment in the file already says that applications only
+read them.
 
 | Callback | Verdict |
 |---|---|
@@ -817,8 +822,8 @@ numbers are still those of `e5a787f`.
   `WaylandCompositor` in `ui/wayland-compositor.slint` said that `item-moved` "keeps the position
   for a toplevel that gets the id later". It does not anymore (Q13): like the other callbacks, it
   does nothing for an unknown id.
-- **Open** (at `e811e32`). The documentation of `Toplevel::width`, `height` and of
-  `WaylandToplevel.width`, `height` does not say that they stay the size from before for a moment
+- **Corrected** (`7b5ccac`; found at `e811e32`). The documentation of `Toplevel::width`, `height`
+  and of `WaylandToplevel.width`, `height` did not say that they stay the size from before for a moment
   after a client asks to be maximized or fullscreen (Q17).
 
 ## What was tried
