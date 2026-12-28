@@ -325,9 +325,13 @@ export component MainWindow inherits Window {
     title: "Slint Wayland Compositor (" + WaylandCompositor.socket-name + ")";
     preferred-width: 1280px;
     preferred-height: 800px;
-    background: @linear-gradient(160deg, #293241 0%, #3d5a80 100%);
 
-    // The background.
+    // The background. Not that of the Window: Slint 1.19's FemtoVG renderer does not clear the
+    // window first for an opaque gradient there, and draws the first frame too high at scale
+    // factors above 1, which leaves the bottom black until something there is drawn again.
+    Rectangle {
+        background: @linear-gradient(160deg, #293241 0%, #3d5a80 100%);
+    }
     TapArea { }
 
     for toplevel[index] in WaylandCompositor.toplevels: Frame {
