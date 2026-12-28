@@ -50,6 +50,34 @@ pub type EglImage = egl_ffi::egl::types::EGLImage;
 /// plane with four bytes per pixel, which [`has_memory`] relies on.
 const FORMATS: [Fourcc; 4] = [Fourcc::Argb8888, Fourcc::Xrgb8888, Fourcc::Abgr8888, Fourcc::Xbgr8888];
 
+/// The dmabuf formats to offer, of those the driver can import, or why there are none. They depend on
+/// whether it `names_device`.
+///
+/// Drivers that do not are known to have a protocol of their own, which clients that draw with them
+/// use whatever is offered here. RGB dmabufs are left out there: programs that would turn to them have
+/// shared memory otherwise, where translucent content and an opaque region are shown right, which
+/// buffers on the GPU are not. That was tried with the driver of a Vivante GPU.
+fn offered_formats(names_device: bool, importable: impl Iterator<Item = Format>) -> Result<Vec<Format>, String> {
+    if !names_device {
+        return Err("the driver does not name its device, without which no format is offered".into());
+    }
+    let formats: Vec<Format> = importable.filter(|format| FORMATS.contains(&format.code)).collect();
+    if formats.is_empty() {
+        return Err("the GPU cannot import dmabufs".into());
+    }
+    Ok(formats)
+}
+
+/// Whether OpenGL draws on the CPU, by what it says for `GL_RENDERER`. This is for where the device is
+/// unknown, which would tell otherwise.
+fn is_software_renderer(name: &str) -> bool {
+    let name = name.to_lowercase();
+    // Mesa's old rasterizer calls itself "Software Rasterizer", and OpenSWR "SWR (LLVM ...)".
+    ["llvmpipe", "softpipe", "lavapipe", "swrast", "swiftshader", "software", "swr ("]
+        .iter()
+        .any(|software| name.contains(software))
+}
+
 /// How many buffers on the GPU of all clients together are taken. A client needs a handful
 /// per window.
 const MAX_GPU_BUFFERS: usize = 4096;
@@ -634,19 +662,30 @@ impl GpuImporter {
     }
 
     /// What to tell clients about dmabufs: the device to render on, so that nothing has to
-    /// be copied, and the formats and modifiers that can be shown.
-    pub fn dmabuf_support(&self) -> Result<(libc::dev_t, Vec<Format>), String> {
-        let device = EGLDevice::device_for_display(&self.egl).map_err(|e| e.to_string())?;
-        if device.is_software() {
+    /// be copied, if the driver names it, and the formats and modifiers that can be shown.
+    /// The OpenGL context has to be current.
+    pub fn dmabuf_support(&self) -> Result<(Option<libc::dev_t>, Vec<Format>), String> {
+        let device = EGLDevice::device_for_display(&self.egl).ok();
+        let node = device.as_ref().and_then(|device| device.try_get_render_node().ok().flatten());
+        let is_software = match (&device, &node) {
+            (Some(device), _) if device.is_software() => true,
+            (_, Some(_)) => false,
+            _ => is_software_renderer(&self.renderer_name().ok_or("OpenGL does not tell what it draws with")?),
+        };
+        if is_software {
             return Err("Slint renders in software".into());
         }
-        let node = device.try_get_render_node().ok().flatten().ok_or("the device Slint renders on is unknown")?;
-        let formats: Vec<Format> =
-            self.egl.dmabuf_texture_formats().iter().copied().filter(|f| FORMATS.contains(&f.code)).collect();
-        if formats.is_empty() {
-            return Err("the GPU cannot import dmabufs".into());
+        let formats = offered_formats(node.is_some(), self.egl.dmabuf_texture_formats().iter().copied())?;
+        Ok((node.map(|node| node.dev_id()), formats))
+    }
+
+    /// What the OpenGL context that is current says it draws with.
+    fn renderer_name(&self) -> Option<String> {
+        // SAFETY: the function was loaded for this context, and the string it returns stays.
+        unsafe {
+            let name = self.gl.GetString(gl::RENDERER);
+            (!name.is_null()).then(|| CStr::from_ptr(name.cast()).to_string_lossy().into_owned())
         }
-        Ok((node.dev_id(), formats))
     }
 
     /// Lets the EGL of the driver offer its own protocol for buffers to clients.
@@ -2175,6 +2214,74 @@ mod loading_tests {
         unsafe {
             assert_eq!(missing_egl_function(Some(all)), None);
             assert_eq!(missing_egl_function(Some(all_but_one)), Some(c"eglQueryAPI"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use smithay::backend::egl::ffi::egl;
+
+    use super::*;
+    use crate::gpu_pass::tests::Context;
+
+    /// Written after the patterns drivers use; only that of llvmpipe is compared with a real one, below.
+    #[test]
+    fn software_renderers_are_told_by_their_names() {
+        for name in [
+            "llvmpipe (LLVM 20.1.2, 256 bits)",
+            "softpipe",
+            "Software Rasterizer",
+            "Mesa DRI swrast",
+            "SWR (LLVM 7.0, 256 bits)",
+            "zink Vulkan 1.4(llvmpipe (LLVM 20.1.2, 256 bits) (MESA_LLVMPIPE))",
+            "Google SwiftShader",
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+        ] {
+            assert!(is_software_renderer(name), "{name}");
+        }
+        for name in [
+            "Vivante GCNANOULTRA31_VIP2",
+            "V3D 7.1.10.2",
+            "V3D 4.2",
+            "Mali-G610 (Panfrost)",
+            "FD660",
+            "Mesa Intel(R) UHD Graphics 620 (KBL GT2)",
+            "AMD Radeon Graphics (radeonsi, raphael_mendocino, LLVM 20.1.2, DRM 3.61)",
+            "NVIDIA GeForce RTX 3060/PCIe/SSE2",
+        ] {
+            assert!(!is_software_renderer(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn formats_are_offered_only_where_the_device_is_known() {
+        let format = |code, modifier| Format { code, modifier };
+        let rgb = [
+            format(Fourcc::Argb8888, Modifier::Linear),
+            format(Fourcc::Xbgr8888, Modifier::Invalid),
+            format(Fourcc::Xbgr8888, Modifier::Broadcom_vc4_t_tiled),
+        ];
+        let others = [format(Fourcc::Nv12, Modifier::Linear), format(Fourcc::Rgb565, Modifier::Linear)];
+        let importable = || others.into_iter().chain(rgb);
+
+        assert_eq!(offered_formats(true, importable()), Ok(rgb.to_vec()));
+        assert_eq!(offered_formats(true, others.into_iter()), Err("the GPU cannot import dmabufs".into()));
+        let reason = offered_formats(false, importable()).unwrap_err();
+        assert!(reason.contains("does not name its device"), "{reason}");
+    }
+
+    /// With Mesa's rasterizer, whose device says what it is.
+    #[test]
+    fn name_of_the_renderer_agrees_with_the_device() {
+        let Some(_context) = Context::new() else { return };
+        // SAFETY: the context is current, and these are its functions.
+        let importer = unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) }.unwrap();
+        let name = importer.renderer_name().unwrap();
+        let Ok(device) = EGLDevice::device_for_display(&importer.egl) else { return };
+        assert_eq!(is_software_renderer(&name), device.is_software(), "{name}");
+        if device.is_software() {
+            assert_eq!(importer.dmabuf_support(), Err("Slint renders in software".into()));
         }
     }
 }

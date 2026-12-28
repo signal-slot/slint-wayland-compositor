@@ -540,8 +540,10 @@ pub struct State {
     dmabuf_state: DmabufState,
     dmabuf_global: Option<DmabufGlobal>,
     /// What clients are told about the dmabufs that are taken. It outlives the global, as those
-    /// who have bound that may still ask.
+    /// who have bound that may still ask. Nobody can ask where the device is unknown.
     pub dmabuf_feedback: Option<DmabufFeedback>,
+    /// It was printed why there are no dmabufs.
+    dmabufs_reported: bool,
     /// Present while Slint renders in a way that can show buffers on the GPU.
     importer: Option<GpuImporter>,
     /// Why clients cannot hand over buffers on the GPU.
@@ -779,6 +781,7 @@ impl State {
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
             dmabuf_feedback: None,
+            dmabufs_reported: false,
             importer: None,
             gpu_unavailable: Some("Slint has not started to render".into()),
             rendering: false,
@@ -2020,16 +2023,37 @@ impl State {
 
         let dmabuf = importer.dmabuf_support().and_then(|(device, formats)| self.offer_dmabufs(device, formats));
         let driver = importer.bind_wayland_display(&self.display_handle);
-        self.gpu_unavailable = match (dmabuf, driver) {
-            (Err(dmabuf), Err(driver)) => Some(format!("no dmabufs ({dmabuf}), no protocol of the driver ({driver})")),
-            _ => None,
-        };
+        if let Some(message) = self.note_gpu_support(dmabuf, driver) {
+            eprintln!("slint-wayland-compositor: {message}");
+        }
         importer.set_memory_limit(self.gpu_memory_limit);
         self.importer = Some(importer);
     }
 
-    /// Creates the global of linux-dmabuf.
-    pub fn offer_dmabufs(&mut self, device: libc::dev_t, formats: Vec<Format>) -> Result<(), String> {
+    /// Notes whether clients can hand over buffers on the GPU in one of the two ways. Returns what is
+    /// to be printed, once: `gpu_unavailable` tells only if they can in neither.
+    pub fn note_gpu_support(&mut self, dmabuf: Result<(), String>, driver: Result<(), String>) -> Option<String> {
+        let (unavailable, message) = match (dmabuf, driver) {
+            (Err(dmabuf), Err(driver)) => {
+                (Some(format!("no dmabufs ({dmabuf}), no protocol of the driver ({driver})")), None)
+            }
+            (Err(dmabuf), Ok(())) if !self.dmabufs_reported => {
+                (None, Some(format!("clients cannot use linux-dmabuf, only the protocol of the driver: {dmabuf}")))
+            }
+            _ => (None, None),
+        };
+        self.gpu_unavailable = unavailable;
+        self.dmabufs_reported |= message.is_some();
+        message
+    }
+
+    /// Creates the global of linux-dmabuf. Without a device that is version 3, the last that does not
+    /// have to name one.
+    pub fn offer_dmabufs(&mut self, device: Option<libc::dev_t>, formats: Vec<Format>) -> Result<(), String> {
+        let Some(device) = device else {
+            self.dmabuf_global = Some(self.dmabuf_state.create_global::<State>(&self.display_handle, formats));
+            return Ok(());
+        };
         let feedback = DmabufFeedbackBuilder::new(device, formats).build().map_err(|e| e.to_string())?;
         let global = self.dmabuf_state.create_global_with_default_feedback::<State>(&self.display_handle, &feedback);
         self.dmabuf_global = Some(global);
