@@ -478,6 +478,8 @@ struct Inner {
     /// The window the compositor is bound to, only to tell it from those it was bound to
     /// before, which go on to render. Never dereferenced.
     bound_window: std::cell::Cell<*const slint::Window>,
+    /// What the bound window renders with has not been looked at since it was bound.
+    needs_setup: std::cell::Cell<bool>,
     /// The toplevels in the UI the compositor is bound to.
     bound_toplevels: RefCell<Weak<VecModel<ui::WaylandToplevel>>>,
     /// Keeps the output in sync with the window the compositor is bound to, until that is known
@@ -823,6 +825,7 @@ impl Compositor {
             frame_timer: slint::Timer::default(),
             next_tick: std::cell::Cell::new(None),
             bound_window: std::cell::Cell::new(std::ptr::null()),
+            needs_setup: std::cell::Cell::new(false),
             bound_toplevels: RefCell::new(Weak::new()),
             window_timer: slint::Timer::default(),
             tasks: RefCell::new(Vec::new()),
@@ -1722,10 +1725,10 @@ impl Compositor {
     /// all toplevels there are. The component bound before shows none from then on, and the
     /// other properties of its global stay what they were.
     ///
-    /// Buffers on the GPU belong to one window. Slint tells what it renders with only with the
-    /// first frame of a window that is shown. If the window has rendered before it is bound,
-    /// also because it was bound earlier, clients have to use shared memory until it is hidden
-    /// and shown again. (That is from reading the code of Slint 1.19, not tried.)
+    /// Buffers on the GPU belong to one window: after a call for another one, clients can hand
+    /// them over again once Slint has rendered that. With Mesa before 26.2.4 they may have to
+    /// use shared memory if another window of the application was created before the first one
+    /// that is bound has rendered, as Mesa then does not tell which GPU it is.
     ///
     /// The callbacks hold a [`Compositor`], so the compositor lives as long as the component,
     /// and as long as those that were bound before.
@@ -1740,9 +1743,12 @@ impl Compositor {
         global.set_socket_name(self.socket_name().into());
         let window: *const slint::Window = component.window();
         let before = self.inner.bound_window.replace(window);
-        if !before.is_null() && before != window {
-            // It has another OpenGL context, in which the textures there mean nothing.
-            self.inner.with(|_, state| state.rendering_teardown());
+        if before != window {
+            self.inner.needs_setup.set(true);
+            if !before.is_null() {
+                // It has another OpenGL context, in which the textures there mean nothing.
+                self.inner.with(|_, state| state.rendering_teardown());
+            }
         }
 
         let weak = component.as_weak();
@@ -1788,13 +1794,21 @@ impl Compositor {
             if !bound && !matches!(rendering, slint::RenderingState::RenderingTeardown) {
                 return;
             }
-            match rendering {
-                slint::RenderingState::RenderingSetup => {
-                    if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
-                        // SAFETY: Slint invokes the notifier with its context being current.
-                        inner.with_deferred(|state| unsafe { state.rendering_setup(get_proc_address) });
-                    }
+            // Slint tells about the setup only with the first frame of a window that is shown. One
+            // that had rendered before it was bound is set up with its next frame.
+            let is_setup = match rendering {
+                slint::RenderingState::RenderingSetup => true,
+                slint::RenderingState::BeforeRendering => inner.needs_setup.get(),
+                _ => false,
+            };
+            if is_setup {
+                inner.needs_setup.set(false);
+                if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
+                    // SAFETY: Slint invokes the notifier with its context being current.
+                    inner.with_deferred(|state| unsafe { state.rendering_setup(get_proc_address) });
                 }
+            }
+            match rendering {
                 slint::RenderingState::BeforeRendering => {
                     inner.window_timer.stop();
                     inner.delivered.set(false);

@@ -39,6 +39,9 @@ jobs:
       - run: cargo test -p minimal --test windows
       - run: cargo test -p minimal --example nv12-window
       - run: cargo test -p launcher
+      - run: cargo test --test second_window
+        env:
+          REQUIRE_GPU_PASS_TESTS: 1
       - run: cargo doc --no-deps -p slint-wayland-compositor
         env:
           RUSTDOCFLAGS: -D warnings

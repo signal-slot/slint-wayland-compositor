@@ -890,3 +890,27 @@ fn a_window_is_announced_with_its_first_image() {
     let views = w.frame();
     w.assert_shows(&views[0], &main, &buffer);
 }
+
+/// Mesa before 26.2.4 forgets the device of a display that is asked for again, as by every window
+/// Slint creates. The display is the same for all tests and they ask for it at any time, so this runs
+/// in a process of its own.
+#[test]
+fn the_device_is_known_after_somebody_asked_for_the_display_again() {
+    const ALONE: &str = "TEST_DEVICE_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let name = std::thread::current().name().expect("the name of the test").to_string();
+        let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+        assert!(test.args([&name, "--exact", "--nocapture"]).env(ALONE, "1").status().unwrap().success());
+        return;
+    }
+    let Some(f) = Fixture::new() else { return };
+    let device = || f.importer().device().map(|device| device.get_device_handle());
+    let before = device();
+    assert!(before.is_some(), "EGL does not name the device");
+    // SAFETY: this asks for the display the context was made with.
+    let display =
+        unsafe { egl::GetPlatformDisplayEXT(egl::PLATFORM_SURFACELESS_MESA, std::ptr::null_mut(), std::ptr::null()) };
+    // SAFETY: this only asks.
+    assert_eq!(display, unsafe { egl::GetCurrentDisplay() });
+    assert_eq!(device(), before);
+}
