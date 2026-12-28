@@ -1,0 +1,193 @@
+//! Buffers in NV12 in shared memory, which are converted to RGB here, on the CPU.
+//!
+//! Such a buffer has a plane Y of `height` rows of `stride` bytes at its offset, and right after
+//! it a plane of `height / 2` rows, rounded up, of the same stride, with Cb and Cr in turn for every
+//! two by two pixels. `wl_shm_pool.create_buffer` has no words for anything else.
+//!
+//! smithay 0.7.0 knows no bytes per pixel of NV12 and refuses every such buffer for its stride.
+//! `crate::requests` therefore checks the request with [`check`] and then has smithay make a
+//! buffer in [`STAND_IN`], which has the same width, height, offset and stride. The pool, its
+//! memory and the release of the buffer are thus smithay's, as for any other buffer, and so is
+//! what happens when the file behind the pool is shorter than the client said. Whatever looks at
+//! the format of a wl_shm buffer has to know that the stand-in means NV12: clients cannot make
+//! buffers in the stand-in itself.
+//!
+//! The colours are those of the pass on the GPU (`crate::gpu_pass`): limited range, and the
+//! matrix that [`Matrix::for_size`] names for the size of the buffer. Unlike there, the two
+//! values of colour of a pixel are those of its pair, with nothing in between.
+
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use smithay::reexports::wayland_server::protocol::wl_shm;
+use smithay::utils::Transform;
+use smithay::wayland::shm::BufferData;
+
+use super::{upright_pixels, Area, Extent, MAX_DIMENSION, MAX_SHM_PIXELS};
+use crate::gpu_pass::Matrix;
+
+/// The format smithay is told in the place of NV12: one byte per pixel, as the plane Y has, so
+/// that smithay accepts every stride that holds a row. Nothing is ever shown as this format, and
+/// it is not listed for clients.
+pub const STAND_IN: wl_shm::Format = wl_shm::Format::R8;
+
+/// Where the planes of a buffer are in its pool.
+struct Planes {
+    width: usize,
+    height: usize,
+    /// Where the plane Y begins.
+    luma: usize,
+    /// Where the plane of Cb and Cr begins.
+    chroma: usize,
+    stride: usize,
+    /// The end of the last row of Cb and Cr.
+    end: usize,
+}
+
+/// The planes of a buffer as its client describes it, or what is wrong with that. All numbers are
+/// the client's: nothing here may overflow, also where usize has 32 bits.
+fn planes(offset: i32, width: i32, height: i32, stride: i32) -> Result<Planes, &'static str> {
+    let luma = usize::try_from(offset).map_err(|_| "offset must not be negative")?;
+    let positive = |length: i32| usize::try_from(length).ok().filter(|length| *length > 0);
+    let (Some(width), Some(height)) = (positive(width), positive(height)) else {
+        return Err("invalid width or height");
+    };
+    // The last column of an odd width has a Cb and a Cr of its own. A width is an i32, so this sum
+    // fits.
+    let row = width + width % 2;
+    let stride = usize::try_from(stride).ok().filter(|stride| *stride >= row);
+    let stride = stride.ok_or("stride must not be smaller than the width of NV12, rounded up to an even number")?;
+    let ends = || {
+        let chroma = luma.checked_add(stride.checked_mul(height)?)?;
+        Some((chroma, chroma.checked_add(stride.checked_mul(height.div_ceil(2))?)?))
+    };
+    let (chroma, end) = ends().ok_or("the planes of NV12 are too large")?;
+    Ok(Planes { width, height, luma, chroma, stride, end })
+}
+
+/// Whether a client may make this buffer in NV12 in a pool of this many bytes, and if not, why.
+/// Both planes have to be within the pool, with every row as long as the stride.
+pub fn check(offset: i32, width: i32, height: i32, stride: i32, pool: usize) -> Result<(), &'static str> {
+    if planes(offset, width, height, stride)?.end > pool {
+        return Err("the planes of NV12 do not fit into the pool");
+    }
+    Ok(())
+}
+
+/// What is read of a buffer in a pool of `len` bytes, or `None` if it is not shown: the limits are
+/// those of every wl_shm buffer.
+fn shown(len: usize, data: &BufferData) -> Option<Planes> {
+    let planes = planes(data.offset, data.width, data.height, data.stride).ok()?;
+    let Planes { width, height, .. } = planes;
+    if width > MAX_DIMENSION || height > MAX_DIMENSION || width.checked_mul(height)? > MAX_SHM_PIXELS {
+        return None;
+    }
+    (planes.end <= len).then_some(planes)
+}
+
+/// The end of the bytes that are read of a buffer in a pool of `len` bytes, or `None` if it is not
+/// shown.
+pub(super) fn end(len: usize, data: &BufferData) -> Option<usize> {
+    shown(len, data).map(|planes| planes.end)
+}
+
+/// The bits after the point in the numbers of [`Factors`].
+const SHIFT: u32 = 16;
+
+/// What makes red, green and blue of Y, Cb and Cr in limited range, as whole numbers.
+pub struct Factors {
+    luma: i32,
+    red_cr: i32,
+    green_cb: i32,
+    green_cr: i32,
+    blue_cb: i32,
+}
+
+impl Factors {
+    pub fn of(matrix: Matrix) -> Self {
+        let fixed = |factor: f64| (factor * f64::from(1 << SHIFT)).round() as i32;
+        // Cb and Cr are 224 steps wide and the coefficients are for a width of one, Y is 219 steps
+        // wide. The results are to be 255 steps wide.
+        let [red_cr, green_cb, green_cr, blue_cb] =
+            matrix.coefficients().map(|coefficient| fixed(f64::from(coefficient) * 255.0 / 224.0));
+        Self { luma: fixed(255.0 / 219.0), red_cr, green_cb, green_cr, blue_cb }
+    }
+
+    /// What Cb and Cr add to red, green and blue.
+    #[inline(always)]
+    fn colour(&self, cb: u8, cr: u8) -> [i32; 3] {
+        let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
+        [self.red_cr * cr, -(self.green_cb * cb + self.green_cr * cr), self.blue_cb * cb]
+    }
+
+    /// The largest of these products is below 2^25, so their sums fit.
+    #[inline(always)]
+    fn pixel(&self, y: u8, colour: [i32; 3]) -> Rgba8Pixel {
+        // With the half that rounds the result.
+        let y = self.luma * (i32::from(y) - 16) + (1 << (SHIFT - 1));
+        let [r, g, b] = colour.map(|colour| ((y + colour) >> SHIFT).clamp(0, 255) as u8);
+        Rgba8Pixel { r, g, b, a: 255 }
+    }
+
+    /// Red, green and blue of one pixel.
+    #[cfg(test)]
+    pub fn rgb(&self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+        let Rgba8Pixel { r, g, b, .. } = self.pixel(y, self.colour(cb, cr));
+        [r, g, b]
+    }
+}
+
+/// Converts a row, or a part of one. `chroma` begins with the Cb and Cr of the first pixel, which
+/// that shares with the pixel before it if it is `odd`.
+fn convert_row(out: &mut [Rgba8Pixel], luma: &[u8], chroma: &[u8], odd: bool, factors: &Factors) {
+    let (mut out, mut luma, mut chroma) = (out, luma, chroma);
+    if odd {
+        let ((first, rest), (y, others)) = (out.split_first_mut().unwrap(), luma.split_first().unwrap());
+        *first = factors.pixel(*y, factors.colour(chroma[0], chroma[1]));
+        (out, luma, chroma) = (rest, others, &chroma[2..]);
+    }
+    for ((out, luma), chroma) in out.chunks_mut(2).zip(luma.chunks(2)).zip(chroma.as_chunks::<2>().0) {
+        let colour = factors.colour(chroma[0], chroma[1]);
+        for (out, y) in out.iter_mut().zip(luma) {
+            *out = factors.pixel(*y, colour);
+        }
+    }
+}
+
+/// The pixels of a part of a buffer, upright. `src` is the pool, and the part has to be within the
+/// buffer and not empty.
+fn pixels(src: &[u8], planes: &Planes, part: Area, transform: Transform) -> SharedPixelBuffer<Rgba8Pixel> {
+    // Neither is more than `MAX_DIMENSION`.
+    let factors = Factors::of(Matrix::for_size((planes.width as u32, planes.height as u32)));
+    let (width, height) = (part.width(), part.height());
+    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32);
+    // The pairs of Cb and Cr that the columns of the part have.
+    let pairs = part.left / 2 * 2..part.right.div_ceil(2) * 2;
+    for (y, out) in pixels.make_mut_slice().chunks_exact_mut(width).enumerate() {
+        let row = part.top + y;
+        let luma = &src[planes.luma + row * planes.stride..][part.left..part.right];
+        let chroma = &src[planes.chroma + row / 2 * planes.stride..][pairs.clone()];
+        convert_row(out, luma, chroma, part.left % 2 == 1, &factors);
+    }
+    if transform == Transform::Normal {
+        return pixels;
+    }
+    // What the client did to its content is undone the way it is for RGB, of which this is a
+    // buffer now. The two are there at the same time only until this returns.
+    let row = width * 4;
+    let extent =
+        Extent { width, height, offset: 0, stride: row, row, end: row * height, opaque: true, red_first: true };
+    let all = Area { left: 0, top: 0, right: width, bottom: height };
+    upright_pixels::<true>(pixels.as_bytes(), &extent, all, transform)
+}
+
+/// The image of a part of a buffer that smithay has as one in [`STAND_IN`], upright and opaque.
+/// `src` is the pool. `None` if the buffer is larger than what is shown of wl_shm buffers, or not
+/// within the pool.
+///
+/// All of the part is converted, whatever the damage.
+pub(super) fn image(src: &[u8], data: &BufferData, part: Area, transform: Transform) -> Option<Image> {
+    let planes = shown(src.len(), data)?;
+    if part.right > planes.width || part.bottom > planes.height || part.width() == 0 || part.height() == 0 {
+        return None;
+    }
+    Some(Image::from_rgba8_premultiplied(pixels(src, &planes, part, transform)))
+}

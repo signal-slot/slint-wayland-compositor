@@ -511,6 +511,9 @@ pub struct State {
     pub idle: IdleInhibit,
     primary_selection_state: PrimarySelectionState,
     shm_state: ShmState,
+    /// Whether clients may make buffers in NV12 in shared memory, see `crate::buffer::nv12_shm`.
+    /// Nothing sets it yet, as the format is not listed for them.
+    pub nv12_in_shm: bool,
     /// The pools of shared memory of the clients, see `crate::limits`.
     pub shm_pools: ShmPools,
     seat_state: SeatState<State>,
@@ -760,7 +763,9 @@ impl State {
             single_pixel_buffer_state: SinglePixelBufferState::new::<State>(dh),
             idle: IdleInhibit::new(dh),
             primary_selection_state,
-            shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
+            // With the format NV12 gets to smithay as, which `crate::requests` does not list.
+            shm_state: ShmState::new::<State>(dh, SHM_FORMATS.into_iter().chain([crate::buffer::nv12_shm::STAND_IN])),
+            nv12_in_shm: false,
             shm_pools: ShmPools::default(),
             data_device_state,
             selection_sources: Default::default(),
@@ -4480,6 +4485,11 @@ smithay::delegate_single_pixel_buffer!(State);
 #[cfg(test)]
 #[path = "gpu_part_tests.rs"]
 mod gpu_part_tests;
+
+/// Buffers in NV12 in shared memory, from the request to the pixels.
+#[cfg(test)]
+#[path = "nv12_shm_tests.rs"]
+mod nv12_shm_tests;
 
 /// What only shows in here: no client and no UI can tell that the image of a surface that is gone
 /// is kept, as it does not count towards the memory limit anymore.
