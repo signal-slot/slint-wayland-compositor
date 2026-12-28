@@ -561,7 +561,11 @@ impl Inner {
 
     /// The frame timer ticks.
     fn tick(&self) {
-        let waiting = self.core.borrow_mut().state.frames_waiting().is_some();
+        let waiting = {
+            let state = &mut self.core.borrow_mut().state;
+            state.fifo.put_off_late();
+            state.frames_waiting().is_some()
+        };
         if !waiting {
             self.frame_timer.stop();
             return;

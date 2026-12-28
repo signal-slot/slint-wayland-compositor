@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use smithay::reexports::wayland_protocols::wp::fifo::v1::server::{
     wp_fifo_manager_v1::{self, WpFifoManagerV1},
@@ -85,6 +85,8 @@ struct Held {
     barrier: Barrier,
     /// Since when it is.
     wait: FrameWait,
+    /// The same, for [`Fifo::put_off_late`].
+    applied: Instant,
 }
 
 pub struct Fifo {
@@ -133,7 +135,7 @@ impl Fifo {
         let Some(barrier) = barrier else { return };
         let mut wait = FrameWait::default();
         wait.note(true, now);
-        let held = Held { surface: surface.clone(), barrier, wait };
+        let held = Held { surface: surface.clone(), barrier, wait, applied: Instant::now() };
         if let Some(before) = self.held.insert(surface.id(), held) {
             // Whatever waited for that one is applied, or this commit would not be.
             before.barrier.signal();
@@ -143,6 +145,15 @@ impl Fifo {
     /// The surfaces with a barrier that holds, and since when it does.
     pub fn held(&self) -> impl Iterator<Item = (&WlSurface, &FrameWait)> {
         self.held.values().map(|held| (&held.surface, &held.wait))
+    }
+
+    /// The timer is about to look which barriers have held for long enough. Each that has gets one
+    /// more tick: a frame that shows its commit may be about to be rendered, and to clear it now
+    /// would replace that commit with the next, which nobody would ever see then.
+    pub fn put_off_late(&mut self) {
+        for held in self.held.values_mut() {
+            held.wait.put_off(held.applied.elapsed());
+        }
     }
 
     /// Clears the barrier of a surface. What waited for it is to be applied next, see
