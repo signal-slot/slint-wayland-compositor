@@ -3154,6 +3154,9 @@ impl State {
             }
         }
         self.close_menu_if(|toplevel| Some(toplevel) != focus.as_ref());
+        if let Some(focus) = &focus {
+            self.used_with_pointer.activated(focus);
+        }
         if let (Some(keyboard), Some(focus)) = (self.seat.get_keyboard(), focus) {
             // What still has a grab is a menu of this toplevel, which keeps the keyboard, or one
             // that is gone, which end_grab_without_popup() makes up for.
