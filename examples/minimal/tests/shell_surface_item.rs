@@ -801,8 +801,8 @@ fn second_finger_after_a_cancelled_press() {
     assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, true), PointerButton(LEFT, false)]);
     fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
     mock_elapsed_time(Duration::from_secs(2));
-    // Nor is the pointer moved, as at the end of a press that is held back.
-    assert_eq!(fixture.take(), [PointerLeft]);
+    // Nor is the pointer moved, as at the end of a press that is held back. It has left already.
+    assert_eq!(fixture.take(), []);
 }
 
 /// Each of two buttons comes up once: with its own release, or when Slint cancels both.
@@ -838,6 +838,194 @@ fn cancelled_drag_drops_nothing() {
     assert_eq!(fixture.take()[..2], [PointerLeft, PointerButton(LEFT, false)]);
 }
 
+/// Another button goes down while the window is resized: the pointer still counts from the first
+/// press.
+fn another_button_during_a_resize() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 198.0, 97.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+    fixture.move_to(FIRST, 208.0, 117.0);
+    fixture.press(FIRST, 208.0, 117.0, PointerEventButton::Right);
+    fixture.take();
+    fixture.move_to(FIRST, 209.0, 118.0);
+    assert_eq!(fixture.take(), [ResizeDragged(1, 11.0, 21.0)]);
+}
+
+/// The same while it is moved: the item keeps the place under the pointer it was taken by.
+fn another_button_during_a_move() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| toplevel.moving = true);
+    // The pointer is 5 further by the time of the second press, and the item has not followed yet.
+    fixture.press(FIRST, 35.0, 40.0, PointerEventButton::Right);
+    fixture.take();
+    fixture.move_to(FIRST, 42.0, 40.0);
+    assert_eq!(fixture.take()[0], Dragged(1, 12.0, 0.0));
+}
+
+/// Another window comes under a pointer that rests: the wheel is for that one, from the first notch
+/// on.
+fn wheel_over_a_window_that_just_came() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    fixture.ui.set_desk_x(-300.0);
+    fixture.take();
+    let position = LogicalPosition::new(FIRST.0 + 30.0, FIRST.1 + 40.0);
+    let notch = || fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+    notch();
+    assert_eq!(fixture.take(), [PointerMoved(2, 30.0, 40.0), PointerScrolled(0.0, 60.0)]);
+    notch();
+    assert_eq!(fixture.take(), [PointerScrolled(0.0, 60.0), PointerMoved(2, 30.0, 40.0)]);
+}
+
+/// The wheel over a panel that lets it through scrolls nothing in the window below, and nothing is
+/// left for when the pointer gets there.
+fn wheel_over_a_panel_above() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.ui.set_panel(true);
+    fixture.move_to(FIRST, 150.0, 40.0);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 150.0, 40.0), PointerLeft]);
+    let position = LogicalPosition::new(FIRST.0 + 30.0, FIRST.1 + 40.0);
+    fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+    // No time goes by before this.
+    fixture.move_to(FIRST, 150.0, 40.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 150.0, 40.0)]);
+}
+
+/// The pointer was taken from the window at the end of a press that was held back: the wheel has it
+/// told where the pointer is first.
+fn wheel_after_a_held_press() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    two_fingers(&fixture);
+    mock_elapsed_time(Duration::from_millis(500));
+    fixture.take();
+    let position = LogicalPosition::new(FIRST.0 + 30.0, FIRST.1 + 40.0);
+    fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0), PointerScrolled(0.0, 60.0)]);
+}
+
+/// The UI answers a click by activating the window before, like a dialog of the one that was
+/// clicked: that one has the keyboard, also when the window that was clicked closes.
+fn click_that_activates_the_window_before() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    let activate = |toplevels: &Rc<VecModel<WaylandToplevel>>, id| {
+        for row in 0..toplevels.row_count() {
+            let mut toplevel = toplevels.row_data(row).unwrap();
+            toplevel.activated = toplevel.id == id;
+            toplevels.set_row_data(row, toplevel);
+        }
+    };
+    let toplevels = fixture.toplevels.clone();
+    fixture.ui.global::<WaylandCompositor>().on_activate(move |id| activate(&toplevels, id));
+    let toplevels = fixture.toplevels.clone();
+    fixture.ui.on_pressed(move |_| activate(&toplevels, 1));
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.settle();
+    fixture.toplevels.remove(1);
+    fixture.take();
+    fixture.key("a", true);
+    assert_eq!(fixture.take(), [Key("a".into(), true)]);
+}
+
+/// A window closes under the finger that pressed it: over another window that finger is no second
+/// one.
+fn finger_of_a_closed_toplevel_lifts_elsewhere() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+    fixture.touch(1, TouchPhase::Started, SECOND, 5.0, 6.0);
+    fixture.toplevels.remove(1);
+    fixture.take();
+    fixture.touch(1, TouchPhase::Moved, FIRST, 50.0, 60.0);
+    fixture.take();
+    fixture.touch(1, TouchPhase::Ended, FIRST, 50.0, 60.0);
+    assert_eq!(fixture.take().last(), Some(&PointerLeft));
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+}
+
+/// A press that is held back is over once its release was told, whoever told it.
+fn held_press_is_over_with_its_release() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    two_fingers(&fixture);
+    fixture.touch(0, TouchPhase::Cancelled, FIRST, 30.0, 40.0);
+    fixture.touch(0, TouchPhase::Started, FIRST, 50.0, 60.0);
+    assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, false)]);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+}
+
+/// The same with the release in the item of another toplevel: the first one is not clicked, and the
+/// pointer does not stay on it.
+fn held_press_is_released_over_another_toplevel() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    two_fingers(&fixture);
+    fixture.touch(0, TouchPhase::Cancelled, FIRST, 30.0, 40.0);
+    fixture.touch(0, TouchPhase::Started, SECOND, 5.0, 6.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft]);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+}
+
+/// The toplevel of a held press is gone: of the other items only one ends it.
+fn held_press_of_a_closed_toplevel_ends_once() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2), toplevel(3)]);
+    two_fingers(&fixture);
+    fixture.toplevels.remove(0);
+    fixture.take();
+    mock_elapsed_time(Duration::from_millis(600));
+    assert_eq!(fixture.take(), [PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft]);
+}
+
+/// One finger on the window and a second one beside it, both lifted, the first one first. The next
+/// tap is one of its own, although Slint gives its finger the same number.
+fn tap_after_a_second_finger_beside_the_window() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+    fixture.touch(1, TouchPhase::Started, FIRST, 30.0, 300.0);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 300.0);
+    fixture.take();
+    fixture.touch(0, TouchPhase::Started, FIRST, 150.0, 60.0);
+    let calls = fixture.take();
+    // The press before ends without a click first, across the edge that is nearest by now.
+    assert_eq!(calls[..3], [PointerMoved(1, 150.0, 110.0), PointerButton(LEFT, false), PointerLeft]);
+    assert_eq!(calls[3..], press_calls(1, 150.0, 60.0, LEFT));
+    fixture.touch(0, TouchPhase::Ended, FIRST, 150.0, 60.0);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 150.0, 60.0), PointerLeft]);
+}
+
+/// Two fingers on the window move together, which is no gesture to Slint, and the second lifts: the
+/// first has been down all the time, however far it is by now.
+fn two_fingers_move_together() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    two_fingers(&fixture);
+    // In steps, as Slint compares the distance of the fingers after each.
+    for step in 1..=12 {
+        let x = 5.0 * step as f32;
+        fixture.touch(0, TouchPhase::Moved, FIRST, 30.0 + x, 40.0);
+        fixture.touch(1, TouchPhase::Moved, FIRST, 150.0 + x, 60.0);
+    }
+    assert_eq!(fixture.take(), []);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 210.0, 60.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 90.0, 40.0)]);
+}
+
+/// The fingers pinch, with the middle between them beside the window, and the second lifts: the
+/// first has hardly moved and goes on.
+fn pinch_with_a_finger_beside_the_window() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+    fixture.touch(1, TouchPhase::Started, FIRST, 30.0, 300.0);
+    fixture.touch(1, TouchPhase::Moved, FIRST, 30.0, 330.0);
+    fixture.take();
+    fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 330.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)]);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("click_and_motion", click_and_motion),
     ("other_buttons", other_buttons),
@@ -869,6 +1057,19 @@ const TESTS: &[(&str, fn())] = &[
     ("second_finger_after_a_cancelled_press", second_finger_after_a_cancelled_press),
     ("two_buttons", two_buttons),
     ("cancelled_drag_drops_nothing", cancelled_drag_drops_nothing),
+    ("another_button_during_a_resize", another_button_during_a_resize),
+    ("another_button_during_a_move", another_button_during_a_move),
+    ("wheel_over_a_window_that_just_came", wheel_over_a_window_that_just_came),
+    ("wheel_over_a_panel_above", wheel_over_a_panel_above),
+    ("wheel_after_a_held_press", wheel_after_a_held_press),
+    ("click_that_activates_the_window_before", click_that_activates_the_window_before),
+    ("finger_of_a_closed_toplevel_lifts_elsewhere", finger_of_a_closed_toplevel_lifts_elsewhere),
+    ("held_press_is_over_with_its_release", held_press_is_over_with_its_release),
+    ("held_press_is_released_over_another_toplevel", held_press_is_released_over_another_toplevel),
+    ("held_press_of_a_closed_toplevel_ends_once", held_press_of_a_closed_toplevel_ends_once),
+    ("tap_after_a_second_finger_beside_the_window", tap_after_a_second_finger_beside_the_window),
+    ("two_fingers_move_together", two_fingers_move_together),
+    ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
 ];
 
 fn main() {
