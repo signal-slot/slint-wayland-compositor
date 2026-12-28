@@ -198,6 +198,11 @@ export component Keyboard inherits Rectangle {
         root.follow-cursor();
     }
     function follow-cursor() {
+        // Nothing is known about the cursor, as for a moment after a client has gone from one text
+        // field to another with text-input-v1. That is no place it moved to.
+        if WaylandCompositor.text-input-x == 0 && WaylandCompositor.text-input-y == 0 && WaylandCompositor.text-input-width == 0 && WaylandCompositor.text-input-height == 0 {
+            return;
+        }
         // Both change at once.
         if root.cursor-x != WaylandCompositor.text-input-x || root.cursor-y != WaylandCompositor.text-input-y {
             root.cursor-x = WaylandCompositor.text-input-x;

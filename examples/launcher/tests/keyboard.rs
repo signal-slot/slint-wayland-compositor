@@ -644,6 +644,26 @@ fn tap_on_another_text_field_ends_hiding() {
     assert!(fixture.shown(), "no keyboard after a tap on a text field");
 }
 
+/// With text-input-v1 there is never no text field in between, but for a moment nothing is known about
+/// the cursor of the new one. That is no movement: two of them would count as scrolling.
+fn tap_on_a_text_field_without_a_cursor_yet_ends_hiding() {
+    let fixture = put_away();
+    fixture.tap_window(1);
+    fixture.wait(A_MOMENT);
+    fixture.set_cursor(0.0, 0.0, 0.0);
+    fixture.move_cursor(140.0);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard after a tap on another text field");
+
+    // The same text field again: its cursor is where it was.
+    let fixture = put_away();
+    fixture.tap_window(1);
+    fixture.set_cursor(0.0, 0.0, 0.0);
+    fixture.move_cursor(fixture.cursor.get());
+    fixture.wait(A_WHILE);
+    assert!(!fixture.shown(), "the cursor did not move");
+}
+
 fn other_changes_do_not_end_hiding() {
     let fixture = put_away();
     // The user types with a real keyboard.
@@ -1659,6 +1679,7 @@ const TESTS: &[(&str, fn())] = &[
     ("hide_and_back", hide_and_back),
     ("new_text_field_ends_hiding", new_text_field_ends_hiding),
     ("tap_on_another_text_field_ends_hiding", tap_on_another_text_field_ends_hiding),
+    ("tap_on_a_text_field_without_a_cursor_yet_ends_hiding", tap_on_a_text_field_without_a_cursor_yet_ends_hiding),
     ("other_changes_do_not_end_hiding", other_changes_do_not_end_hiding),
     ("full_screen_windows_make_room", full_screen_windows_make_room),
     ("floating_window_shows_its_cursor", floating_window_shows_its_cursor),
