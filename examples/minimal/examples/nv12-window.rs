@@ -1,5 +1,5 @@
-//! A Wayland client that shows a known picture in linear NV12 dmabufs, to check them by pixel
-//! value on a board without a decoder.
+//! A Wayland client that shows a known picture in linear NV12, in dmabufs or in shared memory,
+//! to check it by pixel value on a board without a decoder.
 //!
 //! The picture is three by three cells: eight flat patches in limited range NV12 and, bottom
 //! right, a white F on black that shows orientation. The client prints where each patch is in
@@ -27,6 +27,11 @@
 //! - `--rgb`: XRGB8888 instead of NV12, with the same patches in the same kind of memory, and
 //!   NV12 need not be offered. The colors are those of BT.709 from a width of 1280 or above a
 //!   height of 576, otherwise those of BT.601.
+//! - `--shm`: the picture in a `wl_shm` pool, a memfd of just the size needed, not in dmabufs, so
+//!   `zwp_linux_dmabuf_v1` is not needed. NV12 has one offset and one stride there: the CbCr
+//!   plane follows the last row of the Y plane, with the same stride and half as many rows,
+//!   rounded up. Not with `--two-files`, `--reverse` or `--memory`. The client ends with an error
+//!   if `wl_shm` does not list the format, as sending such a buffer gets a client disconnected.
 //! - `--animate N`: redraw with a moving white square, one commit per frame callback, and print
 //!   the frame rate. With `N` of 1 the one buffer is written while it is shown, so it may tear;
 //!   with 2 to 8, that many are used in turn, each once it was released.
@@ -39,7 +44,9 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_surface};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+};
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -50,6 +57,7 @@ type Error = Box<dyn std::error::Error>;
 
 const NV12: u32 = u32::from_le_bytes(*b"NV12");
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 const LINEAR: u64 = 0;
 
 /// Name and YCbCr values (limited range) of the patches, row by row. The mark is drawn in the
@@ -163,6 +171,14 @@ impl Layout {
         Ok(Self { width, height, planes, files })
     }
 
+    /// The layout in a `wl_shm` pool: the planes of one file, which ends with the last row.
+    fn shm(width: usize, height: usize, stride: Option<usize>, rgb: bool) -> Result<Self, String> {
+        let mut layout = Self::new(width, height, stride, false, rgb)?;
+        let rows = if rgb { height } else { height + height.div_ceil(2) };
+        layout.files = vec![layout.planes[0].stride * rows];
+        Ok(layout)
+    }
+
     /// Writes the picture into the mapped files, in XRGB8888 with the colors of `matrix` if the
     /// layout has one plane.
     fn draw(&self, files: &mut [&mut [u8]], rects: &[(Rect, usize)], matrix: (f64, f64)) {
@@ -200,6 +216,7 @@ struct Options {
     destination: Option<(usize, usize)>,
     transform: wl_output::Transform,
     rgb: bool,
+    shm: bool,
     animate: Option<usize>,
     memory: Option<PathBuf>,
 }
@@ -222,6 +239,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         destination: None,
         transform: Transform::Normal,
         rgb: false,
+        shm: false,
         animate: None,
         memory: None,
     };
@@ -257,6 +275,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 }
             }
             "--rgb" => options.rgb = true,
+            "--shm" => options.shm = true,
             "--animate" => {
                 let buffers = numbers(&value()?, ' ', 1)?[0];
                 if !(1..=8).contains(&buffers) {
@@ -269,6 +288,16 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 options.memory = Some(Path::new("/dev/dma_heap").join(name));
             }
             _ => return Err(format!("unknown option {option}; they are listed at the top of nv12-window.rs")),
+        }
+    }
+    if options.shm {
+        let excluded = [
+            ("--two-files", options.two_files),
+            ("--reverse", options.reverse),
+            ("--memory", options.memory.is_some()),
+        ];
+        if let Some((option, _)) = excluded.into_iter().find(|&(_, given)| given) {
+            return Err(format!("{option} is for dmabufs and cannot be used with --shm"));
         }
     }
     Ok(options)
@@ -352,6 +381,19 @@ fn allocate(path: &Path, length: usize) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// A new file in memory of `length` bytes, for a `wl_shm` pool.
+fn memfd(length: usize) -> io::Result<OwnedFd> {
+    // SAFETY: the name is a string that ends with a NUL.
+    let fd = unsafe { libc::memfd_create(c"nv12-window".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel has just made this descriptor for us.
+    let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    file.set_len(length as u64)?;
+    Ok(file.into())
+}
+
 /// Where memory could come from: the heaps, `system` last as it is not contiguous, then the cards.
 fn allocators() -> Vec<PathBuf> {
     let list = |directory: &str, prefix: &str| {
@@ -394,11 +436,17 @@ impl Mapping {
 /// The files of one `wl_buffer`. Their mappings last as long as the program.
 struct Buffer {
     files: Vec<Mapping>,
+    /// Whether the files are dmabufs, which are told when they are written.
+    dmabuf: bool,
 }
 
 impl Buffer {
     fn draw(&mut self, layout: &Layout, rects: &[(Rect, usize)], matrix: (f64, f64)) -> io::Result<()> {
-        self.files.iter().try_for_each(|file| file.sync(DMA_BUF_SYNC_WRITE))?;
+        let sync = |files: &[Mapping], flags| match self.dmabuf {
+            true => files.iter().try_for_each(|file| file.sync(flags)),
+            false => Ok(()),
+        };
+        sync(&self.files, DMA_BUF_SYNC_WRITE)?;
         let mut slices: Vec<&mut [u8]> = self
             .files
             .iter_mut()
@@ -407,7 +455,7 @@ impl Buffer {
             .map(|file| unsafe { std::slice::from_raw_parts_mut(file.pointer, file.length) })
             .collect();
         layout.draw(&mut slices, rects, matrix);
-        self.files.iter().try_for_each(|file| file.sync(DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END))
+        sync(&self.files, DMA_BUF_SYNC_WRITE | DMA_BUF_SYNC_END)
     }
 }
 
@@ -420,6 +468,11 @@ struct State {
     decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     /// The formats of the dmabuf global and their modifiers.
     formats: Vec<(u32, u64)>,
+    /// Whether `wl_shm` is wanted in place of the dmabuf global.
+    use_shm: bool,
+    shm: Option<wl_shm::WlShm>,
+    /// The formats of `wl_shm`, by their DRM codes.
+    shm_formats: Vec<u32>,
     /// The serial of a configure that is to be answered.
     configure: Option<u32>,
     frame_done: bool,
@@ -438,23 +491,41 @@ fn main() {
 fn run() -> Result<(), Error> {
     let options = options(std::env::args().skip(1))?;
     let Options { width, height, rgb: in_rgb, .. } = options;
-    let layout = Layout::new(width, height, options.stride, options.two_files, in_rgb)?;
+    let layout = if options.shm {
+        Layout::shm(width, height, options.stride, in_rgb)?
+    } else {
+        Layout::new(width, height, options.stride, options.two_files, in_rgb)?
+    };
 
     let connection = Connection::connect_to_env()?;
     let mut queue = connection.new_event_queue::<State>();
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
-    let mut state = State::default();
+    let mut state = State { use_shm: options.shm, ..State::default() };
     queue.roundtrip(&mut state)?;
-    let dmabuf = state.dmabuf.clone().ok_or("the compositor offers no zwp_linux_dmabuf_v1 of version 3")?;
+    let dmabuf = state.dmabuf.clone();
+    let shm = state.shm.clone();
+    if options.shm && shm.is_none() {
+        return Err("the compositor offers no wl_shm".into());
+    }
+    if !options.shm && dmabuf.is_none() {
+        return Err("the compositor offers no zwp_linux_dmabuf_v1 of version 3".into());
+    }
     // The formats come in answer to binding.
     queue.roundtrip(&mut state)?;
+    let name_of = |format: u32| String::from_utf8_lossy(&format.to_le_bytes()).into_owned();
     for &(format, modifier) in &state.formats {
-        let name = String::from_utf8_lossy(&format.to_le_bytes()).into_owned();
-        println!("offered: {name} ({format:#010x}), modifier {modifier:#018x}");
+        println!("offered: {} ({format:#010x}), modifier {modifier:#018x}", name_of(format));
+    }
+    for &format in &state.shm_formats {
+        println!("offered: {} ({format:#010x}) in wl_shm", name_of(format));
     }
     let (format, name) = if in_rgb { (XRGB8888, "XRGB8888") } else { (NV12, "NV12") };
-    if !state.formats.contains(&(format, LINEAR)) {
+    if options.shm {
+        if !state.shm_formats.contains(&format) {
+            return Err(format!("wl_shm does not list {name}").into());
+        }
+    } else if !state.formats.contains(&(format, LINEAR)) {
         return Err(format!("the compositor offers no {name} with the linear modifier").into());
     }
 
@@ -489,6 +560,7 @@ fn run() -> Result<(), Error> {
         let mut files = Vec::new();
         for &length in &layout.files {
             let fd = match allocator {
+                _ if options.shm => memfd(length)?,
                 Some(path) => allocate(path, length)?,
                 None => {
                     let mut failures = Vec::new();
@@ -508,10 +580,20 @@ fn run() -> Result<(), Error> {
             };
             files.push(Mapping::new(fd, length)?);
         }
-        let mut buffer = Buffer { files };
+        let mut buffer = Buffer { files, dmabuf: !options.shm };
         buffer.draw(&layout, &picture(width, height, options.animate.map(|_| index)), matrix)?;
+        if let Some(shm) = &shm {
+            let format = if in_rgb { wl_shm::Format::Xrgb8888 } else { wl_shm::Format::Nv12 };
+            let size = layout.files[0].try_into()?;
+            let pool = shm.create_pool(buffer.files[0].fd.as_fd(), size, &qh, ());
+            let stride = layout.planes[0].stride.try_into()?;
+            wl_buffers.push(pool.create_buffer(0, width as i32, height as i32, stride, format, &qh, index));
+            pool.destroy();
+            buffers.push(buffer);
+            continue;
+        }
 
-        let params = dmabuf.create_params(&qh, ());
+        let params = dmabuf.as_ref().ok_or("no zwp_linux_dmabuf_v1")?.create_params(&qh, ());
         let mut planes: Vec<_> = layout.planes.iter().enumerate().collect();
         if options.reverse {
             planes.reverse();
@@ -607,7 +689,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         match interface.as_str() {
             "wl_compositor" if version >= 4 => state.compositor = Some(registry.bind(name, 4, qh, ())),
             "xdg_wm_base" => state.wm_base = Some(registry.bind(name, 1, qh, ())),
-            "zwp_linux_dmabuf_v1" if version >= 3 => state.dmabuf = Some(registry.bind(name, 3, qh, ())),
+            "zwp_linux_dmabuf_v1" if version >= 3 && !state.use_shm => {
+                state.dmabuf = Some(registry.bind(name, 3, qh, ()));
+            }
+            "wl_shm" if state.use_shm => state.shm = Some(registry.bind(name, 1, qh, ())),
             "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
             "zxdg_decoration_manager_v1" => state.decoration_manager = Some(registry.bind(name, 1, qh, ())),
             _ => {}
@@ -626,6 +711,24 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for State {
     ) {
         if let zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } = event {
             state.formats.push((format, u64::from(modifier_hi) << 32 | u64::from(modifier_lo)));
+        }
+    }
+}
+
+/// The DRM code of a format of `wl_shm`, which has numbers of its own for the two that every
+/// compositor has.
+fn drm_code(shm_format: u32) -> u32 {
+    match shm_format {
+        0 => ARGB8888,
+        1 => XRGB8888,
+        other => other,
+    }
+}
+
+impl Dispatch<wl_shm::WlShm, ()> for State {
+    fn event(state: &mut Self, _: &wl_shm::WlShm, event: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_shm::Event::Format { format } = event {
+            state.shm_formats.push(drm_code(format.into()));
         }
     }
 }
@@ -707,6 +810,7 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for State {
 
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
@@ -743,6 +847,48 @@ mod tests {
         assert!(Layout::new(47, 48, None, false, false).is_err());
         assert!(Layout::new(8193, 48, None, false, false).is_err());
         assert!(Layout::new(64, 48, Some(255), false, true).is_err());
+    }
+
+    #[test]
+    fn shared_memory_of_an_odd_size_ends_with_the_last_row() {
+        let layout = Layout::shm(65, 49, Some(66), false).unwrap();
+        let plane = |offset| Plane { file: 0, offset, stride: 66 };
+        assert_eq!(layout.planes, [plane(0), plane(66 * 49)]);
+        assert_eq!(layout.files, [66 * (49 + 25)]);
+        // The mark's cell reaches the last pixel and the last pair of chroma values.
+        let mut memory = vec![7; layout.files[0]];
+        layout.draw(&mut [&mut memory], &picture(65, 49, None), BT601);
+        assert_eq!(memory[66 * 48 + 64], 16);
+        assert_eq!(memory[66 * (49 + 24) + 64..][..2], [128, 128]);
+        assert_eq!(Layout::shm(65, 49, None, true).unwrap().files, [320 * 49]);
+    }
+
+    #[test]
+    fn shared_memory_with_a_stride_larger_than_a_row() {
+        let layout = Layout::shm(640, 480, Some(704), false).unwrap();
+        assert_eq!(layout.planes[1], Plane { file: 0, offset: 704 * 480, stride: 704 });
+        assert_eq!(layout.files, [704 * 720]);
+        let rgb = Layout::shm(640, 480, Some(2816), true).unwrap();
+        assert_eq!(rgb.planes, [Plane { file: 0, offset: 0, stride: 2816 }]);
+        assert_eq!(rgb.files, [2816 * 480]);
+        let mut memory = vec![7; rgb.files[0]];
+        rgb.draw(&mut [&mut memory], &picture(640, 480, None), BT601);
+        // The second row starts after the padding of the first, which stays as it was.
+        assert_eq!(memory[2560..2816], [7; 256]);
+        assert_eq!(memory[2816..2820], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_memfd_has_just_the_size_asked_for() {
+        let file = File::from(memfd(66 * 74).unwrap());
+        assert_eq!(file.metadata().unwrap().len(), 66 * 74);
+    }
+
+    #[test]
+    fn formats_of_wl_shm_have_drm_codes() {
+        assert_eq!(drm_code(wl_shm::Format::Argb8888.into()), ARGB8888);
+        assert_eq!(drm_code(wl_shm::Format::Xrgb8888.into()), XRGB8888);
+        assert_eq!(drm_code(wl_shm::Format::Nv12.into()), NV12);
     }
 
     #[test]
@@ -818,6 +964,22 @@ mod tests {
         assert_eq!(rgb([63, 102, 240], BT601), [233, 0, 2]);
         assert_eq!(rgb([160, 106, 155], BT601), [211, 154, 123]);
         assert_eq!(rgb([160, 106, 155], BT709), [216, 158, 121]);
+    }
+
+    #[test]
+    fn shared_memory_excludes_what_is_about_dmabufs() {
+        let read = |text: &str| options(text.split(' ').map(String::from));
+        assert!(!read("--rgb").unwrap().shm);
+        let shm = read("--shm --rgb --size 65x49 --stride 320 --transform 90 --animate 3").unwrap();
+        assert!(shm.shm && shm.rgb);
+        for option in ["--two-files", "--reverse", "--memory system"] {
+            for text in [format!("--shm {option}"), format!("{option} --rgb --shm")] {
+                let name = option.split(' ').next().unwrap();
+                let error = read(&text).err().unwrap();
+                assert_eq!(error, format!("{name} is for dmabufs and cannot be used with --shm"), "{text}");
+            }
+            assert!(read(option).is_ok(), "{option}");
+        }
     }
 
     #[test]
