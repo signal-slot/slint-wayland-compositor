@@ -1,6 +1,7 @@
 # Publishing 0.1.0
 
-The owner's list, checked against commit `7a0ade5` on 2026-12-27 with Rust 1.100.1.
+The owner's list, checked against commit `20f27f8` on 2026-12-28 with Rust 1.100.1. A statement
+with an older commit or date was not checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
 Run the commands of section 1 only when section 2 is done: its decisions can change the code.
@@ -41,8 +42,8 @@ Then look:
 
 ### Do: update the lock file
 
-`Cargo.lock` ships in the package, and `cargo package` warns about five yanked versions in it.
-These are all the warnings it prints (`scripts/check-package.sh` prints the same five). The
+`Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it.
+These are all the warnings it prints (`scripts/check-package.sh` prints the same six). The
 lock file is as it was:
 
 ```text
@@ -51,16 +52,18 @@ warning: package `serde v1.0.229` in Cargo.lock is yanked in registry `crates-io
 warning: package `serde_derive v1.0.229` in Cargo.lock is yanked in registry `crates-io`
 warning: package `owned_ttf_parser v0.25.1` in Cargo.lock is yanked in registry `crates-io`
 warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`
+warning: package `field-offset v0.3.6` in Cargo.lock is yanked in registry `crates-io`
 ```
 
 Users of the library resolve their own versions, so this is about whoever builds this repository.
-With the commands below, run in a scratch clone at `7a0ade5`, `cargo package` printed no warning and
+With the commands below, run in a scratch clone at `20f27f8`, `cargo package` printed no warning and
 the checks below passed. Run in this order:
 
 ```sh
 git switch main && git pull --ff-only
 cargo update -p ab_glyph@0.2.32 --precise 0.2.33          # also moves owned_ttf_parser
 cargo update -p pin-project-lite@0.2.17 --precise 0.2.19
+cargo update -p field-offset@0.3.6 --precise 0.3.8
 cargo update -p serde@1.0.229 --precise 1.0.230
 cargo update -p serde_json@1.0.154 --precise 1.0.157      # RUSTSEC-2026-0649, -0650, -0659
 cargo update -p url@2.5.8 --precise 2.5.9                 # RUSTSEC-2026-0592
@@ -81,12 +84,12 @@ Rust 1.96 or newer. Debian packages: those of the "System libraries" step in
 at their top. `cargo package` refuses uncommitted changes.
 
 ```sh
-ulimit -n 8192                                 # cargo test --lib fails with 1024
 cargo build --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --lib
-cargo test --test protocol                     # takes about ten minutes
+cargo test --test protocol                     # takes five to eight minutes
+cargo test --test protocol --features bind-wayland-display   # as CI does
 cargo test -p minimal
 cargo test -p launcher
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
@@ -97,9 +100,9 @@ scripts/smoke-test.sh
 
 ### Do: push and see GitHub pass
 
-"CI" passed on GitHub for `e811e32`, the last commit that changes code, and for `1364d57` after it.
-The runs for `2d21bd4` and `7a0ade5`, which change documents only, were still queued. It has to pass
-for what you publish. "Newest Slint" has never run there.
+The last runs of "CI" on GitHub recorded here were seen on 2026-12-27: it passed for `e811e32` and
+`1364d57`. Code, tests and `ci.yml` have changed since, and GitHub was not looked at again. It has
+to pass for what you publish. On 2026-12-27 "Newest Slint" had never run there.
 
 ```sh
 git push origin main
@@ -142,7 +145,7 @@ Nothing was run on a board or a GPU for this list. The latest board checks `CLAU
 of new views: at `4483e77` on the STM32MP257F-DK (there in the frame of their commit, on Skia and
 FemtoVG), at `567ad3a` on the Raspberry Pi 5 (new subsurfaces and popups, presentation feedback,
 replaced subsurfaces). It records no board check of other late fixes, or of anything after these
-commits, such as the damage limit (`e811e32`). "Newest Slint" has not run on GitHub.
+commits, such as the damage limit (`e811e32`) and the later fixes to drags and menus.
 
 ### Decide: Slint's default features
 
@@ -174,9 +177,11 @@ that with `default-features = false` one chooses a backend and a renderer onesel
   have to decide what a later handler learns about existing windows: `bind()` shows them all and the
   first handler gets what is current, but a handler that replaces one is not told.
 - The work that prepared this release (plan #745) began after `2b969d2`. Its packaging,
-  documentation and test commits leave behaviour alone. Its later fixes change behaviour but not the
-  public API. Its only API addition is `impl Debug for Compositor`, from a documentation commit.
-  Other work landed meanwhile and is in the list below, such as `input_method_connected`
+  documentation and test commits leave behaviour alone. Its later fixes change behaviour. It adds to
+  the public API `impl Debug for Compositor`, from a documentation commit, and the in-out property
+  `WaylandCompositor.pointer-is-finger`, from a fix (`e260866`), which
+  [docs/api-review.md](api-review.md) does not cover: a UI that calls `pointer-moved` by itself is
+  to set it. Other work landed meanwhile and is in the list below, such as `input_method_connected`
   (`8a9bada`).
 - Look once at what gets frozen. Since `9cd222cf8ac9` (the move to Slint 1.19) other work added:
   - `Compositor`: `idle_inhibited`, `set_item_stacking`, `set_stacking_order`, `commit_text`,
@@ -190,8 +195,8 @@ that with `default-features = false` one chooses a backend and a renderer onesel
     ([Q4](api-review.md#q4-from-for-protocol-types)).
   - `.slint`: the component `DragIcon`, `ShellSurfaceItem.stacking`,
     `WaylandToplevel.input-method`, and in `WaylandCompositor` the properties `idle-inhibited`,
-    `input-method-connected`, `text-input-*` and `drag-*` and the callbacks `item-stacked`,
-    `commit-text`, `set-preedit-text` and `delete-surrounding-text`.
+    `input-method-connected`, `text-input-*`, `drag-*` and `pointer-is-finger`, and the callbacks
+    `item-stacked`, `commit-text`, `set-preedit-text` and `delete-surrounding-text`.
 - **Removed:** the Rust type `ui::ShellSurfaceItem`, with its getters, setters, `on_` and
   `invoke_` methods and `impl slint::Global<ui::ShellSurfaceItem> for ui::WaylandCompositor`.
   `ui::DragIcon` is there instead, as Slint generates such a type only for the last exported
@@ -235,19 +240,34 @@ dialogs are not tied to their windows (`set_parent` needs new API); a menu stays
 on the desktop (`dismiss_popups()`,
 [Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)); a drag passes over clients
 with less than version 3 of `wl_data_device_manager`; there is no pointer lock although browsers
-claim it; characters without a key in the clients' keymap are lost.
+claim it; characters without a key in the clients' keymap are lost; a tab dragged out of Chrome
+gets its window only when the button is released, as smithay 0.7.0 does not implement
+`xdg_toplevel_drag_v1`.
 
 It does not have these:
 
-- Tabs cannot be pulled out of Chrome into a new window (no `xdg_toplevel_drag_v1`).
 - A client that does not read is still ended by many keys, buttons or focus changes. Only a larger
   socket buffer would help, which takes a dependency on `wayland-server`.
 - A client that has the pointer and was clicked into since it came can take the keys with a new
   menu although another window is active.
 - Drags: programs with version 1 or 2 of `wl_data_device_manager` cannot drag to other programs
-  either; a drag whose window unmaps, released where no window is, stays on until the next click;
-  smithay sends a `leave` or `drop` to some clients the drag never entered; the dragged icon is
-  drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled in GTK (Qt's fault).
+  either; a drag whose window unmaps, released where no window is, stays on until the next click,
+  which ends it without a drop; smithay sends a `leave` or `drop` to some clients the drag never
+  entered; the dragged icon is drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled
+  in GTK (Qt's fault).
+- A key pressed after the button and before the client starts the drag, such as Ctrl, can leave no
+  drag at all: Thunar (GTK 3) then names the serial of the key in `start_drag`, and the request is
+  ignored (seen with `WAYLAND_DEBUG=1`, 2026-12-28).
+- Ctrl held during a drag does not make it a copy: with Thunar, a file dragged onto a folder with
+  Ctrl held was still moved.
+- After a drag that ends where no window is, the pointer can keep the shape it had until it moves.
+- A compositor that stopped answering as a drag started: an agent's handoff note puts it down to the
+  compositor's thread waiting for pages of memory (`filemap_fault` in `/proc/<pid>/stack`), on a
+  machine short of memory or with a slow disk, not to the drag. Its full report was not found, and
+  the stall was not reproduced. Open from that: whether to refuse shared memory pools in regular
+  files, and whether 8192x8192 is the right limit for shared memory buffers.
+- Firefox was reported to open 200 pixels high. Six starts of Firefox 162 did not show it
+  (2026-12-28), and no cause is known.
 - A client that sends requests without a break keeps others from being served.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
@@ -268,16 +288,17 @@ It does not have these:
 - `ci.yml` could have `permissions: contents: read` and `persist-credentials: false`, as
   `slint-latest.yml` has.
 - CI compiles the unit tests of `src/gpu.rs` with clippy but does not run them, which would take
-  `cargo test --lib --features bind-wayland-display`. It does not run the protocol tests with that
-  feature either.
-- Some stand-in tests in `src/waiting_buffers.rs` fail with the usual limit of 1024 open files
-  (three to five, from run to run), hence the `ulimit` in the checks of section 2. The tests should
-  raise the limit themselves or take fewer.
+  `cargo test --lib --features bind-wayland-display`.
+- The protocol tests raise the soft limit of open files towards the hard one. Where the hard limit
+  is 1024 (as after `ulimit -n 1024`), `hostile_objects_as_many_as_allowed_and_one_more` still
+  fails.
 - `target/smoke-test` could be uploaded after a failure.
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.
-- A protocol test can fail on a loaded machine (`text_input_old_tells_about_the_text_field` did
-  once): run it again.
+- A protocol test can fail now and then, more likely on a loaded machine: run it again.
+  `text_input_old_tells_about_the_text_field` did once, and `minimized_window_leaves_its_drag_going`
+  did in one of five runs on 2026-12-28 (`timed out waiting for the drop`; 40 runs of it alone
+  passed), for no known reason.
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
 - Mutation runs found changes to the library that no test notices.
 
