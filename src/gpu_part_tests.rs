@@ -29,6 +29,10 @@ use crate::gpu_pass::tests::Context;
 #[path = "nv12_tests.rs"]
 mod nv12_tests;
 
+/// What a video player does with them.
+#[path = "nv12_player_tests.rs"]
+mod nv12_player_tests;
+
 const WIDTH: u32 = 8;
 const HEIGHT: u32 = 6;
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;
