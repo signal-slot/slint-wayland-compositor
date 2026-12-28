@@ -19,6 +19,7 @@ mod drag_escape;
 mod drag_feedback;
 mod drag_goes_on;
 mod drag_leave;
+mod drag_rest;
 mod dropping;
 mod fill_size;
 mod fixed_size;
@@ -3853,6 +3854,53 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_leave_told_once_a_busy_source_reads", drag_leave::told_once_a_busy_source_reads),
     ("drag_leave_told_before_the_drop_over_nothing", drag_leave::told_before_the_drop_over_nothing),
     ("drag_leave_overtaken_before_the_drop", drag_leave::overtaken_before_the_drop),
+    ("drag_rest_window_behind_one_that_closes", drag_rest::window_behind_one_that_closes),
+    ("drag_rest_window_behind_one_that_is_minimized", drag_rest::window_behind_one_that_is_minimized),
+    ("drag_rest_window_behind_one_that_hides_itself", drag_rest::window_behind_one_that_hides_itself),
+    ("drag_rest_window_behind_one_that_is_refused", drag_rest::window_behind_one_that_is_refused),
+    (
+        "drag_rest_window_behind_one_with_an_old_device_that_closes",
+        drag_rest::window_behind_one_with_an_old_device_that_closes,
+    ),
+    (
+        "drag_rest_window_behind_one_with_an_old_device_that_hides_itself",
+        drag_rest::window_behind_one_with_an_old_device_that_hides_itself,
+    ),
+    (
+        "drag_rest_window_behind_one_with_an_old_device_that_is_refused",
+        drag_rest::window_behind_one_with_an_old_device_that_is_refused,
+    ),
+    ("drag_rest_window_behind_a_popup_with_an_old_device", drag_rest::window_behind_a_popup_with_an_old_device),
+    (
+        "drag_rest_pointer_after_the_window_below_an_escaped_drag_closes",
+        drag_rest::pointer_after_the_window_below_an_escaped_drag_closes,
+    ),
+    (
+        "drag_rest_pointer_after_the_window_below_an_escaped_drag_hides_itself",
+        drag_rest::pointer_after_the_window_below_an_escaped_drag_hides_itself,
+    ),
+    (
+        "drag_rest_pointer_after_the_window_below_an_escaped_drag_is_refused",
+        drag_rest::pointer_after_the_window_below_an_escaped_drag_is_refused,
+    ),
+    ("drag_rest_popup_that_reaches_out_of_its_window", drag_rest::popup_that_reaches_out_of_its_window),
+    ("drag_rest_window_behind_a_shadow", drag_rest::window_behind_a_shadow),
+    ("drag_rest_window_behind_the_shadow_of_a_popup", drag_rest::window_behind_the_shadow_of_a_popup),
+    ("drag_rest_border_in_a_shadow", drag_rest::border_in_a_shadow),
+    ("drag_rest_without_a_source_is_no_business_of_others", drag_rest::without_a_source_is_no_business_of_others),
+    ("drag_rest_without_a_source_from_a_popup_that_closes", drag_rest::without_a_source_from_a_popup_that_closes),
+    ("drag_rest_target_that_disconnects_after_the_drop", drag_rest::target_that_disconnects_after_the_drop),
+    (
+        "drag_rest_target_that_gives_up_the_offer_after_the_drop",
+        drag_rest::target_that_gives_up_the_offer_after_the_drop,
+    ),
+    ("drag_rest_target_that_disconnects_after_it_finished", drag_rest::target_that_disconnects_after_it_finished),
+    (
+        "drag_rest_client_that_disconnects_after_a_drop_on_itself",
+        drag_rest::client_that_disconnects_after_a_drop_on_itself,
+    ),
+    ("drag_rest_drop_on_a_busy_target_whose_window_moved", drag_rest::drop_on_a_busy_target_whose_window_moved),
+    ("drag_rest_drop_on_a_target_that_moved_its_content", drag_rest::drop_on_a_target_that_moved_its_content),
     ("hostile_drags_with_the_press_of_another_client", hostile_drags::with_the_press_of_another_client),
     ("hostile_drags_during_the_drag_of_another_client", hostile_drags::during_the_drag_of_another_client),
     ("hostile_drags_twice_with_one_press", hostile_drags::twice_with_one_press),

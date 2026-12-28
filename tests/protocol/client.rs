@@ -583,6 +583,12 @@ impl State {
         self.surface.as_ref().expect("a window").commit();
     }
 
+    /// The same for the popup opened last.
+    pub fn set_popup_geometry(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.popup_role.as_ref().expect("a popup").0.set_window_geometry(x, y, width, height);
+        self.popup_surface().commit();
+    }
+
     /// Says who is to decorate the window: the client, the compositor, or whoever the
     /// compositor prefers.
     pub fn set_decoration(&mut self, qh: &QueueHandle<Self>, client_side: Option<bool>) {
