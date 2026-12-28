@@ -159,8 +159,15 @@ pub struct Toplevel {
     /// not say.
     pub app_id: String,
     /// Width of the window without shadows, in logical pixels.
+    ///
+    /// It is what the client has drawn, so it follows [`Toplevel::maximized`] and
+    /// [`Toplevel::fullscreen`] later and can still be the old one when they change. If the
+    /// client of a window the UI already has asks for one of them while neither is set, the
+    /// size from before stays here for a moment: save it as soon as you are told of the
+    /// change to have the size to go back to.
     pub width: f32,
-    /// Height of the window without shadows, in logical pixels.
+    /// Height of the window without shadows, in logical pixels. It follows
+    /// [`Toplevel::maximized`] and [`Toplevel::fullscreen`] as [`Toplevel::width`] does.
     pub height: f32,
     /// The toplevel is the one that got activated last.
     pub activated: bool,
