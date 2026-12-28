@@ -481,4 +481,20 @@ mod tests {
             assert_eq!(file.stream_position().unwrap(), 0);
         }
     }
+
+    /// Half of 2^32 twice, for which nothing is left in 32 bits.
+    #[test]
+    fn nv12_rows_count_beyond_32_bits() {
+        let half = 1 << 31;
+        let check = |size, bytes, luma, chroma| refusal(&in_two_files(size, bytes, (0, luma), (0, chroma)));
+        assert_eq!(check((2, 2), (1 << 30, 1 << 30), half, 2), Some(Refusal::Memory));
+        assert_eq!(check((2, 4), (1 << 30, 1 << 30), 2, half), Some(Refusal::Memory));
+        assert_eq!(check((2, 4), (1 << 33, 1 << 32), half, half), None);
+    }
+
+    /// Which field comes first says nothing of a picture that is not interlaced.
+    #[test]
+    fn nv12_that_is_not_interlaced_can_say_which_field_is_first() {
+        assert!(can_be_shown(DmabufFlags::BOTTOM_FIRST.bits(), [Modifier::Linear; 2].into_iter()));
+    }
 }

@@ -605,3 +605,272 @@ fn the_planes_of_a_dmabuf_are_imported() {
         assert_eq!((f.count_textures(), f.importer().counted()), (0, (0, 0)));
     }
 }
+
+/// An image EGL makes of an ordinary texture is as good as that of a plane of a dmabuf. The texture can
+/// go then.
+fn egl_image_of(texture: NonZeroU32, gl: &gl::Gles2) -> crate::gpu::EglImage {
+    const EGL_GL_TEXTURE_2D: u32 = 0x30b1;
+    // SAFETY: the context is current, and the texture is one of it.
+    unsafe {
+        let (display, context) = (egl::GetCurrentDisplay(), egl::GetCurrentContext());
+        let name = texture.get() as usize as *mut std::ffi::c_void;
+        let image = egl::CreateImageKHR(display, context, EGL_GL_TEXTURE_2D, name, std::ptr::null());
+        assert!(!image.is_null());
+        gl.DeleteTextures(1, &texture.get());
+        image
+    }
+}
+
+impl Fixture {
+    /// A buffer that is imported when it is shown, and the images it is imported from. The picture is the
+    /// way it is in memory, so it is shown upside down if the first row is said to be at the bottom.
+    fn nv12_from_images(&mut self, picture: &Nv12Picture, y_inverted: bool) -> (WlBuffer, [crate::gpu::EglImage; 2]) {
+        let size = picture.luma.size;
+        let flags = if y_inverted { DmabufFlags::Y_INVERT } else { DmabufFlags::empty() };
+        let mut dmabuf = Dmabuf::builder((size.0 as i32, size.1 as i32), Fourcc::Nv12, Modifier::Linear, flags);
+        for plane in 0..2 {
+            dmabuf.add_plane(File::open("/dev/null").unwrap().into(), plane, 0, size.0.next_multiple_of(2));
+        }
+        let dmabuf = dmabuf.build().unwrap();
+        let [luma, chroma] = planes(picture, false);
+        let luma = self.context.texture(gl::RED, picture.luma.size, &luma);
+        let chroma = self.context.texture(gl::RG, picture.chroma.size, &chroma);
+        let [luma, chroma] = [luma, chroma].map(|texture| egl_image_of(texture, &self.context.gl));
+        let buffer = self.wl_buffer(dmabuf.clone());
+        let images = crate::gpu::DmabufImages::Nv12 { luma, chroma };
+        self.state.importer.as_mut().unwrap().register_dmabuf(buffer.id(), images, &dmabuf);
+        (buffer, [luma, chroma])
+    }
+}
+
+/// From what EGL made of the planes to the copy, and back to nothing. No dmabuf is needed for this.
+#[test]
+fn the_images_of_the_planes_are_used_and_freed() {
+    let Some(mut f) = Fixture::new() else { return };
+    let bound = f.context.texture(gl::RGBA, (1, 1), &[0; 4]);
+    let binding = |f: &Fixture| {
+        let mut bound = 0;
+        // SAFETY: the context is current.
+        unsafe { f.context.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut bound) };
+        bound as u32
+    };
+    for y_inverted in [false, true] {
+        let picture = picture_of((7, 5), 1);
+        let (buffer, _) = f.nv12_from_images(&picture, y_inverted);
+        assert_eq!((f.count_textures(), f.importer().counted()), (1, (0, 35)), "counts from its creation on");
+        f.attach(&buffer);
+        // SAFETY: the context is current. An error that somebody else left behind is not about the import.
+        unsafe {
+            f.context.gl.BindTexture(gl::TEXTURE_2D, bound.get());
+            f.context.gl.Enable(0xffff);
+        }
+        f.frame();
+        assert_eq!(binding(&f), bound.get());
+        // Also with an odd height: which rows share a colour goes by their place in memory.
+        let orientation = ORIENTATIONS[if y_inverted { 6 } else { 0 }].2;
+        f.assert_shows_nv12(&picture, Part::whole((7, 5)), orientation, (7, 5));
+        assert_eq!((f.count_textures(), f.importer().counted()), (4, (70, 35)));
+
+        f.state.buffer_destroyed(&buffer);
+        f.commit(|attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
+        f.frame();
+        assert_eq!((f.count_textures(), f.importer().counted()), (1, (0, 0)));
+    }
+}
+
+/// An image that is none stands in for one the driver makes no texture of.
+#[test]
+fn a_plane_without_a_texture_leaves_nothing_behind() {
+    let Some(mut f) = Fixture::new() else { return };
+    for bad in [0, 1] {
+        let (buffer, mut images) = f.nv12_from_images(&picture(1), false);
+        // SAFETY: nothing has used the image yet.
+        unsafe { egl::DestroyImageKHR(egl::GetCurrentDisplay(), images[bad]) };
+        images[bad] = std::ptr::null();
+        let [luma, chroma] = images;
+        let dmabuf = smithay::wayland::dmabuf::get_dmabuf(&buffer).unwrap().clone();
+        let images = crate::gpu::DmabufImages::Nv12 { luma, chroma };
+        f.state.importer.as_mut().unwrap().register_dmabuf(buffer.id(), images, &dmabuf);
+        for _ in 0..2 {
+            f.attach(&buffer);
+            f.frame();
+            f.assert_shows_nothing();
+            assert_eq!(f.count_textures(), 0, "plane {bad}");
+        }
+    }
+}
+
+/// A picture that is refused has taken the place of one in shared memory, which counts no longer.
+#[test]
+fn shared_memory_does_not_count_for_a_refused_picture() {
+    let Some(mut f) = Fixture::new() else { return };
+    assert_eq!(f.state.shm_memory.of(&f.surface), 4 * 4 * 4);
+    let buffer = f.nv12_buffer(&picture(1));
+    f.state.set_gpu_memory_limit(3 * PIXELS * 4 - 1);
+    f.attach(&buffer);
+    f.frame();
+    assert!(f.source().is_none() && f.state.refused.contains_key(&f.surface.id()));
+    assert_eq!(f.state.shm_memory.total(), 0);
+}
+
+/// The damage of a buffer in shared memory is about what the client showed before, also if that
+/// never got to the screen.
+#[test]
+fn shared_memory_after_a_picture_that_waited_is_converted_whole() {
+    let Some(mut f) = Fixture::new() else { return };
+    let nv12 = f.nv12_buffer(&picture(1));
+    f.attach(&nv12);
+    assert_eq!(f.state.pending_imports, [f.surface.clone()], "no frame has shown it");
+
+    let surface = f._client.1.clone();
+    let client = std::thread::spawn(move || {
+        use std::os::fd::AsFd as _;
+        use wayland_client::protocol::wl_shm;
+        let connection = Connection::from_backend(surface.backend().upgrade().unwrap());
+        let (globals, mut queue) = registry_queue_init::<Picture>(&connection).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&queue.handle(), 1..=1, ()).unwrap();
+        // SAFETY: plain libc calls on a file descriptor that is owned right away.
+        let file = unsafe { File::from_raw_fd(libc::memfd_create(c"white".as_ptr(), libc::MFD_CLOEXEC)) };
+        file.write_all_at(&[0xff; 64], 0).unwrap();
+        let pool = shm.create_pool(file.as_fd(), 64, &queue.handle(), ());
+        let buffer = pool.create_buffer(0, 4, 4, 16, wl_shm::Format::Argb8888, &queue.handle(), ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, 1, 1);
+        surface.commit();
+        queue.roundtrip(&mut Picture).unwrap();
+    });
+    serve(&mut f.display, &mut f.state, client);
+    f.state.refresh();
+    let image = f.state.images[&f.surface.id()].1.to_rgba8_premultiplied().unwrap();
+    assert!(image.as_bytes().iter().all(|byte| *byte == 0xff), "{:?}", image.as_bytes());
+}
+
+/// The program runs itself, as the message goes to its standard error.
+#[test]
+fn a_failure_is_told_once_and_not_for_the_other_kind() {
+    const CHILD: &str = "NV12_FAILURE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        if Context::new().is_none() {
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let output = child.args([&name, "--exact", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        assert_eq!(text.matches("(NV12) is not shown").count(), 1, "{text}");
+        assert_eq!(text.matches("are shown whole and the way they are").count(), 1, "{text}");
+        return;
+    }
+    let mut f = Fixture::new().unwrap();
+    f.state.importer.as_mut().unwrap().break_pass();
+    for number in [1, 2] {
+        let nv12 = f.nv12_buffer(&picture(number));
+        f.attach(&nv12);
+        f.frame();
+    }
+    for number in [1, 2] {
+        let rgb = f.buffer(number, false);
+        f.commit(|attributes, _| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(rgb.clone()));
+            attributes.buffer_transform = WlTransform::_180;
+        });
+        f.frame();
+    }
+}
+
+/// What EGL is told about the planes, and what is freed. EGL stands aside for it, which is why the test runs
+/// in a process of its own: its functions are the same for all threads. No dmabuf is needed for this.
+#[test]
+fn each_plane_is_an_image_of_its_own() {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    /// Width, height, format, offset and stride, and the number of the file.
+    static CREATED: Mutex<Vec<([i32; 5], u64)>> = Mutex::new(Vec::new());
+    static DESTROYED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static REFUSED: Mutex<Option<Fourcc>> = Mutex::new(None);
+
+    /// Returns the number of the image, from 1 on, or nothing for the format that is refused.
+    unsafe extern "system" fn create(
+        _: *const c_void,
+        _: *const c_void,
+        _: u32,
+        _: *mut c_void,
+        attributes: *const i32,
+    ) -> *const c_void {
+        let get = |name: u32| {
+            let mut at = attributes;
+            while *at != egl::NONE as i32 {
+                if *at == name as i32 {
+                    return *at.add(1);
+                }
+                at = at.add(2);
+            }
+            panic!("{name:#x} is not told");
+        };
+        let mut status: libc::stat = std::mem::zeroed();
+        assert_eq!(libc::fstat(get(egl::DMA_BUF_PLANE0_FD_EXT), &mut status), 0);
+        let names = [
+            egl::WIDTH,
+            egl::HEIGHT,
+            egl::LINUX_DRM_FOURCC_EXT,
+            egl::DMA_BUF_PLANE0_OFFSET_EXT,
+            egl::DMA_BUF_PLANE0_PITCH_EXT,
+        ];
+        let told = names.map(get);
+        if REFUSED.lock().unwrap().is_some_and(|format| format as u32 as i32 == told[2]) {
+            return std::ptr::null();
+        }
+        let mut created = CREATED.lock().unwrap();
+        created.push((told, status.st_ino as u64));
+        created.len() as *const c_void
+    }
+
+    unsafe extern "system" fn destroy(_: *const c_void, image: *const c_void) -> u32 {
+        DESTROYED.lock().unwrap().push(image as usize);
+        egl::TRUE
+    }
+
+    const CHILD: &str = "NV12_IMPORT_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let output = child.args([&name, "--exact", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let Some(mut f) = Fixture::new() else { return };
+    egl::CreateImageKHR::load_with(|_| create as *const c_void);
+    egl::DestroyImageKHR::load_with(|_| destroy as *const c_void);
+
+    let files = [4096, 8192].map(crate::gpu::memory_tests::memory);
+    let numbers = files.each_ref().map(|file| std::os::unix::fs::MetadataExt::ino(&file.metadata().unwrap()));
+    let mut dmabuf = Dmabuf::builder((7, 5), Fourcc::Nv12, Modifier::Linear, DmabufFlags::empty());
+    for (plane, (file, (offset, stride))) in (0..).zip(files.into_iter().zip([(64, 16), (256, 32)])) {
+        dmabuf.add_plane(file.into(), plane, offset, stride);
+    }
+    let dmabuf = dmabuf.build().unwrap();
+    let luma = ([7, 5, Fourcc::R8 as u32 as i32, 64, 16], numbers[0]);
+    let chroma = ([4, 3, Fourcc::Gr88 as u32 as i32, 256, 32], numbers[1]);
+
+    let images = f.importer().check_dmabuf(&dmabuf).unwrap();
+    assert_eq!(std::mem::take(&mut *CREATED.lock().unwrap()), [luma, chroma]);
+    assert!(DESTROYED.lock().unwrap().is_empty());
+    let crate::gpu::DmabufImages::Nv12 { luma: first, chroma: second } = images else { panic!("one image") };
+    assert_eq!((first as usize, second as usize), (1, 2));
+    // They go with the buffer.
+    let buffer = f.wl_buffer(dmabuf.clone());
+    f.state.importer.as_mut().unwrap().register_dmabuf(buffer.id(), images, &dmabuf);
+    f.state.buffer_destroyed(&buffer);
+    f.frame();
+    assert_eq!(std::mem::take(&mut *DESTROYED.lock().unwrap()), [1, 2]);
+
+    // One without the other is of no use.
+    for (format, created) in [(Fourcc::R8, vec![]), (Fourcc::Gr88, vec![luma])] {
+        *REFUSED.lock().unwrap() = Some(format);
+        assert!(matches!(f.importer().check_dmabuf(&dmabuf), Err(None)), "{format:?}");
+        let destroyed: Vec<usize> = (1..=created.len()).collect();
+        assert_eq!(std::mem::take(&mut *CREATED.lock().unwrap()), created, "{format:?}");
+        assert_eq!(std::mem::take(&mut *DESTROYED.lock().unwrap()), destroyed, "{format:?}");
+    }
+}
