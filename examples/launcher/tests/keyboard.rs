@@ -1085,6 +1085,140 @@ fn window_with_a_popup_goes_back_without_the_keyboard() {
     }
 }
 
+/// Another popup of the first window, this far below its top, which can reach beyond the window.
+fn open_popup_at(fixture: &Fixture, y: f32, height: f32) {
+    let popup = WaylandView { y, width: 200.0, height, popup: true, ..Default::default() };
+    fixture.views(1).as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().push(popup);
+    fixture.change(1, |toplevel| {
+        let bottom = (toplevel.input_y + toplevel.input_height).max(y + height);
+        toplevel.input_y = toplevel.input_y.min(y);
+        toplevel.input_height = bottom - toplevel.input_y;
+    });
+}
+
+/// A window that fills the area moves up for what hangs below it, too.
+fn text_field_in_a_popup_below_a_filling_window() {
+    let fixture = Fixture::new();
+    fixture.full_screen();
+    draw(&fixture, 400.0, 0.0);
+    open_popup_at(&fixture, 300.0, 400.0);
+    fixture.move_cursor(650.0);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, 650.0, "in the popup");
+}
+
+/// The popup stays where it is when the window gets lower, and the text field with it.
+fn text_field_in_a_popup_when_the_window_gets_lower() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    draw(&fixture, 600.0, 0.0);
+    open_popup_at(&fixture, 400.0, 200.0);
+    fixture.move_cursor(550.0);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, 550.0, "before");
+    fixture.change(1, |toplevel| toplevel.height = 300.0);
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, 550.0, "after");
+}
+
+/// A maximized window that goes full screen gets a title bar of the launcher above it. The client
+/// may keep its size, and then says nothing.
+fn text_field_stays_in_sight_below_a_new_title_bar() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    fixture.change(1, |toplevel| toplevel.maximized = true);
+    draw(&fixture, 440.0, 0.0);
+    fixture.move_cursor(400.0);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, 400.0, "maximized");
+    fixture.change(1, |toplevel| toplevel.fullscreen = true);
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, 400.0, "full screen");
+}
+
+/// The right edge of a window that is moved up for its text field is let go.
+fn end_of_a_resize_leaves_a_window_where_it_is() {
+    let fixture = low_screen(false, 700.0, 650.0);
+    let place = fixture.place(1);
+    assert!(place.1 < 0.0, "not above the screen: {place:?}");
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 8));
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place);
+
+    // Sideways, enough of it stays on the screen: 216 pixels beside the left edge.
+    fixture.change(1, |toplevel| toplevel.moving = true);
+    let position = LogicalPosition::new(place.0 + 100.0, 100.0);
+    let button = PointerEventButton::Left;
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerPressed { position, button });
+    fixture.send(WindowEvent::PointerMoved { position: LogicalPosition::new(-300.0, 100.0) });
+    fixture.send(WindowEvent::PointerReleased { position, button });
+    fixture.change(1, |toplevel| toplevel.moving = false);
+    fixture.move_cursor(640.0);
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    assert!(place.0 < 0.0 && place.1 < 0.0, "not beyond the corner: {place:?}");
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 8));
+    fixture.change(1, |toplevel| (toplevel.width, toplevel.input_width) = (300.0, 300.0));
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), (216.0 - 300.0, place.1));
+}
+
+/// A menu keeps its window where it is, but not if both are above the screen, where the text field of
+/// another popup has taken them.
+fn menu_out_of_sight_does_not_hold_its_window() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    draw(&fixture, 230.0, 0.0);
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    open_popup_at(&fixture, -20.0, 30.0);
+    open_popup_at(&fixture, 385.0, 128.0);
+    fixture.move_cursor(480.0);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert!(fixture.place(1).1 + 230.0 <= 0.0, "the window is in sight");
+    // The one with the text field.
+    fixture.views(1).as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().remove(2);
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place);
+}
+
+/// The user has moved a window down by its title bar to where the launcher then ends, as when a screen
+/// is turned. The window was opened while there was a keyboard: then it is told of the lower area
+/// before it is told of the lower screen.
+fn text_field_stays_in_sight_when_the_launcher_gets_lower() {
+    let fixture = Fixture::with_keyboard();
+    fixture.ui.window().set_size(LogicalSize::new(480.0, 853.0));
+    fixture.wait(A_WHILE);
+    fixture.toplevels.push(WaylandToplevel { server_decorated: true, ..toplevel(3) });
+    fixture.settle();
+    fixture.go_to(3, None);
+    fixture.wait(A_WHILE);
+    let (x, y) = fixture.place(3);
+    let button = PointerEventButton::Left;
+    let position = LogicalPosition::new(x + 10.0, y - 20.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerPressed { position, button });
+    let position = LogicalPosition::new(x + 10.0, 1000.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerReleased { position, button });
+    fixture.move_cursor(100.0);
+    fixture.go_to(3, Some("normal"));
+    fixture.wait(A_WHILE);
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    fixture.wait(A_WHILE);
+    let cursor = fixture.place(3).1 + 100.0;
+    let keys = fixture.position_of("q").y - 20.0;
+    assert!(cursor >= 0.0 && cursor + 16.0 <= keys, "the cursor is at {cursor}, the keys at {keys}");
+}
+
 /// The next finger lands before the last one is lifted, as when typing with two thumbs.
 fn overlapping_taps() {
     let fixture = Fixture::with_keyboard();
@@ -1923,6 +2057,12 @@ const TESTS: &[(&str, fn())] = &[
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),
+    ("text_field_in_a_popup_below_a_filling_window", text_field_in_a_popup_below_a_filling_window),
+    ("text_field_in_a_popup_when_the_window_gets_lower", text_field_in_a_popup_when_the_window_gets_lower),
+    ("text_field_stays_in_sight_below_a_new_title_bar", text_field_stays_in_sight_below_a_new_title_bar),
+    ("end_of_a_resize_leaves_a_window_where_it_is", end_of_a_resize_leaves_a_window_where_it_is),
+    ("menu_out_of_sight_does_not_hold_its_window", menu_out_of_sight_does_not_hold_its_window),
+    ("text_field_stays_in_sight_when_the_launcher_gets_lower", text_field_stays_in_sight_when_the_launcher_gets_lower),
     ("overlapping_taps", overlapping_taps),
     ("two_keys_at_once", two_keys_at_once),
     ("held_key_types_once", held_key_types_once),
