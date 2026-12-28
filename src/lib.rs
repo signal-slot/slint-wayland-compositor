@@ -62,6 +62,7 @@ mod idle;
 mod input_method;
 mod keymap;
 mod limits;
+mod nv12;
 mod opaque;
 mod popup_grab;
 mod popup_order;
