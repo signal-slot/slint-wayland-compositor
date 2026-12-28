@@ -40,7 +40,7 @@ fn upright() -> Orientation {
 }
 
 /// The bytes of both planes, with the first row at the bottom if it is `y_inverted`.
-fn planes(picture: &Nv12Picture, y_inverted: bool) -> [Vec<u8>; 2] {
+pub(super) fn planes(picture: &Nv12Picture, y_inverted: bool) -> [Vec<u8>; 2] {
     [(&picture.luma, 1), (&picture.chroma, 2)].map(|(plane, bytes)| {
         let mut rows: Vec<_> = plane.pixels.chunks(plane.size.0 as usize).collect();
         if y_inverted {
@@ -51,7 +51,7 @@ fn planes(picture: &Nv12Picture, y_inverted: bool) -> [Vec<u8>; 2] {
 }
 
 impl Fixture {
-    fn nv12_without_textures(&self, (width, height): (u32, u32)) -> WlBuffer {
+    pub(super) fn nv12_without_textures(&self, (width, height): (u32, u32)) -> WlBuffer {
         let (size, format) = ((width as i32, height as i32), Fourcc::Nv12);
         let mut dmabuf = Dmabuf::builder(size, format, Modifier::Linear, DmabufFlags::empty());
         for plane in 0..2 {
@@ -61,7 +61,12 @@ impl Fixture {
     }
 
     /// Returns the textures, luma first.
-    fn make_nv12_textures(&mut self, buffer: &WlBuffer, picture: &Nv12Picture, y_inverted: bool) -> [NonZeroU32; 2] {
+    pub(super) fn make_nv12_textures(
+        &mut self,
+        buffer: &WlBuffer,
+        picture: &Nv12Picture,
+        y_inverted: bool,
+    ) -> [NonZeroU32; 2] {
         let [luma, chroma] = planes(picture, y_inverted);
         let textures = [
             self.context.texture(gl::RED, picture.luma.size, &luma),
@@ -91,7 +96,7 @@ impl Fixture {
         }
     }
 
-    fn assert_shows_all_of(&self, picture: &Nv12Picture) {
+    pub(super) fn assert_shows_all_of(&self, picture: &Nv12Picture) {
         self.assert_shows_nv12(picture, Part::whole(picture.luma.size), upright(), picture.luma.size);
     }
 
@@ -105,7 +110,7 @@ impl Fixture {
     }
 
     /// Every texture of the context: names are given out from 1 on.
-    fn count_textures(&self) -> usize {
+    pub(super) fn count_textures(&self) -> usize {
         (1..1000).filter_map(NonZeroU32::new).filter(|texture| self.exists(*texture)).count()
     }
 
