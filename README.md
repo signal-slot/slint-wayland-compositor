@@ -353,6 +353,8 @@ connected.
   the dialog is neither placed over that window nor kept above it.
   The examples place it like any new window, and one that was opened before its main window ends up
   behind it (seen with VLC). See [docs/api-review.md](docs/api-review.md).
+- There is no window menu: `xdg_toplevel.show_window_menu` does nothing, and clients are told that
+  there is none (`wm_capabilities`).
 - There is no pointer-constraints or relative-pointer: the pointer cannot be locked, and browsers
   tell the page that it is. Mouse look in games does not work: Slint can neither lock the pointer
   nor tell how far the mouse moved.
@@ -405,6 +407,9 @@ connected.
   shows no window. Their usual video outputs can fail there for reasons outside this crate (libva before
   2.21 crashes, `mpv --vo=gpu` refuses a software renderer), and VLC 3.0.20 can crash at random, which
   the command above avoided in 12 of 12 runs but cannot rule out.
+- Firefox (seen with 162) that starts maximized, as after it was closed that way, is 52 pixels wider
+  and higher than it was once it is unmaximized. This is not particular to this compositor: it does
+  the same under Weston.
 - No layer-shell, no XWayland, one output.
   X11 programs can be used today through an X server that is a Wayland client:
   xwayland-satellite (tried with 0.8.3) shows each X11 window as a window of its own, with menus,
