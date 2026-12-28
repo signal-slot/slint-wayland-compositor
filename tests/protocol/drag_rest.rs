@@ -129,7 +129,8 @@ fn goes_with_an_old_device(go: fn(&mut State, &QueueHandle<State>)) {
     let scene = Scene::new();
     let behind = scene.window_behind(300.0);
     scene.target.run(|state, qh| state.use_data_device_version(qh, 2));
-    // The drag is another client's, so the compositor has to know the old device before it starts.
+    // The drag is another client's, so the compositor has to know the old device before it starts,
+    // or the drag would enter the device from before.
     scene.fixture.settle();
     scene.drag_to(350.0, 60.0);
     assert_eq!(told(&behind), [""; 0]);
