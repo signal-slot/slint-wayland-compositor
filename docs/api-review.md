@@ -40,7 +40,18 @@ Most important first. The numbers lead to the details below.
 6. **A type for the edges of a resize** ([Q6](#q6-edges-as-a-bit-mask)). `.slint` cannot take a bit
    mask apart.
 7. **One name for one thing** ([Q7](#q7-names-that-differ-between-rust-and-slint)). Renaming the
-   `.slint` callbacks costs the examples nothing, or one line if `launch-program` is included.
+   `.slint` callbacks costs the examples five lines, their tests 21, and one line of the README.
+
+Three things that trying the proposals left open are for the owner to decide:
+
+- **The name of one callback** ([Q7](#q7-names-that-differ-between-rust-and-slint),
+  [Q9](#q9-stacking-that-cannot-be-taken-back)). Q7 calls it `set-item-stacking`, the rename of Q9
+  `item-drop-order`. It is now `item-stacked`. The trial of all together took the property
+  `drop-order` with the callback `set-item-stacking`, which matches Rust.
+- **What a handler set after `bind()` is told about windows that exist**
+  ([Q2](#q2-bind-and-set_event_handler)).
+- **Whether the `Option` of [Q9](#q9-stacking-that-cannot-be-taken-back) goes in before 0.1.0.** It
+  changes the signature of `set_item_stacking()`, so adding it later is a break.
 
 The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible answer to each.
 [Q16](#q16-closing-a-menu-from-outside-of-the-toplevels) is an addition that can also come later.
@@ -58,9 +69,11 @@ before 0.1.0.
 
 What Q1 to Q15 cost, each tried alone:
 
-- `examples/`: no proposal needs more than about 8 changed lines there, and most need none.
-- The library: Q3 (about 60 lines) and Q2 (about 55) are the largest changes, the others take about
-  35 or fewer.
+- `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
+  Q5, Q12, Q20 and Q22 need none. Their tests need more: Q7 21 lines, Q6 about 29 as tried, and a
+  few more in `examples/minimal/tests/windows.rs` since.
+- The library: Q2 with a handler next to the UI (about 100 lines; its `Result` alone about 37) and
+  Q3 (about 75) are the largest changes. Q7 takes 48, Q6 40, the others tried about 35 or fewer.
 - Two depend on others. The event of Q8 reaches an application that uses `bind()` only with Q2. With
   Q1 done first, Q8 needs no change in the tests.
 - Q2 needs a decision on what happens to windows that already exist.
@@ -263,9 +276,11 @@ still have `Default`. A `.slint` struct cannot have the attribute: with
 
 **Breaks.**
 - `examples/`: nothing (tried).
-- Tests: the `match` at 59 needs a wildcard, the literals at 518, 529, 545, 751 and 2393 have to
-  become comparisons of fields (tried). With `TextCursor` marked as well, also 531, 537 and 583
-  (tried). With the variants marked, the patterns at 66, 70 and 1501 need `..` (tried).
+- Tests: the `match`es in `Fixture::new` and in `names` of `late_handler.rs` need a wildcard.
+  Literals have to become comparisons of fields in `main.rs`, `refusals.rs`, `gaps_windows.rs`,
+  `minimized_pictures.rs` and `text_input_old.rs` (tried at `d999c35`, about 50 lines). With
+  `TextCursor` marked as well, also 531, 537 and 583 of `main.rs` (tried). With the variants marked, patterns in
+  `main.rs`, `late_handler.rs`, `random_requests.rs` and `viewport_children.rs` need `..` (tried).
 
 ### Q2: `bind()` and `set_event_handler()`
 
@@ -286,12 +301,12 @@ still have `Default`. A `.slint` struct cannot have the attribute: with
 **Proposal.**
 
 ```rust
-/// Err if the compositor is bound already, or the window has a rendering notifier.
+/// Err if the window has a rendering notifier that is not that of this compositor.
 /// A renderer without notifier is no error: clients use shared memory then.
 pub fn bind<C>(&self, component: &C) -> Result<(), BindError>;
 
 #[non_exhaustive]
-pub enum BindError { AlreadyBound, RenderingNotifierTaken }
+pub enum BindError { RenderingNotifierTaken }
 
 /// Told in addition to the UI that bind() keeps up to date. Of what happened before, see below.
 pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static);
@@ -300,13 +315,16 @@ pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static);
 **To decide: windows that exist already.** As sketched, the handler is told "in addition" only of
 what happens from then on. Events are delivered once: a handler set after `bind()` was not told of
 the window that the UI had (tried). Either what exists is repeated to a later handler too, or the
-order is documented.
+order is documented: a handler set before `bind()` is told everything that is current. With a
+repeat, a first handler set after `bind()` was told of both windows that existed, and the UI went on
+(tried at `d999c35`).
 
-**What the error cannot do.** `bind()` can return both errors (tried). With FemtoVG, finding out that
-the window has a notifier replaces it: after the failed `bind()`, that of the application was not
-called once (tried). `Err` reports the damage and does not prevent it. A notifier that is set after
-`bind()` cannot be reported by `bind()` at all, and with FemtoVG it replaces that of the compositor
-(read in the sources of the renderer).
+**What the error cannot do.** `bind()` can return the error (tried). It has to remember which
+windows have its own notifier: binding to such a window again also gets `AlreadySet`. With FemtoVG,
+finding out that the window has a notifier replaces it: after the failed `bind()`, that of the
+application was not called once (tried). `Err` reports the damage and does not prevent it. A
+notifier that is set after `bind()` cannot be reported by `bind()` at all, and with FemtoVG it
+replaces that of the compositor (read in the sources of the renderer).
 
 Taking the notifier is acceptable: Slint has only one, and buffers on the GPU need it. A way to
 pass it on to the application can be added without breaking. So can `toplevels() -> Vec<Toplevel>`.
@@ -321,9 +339,12 @@ is told next to the UI. A missing command in a shell command line is no such fai
 and complains itself. For telling `.slint` code, see Q12.
 
 **If a handler can be set next to `bind()`** (lines of `6cbb55c`):
-- Its events must not be delivered during `BeforeRendering`, as they are now for any handler
-  (`src/lib.rs:1168`). With FemtoVG, a handler set after `bind()` that hides the window then makes
-  Slint panic (run). Today only an application that has given up the updates of the UI gets there.
+- Its events must not be delivered while Slint renders, as they are now for any handler. Leaving out
+  `BeforeRendering` is not enough: Slint makes the item of a new window while it draws, and that
+  item calls `activate()`, which delivers events. Delivering from a timer of length zero whenever a
+  UI is bound works (tried). With FemtoVG, a handler set after `bind()` that hides the window then
+  makes Slint panic (run). Today only an application that has given up the updates of the UI gets
+  there.
 - Since `aac0606`, `bind()` can be called again: the new component shows all toplevels and the old
   one none. `AlreadyBound`, sketched above, is not needed for that, and would refuse what the
   documentation of `bind()` now allows.
@@ -339,7 +360,10 @@ failed launches, no: it can come later as a new method that takes a handler next
 - `examples/minimal/src/main.rs:11` and `examples/launcher/src/main.rs:139` need a `?`. Without it
   they still compile, with a warning that CI turns into an error. The examples in `README.md` and at
   `src/lib.rs:40` need it too.
-- Tests: nothing. They use no `bind()`, and the handler at 57 stays as it is.
+- Tests: the calls of `bind()` in `tests/protocol` and in `examples/minimal/tests/client_cursor.rs`
+  need an `.unwrap()`, or CI fails on the warning: 12 at `d999c35`, 14 at `3667c2a`. If
+  `set_event_handler()` itself is told in addition to the UI, `event_handler_binds_while_it_runs`
+  has to expect five calls instead of one.
 
 ### Q3: raw `u32` ids
 
@@ -365,12 +389,10 @@ all methods that take an id; `set_stacking_order(&self, ids: &[ToplevelId])`. As
 message about a refused buffer (`bind()`) has to print the number inside.
 
 **Breaks.**
-- `examples/launcher/src/main.rs:167`: `toplevel.id as u32` becomes `toplevel.id.into()` (tried, the
+- `examples/launcher/src/main.rs`, `Windows::activate`: `id as u32` becomes `id.into()` (tried, the
   only place).
-- Tests: 1715, 1716, 1724 and 1917, which make up ids (tried). Also one signature in each of three
-  files that are newer than the review and name `u32`, where the compiler reports the error at the
-  uses: `activation_order.rs:14`, `hostile_popups.rs:145` and `hostile_selection.rs:53`, all in
-  `tests/protocol/` (lines of `a3c5167`, tried).
+- Tests: about 75 lines in 23 files of `tests/protocol/` that name `u32` for an id, make ids up or
+  cast them (tried at `d999c35`). `event_handler.rs` sorts ids, for which `ToplevelId` has no `Ord`.
 
 ### Q4: `From` for protocol types
 
@@ -404,8 +426,9 @@ anyway.
 **Proposal.** Document at `pub mod ui`:
 
 > Covered by semantic versioning are `WaylandCompositor` with its `get_`, `on_` and `invoke_`
-> methods, and reading `WaylandToplevel` and `WaylandView`. Fields may be added to these two: build
-> them with `..Default::default()`. Everything else is there for generated code only.
+> methods and `set_pointer_is_finger()`, and reading `WaylandToplevel` and `WaylandView`. Fields may
+> be added to these two: build them with `..Default::default()`. Everything else is there for
+> generated code only.
 
 With Q6, `WaylandResizeEdges` belongs into that paragraph as well, and with Q15,
 `WaylandTextInputPurpose`.
@@ -433,8 +456,14 @@ pub struct ResizeEdges { pub top: bool, pub bottom: bool, pub left: bool, pub ri
 export struct WaylandResizeEdges { top: bool, bottom: bool, left: bool, right: bool }
 ```
 
-**Breaks.** Nothing in `examples/`, which leave this to `ShellSurfaceItem`. Tests: 1423, 1433, 1443,
-1447 and 1448, and `tests/protocol/hostile_moves.rs:23` (line of `a3c5167`, newer than the review).
+**Breaks.** `examples/minimal/ui/main.slint:51` and `examples/launcher/ui/launcher.slint:877`, which
+compare with zero. Tests: `main.rs`, `border_subsurfaces.rs`, `bound_ui.rs`, `busy_client.rs`,
+`drag_goes_on.rs`, `gaps.rs`, `hostile_moves.rs`, `input_region.rs`, `resize_drift.rs`,
+`shell_answers.rs` and `unmap.rs` in `tests/protocol/`, and in `examples/`
+`launcher/tests/windows.rs`, `launcher/tests/keyboard.rs`, `minimal/tests/windows.rs`,
+`minimal/tests/shell_surface_item.rs` and `minimal/tests/resize_frames/mod.rs` (lines of `3667c2a`;
+tried at `d999c35`, where the comparison of `examples/minimal/ui/main.slint` and the lines of
+`minimal/tests/windows.rs` did not exist yet).
 
 ### Q7: names that differ between Rust and `.slint`
 
@@ -459,9 +488,11 @@ The past tense reads like something the global tells the UI. It is the UI that c
 `pointer-leave`, `pointer-axis`, `release-keys`, `resize-drag`, `set-item-position`,
 `set-item-stacking`, `spawn-program`, `spawn-shell-command`.
 
-**Breaks.** The first seven break nothing in `examples/` or the tests: only `ShellSurfaceItem` calls
-them. `spawn-program` breaks `examples/minimal/ui/main.slint:223`. The other way round, renaming the
-Rust methods would change some 70 lines of the tests.
+**Breaks.** `examples/launcher/ui/launcher.slint` calls `pointer-left` (79, 142, 168) and
+`item-moved` (1083), `examples/minimal/ui/main.slint:380` calls `launch-program`, and
+`README.md:333` names `pointer-left()`. Tests: 21 lines in `examples/` and four in
+`tests/protocol/bound_ui.rs` (lines of `3667c2a`; tried at `d999c35`). The other way round, renaming
+the Rust methods would change more than 450 lines of the tests.
 
 ### Q8: `gpu_buffers_unavailable_reason()`
 
@@ -491,7 +522,8 @@ have been drawn.
 
 **Breaks.** If the old method is removed: `examples/minimal/src/main.rs:21` and
 `examples/launcher/src/main.rs:143`. `examples/launcher/README.md` mentions it. Tests: the new event
-needs an arm in the `match` at 59 (tried), unless Q1 has put a wildcard there.
+needs an arm in the `match`es in `Fixture::new` (`main.rs`) and in `names` (`late_handler.rs`),
+unless Q1 has put wildcards there.
 
 ### Q9: stacking that cannot be taken back
 
@@ -504,8 +536,10 @@ tells, and `bind()` turns a negative value into `None`. In `.slint` only the beh
 that of `item-stacked` for whoever calls it: its comment says that a negative `z` counts as told,
 which would no longer be true.
 
-**Breaks.** Nothing in `examples/`: their values are never negative. Tests: 1674, 1676, 1678, 1681,
-1683, 1705, 1716, 1725 and 1729.
+**Breaks.** Nothing in `examples/`: their values are never negative. Tests: nine calls in `main.rs`,
+one in `random_requests.rs`, and `position_and_stacking` in
+`examples/minimal/tests/shell_surface_item.rs`, which expects that a negative value tells nothing
+(tried).
 
 **The name suggests raising.** `stacking` only tells the compositor where something that is dragged
 arrives. It raises nothing: the UI has to give the item, or what it is part of, a `z` and tell the
@@ -516,9 +550,11 @@ keep the name or rename the property and its callback to say that they report, f
 `drop-order` and `item-drop-order`. A default `z` on the item from `stacking` is not proposed: it
 would change what is drawn above what in a UI that sets only `stacking`.
 
-**Before 0.1.0?** The rename, yes: it breaks `examples/minimal/ui/main.slint:170` and
-`examples/launcher/ui/launcher.slint:338`, and every UI like them. Keeping the name needs
-no change.
+**Before 0.1.0?** The rename, yes: it breaks `examples/minimal/ui/main.slint:299` and
+`examples/launcher/ui/launcher.slint:1237`, three lines of the tests of `examples/minimal` and one of
+`examples/launcher/tests/windows.rs` (lines of `3667c2a`; tried at `d999c35`), and every UI like
+them. Keeping the name needs no change. With Q7, the callback needs one name for both. The `Option`
+changes the signature of a method, so it is a break later, too.
 
 ### Q10: `MAX_SIZE` and `set_output_size()`
 
@@ -529,11 +565,13 @@ but nobody needs it, as both methods clamp.
 **Proposal.** `pub fn set_output_size(&self, width: f32, height: f32)`, and `pub(crate)` for
 `MAX_SIZE` with the number in the documentation.
 
-**Breaks.** Nothing in `examples/`. Since `883f064` the documentation of `pointer_axis()` links to
-`MAX_SIZE` as well, and needs the number too. `tests/protocol/hostile_xdg.rs`, newer than the
-review, imports `MAX_SIZE` in line 4 and uses it in line 164 (lines of `a3c5167`, tried). The documentation of
-`set_output_size()` and `resize()` links to `MAX_SIZE`: rustdoc as CI runs it fails until the number
-stands there instead (tried).
+**Breaks.** `examples/minimal/src/main.rs:55` and `examples/launcher/src/main.rs:401`, which cast to
+`u32`, and the calls of `set_output_size()` in eight files of `tests/protocol/` (lines of `3667c2a`,
+read). Since `883f064` the documentation of `pointer_axis()` links to `MAX_SIZE` as well, and needs
+the number too. `gaps_more.rs`, `hostile_sizes.rs`, `hostile_xdg.rs`, `popup_edges.rs` and
+`scrolling.rs` in `tests/protocol/` import `MAX_SIZE`. The documentation of `set_output_size()` and
+`resize()` links to `MAX_SIZE`: rustdoc as CI runs it fails until the number stands there instead
+(tried).
 
 ### Q11: what `Error` tells
 
@@ -549,7 +587,7 @@ later. `source()` can be added at any time.
 **Two cases.** The split that is most likely wanted is of `Socket`: the runtime directory is unset
 or unusable, or all names are taken. `EventLoop` cannot carry why a backend failed: the crate only
 gets `slint::EventLoopError`, which does not say. Creating the window before the compositor gets the
-reason from Slint, which is worth a sentence of documentation and no change of the type.
+reason from Slint, which the documentation of `Error::EventLoop` now says; the type needs no change.
 
 **Before 0.1.0?** Only `#[non_exhaustive]`. With it, variants can be added later; code that matches
 `Socket` for a case that moves to a new variant still compiles, and no longer sees that case.
@@ -612,9 +650,10 @@ for an unknown id. The bug described above is gone, the rest stands.
 ### Q14: raw input in the global
 
 **Problem.**
-- Of the input callbacks, applications need only `key`, for an on-screen keyboard
-  (`examples/minimal/ui/keyboard.slint:42` and `43`). The others are for `ShellSurfaceItem`, and look
-  as if applications should call them.
+- Applications need `key`, for an on-screen keyboard. `examples/launcher` also calls `pointer-left`
+  and `pointer-button` to close menus (Q16) and to keep drags off its own controls, and `item-moved`
+  when a window opens. The others are for `ShellSurfaceItem`, and look as if applications should
+  call them.
 - `pointer-button` casts an `int` to `u32` without a check. A button of -1 reaches the client as
   4294967295 (tried).
 - `key` takes the text of a Slint key event, including Slint's private characters for special keys.
@@ -641,13 +680,16 @@ export enum WaylandTextInputPurpose { normal, alpha, digits, number, phone, url,
 in property <WaylandTextInputPurpose> text-input-purpose;
 ```
 
-Breaks `examples/minimal/ui/keyboard.slint:23` and `24`, and the import in line 1 has to name the
-enum too, in the same statement (tried). Tests: nothing.
+Breaks `examples/minimal/ui/keyboard.slint:83` and `84` and
+`examples/launcher/ui/keyboard.slint:313`, `333`, `343` and `363`; the import of each has to name
+the enum too, in the same statement. Tests: `examples/launcher/tests/keyboard.rs:197` and `207`,
+which set it as a string (lines of `3667c2a`, read).
 
 **`ShellSurfaceItem.pressed()` is a callback.** In `TouchArea`, `pressed` is a property that says
 whether a button is down. The item cannot get such a property later, and users cannot declare one
-(tried). Proposal: `callback pointer-pressed();`. Breaks `examples/minimal/ui/main.slint:168` and
-`examples/launcher/ui/launcher.slint:274`. Tests: nothing.
+(tried). Proposal: `callback pointer-pressed();`. Breaks `examples/minimal/ui/main.slint:311` and
+`examples/launcher/ui/launcher.slint:1253`. Tests:
+`examples/minimal/tests/shell_surface_item.slint:38` (lines of `3667c2a`, read).
 
 ### Q16: closing a menu from outside of the toplevels
 
@@ -692,8 +734,8 @@ maximized or fullscreen, where no zero is sent), and a UI may ask for just that.
 **Before 0.1.0?** No. Fields of the `.slint` struct, a method and a callback of the global break
 nothing later, and fields of `Toplevel` neither once Q1 is done.
 
-**Breaks.** Nothing in `examples/`. They could drop the lines that remember the size, about four
-in `examples/minimal/ui/main.slint`.
+**Breaks.** Nothing in `examples/`. They could drop the lines that remember the size, and perhaps
+those that tell a size drawn while filling from a floating one (`filled`, `is-filled()`).
 
 ### Q18: the client's cursor picture is part of the item
 
@@ -750,8 +792,10 @@ position, and nothing takes the focus when the window is back.
 **Before 0.1.0?** Keeping it in the model, yes: it changes what `ToplevelRemoved` and `toplevels`
 promise. The field breaks nothing in `.slint` later, and in Rust neither once Q1 is done.
 
-**Breaks.** Nothing in `examples/` would fail to compile. Their frames would stay, with nothing in
-them, until they show something for `refused`. Not tried.
+**Breaks.** Nothing in `examples/` fails to compile, and their tests pass. Their frames stay, with
+nothing in them, until they show something for `refused` (not looked at). Tests: 25 protocol tests
+wait for a refused window to go; four changed lines fix them. The row keeps its place, and the
+window does not take the focus when it is back (tried at `d999c35`).
 
 ### Q21: the area menus have to stay in
 
@@ -782,10 +826,10 @@ such text a method of its own.
 
 **Before 0.1.0?** Yes: `Copy` cannot be taken away later without a break.
 
-**Breaks.** Nothing in `examples/`. The library needs three `.clone()` in `src/text_input.rs`, and
-the tests nine, where they copy the value out of a `RefCell`, in `tests/protocol/main.rs`,
+**Breaks.** Nothing in `examples/`. The library needs two `.clone()` in `src/text_input.rs`, and the
+tests nine, where they copy the value out of a `RefCell`, in `tests/protocol/main.rs`,
 `gaps_text.rs` and `text_input_old.rs` (tried at `e811e32`: `cargo check --workspace --all-targets
---all-features`, not run).
+--all-features`; built and run at `d999c35`).
 
 ## What can be added later without a break
 
@@ -841,8 +885,10 @@ In copies outside of the repository, with Slint 1.19.0:
 Later, each of Q1 to Q15 was tried alone at `674011a`, with the library changed as little as
 possible: `cargo check --workspace --all-targets --all-features`, the protocol tests for Q1, Q2, Q3,
 Q6, Q8, Q9 and Q12 (153 passed, none failed, each), and Q2 under Xvfb. Each could be done as
-described. Not tried: all of them together (Q3 and Q9 both change `set_item_stacking()`, Q1 and Q8
-the same `match` in the tests), and `set_item_stacking()` with `None` at run time.
+described. At `d999c35`, Q1 to Q7, the rename of Q9, the `pid` of Q12, Q20 and Q22 were built alone
+and all together, with the `Result` of Q2 only; clippy, all tests and the smoke test pass on the
+whole. `set_item_stacking()` with `None` works at run time. Not tried: Q8, Q10 and Q15 there, and
+the `Option` of Q9 together with Q3.
 
 At `a3c5167`, compiled again: what Q1, Q3, Q8, Q10 and the enum of Q15 break. Run against a real
 client there: the calls of Q16 that do and do not close a menu.
