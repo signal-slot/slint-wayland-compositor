@@ -41,6 +41,13 @@ export global Fingers {
     }
 }
 
+export global TextFields {
+    // Qt tells of a text field when the list of a combo box has the keys, and of the current entry in
+    // place of a text cursor. That is as wide as the list, where a text cursor is narrow. Only in a
+    // popup: elsewhere it may be anything.
+    out property <bool> entry-marked: WaylandCompositor.text-input-width > 1.5 * WaylandCompositor.text-input-height;
+}
+
 // Acts when it is pressed and not when it is released: Slint tells about the press of a second
 // finger only after the first was lifted, and about its release maybe never.
 //
@@ -139,8 +146,8 @@ export component Keyboard inherits Rectangle {
     // text field for a moment.
     out property <bool> shown;
     out property <int> toplevel;
-    // The user has put it away although there is something to type into.
-    property <bool> put-away: root.wanted && root.dismissed;
+    // The user has put it away although there is something to type into. Also while a list is open.
+    property <bool> put-away: root.told && root.dismissed;
     // The keyboard went because the user has put it away, and not with what it typed into. Until
     // it is there again.
     out property <bool> put-away-by-user;
@@ -153,31 +160,66 @@ export component Keyboard inherits Rectangle {
     // brings it up.
     out property <bool> available: (root.text-field || root.active-toplevel != 0) && !WaylandCompositor.input-method-connected;
 
-    // The client has told about a text field.
-    property <bool> text-field: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
+    // The client has told about a text field, which can be the list of a combo box that is open.
+    property <bool> told: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
+    // It is a text field and no such list. This comes and goes with the list while the text field stays
+    // in use: what is to last as long as that does goes by `told`.
+    property <bool> text-field: root.told && !(root.popup-open && TextFields.entry-marked);
     // Not every client can tell about its text fields. This is the toplevel the user called the
     // keyboard up for all the same, zero for none. It gets keys instead of text, and only while
     // it is the active one: keys go to whichever window that is.
     property <int> called-for;
-    out property <bool> by-keys: !root.text-field && root.called-for != 0 && root.called-for == root.active-toplevel && !WaylandCompositor.input-method-connected;
+    // Not for a list that opens later in the window, but for one it was called up over.
+    property <bool> called-over-list;
+    out property <bool> by-keys: !root.text-field && (!root.told || root.called-over-list) && root.called-for != 0 && root.called-for == root.active-toplevel && !WaylandCompositor.input-method-connected;
 
     // There is something to type into. What was typed into a text field must not end up in
     // whatever has the focus after it.
     property <bool> wanted: root.text-field || root.by-keys;
-    // Put away, until there is a text field anew or one in another window.
+    // Put away, until there is a text field anew or one in another window. That a list closes makes
+    // none anew.
     property <bool> dismissed;
+    changed told => {
+        if root.told {
+            root.dismissed = false;
+        }
+        root.called-over-list = false;
+    }
+    changed text-field => {
+        if root.text-field {
+            root.called-over-list = false;
+        }
+    }
+
+    // The user pressed something in a window last, and no key here: what opens then was asked for there.
+    out property <bool> window-pressed-last;
+    // A menu that was opened would be behind the keys. They are gone until no popup is open.
+    out property <bool> making-room;
+    public function make-room() {
+        root.let-go();
+        root.making-room = true;
+        root.shown = false;
+    }
+    changed popup-open => {
+        if !root.popup-open {
+            root.making-room = false;
+        }
+    }
 
     function put-away-now() {
         root.let-go();
-        root.dismissed = root.text-field;
+        root.dismissed = root.told;
         root.called-for = 0;
         root.put-away-by-user = true;
         root.shown = false;
     }
     public function bring-back() {
+        root.window-pressed-last = false;
+        root.making-room = false;
         root.dismissed = false;
         if !root.text-field {
             root.called-for = root.active-toplevel;
+            root.called-over-list = root.told;
         }
         root.follow();
         root.shown = root.wanted;
@@ -187,9 +229,14 @@ export component Keyboard inherits Rectangle {
     // between, and then all there is to notice is that the text cursor is somewhere else. A press
     // in the window that moves it once is a tap on a text field, which wants the keyboard. When
     // the page is scrolled, the cursor moves many times. A press that opens a popup, as on a combo
-    // box, is no tap on a text field: Qt then tells the cursor of the popup.
+    // box, is no tap on a text field: Qt then tells the cursor of the popup. Nor is one that closes
+    // such a list, after which the cursor is in the row it was in before.
     property <bool> tapping;
     property <bool> pressed-with-popup;
+    property <bool> pressed-with-list;
+    property <length> pressed-row;
+    // Where the text cursor was last, but for the entries of lists.
+    property <length> cursor-row;
     property <int> cursor-moves;
     property <length> cursor-x;
     property <length> cursor-y;
@@ -213,14 +260,20 @@ export component Keyboard inherits Rectangle {
             root.cursor-y = WaylandCompositor.text-input-y;
             root.cursor-moves += 1;
         }
+        if !TextFields.entry-marked {
+            root.cursor-row = root.cursor-y;
+        }
     }
     // The user pressed something in the window of a client.
     public function window-pressed(toplevel: int) {
         Fingers.forget();
+        root.window-pressed-last = true;
         if root.put-away && toplevel == root.toplevel {
             root.follow-cursor();
             root.cursor-moves = 0;
             root.pressed-with-popup = root.popup-open;
+            root.pressed-with-list = !root.text-field;
+            root.pressed-row = root.cursor-row;
             root.tapping = true;
             tap.restart();
         }
@@ -230,7 +283,8 @@ export component Keyboard inherits Rectangle {
         running: root.tapping;
         triggered => {
             root.tapping = false;
-            if root.put-away && root.cursor-moves == 1 && (root.pressed-with-popup || !root.popup-open) {
+            if root.put-away && root.text-field && root.cursor-moves == 1 && (root.pressed-with-popup || !root.popup-open)
+                && !(root.pressed-with-list && root.cursor-row == root.pressed-row) {
                 root.bring-back();
             }
         }
@@ -239,17 +293,20 @@ export component Keyboard inherits Rectangle {
     // On the way from one text field to the next there is none for a moment, which is not to
     // be seen. When the keyboard appears, windows move and change their size: a tap on a text
     // field should be over by then, or the client takes it for a selection with the pointer.
+    //
+    // Qt tells about a text field anew, that of the popup, when the list of a combo box opens. A
+    // keyboard that was put away is not to cover the list, nor to come when that closes.
+    property <bool> anew-for-popup: root.told && !root.dismissed && !root.shown && root.put-away-by-user && root.popup-open
+        && root.toplevel == WaylandCompositor.text-input-toplevel;
     Timer {
         interval: 250ms;
-        running: root.shown != (root.wanted && !root.dismissed);
+        running: root.anew-for-popup || root.shown != (root.wanted && !root.dismissed && !root.making-room);
         triggered => {
-            // Qt tells about a text field anew, that of the popup, when the list of a combo box opens.
-            // A keyboard that was put away is not to cover the list.
-            if !root.shown && root.put-away-by-user && root.popup-open && root.text-field && root.toplevel == WaylandCompositor.text-input-toplevel {
+            if root.anew-for-popup {
                 root.dismissed = true;
                 return;
             }
-            root.shown = root.wanted && !root.dismissed;
+            root.shown = root.wanted && !root.dismissed && !root.making-room;
         }
     }
 
@@ -287,15 +344,16 @@ export component Keyboard inherits Rectangle {
     }
     changed wanted => {
         root.let-go();
-        if root.wanted {
-            root.dismissed = false;
-        }
         root.follow();
     }
     // Also when another window becomes the active one.
     changed by-keys => {
         root.let-go();
         root.control = false;
+        // It can begin with the menu that room was just made for.
+        if !root.by-keys {
+            root.making-room = false;
+        }
         root.follow();
     }
     property <int> text-input-toplevel: WaylandCompositor.text-input-toplevel;
@@ -317,6 +375,7 @@ export component Keyboard inherits Rectangle {
     }
 
     function type(text: string) {
+        root.window-pressed-last = false;
         if root.text-field {
             WaylandCompositor.commit-text(text);
         } else {
@@ -329,6 +388,7 @@ export component Keyboard inherits Rectangle {
     // Not every client deletes when it is told to with delete-surrounding-text(), but all of
     // them know these keys.
     function press(key: string) {
+        root.window-pressed-last = false;
         if root.wanted {
             if root.control {
                 WaylandCompositor.key(Key.Control, true);
@@ -347,6 +407,7 @@ export component Keyboard inherits Rectangle {
     property <string> held;
     function hold(key: string) {
         root.let-go();
+        root.window-pressed-last = false;
         if root.control {
             // Ctrl is for one key press, not for as many as the client makes of it.
             root.press(key);
