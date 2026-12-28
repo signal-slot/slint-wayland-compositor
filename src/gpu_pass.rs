@@ -4,10 +4,14 @@
 //! of which only a part is to be seen, or which is turned or flipped, [`Pass`] therefore draws
 //! what is to be seen into a texture of our own. `docs/gpu-buffer-geometry.md` has the reasons.
 //!
+//! It also makes such a copy of a picture in NV12, which video decoders put out and Slint cannot
+//! show: brightness and colour are in two textures, see [`Nv12Source`].
+//!
 //! This knows nothing of Wayland: the caller says which points of the source belong to the
 //! corners of the copy. The OpenGL context is the one Slint renders with, and Slint is not told
 //! that somebody else uses it: whatever is touched is put back ([`SavedState`]).
 
+use std::cell::OnceCell;
 use std::ffi::{c_void, CStr};
 use std::num::NonZeroU32;
 
@@ -43,6 +47,41 @@ void main() {
 }
 ";
 
+/// For the two planes of NV12. `point` and `bounds` are fractions of the picture, which the luma
+/// plane is as large as. `chroma_scale` makes fractions of the chroma plane of them, as
+/// `chroma_bounds` are. `coefficients` are those of [`Matrix::coefficients`].
+///
+/// In limited range, black is 16 and white 235, colours reach from 16 to 240, and none is 128.
+const NV12_FRAGMENT_SHADER: &CStr = c"
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform sampler2D luma;
+uniform sampler2D chroma;
+uniform vec4 bounds;
+uniform vec4 chroma_bounds;
+uniform vec2 chroma_scale;
+uniform vec4 coefficients;
+varying vec2 point;
+void main() {
+    float y = texture2D(luma, clamp(point, bounds.xy, bounds.zw)).r;
+    vec2 c = texture2D(chroma, clamp(point * chroma_scale, chroma_bounds.xy, chroma_bounds.zw)).rg;
+    y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+    c = (c - 128.0 / 255.0) * (255.0 / 224.0);
+    vec3 color = vec3(
+        y + coefficients.x * c.g,
+        y - coefficients.y * c.r - coefficients.z * c.g,
+        y + coefficients.w * c.r
+    );
+    gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+}
+";
+
+/// How many texture units are used: one for RGB, both for NV12.
+const UNITS: usize = 2;
+
 /// Where the attributes of the vertex shader are.
 const POSITION: u32 = 0;
 const SOURCE_POINT: u32 = 1;
@@ -62,6 +101,60 @@ pub struct Source {
     pub size: (u32, u32),
     /// The alpha it has means nothing: the copy gets an alpha of one.
     pub opaque: bool,
+}
+
+/// A picture in NV12 to copy from, 8 bits in limited range. The copy is opaque RGB.
+///
+/// The two textures have to be different ones.
+#[derive(Clone, Copy, Debug)]
+pub struct Nv12Source {
+    /// A `GL_TEXTURE_2D` with the brightness (Y) in red, as R8 has it, as large as the picture.
+    pub luma: NonZeroU32,
+    /// A `GL_TEXTURE_2D` with Cb in red and Cr in green, as GR88 has them. It has the size that
+    /// [`chroma_size`] tells.
+    pub chroma: NonZeroU32,
+    /// Width and height of the picture in pixels.
+    pub size: (u32, u32),
+    pub matrix: Matrix,
+}
+
+/// The size of the chroma plane of a picture in NV12: a pixel of it is for two by two of the
+/// picture, or for what is left of them at the right and the bottom edge if the size is odd.
+pub fn chroma_size((width, height): (u32, u32)) -> (u32, u32) {
+    (width.div_ceil(2), height.div_ceil(2))
+}
+
+/// The standard that says how brightness and colour of a video make RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matrix {
+    Bt601,
+    Bt709,
+}
+
+impl Matrix {
+    /// The one to take for a buffer whose client did not say: BT.709 if it is at least 1280 wide
+    /// or more than 576 high, as high definition is, and BT.601 otherwise. mpv has the same rule.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn for_size((width, height): (u32, u32)) -> Self {
+        if width >= 1280 || height > 576 {
+            Self::Bt709
+        } else {
+            Self::Bt601
+        }
+    }
+
+    /// What Cr adds to red, what Cb and what Cr take from green, and what Cb adds to blue, with
+    /// the brightness from 0 to 1 and Cb and Cr from -0.5 to 0.5.
+    fn coefficients(self) -> [f32; 4] {
+        // The shares of red and blue in the brightness, from the standards.
+        let (red, blue) = match self {
+            Self::Bt601 => (0.299, 0.114),
+            Self::Bt709 => (0.2126, 0.0722),
+        };
+        let green = 1.0 - red - blue;
+        let (cr, cb) = (2.0 * (1.0 - red), 2.0 * (1.0 - blue));
+        [cr, cb * blue / green, cr * red / green, cb].map(|coefficient: f64| coefficient as f32)
+    }
 }
 
 /// The points in the source that belong to the corners of the copy: top left, top right, bottom
@@ -123,6 +216,45 @@ pub struct Pass {
     framebuffer: u32,
     /// Zero, which is none, with OpenGL ES 2.0.
     vertex_array: u32,
+    /// Made when it is first asked for. What the driver did not like is kept, too, as it would
+    /// not like it the next time either.
+    nv12: OnceCell<Result<Nv12Program, String>>,
+}
+
+/// The program for [`Nv12Source`], and where its uniforms are.
+struct Nv12Program {
+    program: u32,
+    bounds: i32,
+    chroma_bounds: i32,
+    chroma_scale: i32,
+    coefficients: i32,
+}
+
+/// What to draw from, with what it takes to do so.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Rgb(&'a Source),
+    Nv12(&'a Nv12Source, &'a Nv12Program),
+}
+
+impl Input<'_> {
+    /// Width and height of the picture.
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Rgb(source) => source.size,
+            Self::Nv12(source, _) => source.size,
+        }
+    }
+
+    /// The textures by unit, each with the filter to read it with.
+    fn textures(&self, sampling: &Sampling) -> impl Iterator<Item = (u32, NonZeroU32, u32)> {
+        let textures: [_; UNITS] = match self {
+            Self::Rgb(source) => [Some((source.texture, sampling.filter)), None],
+            // The colour of a pixel is always between those of the chroma plane.
+            Self::Nv12(source, _) => [Some((source.luma, sampling.filter)), Some((source.chroma, gl::LINEAR))],
+        };
+        (0..).zip(textures.into_iter().flatten()).map(|(unit, (texture, filter))| (unit, texture, filter))
+    }
 }
 
 impl Pass {
@@ -157,7 +289,8 @@ impl Pass {
         let bounds = gl.GetUniformLocation(program, c"bounds".as_ptr());
         let opaque = gl.GetUniformLocation(program, c"opaque".as_ptr());
         // From here on, dropping it frees everything.
-        let pass = Self { gl: gl.clone(), es3, program, bounds, opaque, vertices, framebuffer, vertex_array };
+        let nv12 = OnceCell::new();
+        let pass = Self { gl: gl.clone(), es3, program, bounds, opaque, vertices, framebuffer, vertex_array, nv12 };
         if es3 {
             gl.BindVertexArray(vertex_array);
             pass.set_attributes();
@@ -166,6 +299,28 @@ impl Pass {
         // First what was bound before, then `pass` may go.
         drop(saved);
         result.map(|()| pass)
+    }
+
+    /// Compiles the shaders for [`Self::draw_nv12`], unless that was done, and tells whether the
+    /// driver takes them. If it does not, [`Self::draw`] works all the same.
+    ///
+    /// # Safety
+    ///
+    /// The context the pass was created with has to be current.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub unsafe fn prepare_nv12(&self) -> Result<(), String> {
+        self.nv12_program(NV12_FRAGMENT_SHADER).map(|_| ())
+    }
+
+    /// `shader` only counts the first time.
+    unsafe fn nv12_program(&self, shader: &CStr) -> Result<&Nv12Program, String> {
+        // SAFETY: the context is current.
+        let program = self.nv12.get_or_init(|| unsafe {
+            let _saved = SavedState::new(&self.gl, self.es3);
+            clear_errors(&self.gl);
+            Nv12Program::new(&self.gl, shader)
+        });
+        program.as_ref().map_err(String::clone)
     }
 
     /// Draws the part of `source` between `corners` into the next of `targets`, `width` and
@@ -189,7 +344,42 @@ impl Pass {
         targets: &mut Targets,
         (width, height): (u32, u32),
     ) -> Result<NonZeroU32, String> {
-        let sampling = Sampling::new(source.size, corners, (width, height))?;
+        self.draw_input(Input::Rgb(source), corners, targets, (width, height))
+    }
+
+    /// Like [`Self::draw`], for a picture in NV12: with the same corners, which are fractions of
+    /// the picture, the same `targets`, which can be used for both, and the same errors, to which
+    /// come those of [`Self::prepare_nv12`].
+    ///
+    /// The brightness of a part of whole pixels in its own size is taken exactly. The colours are
+    /// always interpolated, as there is one for two by two pixels.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::draw`], for both textures.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub unsafe fn draw_nv12(
+        &self,
+        source: &Nv12Source,
+        corners: &Corners,
+        targets: &mut Targets,
+        size: (u32, u32),
+    ) -> Result<NonZeroU32, String> {
+        let program = self.nv12_program(NV12_FRAGMENT_SHADER)?;
+        self.draw_input(Input::Nv12(source, program), corners, targets, size)
+    }
+
+    /// # Safety
+    ///
+    /// See [`Self::draw`].
+    unsafe fn draw_input(
+        &self,
+        input: Input,
+        corners: &Corners,
+        targets: &mut Targets,
+        (width, height): (u32, u32),
+    ) -> Result<NonZeroU32, String> {
+        let sampling = Sampling::new(input.size(), corners, (width, height))?;
         let size = match (i32::try_from(width), i32::try_from(height)) {
             (Ok(width), Ok(height)) if width > 0 && height > 0 => (width, height),
             _ => return Err(format!("a texture cannot have a size of {width}x{height}")),
@@ -209,7 +399,7 @@ impl Pass {
             Some(target) => target,
             None => *targets.textures[next].insert(self.create_target(size)?),
         };
-        self.render(source, &sampling, target)?;
+        self.render(input, &sampling, target)?;
         targets.next = 1 - next;
         Ok(target.id)
     }
@@ -239,7 +429,7 @@ impl Pass {
     }
 
     /// Draws, and leaves the state for [`SavedState`] to put back.
-    unsafe fn render(&self, source: &Source, sampling: &Sampling, target: Target) -> Result<(), String> {
+    unsafe fn render(&self, input: Input, sampling: &Sampling, target: Target) -> Result<(), String> {
         let gl = &self.gl;
         let to = if self.es3 { gl::DRAW_FRAMEBUFFER } else { gl::FRAMEBUFFER };
         let attach = |texture| {
@@ -255,21 +445,30 @@ impl Pass {
             return Err(format!("OpenGL cannot draw into a texture (status {status:#x})"));
         }
 
-        gl.BindTexture(gl::TEXTURE_2D, source.texture.get());
-        // If it is not bound, the parameters below would be set for another one.
+        for (unit, texture, _) in input.textures(sampling) {
+            gl.ActiveTexture(gl::TEXTURE0 + unit);
+            gl.BindTexture(gl::TEXTURE_2D, texture.get());
+        }
+        // If one is not bound, the parameters below would be set for another one.
         if let Err(error) = check_errors(gl, "using the texture to copy") {
             attach(0);
             return Err(error);
         }
         // The parameters belong to the texture, and count as there is no sampler.
-        let parameters = Sampling::parameters(sampling.filter).map(|(name, value)| {
-            let mut previous = 0;
-            gl.GetTexParameteriv(gl::TEXTURE_2D, name, &mut previous);
-            gl.TexParameteri(gl::TEXTURE_2D, name, value);
-            (name, previous)
-        });
+        let mut parameters = [None; UNITS];
+        for ((unit, _, filter), previous) in input.textures(sampling).zip(&mut parameters) {
+            gl.ActiveTexture(gl::TEXTURE0 + unit);
+            if self.es3 {
+                gl.BindSampler(unit, 0);
+            }
+            *previous = Some(Sampling::parameters(filter).map(|(name, value)| {
+                let mut previous = 0;
+                gl.GetTexParameteriv(gl::TEXTURE_2D, name, &mut previous);
+                gl.TexParameteri(gl::TEXTURE_2D, name, value);
+                (name, previous)
+            }));
+        }
         if self.es3 {
-            gl.BindSampler(0, 0);
             gl.Disable(gl::RASTERIZER_DISCARD);
             gl.BindVertexArray(self.vertex_array);
         }
@@ -286,15 +485,31 @@ impl Pass {
             self.set_attributes();
         }
 
-        gl.UseProgram(self.program);
         let [left, top, right, bottom] = sampling.bounds;
-        gl.Uniform4f(self.bounds, left, top, right, bottom);
-        gl.Uniform1f(self.opaque, if source.opaque { 1.0 } else { 0.0 });
+        match input {
+            Input::Rgb(source) => {
+                gl.UseProgram(self.program);
+                gl.Uniform4f(self.bounds, left, top, right, bottom);
+                gl.Uniform1f(self.opaque, if source.opaque { 1.0 } else { 0.0 });
+            }
+            Input::Nv12(source, nv12) => {
+                gl.UseProgram(nv12.program);
+                gl.Uniform4f(nv12.bounds, left, top, right, bottom);
+                let ChromaSampling { scale, bounds: [left, top, right, bottom] } = sampling.chroma(source.size);
+                gl.Uniform4f(nv12.chroma_bounds, left, top, right, bottom);
+                gl.Uniform2f(nv12.chroma_scale, scale[0], scale[1]);
+                let [red_cr, green_cb, green_cr, blue_cb] = source.matrix.coefficients();
+                gl.Uniform4f(nv12.coefficients, red_cr, green_cb, green_cr, blue_cb);
+            }
+        }
         gl.DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
         let result = check_errors(gl, "drawing a copy of a texture");
 
-        for (name, previous) in parameters {
-            gl.TexParameteri(gl::TEXTURE_2D, name, previous);
+        for (unit, parameters) in (0..).zip(parameters.into_iter().flatten()) {
+            gl.ActiveTexture(gl::TEXTURE0 + unit);
+            for (name, previous) in parameters {
+                gl.TexParameteri(gl::TEXTURE_2D, name, previous);
+            }
         }
         // A framebuffer keeps what is attached to it from being freed.
         attach(0);
@@ -319,6 +534,9 @@ impl Drop for Pass {
         // are zero are ignored.
         unsafe {
             self.gl.DeleteProgram(self.program);
+            if let Some(Ok(nv12)) = self.nv12.get() {
+                self.gl.DeleteProgram(nv12.program);
+            }
             self.gl.DeleteBuffers(1, &self.vertices);
             self.gl.DeleteFramebuffers(1, &self.framebuffer);
             if self.es3 {
@@ -328,14 +546,55 @@ impl Drop for Pass {
     }
 }
 
+impl Nv12Program {
+    /// Leaves the program in use, for [`SavedState`] to put back what was.
+    ///
+    /// # Safety
+    ///
+    /// The context `gl` is for has to be current.
+    unsafe fn new(gl: &gl::Gles2, shader: &CStr) -> Result<Self, String> {
+        let program = link_program(gl, VERTEX_SHADER, shader)?;
+        let uniform = |name: &CStr| {
+            // SAFETY: the context is current, and the program is linked.
+            unsafe { gl.GetUniformLocation(program, name.as_ptr()) }
+        };
+        // The units never change, so the program is told once.
+        gl.UseProgram(program);
+        gl.Uniform1i(uniform(c"luma"), 0);
+        gl.Uniform1i(uniform(c"chroma"), 1);
+        if let Err(error) = check_errors(gl, "preparing to draw NV12") {
+            gl.DeleteProgram(program);
+            return Err(error);
+        }
+        Ok(Self {
+            program,
+            bounds: uniform(c"bounds"),
+            chroma_bounds: uniform(c"chroma_bounds"),
+            chroma_scale: uniform(c"chroma_scale"),
+            coefficients: uniform(c"coefficients"),
+        })
+    }
+}
+
 /// Where in the source to take the colours from.
 #[derive(Debug)]
 struct Sampling {
     filter: u32,
+    /// The corners of the part, in pixels.
+    points: [[f64; 2]; 4],
     /// Left, top, right and bottom of the points to sample at, as fractions of the source.
     bounds: [f32; 4],
     /// Of a triangle strip.
     vertices: [[f32; 4]; 4],
+}
+
+/// Where in the chroma plane of NV12 to take the colours from.
+#[derive(Debug, PartialEq)]
+struct ChromaSampling {
+    /// What makes a fraction of the chroma plane of one of the picture, for x and y.
+    scale: [f32; 2],
+    /// Like those of [`Sampling`], as fractions of the chroma plane.
+    bounds: [f32; 4],
 }
 
 impl Sampling {
@@ -368,23 +627,48 @@ impl Sampling {
             && distance(top_left, top_right) == f64::from(target.0)
             && distance(top_left, bottom_left) == f64::from(target.1);
 
-        // From the centre of the first pixel that is in the part to that of the last, so that
-        // the interpolation does not reach for the ones next to them.
-        let range = |axis: usize, size: f64| {
-            let positions = points.map(|point| point[axis]);
-            let first = positions.into_iter().fold(f64::INFINITY, f64::min).floor().min(size - 1.0) + 0.5;
-            let last = positions.into_iter().fold(0.0, f64::max).ceil() - 0.5;
-            ((first / size) as f32, (last.max(first) / size) as f32)
-        };
-        let ((left, right), (top, bottom)) = (range(0, width), range(1, height));
-
         // The first row of a texture is at the bottom for OpenGL.
         let positions = [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
         let mut vertices = [[0.0; 4]; 4];
         for ((vertex, [x, y]), point) in vertices.iter_mut().zip(positions).zip(points) {
             *vertex = [x, y, (point[0] / width) as f32, (point[1] / height) as f32];
         }
-        Ok(Self { filter: if exact { gl::NEAREST } else { gl::LINEAR }, bounds: [left, top, right, bottom], vertices })
+        let filter = if exact { gl::NEAREST } else { gl::LINEAR };
+        Ok(Self { filter, points, bounds: Self::bounds(&points, [width, height]), vertices })
+    }
+
+    /// The points to sample at for a part with these corners, in a texture of this size.
+    ///
+    /// From the centre of the first pixel that is in the part to that of the last, so that the
+    /// interpolation does not reach for the ones next to them.
+    fn bounds(points: &[[f64; 2]; 4], size: [f64; 2]) -> [f32; 4] {
+        let range = |axis: usize| {
+            let (positions, size) = (points.map(|point| point[axis]), size[axis]);
+            let first = positions.into_iter().fold(f64::INFINITY, f64::min).floor().min(size - 1.0) + 0.5;
+            let last = positions.into_iter().fold(0.0, f64::max).ceil() - 0.5;
+            ((first / size) as f32, (last.max(first) / size) as f32)
+        };
+        let ((left, right), (top, bottom)) = (range(0), range(1));
+        [left, top, right, bottom]
+    }
+
+    /// The same part in the chroma plane of a picture in NV12, whose size this takes.
+    ///
+    /// It goes by pixels of the picture, two of which are one of the chroma plane: with an odd
+    /// size, the plane reaches half a pixel further than the picture. A pixel of the plane
+    /// belongs to the part if one of its pixels of the picture does.
+    ///
+    /// The colour counts as that of the centre of the two by two pixels. H.264 usually has it
+    /// further left, half a pixel of the picture, between the two pixels of the left column.
+    /// That is not corrected.
+    fn chroma(&self, size: (u32, u32)) -> ChromaSampling {
+        let (width, height) = chroma_size(size);
+        let plane = [f64::from(width), f64::from(height)];
+        let points = self.points.map(|point| point.map(|position| position / 2.0));
+        ChromaSampling {
+            scale: [(f64::from(size.0) / 2.0 / plane[0]) as f32, (f64::from(size.1) / 2.0 / plane[1]) as f32],
+            bounds: Self::bounds(&points, plane),
+        }
     }
 
     /// The parameters of a texture to be sampled with this filter. OpenGL ES 2.0 wants the
@@ -403,7 +687,7 @@ impl Sampling {
 const CAPABILITIES: [u32; 6] =
     [gl::BLEND, gl::CULL_FACE, gl::DEPTH_TEST, gl::DITHER, gl::SCISSOR_TEST, gl::STENCIL_TEST];
 
-/// The state of OpenGL that is touched here, except for the parameters of the texture that is
+/// The state of OpenGL that is touched here, except for the parameters of the textures that are
 /// copied. Dropping it puts everything back.
 struct SavedState<'a> {
     gl: &'a gl::Gles2,
@@ -414,8 +698,8 @@ struct SavedState<'a> {
     program: u32,
     array_buffer: u32,
     active_texture: u32,
-    /// The one of the first unit, which is the one used here.
-    texture: u32,
+    /// Those of the units used here.
+    textures: [u32; UNITS],
     vertices: SavedVertices,
 }
 
@@ -425,7 +709,7 @@ enum SavedVertices {
     /// extension.
     Es2([Attribute; 2]),
     /// A vertex array of our own is used. The rest is what OpenGL ES 2.0 does not have at all.
-    Es3 { vertex_array: u32, sampler: u32, unpack_buffer: u32, rasterizer_discard: bool },
+    Es3 { vertex_array: u32, samplers: [u32; UNITS], unpack_buffer: u32, rasterizer_discard: bool },
 }
 
 struct Attribute {
@@ -460,11 +744,18 @@ impl<'a> SavedState<'a> {
         gl.GetBooleanv(gl::COLOR_WRITEMASK, color_mask.as_mut_ptr());
         let active_texture = get(gl::ACTIVE_TEXTURE);
         // Texture and sampler are asked for of the active unit.
-        gl.ActiveTexture(gl::TEXTURE0);
+        let (mut textures, mut samplers) = ([0; UNITS], [0; UNITS]);
+        for unit in (0..UNITS).rev() {
+            gl.ActiveTexture(gl::TEXTURE0 + unit as u32);
+            textures[unit] = get(gl::TEXTURE_BINDING_2D);
+            if es3 {
+                samplers[unit] = get(gl::SAMPLER_BINDING);
+            }
+        }
         let vertices = if es3 {
             SavedVertices::Es3 {
                 vertex_array: get(gl::VERTEX_ARRAY_BINDING),
-                sampler: get(gl::SAMPLER_BINDING),
+                samplers,
                 unpack_buffer: get(gl::PIXEL_UNPACK_BUFFER_BINDING),
                 rasterizer_discard: gl.IsEnabled(gl::RASTERIZER_DISCARD) == gl::TRUE,
             }
@@ -481,7 +772,7 @@ impl<'a> SavedState<'a> {
             program: get(gl::CURRENT_PROGRAM),
             array_buffer: get(gl::ARRAY_BUFFER_BINDING),
             active_texture,
-            texture: get(gl::TEXTURE_BINDING_2D),
+            textures,
             vertices,
         }
     }
@@ -516,11 +807,13 @@ impl Drop for SavedState<'_> {
                         attribute.restore(gl);
                     }
                 }
-                SavedVertices::Es3 { vertex_array, sampler, unpack_buffer, rasterizer_discard } => {
+                SavedVertices::Es3 { vertex_array, samplers, unpack_buffer, rasterizer_discard } => {
                     // The one that is read from was not touched.
                     gl.BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.framebuffer);
                     gl.BindVertexArray(*vertex_array);
-                    gl.BindSampler(0, *sampler);
+                    for (unit, sampler) in (0..).zip(samplers) {
+                        gl.BindSampler(unit, *sampler);
+                    }
                     gl.BindBuffer(gl::PIXEL_UNPACK_BUFFER, *unpack_buffer);
                     switch(gl::RASTERIZER_DISCARD, *rasterizer_discard);
                 }
@@ -528,7 +821,10 @@ impl Drop for SavedState<'_> {
             // After the attributes, which need their own buffer bound.
             gl.BindBuffer(gl::ARRAY_BUFFER, self.array_buffer);
             gl.UseProgram(self.program);
-            gl.BindTexture(gl::TEXTURE_2D, self.texture);
+            for (unit, texture) in (0..).zip(self.textures) {
+                gl.ActiveTexture(gl::TEXTURE0 + unit);
+                gl.BindTexture(gl::TEXTURE_2D, texture);
+            }
             gl.ActiveTexture(self.active_texture);
             for (capability, on) in CAPABILITIES.into_iter().zip(self.capabilities) {
                 switch(capability, on);
@@ -606,7 +902,7 @@ fn check_functions(gl: &gl::Gles2) -> Result<(), String> {
         EnableVertexAttribArray FramebufferTexture2D GenBuffers GenFramebuffers GenTextures GetBooleanv GetError
         GetIntegerv GetProgramInfoLog GetProgramiv GetShaderInfoLog GetShaderiv GetString GetTexParameteriv
         GetUniformLocation GetVertexAttribPointerv GetVertexAttribiv IsEnabled LinkProgram ShaderSource TexImage2D
-        TexParameteri Uniform1f Uniform4f UseProgram VertexAttribPointer Viewport
+        TexParameteri Uniform1f Uniform1i Uniform2f Uniform4f UseProgram VertexAttribPointer Viewport
     )
 }
 
@@ -966,10 +1262,24 @@ pub mod tests {
     ) {
         let Some(context) = Context::new() else { return };
         let source = context.source(picture);
+        check_copies(&context, picture.size, part, (width, height), check, |pass, corners, size| {
+            context.copy(pass, &source, corners, size)
+        });
+    }
+
+    /// The same for whatever `copy` draws from, which has the size `source`.
+    fn check_copies(
+        context: &Context,
+        source: (u32, u32),
+        part: Part,
+        (width, height): (u32, u32),
+        check: impl Fn([u8; 4], (f64, f64), &str),
+        copy: impl Fn(&Pass, &Corners, (u32, u32)) -> Picture,
+    ) {
         for pass in context.passes() {
             for (name, turned, orientation) in ORIENTATIONS {
                 let size = if turned { (height, width) } else { (width, height) };
-                let copy = context.copy(&pass, &source, &part.corners(orientation, picture.size), size);
+                let copy = copy(&pass, &part.corners(orientation, source), size);
                 for y in 0..size.1 {
                     for x in 0..size.0 {
                         let u = (f64::from(x) + 0.5) / f64::from(size.0);
@@ -1341,7 +1651,7 @@ pub mod tests {
                 let error = {
                     let _saved = SavedState::new(gl, es3);
                     gl.BindTexture(gl::TEXTURE_2D, empty.id.get());
-                    pass.render(&source, &Sampling::new(source.size, &corners, (1, 1)).unwrap(), empty)
+                    pass.render(Input::Rgb(&source), &Sampling::new(source.size, &corners, (1, 1)).unwrap(), empty)
                 };
                 assert!(error.unwrap_err().contains("draw into"));
                 assert_eq!(state(&context), before, "failing to draw");
@@ -1430,5 +1740,420 @@ pub mod tests {
         let sampling = Sampling::new((8, 6), &corners(-1e-9), (8, 6)).unwrap();
         assert_eq!(sampling.filter, gl::NEAREST);
         assert_eq!(sampling.bounds, [0.5 / 8.0, 0.5 / 6.0, 7.5 / 8.0, 5.5 / 6.0]);
+    }
+
+    /// A picture in NV12: Y in the first number of the one, Cb and Cr in the first two of the
+    /// other.
+    struct Nv12Picture {
+        luma: Picture,
+        chroma: Picture,
+        matrix: Matrix,
+    }
+
+    impl Nv12Picture {
+        fn new(size: (u32, u32), luma: impl Fn(u32, u32) -> u8, chroma: impl Fn(u32, u32) -> [u8; 2]) -> Self {
+            let luma = Picture::new(size, |x, y| [luma(x, y), 0, 0, 0]);
+            let chroma = Picture::new((size.0.div_ceil(2), size.1.div_ceil(2)), |x, y| {
+                let [cb, cr] = chroma(x, y);
+                [cb, cr, 0, 0]
+            });
+            Self { luma, chroma, matrix: Matrix::Bt709 }
+        }
+
+        /// One colour all over.
+        fn plain([y, cb, cr]: [u8; 3], matrix: Matrix) -> Self {
+            Self { matrix, ..Self::new((4, 4), |_, _| y, |_, _| [cb, cr]) }
+        }
+
+        /// Neither symmetric nor smooth, and without colours that would have to be cut off.
+        fn pattern(size: (u32, u32)) -> Self {
+            Self::new(
+                size,
+                |x, y| 80 + ((x + size.0 * y) * 37 % 90) as u8,
+                |x, y| {
+                    let n = x + size.0.div_ceil(2) * y;
+                    [100 + (n * 23 % 56) as u8, 100 + (n * 41 % 57) as u8]
+                },
+            )
+        }
+
+        /// The colour at a point of the picture, as [`Picture::interpolated`] has it.
+        fn color(&self, x: f64, y: f64, part: Part) -> [f64; 3] {
+            let half = Part::new(part.left / 2.0, part.top / 2.0, part.right / 2.0, part.bottom / 2.0);
+            let [luma, ..] = self.luma.interpolated(x, y, part);
+            let [cb, cr, ..] = self.chroma.interpolated(x / 2.0, y / 2.0, half);
+            rgb([luma, cb, cr], self.matrix)
+        }
+    }
+
+    /// The conversion with the numbers usually given for it, from 0 to 255.
+    fn rgb([y, cb, cr]: [f64; 3], matrix: Matrix) -> [f64; 3] {
+        let (y, cb, cr) = ((y - 16.0) * 255.0 / 219.0, (cb - 128.0) * 255.0 / 224.0, (cr - 128.0) * 255.0 / 224.0);
+        let color = match matrix {
+            Matrix::Bt601 => [y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb],
+            Matrix::Bt709 => [y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb],
+        };
+        color.map(|value| value.clamp(0.0, 255.0))
+    }
+
+    fn assert_close(color: [u8; 4], expected: [f64; 3], tolerance: f64, what: &str) {
+        let close =
+            color.iter().zip(expected).all(|(color, expected)| (f64::from(*color) - expected).abs() <= tolerance);
+        assert!(close && color[3] == 255, "{what}: {color:?} instead of {expected:?}");
+    }
+
+    impl Context {
+        fn nv12_source(&self, picture: &Nv12Picture) -> Nv12Source {
+            let luma: Vec<u8> = picture.luma.pixels.iter().map(|pixel| pixel[0]).collect();
+            let chroma: Vec<u8> = picture.chroma.pixels.iter().flat_map(|pixel| [pixel[0], pixel[1]]).collect();
+            Nv12Source {
+                luma: self.texture(gl::RED, picture.luma.size, &luma),
+                chroma: self.texture(gl::RG, picture.chroma.size, &chroma),
+                size: picture.luma.size,
+                matrix: picture.matrix,
+            }
+        }
+
+        fn copy_nv12(&self, pass: &Pass, source: &Nv12Source, corners: &Corners, size: (u32, u32)) -> Picture {
+            let mut targets = Targets::default();
+            // SAFETY: the context is current, and the source is made of textures of this test.
+            unsafe {
+                let texture = pass.draw_nv12(source, corners, &mut targets, size).unwrap();
+                let picture = self.read(texture, size);
+                targets.delete(pass);
+                picture
+            }
+        }
+    }
+
+    fn check_nv12(picture: &Nv12Picture, part: Part, size: (u32, u32), tolerance: f64) {
+        let Some(context) = Context::new() else { return };
+        let source = context.nv12_source(picture);
+        let check = |color, (x, y), what: &str| assert_close(color, picture.color(x, y, part), tolerance, what);
+        check_copies(&context, source.size, part, size, check, |pass, corners, size| {
+            context.copy_nv12(pass, &source, corners, size)
+        });
+    }
+
+    /// Mesa's software rasterizer rounds what it interpolates to whole steps, so Y, Cb and Cr can
+    /// be off by one each. The conversion makes at most 1.2 and 2.1 of that, and rounds again.
+    const NV12_INTERPOLATED: f64 = 3.8;
+
+    #[test]
+    fn nv12_colours() {
+        let Some(context) = Context::new() else { return };
+        let corners = Part::whole((4, 4)).corners(|u, v| (u, v), (4, 4));
+        let passes = context.passes();
+        let check = |ycbcr: [u8; 3], matrix, expected: [f64; 3]| {
+            let source = context.nv12_source(&Nv12Picture::plain(ycbcr, matrix));
+            for pass in &passes {
+                let copy = context.copy_nv12(pass, &source, &corners, (4, 4));
+                for color in copy.pixels {
+                    assert_close(color, expected, 2.0, &format!("{ycbcr:?}, {matrix:?}, OpenGL ES 3: {}", pass.es3));
+                }
+            }
+            for texture in [source.luma, source.chroma] {
+                // SAFETY: the context is current, and the texture is of this test.
+                unsafe { context.gl.DeleteTextures(1, &texture.get()) };
+            }
+        };
+
+        // As the tables of the standards have them.
+        let (black, white) = ([0.0; 3], [255.0; 3]);
+        let (red, green, blue) = ([255.0, 0.0, 0.0], [0.0, 255.0, 0.0], [0.0, 0.0, 255.0]);
+        for matrix in [Matrix::Bt601, Matrix::Bt709] {
+            check([16, 128, 128], matrix, black);
+            check([235, 128, 128], matrix, white);
+            check([126, 128, 128], matrix, [128.1; 3]);
+            // Out of range.
+            check([0, 128, 128], matrix, black);
+            check([255, 128, 128], matrix, white);
+        }
+        check([81, 90, 240], Matrix::Bt601, red);
+        check([145, 54, 34], Matrix::Bt601, green);
+        check([41, 240, 110], Matrix::Bt601, blue);
+        check([63, 102, 240], Matrix::Bt709, red);
+        check([173, 42, 26], Matrix::Bt709, green);
+        check([32, 240, 118], Matrix::Bt709, blue);
+
+        // Whatever else there is, extremes included.
+        let values = [0, 1, 16, 77, 128, 200, 240, 255];
+        for matrix in [Matrix::Bt601, Matrix::Bt709] {
+            for y in values {
+                for cb in values {
+                    for cr in values {
+                        check([y, cb, cr], matrix, rgb([y, cb, cr].map(f64::from), matrix));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_whole_picture_in_all_orientations() {
+        for size in [(8, 6), (7, 5), (7, 6), (8, 5), (1, 1), (3, 1)] {
+            let picture = Nv12Picture::pattern(size);
+            check_nv12(&picture, Part::whole(size), size, NV12_INTERPOLATED);
+        }
+    }
+
+    #[test]
+    fn nv12_cropped_in_all_orientations() {
+        let picture = Nv12Picture::pattern((9, 7));
+        // Beginning and ending at even and at odd pixels, and up to the odd edge.
+        for part in [Part::new(2.0, 2.0, 6.0, 4.0), Part::new(3.0, 1.0, 8.0, 4.0), Part::new(5.0, 3.0, 9.0, 7.0)] {
+            let size = ((part.right - part.left) as u32, (part.bottom - part.top) as u32);
+            check_nv12(&picture, part, size, NV12_INTERPOLATED);
+        }
+    }
+
+    #[test]
+    fn nv12_fractional_and_enlarged_in_all_orientations() {
+        let picture = Nv12Picture::pattern((9, 7));
+        check_nv12(&picture, Part::new(1.25, 0.75, 6.5, 4.25), (6, 4), NV12_INTERPOLATED);
+        check_nv12(&picture, Part::new(1.25, 0.75, 6.5, 4.25), (21, 14), NV12_INTERPOLATED);
+        check_nv12(&picture, Part::new(3.0, 1.0, 7.0, 4.0), (16, 9), NV12_INTERPOLATED);
+        check_nv12(&picture, Part::whole((9, 7)), (25, 20), NV12_INTERPOLATED);
+        check_nv12(&picture, Part::whole((9, 7)), (5, 4), NV12_INTERPOLATED);
+        check_nv12(&picture, Part::new(4.25, 2.25, 4.5, 2.5), (1, 1), NV12_INTERPOLATED);
+        // Nothing at all, at the far corner: the pixel that is closest.
+        let ([y, ..], [cb, cr, ..]) = (picture.luma.at(8, 6), picture.chroma.at(4, 3));
+        let expected = rgb([y, cb, cr].map(f64::from), picture.matrix);
+        let Some(context) = Context::new() else { return };
+        let source = context.nv12_source(&picture);
+        let check = |color, _, what: &str| assert_close(color, expected, 2.0, what);
+        check_copies(&context, (9, 7), Part::new(9.0, 7.0, 9.0, 7.0), (1, 1), check, |pass, corners, size| {
+            context.copy_nv12(pass, &source, corners, size)
+        });
+    }
+
+    /// Without colours, each brightness makes a grey of its own, which tells them apart.
+    #[test]
+    fn nv12_luma_of_whole_pixels_is_exact() {
+        let Some(context) = Context::new() else { return };
+        let neutral =
+            |size, luma: &dyn Fn(u32, u32) -> u8| context.nv12_source(&Nv12Picture::new(size, luma, |_, _| [128, 128]));
+        let (all, size, turned) = ((220, 1), (1921, 1083), (1083, 1921));
+        let level = |x: u32, y: u32| ((x + y * 1921).wrapping_mul(2_654_435_761) >> 8) % all.0;
+        let levels = neutral(all, &|x, _| 16 + x as u8);
+        let source = neutral(size, &|x, y| 16 + level(x, y) as u8);
+        for pass in context.passes() {
+            let greys = context.copy_nv12(&pass, &levels, &Part::whole(all).corners(|u, v| (u, v), all), all);
+            for (x, grey) in (0..).zip(&greys.pixels) {
+                assert_close(*grey, [f64::from(x) * 255.0 / 219.0; 3], 1.0, "grey");
+            }
+            assert!(greys.pixels.is_sorted_by(|a, b| a[0] < b[0]));
+
+            let corners = Part::whole(size).corners(|u, v| (u, v), size);
+            let expected = Picture::new(size, |x, y| greys.at(level(x, y), 0));
+            assert!(context.copy_nv12(&pass, &source, &corners, size) == expected);
+            let corners = Part::whole(size).corners(|u, v| (1.0 - v, u), size);
+            let expected = Picture::new(turned, |x, y| greys.at(level(1920 - y, x), 0));
+            assert!(context.copy_nv12(&pass, &source, &corners, turned) == expected);
+        }
+    }
+
+    #[test]
+    fn nv12_nothing_from_outside_of_the_part_gets_in() {
+        let inside = [120, 100, 150];
+        let expected = rgb(inside.map(f64::from), Matrix::Bt709);
+        // First and last pixel of the picture, and of the chroma plane, that belong to the part.
+        // The size is odd, and the last part reaches to its edge.
+        for (part, [left, top, right, bottom], chroma) in [
+            (Part::new(2.0, 2.0, 6.0, 4.0), [2, 2, 5, 3], [1, 1, 2, 1]),
+            (Part::new(3.0, 1.0, 6.0, 4.0), [3, 1, 5, 3], [1, 0, 2, 1]),
+            (Part::new(2.9, 1.9, 4.1, 3.1), [2, 1, 4, 3], [1, 0, 2, 1]),
+            (Part::new(6.0, 4.0, 9.0, 7.0), [6, 4, 8, 6], [3, 2, 4, 3]),
+        ] {
+            let picture = Nv12Picture::new(
+                (9, 7),
+                |x, y| if (left..=right).contains(&x) && (top..=bottom).contains(&y) { inside[0] } else { 255 },
+                |x, y| {
+                    let [left, top, right, bottom] = chroma;
+                    let is_inside = (left..=right).contains(&x) && (top..=bottom).contains(&y);
+                    if is_inside {
+                        [inside[1], inside[2]]
+                    } else {
+                        [255, 0]
+                    }
+                },
+            );
+            let Some(context) = Context::new() else { return };
+            let source = context.nv12_source(&picture);
+            let check = |color, _, what: &str| assert_close(color, expected, 0.6, what);
+            let copy = |pass: &Pass, corners: &Corners, size| context.copy_nv12(pass, &source, corners, size);
+            check_copies(&context, source.size, part, (30, 24), check, copy);
+        }
+    }
+
+    #[test]
+    fn nv12_chroma_goes_by_pixels_of_the_picture() {
+        let whole = |size| Sampling::new(size, &Part::whole(size).corners(|u, v| (u, v), size), size).unwrap();
+        let even = ChromaSampling { scale: [1.0, 1.0], bounds: [0.125, 0.5 / 3.0, 0.875, 2.5 / 3.0] };
+        assert_eq!(whole((8, 6)).chroma((8, 6)), even);
+        // The same plane, but the picture ends in the middle of its last pixels.
+        let odd = ChromaSampling { scale: [3.5 / 4.0, 2.5 / 3.0], ..even };
+        assert_eq!(whole((7, 5)).chroma((7, 5)), odd);
+        assert_eq!(chroma_size((7, 5)), (4, 3));
+        assert_eq!(chroma_size((8, 6)), (4, 3));
+        assert_eq!(chroma_size((u32::MAX, 1)), (1 << 31, 1));
+    }
+
+    #[test]
+    fn nv12_matrix_for_a_size() {
+        for size in [(1279, 576), (720, 576), (720, 480), (1, 1)] {
+            assert_eq!(Matrix::for_size(size), Matrix::Bt601, "{size:?}");
+        }
+        for size in [(1280, 576), (1279, 577), (1280, 1), (1, 577), (1280, 720), (1920, 1080)] {
+            assert_eq!(Matrix::for_size(size), Matrix::Bt709, "{size:?}");
+        }
+    }
+
+    /// Also in turn with RGB, and with new content in the same textures.
+    #[test]
+    fn nv12_uses_the_same_targets() {
+        let Some(context) = Context::new() else { return };
+        let gl = &context.gl;
+        let size = (4, 4);
+        let corners = Part::whole(size).corners(|u, v| (u, v), size);
+        let rgb_picture = Picture::new(size, |x, y| [x as u8, y as u8, 9, 9]);
+        for pass in context.passes() {
+            let rgb_source = context.source(&rgb_picture);
+            let source = context.nv12_source(&Nv12Picture::plain([16, 128, 128], Matrix::Bt709));
+            let (black, white) = (Picture::new(size, |_, _| [0, 0, 0, 255]), Picture::new(size, |_, _| [255; 4]));
+            let mut targets = Targets::default();
+            // SAFETY: the context is current, and the sources are textures of this test.
+            unsafe {
+                let a = pass.draw_nv12(&source, &corners, &mut targets, size).unwrap();
+                let b = pass.draw(&rgb_source, &corners, &mut targets, size).unwrap();
+                assert_ne!(a, b);
+                assert_eq!(context.read(a, size), black);
+                assert_eq!(context.read(b, size), rgb_picture);
+
+                gl.BindTexture(gl::TEXTURE_2D, source.luma.get());
+                gl.TexSubImage2D(
+                    gl::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    4,
+                    4,
+                    gl::RED,
+                    gl::UNSIGNED_BYTE,
+                    [235_u8; 16].as_ptr().cast(),
+                );
+                gl.BindTexture(gl::TEXTURE_2D, 0);
+                assert_eq!(pass.draw_nv12(&source, &corners, &mut targets, size), Ok(a));
+                assert_eq!(context.read(a, size), white);
+                assert_eq!(context.read(b, size), rgb_picture);
+
+                // What is shown stays when nothing can be drawn.
+                pass.draw_nv12(&source, &corners, &mut targets, (1 << 20, 1)).unwrap_err();
+                pass.draw_nv12(&source, &corners, &mut targets, (0, 1)).unwrap_err();
+                pass.draw_nv12(&Nv12Source { size: (0, 4), ..source }, &corners, &mut targets, size).unwrap_err();
+                assert_eq!(targets.ids(), [a]);
+                assert_eq!(context.read(a, size), white);
+                targets.delete(&pass);
+                assert_eq!(gl.GetError(), gl::NO_ERROR);
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_state_is_put_back() {
+        let Some(context) = Context::new() else { return };
+        let gl = &context.gl;
+        let picture = Nv12Picture::pattern((7, 5));
+        let part = Part::whole((7, 5));
+        let corners = part.corners(|u, v| (1.0 - v, u), (7, 5));
+        let versions = if context.es3 { vec![false, true] } else { vec![false] };
+        for es3 in versions {
+            let source = context.nv12_source(&picture);
+            // SAFETY: the context is current, and the source is made of textures of this test.
+            unsafe {
+                // Different ones, so that they cannot be mixed up.
+                for (texture, filter, wrap) in [
+                    (source.luma, gl::NEAREST_MIPMAP_LINEAR, gl::REPEAT),
+                    (source.chroma, gl::LINEAR_MIPMAP_NEAREST, gl::MIRRORED_REPEAT),
+                ] {
+                    gl.BindTexture(gl::TEXTURE_2D, texture.get());
+                    gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, filter as i32);
+                    gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, wrap as i32);
+                }
+                make_unusual(&context, es3);
+                let before = state(&context);
+                let all_parameters =
+                    || [source.luma, source.chroma].map(|texture| texture_parameters(&context, texture));
+                let parameters = all_parameters();
+                assert_ne!(parameters[0], parameters[1]);
+
+                let pass = Pass::with_version(gl.clone(), es3).unwrap();
+                pass.prepare_nv12().unwrap();
+                assert_eq!(state(&context), before, "compiling the shaders");
+                let mut targets = Targets::default();
+                let mut copy = source.luma;
+                // Two that make a texture and one that does not.
+                for _ in 0..3 {
+                    copy = pass.draw_nv12(&source, &corners, &mut targets, (5, 7)).unwrap();
+                    assert_eq!(state(&context), before, "drawing");
+                    assert_eq!(all_parameters(), parameters);
+                }
+
+                // Errors: a copy that is too large, and a texture that is not a `GL_TEXTURE_2D`.
+                pass.draw_nv12(&source, &corners, &mut targets, (1 << 20, 1)).unwrap_err();
+                assert_eq!(state(&context), before, "failing to create a texture");
+                let mut cube = 0;
+                gl.GenTextures(1, &mut cube);
+                gl.BindTexture(gl::TEXTURE_CUBE_MAP, cube);
+                gl.BindTexture(gl::TEXTURE_CUBE_MAP, 0);
+                let cube = NonZeroU32::new(cube).unwrap();
+                for wrong in [Nv12Source { luma: cube, ..source }, Nv12Source { chroma: cube, ..source }] {
+                    let error = pass.draw_nv12(&wrong, &corners, &mut targets, (5, 7)).unwrap_err();
+                    assert!(error.contains("using the texture"), "{error}");
+                    assert_eq!(state(&context), before, "failing to draw");
+                    assert_eq!(all_parameters(), parameters);
+                }
+
+                // It was drawn in spite of all that. The state has to be usual for reading.
+                if es3 {
+                    gl.BindBuffer(gl::PIXEL_UNPACK_BUFFER, 0);
+                }
+                let copy = context.read(copy, (5, 7));
+                for (x, y) in (0..7).flat_map(|y| (0..5).map(move |x| (x, y))) {
+                    let expected = picture.color(6.5 - f64::from(y), f64::from(x) + 0.5, part);
+                    assert_close(copy.at(x, y), expected, NV12_INTERPOLATED, &format!("pixel {x},{y}"));
+                }
+
+                let before = state(&context);
+                let program = pass.nv12_program(NV12_FRAGMENT_SHADER).unwrap().program;
+                targets.delete(&pass);
+                drop(pass);
+                assert_eq!(state(&context), before, "deleting everything");
+                assert_eq!(gl.IsProgram(program), gl::FALSE);
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_shaders_that_fail_leave_rgb_alone() {
+        let Some(context) = Context::new() else { return };
+        let picture = Picture::pattern();
+        let source = context.source(&picture);
+        let nv12_source = context.nv12_source(&Nv12Picture::pattern((8, 6)));
+        let corners = Part::whole((8, 6)).corners(|u, v| (u, v), (8, 6));
+        for pass in context.passes() {
+            let before = state(&context);
+            // SAFETY: the context is current, and the source is made of textures of this test.
+            unsafe {
+                let error = pass.nv12_program(c"void main() { nonsense }").err().unwrap();
+                assert!(error.contains("compile"), "{error}");
+                assert_eq!(pass.prepare_nv12(), Err(error.clone()), "it is not tried again");
+                let mut targets = Targets::default();
+                assert_eq!(pass.draw_nv12(&nv12_source, &corners, &mut targets, (8, 6)), Err(error));
+                assert!(targets.ids().is_empty());
+            }
+            assert_eq!(state(&context), before);
+            assert_eq!(context.copy(&pass, &source, &corners, (8, 6)), picture);
+        }
     }
 }
