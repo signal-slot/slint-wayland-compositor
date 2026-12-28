@@ -215,9 +215,13 @@ component Frame inherits Rectangle {
     drop-shadow-blur: toplevel.server-decorated ? 16px : 0px;
     drop-shadow-color: toplevel.server-decorated ? #00000080 : transparent;
 
-    if toplevel.server-decorated: Rectangle {
+    if toplevel.server-decorated: title-bar := Rectangle {
         y: 0;
         height: root.bar-height;
+        // Where the title and the buttons end: at the right edge of the desk at the latest, so
+        // that a window that is wider than the screen has its buttons on it, but no narrower
+        // than the buttons and a part to drag the window by.
+        property <length> end: clamp(root.desk-width - root.x, min(root.width, 130px), root.width);
         background: toplevel.activated ? #3d5a80 : #555b66;
 
         TouchArea {
@@ -241,7 +245,7 @@ component Frame inherits Rectangle {
 
         Text {
             x: 10px;
-            width: parent.width - 96px;
+            width: title-bar.end - 96px;
             horizontal-alignment: left;
             vertical-alignment: center;
             overflow: elide;
@@ -250,7 +254,7 @@ component Frame inherits Rectangle {
         }
 
         for button[index] in ["–", "□"]: Rectangle {
-            x: parent.width - self.width - 54px + index * 24px;
+            x: title-bar.end - self.width - 54px + index * 24px;
             width: 18px;
             height: 18px;
             border-radius: 9px;
@@ -273,7 +277,7 @@ component Frame inherits Rectangle {
         }
 
         Rectangle {
-            x: parent.width - self.width - 6px;
+            x: title-bar.end - self.width - 6px;
             width: 18px;
             height: 18px;
             border-radius: 9px;
