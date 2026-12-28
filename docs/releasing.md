@@ -1,7 +1,7 @@
 # Publishing 0.1.0
 
 The owner's list. On 2026-12-28 the warnings of `cargo package` and the known faults that changed were
-checked at commit `5068b90` with Rust 1.100.1. A statement with an older commit or date was not
+checked at commit `1562f34` with Rust 1.100.1. A statement with an older commit or date was not
 checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
@@ -44,7 +44,7 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`5068b90`, clean checkout):
+are all the warnings it prints (`1562f34`, clean checkout):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -64,8 +64,9 @@ The choice is yours, and no agent updates the lock file:
   `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
   each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
 
-Run in a scratch clone at `20f27f8` (the lock file has not changed since), the commands left
-`cargo package` without a warning and the checks below passed. Run them in this order:
+Run in a scratch clone at `20f27f8`, the commands left `cargo package` without a warning and the
+checks below passed. Since then the lock file has only gained `libc` among the dependencies of the
+example `minimal`, and no version changed. Run them in this order:
 
 ```sh
 git switch main && git pull --ff-only
@@ -322,16 +323,10 @@ It does not have these:
   passed each; `cargo test --lib --features bind-wayland-display`, 148 passed;
   `cargo test --test protocol --features bind-wayland-display`, three runs, each with one or two of
   756 failed, in two tests that have been fixed since.
-- The protocol tests raise the soft limit of open files towards the hard one. Where the hard limit
-  is 1024 (as after `ulimit -n 1024`), `hostile_objects_as_many_as_allowed_and_one_more` still
-  fails.
 - `target/smoke-test` could be uploaded after a failure.
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
-  `text_input_old_tells_about_the_text_field` did once, and `minimized_window_leaves_its_drag_going`
-  did in one of five runs on 2026-12-28 (`timed out waiting for the drop`; 40 runs of it alone
-  passed), for no known reason.
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
 - CI builds with stable Rust only, so nothing checks `rust-version` (1.96).
 - On i686 the protocol test `random_requests` fails: the test itself multiplies past `usize`
