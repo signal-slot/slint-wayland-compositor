@@ -675,6 +675,37 @@ fn menu_is_not_cut_off_by_the_keyboard() {
     }
 }
 
+/// Bringing the keyboard up moves a floating window up, and Hide moves windows down again. A menu goes
+/// with its window: one that would leave the screen is closed, one that stays on it is not.
+fn menu_does_not_leave_the_screen_with_its_window() {
+    for (mode, key, y, closes) in [
+        ("Windows", "Keyboard", -30.0, true),
+        ("Windows", "Keyboard", 20.0, false),
+        ("Windows", "Hide", 430.0, true),
+        ("Windows", "Hide", 20.0, false),
+        ("Full screen", "Hide", 440.0, true),
+        ("Full screen", "Hide", 20.0, false),
+    ] {
+        let case = format!("{mode}, {key}, a menu at {y}");
+        let fixture = Fixture::new(&[1, 2]);
+        fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+        fixture.click(mode);
+        if key == "Hide" {
+            fixture.click("Keyboard");
+        }
+        let calls = fixture.calls.clone();
+        fixture.ui.global::<WaylandCompositor>().on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+        open_menu(&fixture, 2, y);
+        // It is 30 pixels high.
+        let on_screen = |fixture: &Fixture| (0.0..=LOW_SCREEN.1 - 30.0).contains(&fixture.at(2, 0.0, y).y);
+        assert!(on_screen(&fixture), "{case}: not on the screen to begin with");
+        let calls = fixture.click(key);
+        assert_eq!(on_screen(&fixture), !closes, "{case}: the window is not where it should be");
+        let close = [PointerLeft, PointerButton(true), PointerButton(false)];
+        assert_eq!(calls.windows(3).any(|calls| calls == close), closes, "{case}: {calls:?}");
+    }
+}
+
 /// The window is moved up for its text field, below the tabs. What opens while typing, like a list of
 /// completions, is no reason to have its content cover them.
 fn tabs_stay_in_reach_while_typing_with_a_popup() {
@@ -1829,6 +1860,7 @@ const TESTS: &[(&str, fn())] = &[
     ("press_on_the_launcher_closes_a_menu", press_on_the_launcher_closes_a_menu),
     ("menu_reaches_over_the_tabs", menu_reaches_over_the_tabs),
     ("menu_is_not_cut_off_by_the_keyboard", menu_is_not_cut_off_by_the_keyboard),
+    ("menu_does_not_leave_the_screen_with_its_window", menu_does_not_leave_the_screen_with_its_window),
     ("tabs_stay_in_reach_while_typing_with_a_popup", tabs_stay_in_reach_while_typing_with_a_popup),
     ("client_that_leaves_full_screen_is_sent_back", client_that_leaves_full_screen_is_sent_back),
     ("minimized_window_is_hidden", minimized_window_is_hidden),

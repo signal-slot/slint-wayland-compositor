@@ -6,7 +6,7 @@
 // are Wayland clients whose windows show up in the window of the launcher.
 
 import { Palette } from "std-widgets.slint";
-import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
+import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel, WaylandView } from "@wayland_compositor";
 import { Fingers, KeyCap, Keyboard } from "keyboard.slint";
 import "assets/Inter-VariableFont.ttf";
 
@@ -504,12 +504,33 @@ component ClientWindow inherits Rectangle {
         }
         root.reveal-cursor();
     }
-    // A menu stays where it is in its window. When that goes up to the place of the tabs, a menu
-    // whose beginning would leave the screen is closed: opened again, it is put where it has room.
-    // A shadow counts as a part of the menu, as nothing tells where that ends.
-    changed area-y => {
-        if root.fill && root.menu-open && root.area-y + surface.y + toplevel.input-y < 0 {
+    // A menu stays where it is in its window. When the keyboard comes or goes and the window moves up or
+    // down for that, a menu that would leave the screen is closed: opened again, it is put where it has
+    // room. A shadow counts as a part of the menu, as nothing tells where that ends. What is open beside
+    // a text field in use is no menu, and stays.
+    pure function is-cut-off(view: WaylandView, top: length) -> bool {
+        return view.popup && (top + view.y < 0 || top + view.y + view.height > root.screen-height);
+    }
+    function keep-menu-on-screen() {
+        if !root.menu-open || root.has-text-field {
+            return;
+        }
+        let top = (root.fill ? root.area-y - root.fill-lift : root.float-y - root.lift) + root.bar-height;
+        // The menu and its submenus are the last views: more than four of them are not looked at.
+        let count = toplevel.views.length;
+        if is-cut-off(toplevel.views[count - 1], top) || is-cut-off(toplevel.views[count - 2], top)
+            || is-cut-off(toplevel.views[count - 3], top) || is-cut-off(toplevel.views[count - 4], top) {
             Menus.close();
+        }
+    }
+    changed area-y => {
+        if root.fill {
+            root.keep-menu-on-screen();
+        }
+    }
+    changed lift => {
+        if !root.fill {
+            root.keep-menu-on-screen();
         }
     }
     // The text field in use is in this window or in a popup of it.
