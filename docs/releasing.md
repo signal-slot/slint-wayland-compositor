@@ -81,7 +81,7 @@ Rust 1.96 or newer. Debian packages: those of the "System libraries" step in
 at their top. `cargo package` refuses uncommitted changes.
 
 ```sh
-ulimit -n 8192                                 # cargo test --lib fails with 1024
+ulimit -n 8192                                 # one protocol test fails with 1024
 cargo build --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -239,15 +239,26 @@ claim it; characters without a key in the clients' keymap are lost.
 
 It does not have these:
 
-- Tabs cannot be pulled out of Chrome into a new window (no `xdg_toplevel_drag_v1`).
+- A tab dragged out of Chrome gets a window of its own only when the button is released: no window
+  follows the pointer, as there is no `xdg_toplevel_drag_v1`, which smithay 0.7.0 does not
+  implement.
 - A client that does not read is still ended by many keys, buttons or focus changes. Only a larger
   socket buffer would help, which takes a dependency on `wayland-server`.
 - A client that has the pointer and was clicked into since it came can take the keys with a new
   menu although another window is active.
 - Drags: programs with version 1 or 2 of `wl_data_device_manager` cannot drag to other programs
-  either; a drag whose window unmaps, released where no window is, stays on until the next click;
-  smithay sends a `leave` or `drop` to some clients the drag never entered; the dragged icon is
-  drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled in GTK (Qt's fault).
+  either; a drag whose window unmaps, released where no window is, stays on until the next click,
+  which ends it without a drop; smithay sends a `leave` or `drop` to some clients the drag never
+  entered; the dragged icon is drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled
+  in GTK (Qt's fault).
+- Ctrl held during a drag does not make it a copy: with Thunar, a file dragged onto a folder with
+  Ctrl held was still moved.
+- After a drag that ends where no window is, the pointer can keep the shape of the drag until it
+  moves.
+- A compositor that stopped answering as a drag started was traced to its thread waiting for pages
+  of memory (`filemap_fault` in `/proc/<pid>/stack`), on a machine short of memory or with a slow
+  disk, not to the drag. Open from that: whether to refuse shared memory pools in regular files, and
+  whether 8192x8192 is the right limit for shared memory buffers.
 - A client that sends requests without a break keeps others from being served.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
@@ -270,9 +281,9 @@ It does not have these:
 - CI compiles the unit tests of `src/gpu.rs` with clippy but does not run them, which would take
   `cargo test --lib --features bind-wayland-display`. It does not run the protocol tests with that
   feature either.
-- Some stand-in tests in `src/waiting_buffers.rs` fail with the usual limit of 1024 open files
-  (three to five, from run to run), hence the `ulimit` in the checks of section 2. The tests should
-  raise the limit themselves or take fewer.
+- `hostile_objects_as_many_as_allowed_and_one_more` of the protocol tests fails with the usual
+  limit of 1024 open files (in 5 of 5 runs, and on its own), hence the `ulimit` in the checks of
+  section 2. The test should raise the limit itself or take fewer.
 - `target/smoke-test` could be uploaded after a failure.
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.

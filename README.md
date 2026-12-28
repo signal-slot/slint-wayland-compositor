@@ -325,8 +325,10 @@ connected.
   windows of a client with an older version as if they were not there. Of the programs tried on
   Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind version 1, and their clipboard works.
   Dragging to an EFL 1.27 test program did not work either; its clipboard does.
-- The user interface is not told the minimum or maximum size of a window, so maximizing a window of
-  a fixed size moves it without resizing it. See [docs/api-review.md](docs/api-review.md).
+- The user interface is not told the minimum or maximum size of a window. A request of its to
+  maximize a window that allows one size only is ignored. It can still maximize one whose maximum
+  size is smaller than the room there is, and the client may keep to that size. See
+  [docs/api-review.md](docs/api-review.md).
 - Popups, like menus, are kept within the window of the user interface when they open or their client
   places them again, if the client allows it and the user interface tells where the windows are, as
   `ShellSurfaceItem` does. They do not follow a window that moves, and they are not kept within what
