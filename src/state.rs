@@ -20,7 +20,8 @@ use smithay::desktop::{
 };
 use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, ClickGrab, CursorImageStatus, CursorImageSurfaceData, Focus, MotionEvent, PointerGrab,
+    AxisFrame, ButtonEvent, ClickGrab, CursorImageStatus, CursorImageSurfaceData, Focus, GrabStartData, MotionEvent,
+    PointerGrab,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -531,6 +532,10 @@ pub struct State {
     /// The toplevel that got the press the buttons that are down began with, be it in a
     /// popup or a subsurface. Only this one can be moved or resized by its client.
     pressed_toplevel: Option<u32>,
+    /// The serial and the button of that press if a menu of the same client had a grab, which
+    /// then has no grab of its own: see `detach_press()`. Until the button is up, or the press
+    /// becomes a move or resize.
+    menu_press: Option<(Serial, u32)>,
     /// Who may open a menu because of the pointer.
     used_with_pointer: crate::popups::UsedWithPointer,
     /// The toplevel the pointer was taken from for a move or resize, until the pointer is
@@ -703,6 +708,7 @@ impl State {
             told_client: None,
             buttons_down: HashSet::new(),
             pressed_toplevel: None,
+            menu_press: None,
             used_with_pointer: Default::default(),
             pointer_taken_from: None,
             held_pointer: None,
@@ -2637,6 +2643,7 @@ impl State {
     /// Keeps the pointer from the clients while the UI moves or resizes the window of this surface.
     fn take_pointer_from(&mut self, surface: &WlSurface) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        self.menu_press = None;
         self.release_pointer();
         // The popup with the text field stays when it is the on-screen keyboard that is moved.
         if !self.popup_of_another_client_grabs(surface) {
@@ -2699,10 +2706,14 @@ impl State {
             // given the pointer to another surface. Nobody has it when the button goes down
             // again after a move or resize without any motion in between.
             let focus = pointer.current_focus();
+            let in_menu = self.open_menu().is_some()
+                && focus.as_ref().is_some_and(|surface| !self.popup_of_another_client_grabs(surface));
+            self.menu_press = in_menu.then_some((event.serial, button));
             self.pressed_toplevel = focus.map_or(self.pointer_taken_from, |surface| self.toplevel_of(&surface));
         }
         if self.buttons_down.is_empty() {
             self.pressed_toplevel = None;
+            self.menu_press = None;
             self.drag_given_up = false;
             for entry in self.toplevels.iter_mut().filter(|t| t.moving) {
                 entry.moving = false;
@@ -3410,10 +3421,27 @@ impl State {
     /// Has the press that is going on forget its surface, which a client is about to start a drag
     /// with, see `crate::drag_press`. With the wrong serial it is left alone, as smithay does not
     /// start the drag then.
+    ///
+    /// A press in a menu that has a grab gets none of its own, and smithay would only take the
+    /// serial the menu was opened with. The client names that of the press, as the protocol has it.
+    /// The grab of the menu ends, which closes it: it promises the client the pointer, which it does
+    /// not get during a drag.
     pub fn detach_press(&mut self, origin: &WlSurface, serial: Serial) {
-        let Some(pointer) = self.seat.get_pointer().filter(|pointer| pointer.has_grab(serial)) else { return };
-        let Some(press) = pointer.grab_start_data() else { return };
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        // Nothing if its client has closed the menu since, and the pointer has moved.
+        let of_menu = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>().is_some());
+        let press = if pointer.has_grab(serial) {
+            pointer.grab_start_data()
+        } else {
+            // An input method can have opened a menu of its own since, which is left alone.
+            let is_free = of_menu != Some(false) && !self.popup_of_another_client_grabs(origin);
+            let press = self.menu_press.filter(|(pressed, _)| *pressed == serial && is_free);
+            press.map(|(_, button)| GrabStartData { focus: None, button, location: pointer.current_location() })
+        };
+        let Some(press) = press else { return };
         pointer.set_grab(self, DragPress::new(press), serial, Focus::Keep);
+        // The pointer was on the menu, and may not move before the button is released.
+        self.look_under_pointer |= of_menu == Some(true);
         self.drag_client = origin.client().map(|client| client.id());
     }
 
