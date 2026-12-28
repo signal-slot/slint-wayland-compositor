@@ -1,10 +1,20 @@
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
-import { Keyboard } from "keyboard.slint";
+import { Fingers, Keyboard } from "keyboard.slint";
 export { WaylandCompositor }
 
 // A size a window had or was to have while it filled the screen, and by how much less than
 // that in width and height still counts as it.
 struct FilledSize { width: length, height: length, slack: length }
+
+// For what can be tapped beside the keyboard, which has to know. Whatever handles `pointer-event`
+// by itself calls Fingers.forget() as well.
+component TapArea inherits TouchArea {
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down {
+            Fingers.forget();
+        }
+    }
+}
 
 // A window: the toplevel of a client, with a title bar unless the client draws its own.
 component Frame inherits Rectangle {
@@ -24,7 +34,8 @@ component Frame inherits Rectangle {
     property <length> bar-height: toplevel.server-decorated && !toplevel.fullscreen ? 28px : 0px;
     // The client or the title bar want the window to be as large as it gets.
     property <bool> filling: toplevel.maximized || toplevel.fullscreen;
-    property <length> fill-height: toplevel.fullscreen ? root.screen-height : root.desk-height;
+    // Of the client then, below the title bar, which comes and goes with its decoration.
+    property <length> fill-height: (toplevel.fullscreen ? root.screen-height : root.desk-height) - root.bar-height;
     property <bool> active: toplevel.activated;
     // Where to go back to.
     property <length> floating-x;
@@ -37,6 +48,7 @@ component Frame inherits Rectangle {
     property <length> client-width: toplevel.width;
     property <length> client-height: toplevel.height;
     property <bool> resizing: toplevel.resizing;
+    property <bool> being-resized: toplevel.resize-edges != 0;
     // Where the cascade put the window.
     property <length> cascade;
     // It started filling the screen and has not had a floating size yet to be placed by.
@@ -49,6 +61,16 @@ component Frame inherits Rectangle {
         root.floating-y = max(0px, min(root.cascade, root.desk-height - toplevel.height - root.bar-height));
         root.x = root.floating-x;
         root.y = root.floating-y;
+    }
+
+    // Leaves enough of a floating window on the desk to drag it back by: the height of a title
+    // bar, and 130px of the width, as the buttons take some of that.
+    function keep-in-reach() {
+        // Dragging the left or top edge moves the window as well, and only the end of that counts.
+        if !root.filling && !root.being-resized {
+            root.x = max(min(0px, 130px - root.width), min(root.x, max(0px, root.desk-width - 130px)));
+            root.y = max(0px, min(root.y, root.desk-height - 28px));
+        }
     }
 
     function note-filled(size: FilledSize) {
@@ -78,13 +100,14 @@ component Frame inherits Rectangle {
             root.unplaced = false;
             root.place-new();
         }
+        root.keep-in-reach();
     }
 
     function fill() {
         if root.filling {
             // Whole pixels, as the client is told them.
             let width = round(root.desk-width / 1px) * 1px;
-            let height = round((root.fill-height - root.bar-height) / 1px) * 1px;
+            let height = round(root.fill-height / 1px) * 1px;
             // A client with a grid of characters may stay a cell below what it is asked for,
             // and it can be slow to do so, when the window floats again.
             root.note-filled({ width: width, height: height, slack: 32px });
@@ -110,6 +133,8 @@ component Frame inherits Rectangle {
             root.floating-y = root.cascade;
             root.x = 0;
             root.y = 0;
+            // The compositor has told the client the size of the screen before there was this item.
+            root.note-filled({ width: round(root.desk-width / 1px) * 1px, height: round(root.screen-height / 1px) * 1px, slack: 1px });
             root.fill();
         } else {
             root.place-new();
@@ -129,6 +154,7 @@ component Frame inherits Rectangle {
         } else {
             root.x = root.floating-x;
             root.y = root.floating-y;
+            root.keep-in-reach();
         }
         root.fill();
     }
@@ -138,17 +164,27 @@ component Frame inherits Rectangle {
     changed client-height => {
         root.note-drawn();
     }
-    // Who drags an edge of a floating window chooses its size, whatever it was before.
     changed resizing => {
         if root.resizing && !root.filling {
             root.unplaced = false;
+        }
+    }
+    changed being-resized => {
+        // Who drags an edge of a floating window chooses its size, whatever it was before. Until
+        // that is over, a slow client may still draw in a size of filling the screen.
+        if !root.being-resized && !root.filling {
             root.filled = [];
         }
+        root.keep-in-reach();
     }
     changed desk-width => {
         if root.filling {
             root.fill();
         }
+        root.keep-in-reach();
+    }
+    changed desk-height => {
+        root.keep-in-reach();
     }
     changed fill-height => {
         if root.filling {
@@ -191,10 +227,12 @@ component Frame inherits Rectangle {
                     root.unplaced = false;
                     root.x += self.mouse-x - self.pressed-x;
                     root.y += self.mouse-y - self.pressed-y;
+                    root.keep-in-reach();
                 }
             }
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
+                    Fingers.forget();
                     surface.activate();
                     root.raise();
                 }
@@ -223,7 +261,7 @@ component Frame inherits Rectangle {
                 color: white;
             }
 
-            control := TouchArea {
+            control := TapArea {
                 clicked => {
                     if index == 0 {
                         WaylandCompositor.set-minimized(toplevel.id, true);
@@ -246,7 +284,7 @@ component Frame inherits Rectangle {
                 color: white;
             }
 
-            close := TouchArea {
+            close := TapArea {
                 clicked => {
                     WaylandCompositor.close(toplevel.id);
                 }
@@ -267,9 +305,11 @@ component Frame inherits Rectangle {
                 root.unplaced = false;
                 root.x += delta-x;
                 root.y += delta-y;
+                root.keep-in-reach();
             }
         }
         pressed => {
+            Fingers.forget();
             root.raise();
         }
     }
@@ -286,6 +326,9 @@ export component MainWindow inherits Window {
     preferred-width: 1280px;
     preferred-height: 800px;
     background: @linear-gradient(160deg, #293241 0%, #3d5a80 100%);
+
+    // The background.
+    TapArea { }
 
     for toplevel[index] in WaylandCompositor.toplevels: Frame {
         property <int> order;
@@ -317,11 +360,10 @@ export component MainWindow inherits Window {
         height: 44px;
         background: #000000a0;
 
-        task-bar := TouchArea {
+        task-bar := TapArea {
             HorizontalLayout {
                 padding: 6px;
                 spacing: 6px;
-                alignment: start;
 
                 for command in ["weston-terminal", "konsole"]: Rectangle {
                     width: label.preferred-width + 24px;
@@ -333,7 +375,7 @@ export component MainWindow inherits Window {
                         color: white;
                     }
 
-                    launch := TouchArea {
+                    launch := TapArea {
                         clicked => {
                             WaylandCompositor.launch-program(command, []);
                         }
@@ -342,7 +384,11 @@ export component MainWindow inherits Window {
 
                 // The task bar, which is where minimized windows come back from.
                 for toplevel in WaylandCompositor.toplevels: Rectangle {
-                    width: min(160px, task.preferred-width + 24px);
+                    // They grow to this from nothing, all alike, as far as there is room: when there
+                    // are many, all of them stay on the screen.
+                    max-width: min(160px, task.preferred-width + 24px);
+                    preferred-width: 0px;
+                    min-width: 0px;
                     border-radius: 4px;
                     border-width: toplevel.activated && !toplevel.minimized ? 1px : 0px;
                     border-color: #98c1d9;
@@ -356,7 +402,7 @@ export component MainWindow inherits Window {
                         color: white;
                     }
 
-                    activate := TouchArea {
+                    activate := TapArea {
                         clicked => {
                             WaylandCompositor.activate(toplevel.id);
                             root.asked-id = toplevel.id;
@@ -370,7 +416,7 @@ export component MainWindow inherits Window {
 
     // The bottom edge of the screen calls the task bar. It is the way to a dialog that a
     // click has put behind its full screen window, if the window ignores keys meanwhile.
-    edge := TouchArea {
+    edge := TapArea {
         y: parent.height - self.height;
         z: 2400001;
         height: 2px;
