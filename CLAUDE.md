@@ -79,6 +79,23 @@ scripts/slint-demos.sh
 PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 ```
 
+A release build runs the protocol tests too (`cargo test --release --test protocol`). The compositor then outruns the test client, and keys cannot be left out: a test that sends many has to wait for the client now and then, or the client is ended.
+
+For 32-bit x86, on Ubuntu 24.04 (these packages sufficed; `--3gb` gives the tests the addresses a usual 32-bit kernel would):
+
+```sh
+rustup target add i686-unknown-linux-gnu
+sudo dpkg --add-architecture i386 && sudo apt-get update
+sudo apt-get install --no-install-recommends gcc-multilib libfontconfig1-dev:i386 libxkbcommon-dev:i386 \
+    libwayland-dev:i386 libudev-dev:i386 libegl1:i386
+export PKG_CONFIG_ALLOW_CROSS=1
+export PKG_CONFIG_LIBDIR_i686_unknown_linux_gnu=/usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig
+cargo test --target i686-unknown-linux-gnu -p slint-wayland-compositor --lib
+setarch i686 --3gb cargo test --target i686-unknown-linux-gnu -p slint-wayland-compositor --test protocol
+```
+
+The protocol test `random_requests` fails there, by a multiplication of its own that overflows.
+
 Under valgrind, build with `RUSTFLAGS="--cfg rustix_use_libc"`, or what reads the clock, many of the protocol tests included, segfaults in rustix's lookup of the vDSO.
 
 ### Running an example to verify a change
@@ -148,7 +165,7 @@ This relies on the `experimental-module-builds` feature of slint-build, in the l
 - **`ToplevelModel`** (`src/lib.rs`) turns events into the model of `WaylandToplevel`. Rows and the nested model of views are updated in place and never replaced, so that the item showing a toplevel survives every update with its state (position, pointer grab, focus). When there are more or fewer views than before, rows are inserted and removed at their place (`src/view_rows.rs`), never added at the end with the contents moved up: a row that is added in `BeforeRendering`, as for a commit that is first read there, has no element in that frame, and that must be the new view and not the topmost of those that were there. The texture of an image that is gone may be deleted by `BeforeRendering`, so whatever loses its image has its image property emptied or its row removed: what an `if` or a replaced model showed is drawn once more (`ToplevelModel::handle()`).
 - **Events** all go through `State::queue()`. Until the first handler is set (`State::has_handler`) it keeps only what is current, or the image of every frame would stay in memory; with a handler it drops nothing. It matches every variant of `Event`, so a new one needs a rule there.
 - **`bind()` can be called again**: `State::tell_everything()` queues every kind of state there is an event for, so a new event that tells about state belongs there too. The model bound before is emptied, and `Inner::bound_window` tells the bound window from those bound before, whose rendering notifiers do nothing but the teardown. `tests/protocol/rebind.rs` binds the generated `ui::DragIcon`, which is how to test `bind()` without a screen.
-- **Setup**: `State::new()` creates an xkb context before `add_keyboard()`, as neither smithay 0.7.0 nor xkbcommon-rs check for NULL (without the XKB data that segfaults). Without a keymap there is no keyboard and so no keyboard focus: no text input, clipboard or activation tokens. `Compositor::new()` checks for 5 free file descriptors before the first `Async::new()`, as async-io panics when it cannot set up its reactor.
+- **Setup**: `State::new()` creates an xkb context before `add_keyboard()`, as neither smithay 0.7.0 nor xkbcommon-rs check for NULL (without the XKB data that segfaults). Without a keymap there is no keyboard and so no keyboard focus: no text input, clipboard or activation tokens. `Compositor::new()` checks for 4 free file descriptors before it creates the display: with `bind-wayland-display` that loads libwayland-server, and without enough of them wayland-sys remembers for good that the library cannot be loaded, and wayland-backend panics. It checks for 5 before the first `Async::new()`, as async-io panics when it cannot set up its reactor.
 - **The order of the globals matters**: the managers of what belongs to a seat (`wl_data_device_manager`, primary selection, text-input, input method) are created before `wl_seat` in `State::new()`. EFL 1.27 makes its data device when it is told about the seat, and only if it knows the manager by then; otherwise it has neither clipboard nor drag and drop. A new per-seat manager goes before the seat (`tests/protocol/globals_order.rs`).
 - **A client that does not read** is ended when its connection is full, which pointer motion alone does within seconds. It is behind when more than a quarter of its socket is taken (`src/backlog.rs`), and then gets only the last pointer position, the sum of the scrolling and the last size: once it reads again (from `send_frames()`), or, for the pointer, before the next button or key of its own. A grab of the pointer must not send what is held, as smithay holds the pointer's lock then. With wayland-backend's own implementation, the connection of a client that was ended for this is shut down, or its windows would stay until another client sends something. The tests are in `tests/protocol/busy_client.rs`.
 

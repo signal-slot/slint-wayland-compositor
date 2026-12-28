@@ -269,12 +269,22 @@ It does not have these:
 - Firefox was reported to open 200 pixels high. Six starts of Firefox 162 did not show it
   (2026-12-28), and no cause is known.
 - A client that sends requests without a break keeps others from being served.
+- On 32-bit targets two clients together can take the 1 GiB of shared memory pools there is, and
+  the next client that asks for some is disconnected. An application that raises
+  `set_shm_memory_limit()` there can still have Slint panic for want of addresses.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
 - Several clients that are pasted from while they do not read can together reach the system's
   limit of file descriptors in flight; `mpv --vo=wlshm` may hit the limit of 512 pools after a
   stall of about 11 seconds (extrapolated).
+
+### Not tried
+
+- 32-bit: nothing was run on ARM; on i686 there was no run with a Slint renderer, a GPU driver's
+  buffers or `bind-wayland-display`.
+- Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate in a Wayland session, and
+  none without a font on Slint's linuxkms backend.
 
 ### `Cargo.toml`
 
@@ -300,6 +310,10 @@ It does not have these:
   did in one of five runs on 2026-12-28 (`timed out waiting for the drop`; 40 runs of it alone
   passed), for no known reason.
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
+- CI builds with stable Rust only, so nothing checks `rust-version` (1.96).
+- On i686 the protocol test `random_requests` fails: the test itself multiplies past `usize`
+  (`set_shm_memory_limit` in `tests/protocol/random_requests.rs`; `saturating_mul` would do). The
+  other 970 protocol tests and the 153 unit tests passed there on 2026-12-28, at `8d91459`.
 - Mutation runs found changes to the library that no test notices.
 
 ### Rare faults and later work
