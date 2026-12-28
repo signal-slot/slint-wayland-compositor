@@ -36,8 +36,9 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward, CompositorClientState,
-    CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes, SurfaceData, TraversalAction,
+    add_pre_commit_hook, get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward,
+    Cacheable, CompositorClientState, CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes,
+    SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
@@ -247,16 +248,56 @@ struct ResizeGrab {
 
 /// The button that a toplevel was resized with is up, but `ToplevelEntry::resize_edges` still count.
 struct ResizeSettling {
-    /// The last size the client was asked for, and until when it may draw in it.
+    /// The last size the client was asked for, and the configure that says so, once it is sent.
     size: Size<i32, Logical>,
+    serial: Option<Serial>,
+    /// Until when the client may answer. Every answer to an older configure of the resize puts
+    /// this off, up to the limit.
     deadline: Duration,
-    /// It did. The UI is told this size until the edges go, whatever the client makes of it: a
-    /// size of its own must neither move the item nor hide the last step from it.
-    reached: bool,
-    /// The timer has seen that it did, or that the time is up. The edges go with the next tick:
+    limit: Duration,
+    /// The configures the client had acknowledged, and committed with, when it was last looked at.
+    seen: (Option<Serial>, Option<Serial>),
+    /// The size the resize came to, once the client has answered the last configure. The UI is told
+    /// this one until the edges go, whatever the client makes of it: a size of its own must neither
+    /// move the item nor hide the last step from it.
+    reached: Option<Size<i32, Logical>>,
+    /// The timer has seen that it is, or that the time is up. The edges go with the next tick:
     /// the item moves by a change of the size in a `changed` callback, which Slint runs after its
     /// timers, and it has to find the edges then.
     over: bool,
+}
+
+/// The configure of a toplevel that a commit answers, and the size in that. smithay notes what is
+/// acknowledged when the commit is applied, which can be later (fifo-v1), so this goes through its
+/// queue with the commit.
+#[derive(Clone, Copy, Default)]
+struct AnsweredConfigure {
+    serial: Option<Serial>,
+    size: Option<Size<i32, Logical>>,
+}
+
+impl Cacheable for AnsweredConfigure {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        *self
+    }
+
+    fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+impl AnsweredConfigure {
+    /// Has to be called for every new surface.
+    fn track_surface(surface: &WlSurface) {
+        add_pre_commit_hook::<State, _>(surface, |_, _, surface| {
+            with_states(surface, |states| {
+                let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return };
+                let data = data.lock().unwrap();
+                let size = data.last_acked.as_ref().and_then(|state| state.size);
+                *states.cached_state.get::<Self>().pending() = Self { serial: data.configure_serial, size };
+            });
+        });
+    }
 }
 
 /// What Slint calls the Escape key.
@@ -266,8 +307,11 @@ const EDGE_TOP: u32 = 1;
 const EDGE_BOTTOM: u32 = 2;
 const EDGE_LEFT: u32 = 4;
 const EDGE_RIGHT: u32 = 8;
-/// How long a client has to draw in the size a resize ended with.
+/// How long a client has to draw in the size a resize ended with, from the release of the button
+/// and from each configure of the resize it answers after that.
 const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
+/// How long it has from the release at the most, however many it answers.
+const RESIZE_SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// How many [`Event::BufferRefused`] are kept while there is no handler.
 const MAX_KEPT_REFUSALS: usize = 64;
 /// How many names of presses are kept whose releases are still to come.
@@ -316,11 +360,41 @@ impl ToplevelEntry {
         }
     }
 
-    /// Notes with a commit whether the client has drawn in the last size of a resize.
-    fn follow_settling(&mut self) {
-        let size = self.window.geometry().size;
-        if let Some(last) = &mut self.resize_settling {
-            last.reached |= size == last.size;
+    /// Notes how far the client is with the configures of a resize that has ended. Called with each
+    /// commit, before `keep_size()`, and by the timer, as a client that has the last size already
+    /// may acknowledge the last configure and draw nothing.
+    fn follow_settling(&mut self, now: Duration) {
+        let (size, before) = (self.window.geometry().size, self.drawn);
+        let toplevel = self.window.toplevel().expect("only xdg toplevels are tracked");
+        let Some(last) = self.resize_settling.as_mut().filter(|last| last.reached.is_none()) else { return };
+        let is_sent = !toplevel.has_pending_changes();
+        let (sent, acknowledged, answered, waits) = with_states(toplevel.wl_surface(), |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>().map(|data| data.lock().unwrap());
+            let acknowledged = data.as_ref().and_then(|data| data.configure_serial);
+            let sent = data.and_then(|data| data.pending_configures().last().map(|configure| configure.serial));
+            let mut commits = states.cached_state.get::<AnsweredConfigure>();
+            let answered = *commits.current();
+            (sent.or(acknowledged), acknowledged, answered, commits.pending().serial != answered.serial)
+        });
+        // It can wait for an answer of the UI to something else.
+        if last.serial.is_none() && is_sent {
+            last.serial = sent;
+        }
+        let is_last = |serial: Option<Serial>| {
+            serial.zip(last.serial).is_some_and(|(serial, last)| serial.is_no_older_than(&last))
+        };
+        if is_last(answered.serial) && answered.size != Some(last.size) {
+            // The UI has asked for another size since, or for none, and that is not to move the item.
+            last.reached = Some(before);
+        } else if size == last.size && (is_last(answered.serial) || is_last(acknowledged) && !waits) {
+            last.reached = Some(size);
+        }
+        // An answer in another size is not the end: some acknowledge first and draw later. But
+        // after the last configure there is none left whose answer could give more time.
+        let seen = std::mem::replace(&mut last.seen, (acknowledged, answered.serial));
+        let goes_on = |seen, now| seen != now && !is_last(seen);
+        if goes_on(seen.0, acknowledged) || goes_on(seen.1, answered.serial) {
+            last.deadline = (now + RESIZE_SETTLE_TIME).min(last.limit);
         }
     }
 
@@ -330,7 +404,7 @@ impl ToplevelEntry {
             return size;
         }
         match &self.resize_settling {
-            Some(last) if last.reached => last.size,
+            Some(ResizeSettling { reached: Some(size), .. }) => *size,
             _ => self.window.geometry().size,
         }
     }
@@ -2091,13 +2165,16 @@ impl State {
             }
             // Not after rendering: the size may have been told just before it, and no callback of
             // the item has run since.
+            if occasion == Occasion::Timer {
+                entry.follow_settling(time);
+            }
             if let (Occasion::Timer, Some(last)) = (occasion, &mut entry.resize_settling) {
                 if last.over {
                     entry.resize_settling = None;
                     entry.resize_edges = 0;
                     self.dirty.insert(entry.id);
                 } else {
-                    last.over = last.reached || time >= last.deadline;
+                    last.over = last.reached.is_some() || time >= last.deadline;
                 }
             }
             if let (Occasion::Timer, Some((_, seen))) = (occasion, &mut entry.size_before_filling) {
@@ -2827,8 +2904,17 @@ impl State {
         // client has the size already.
         let drawn = entry.window.geometry().size;
         let size = size.unwrap_or(drawn);
-        let deadline = self.start.elapsed() + RESIZE_SETTLE_TIME;
-        entry.resize_settling = Some(ResizeSettling { size, deadline, reached: drawn == size, over: false });
+        let now = self.start.elapsed();
+        entry.resize_settling = Some(ResizeSettling {
+            size,
+            serial: None,
+            deadline: now + RESIZE_SETTLE_TIME,
+            limit: now + RESIZE_SETTLE_LIMIT,
+            seen: (None, None),
+            reached: None,
+            over: false,
+        });
+        entry.follow_settling(now);
         self.dirty.insert(grab.id);
     }
 
@@ -3140,9 +3226,10 @@ impl State {
         entry.toplevel().with_pending_state(|state| state.size = size);
         entry.filled_in = false;
         // The last size of a resize that ended while the change waited was never sent. The client
-        // draws in this one instead, and the item must not move by what that changes.
+        // draws in this one instead, and the item must not move by what that changes. If it was
+        // sent, `follow_settling()` tells the answer to it from that to this one.
         let answered = entry.unanswered.take().is_some();
-        if answered && entry.resize_settling.as_ref().is_some_and(|last| !last.reached) {
+        if answered && entry.resize_settling.as_ref().is_some_and(|last| last.serial.is_none()) {
             (entry.resize_edges, entry.resize_settling) = (0, None);
             self.dirty.insert(id);
         }
@@ -3600,6 +3687,7 @@ impl CompositorHandler for State {
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface(surface);
         fifo::track_surface(surface);
+        AnsweredConfigure::track_surface(surface);
         uncommitted::track_surface(surface);
         // Before the next hook, which is about buffers that something is kept for.
         crate::gpu::hold_committed_buffers(surface, |state: &mut Self, buffer| {
@@ -3649,7 +3737,7 @@ impl CompositorHandler for State {
                 // A client can have this again and again by taking the content away.
                 limit_configures(&self.display_handle, surface);
             } else {
-                entry.follow_settling();
+                entry.follow_settling(self.start.elapsed());
                 entry.keep_size();
             }
         } else if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {

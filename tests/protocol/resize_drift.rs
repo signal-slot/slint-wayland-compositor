@@ -4,13 +4,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::ComponentHandle;
 use slint_wayland_compositor::{Event, Toplevel};
 
 use super::client::Client;
-use super::{Fixture, BLUE, BTN_LEFT, RED};
+use super::{run_event_loop_for, Fixture, BLUE, BTN_LEFT, RED};
+use wayland_protocols::wp::fifo::v1::client::wp_fifo_manager_v1::WpFifoManagerV1;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
 // `ShellSurfaceItem` is not there for Rust code. This has its callbacks for the size.
@@ -192,4 +193,192 @@ pub fn size_that_never_comes_moves_nothing() {
     shown.fixture.wait("the late size", || shown.size() == (220.0, 110.0));
     shown.fixture.settle();
     assert_eq!(shown.moved(), (0.0, 0.0));
+}
+
+/// How long a client has for the last size, or for its next answer, in the compositor.
+const SETTLE_TIME: Duration = Duration::from_millis(500);
+
+/// The button is up after the window was dragged to these widths, half as high, by its top left
+/// corner. The client has the configures, one more than widths, and has answered none.
+fn late_after(widths: &[i32]) -> Shown {
+    let shown = Shown::resized_by(ResizeEdge::TopLeft);
+    shown.fixture.settle();
+    shown.fixture.run_at_once(&shown.client, |state, _| state.ignore_configures = true);
+    for width in widths {
+        shown.drag((200 - width) as f32, (100 - width / 2) as f32);
+    }
+    shown.release();
+    shown.fixture.settle();
+    shown
+}
+
+impl Shown {
+    /// The client draws in the size of the oldest configure it has not answered, which is this.
+    fn answer(&self, width: i32) {
+        self.client.run(|state, qh| state.answer_next(qh));
+        self.fixture.wait("the size of the answer", || self.size() == (width as f32, (width / 2) as f32));
+        self.fixture.settle();
+    }
+
+    /// Asserts that the item has moved by what its size differs from the first one.
+    fn assert_corner_is_still(&self) {
+        let (width, height) = self.size();
+        assert_eq!(self.moved(), (200.0 - width, 100.0 - height), "moved at {width} by {height}");
+    }
+
+    fn is_over(&self) -> bool {
+        self.item.get_resize_edges() == 0
+    }
+}
+
+/// The client answers one configure after the other. It passes the last size early on, and goes on
+/// for longer than it would have for a single answer.
+pub fn late_client_with_the_last_size_twice() {
+    let widths = [220, 260, 300, 280, 260, 240, 220];
+    let shown = late_after(&widths);
+    let released = Instant::now();
+    for width in widths {
+        shown.answer(width);
+        shown.assert_corner_is_still();
+        assert!(!shown.is_over(), "over at {width} with configures left");
+        run_event_loop_for(Duration::from_millis(80));
+    }
+    assert!(released.elapsed() > SETTLE_TIME);
+    // The one that says that the resize is over.
+    shown.answer(220);
+    shown.wait_for_the_end();
+    assert_eq!((shown.size(), shown.moved()), ((220.0, 110.0), (-20.0, -10.0)));
+}
+
+/// The same with a size that comes only once: each answer gives the client more time.
+pub fn late_client_with_a_new_last_size() {
+    let widths = [220, 240, 260, 280, 300, 320, 340];
+    let shown = late_after(&widths);
+    let released = Instant::now();
+    for width in widths {
+        run_event_loop_for(Duration::from_millis(80));
+        shown.answer(width);
+        shown.assert_corner_is_still();
+    }
+    assert!(released.elapsed() > SETTLE_TIME);
+    shown.answer(340);
+    shown.wait_for_the_end();
+    assert_eq!((shown.size(), shown.moved()), ((340.0, 170.0), (-140.0, -70.0)));
+}
+
+/// A client that goes on answering but never gets to the last configure is not waited for forever.
+pub fn late_client_that_never_gets_there() {
+    let widths: Vec<i32> = (0..100).map(|step| 220 + 2 * step).collect();
+    let shown = late_after(&widths);
+    let released = Instant::now();
+    let mut answers = widths.iter();
+    while !shown.is_over() {
+        assert!(released.elapsed() < Duration::from_secs(10), "the resize is still not over");
+        shown.answer(*answers.next().expect("more answers than time"));
+        run_event_loop_for(Duration::from_millis(150));
+    }
+    let took = released.elapsed();
+    assert!(took > Duration::from_millis(4500), "over after {took:?}");
+    // From now on the size is the client's own doing.
+    let moved = shown.moved();
+    shown.answer(*answers.next().expect("more answers than time"));
+    assert_eq!(shown.moved(), moved);
+}
+
+/// A client that answers nothing at all gets no more time than before.
+pub fn late_client_that_answers_nothing() {
+    let shown = late_after(&[220, 240]);
+    let released = Instant::now();
+    shown.fixture.wait("the end of the resize", || shown.is_over());
+    let took = released.elapsed();
+    // Some of the time went by in late_after().
+    assert!(took > SETTLE_TIME / 2 && took < SETTLE_TIME * 4, "over after {took:?}");
+    assert_eq!((shown.size(), shown.moved()), ((200.0, 100.0), (0.0, 0.0)));
+    for width in [220, 240] {
+        shown.answer(width);
+    }
+    assert_eq!(shown.moved(), (0.0, 0.0));
+}
+
+/// The client has the last size already and draws nothing new for the last configure.
+pub fn late_client_that_only_acknowledges_the_last() {
+    let shown = late_after(&[220]);
+    shown.answer(220);
+    assert!(!shown.is_over());
+    shown.client.run(|state, _| {
+        state.acknowledge_next();
+    });
+    shown.fixture.settle_for_ticks();
+    assert!(shown.is_over());
+    assert_eq!((shown.size(), shown.moved()), ((220.0, 110.0), (-20.0, -10.0)));
+}
+
+/// The UI asks for another size while the client is behind. The item follows what is left of the
+/// resize, but not that size.
+pub fn late_client_that_is_asked_for_another_size() {
+    let shown = late_after(&[220, 260, 240]);
+    shown.fixture.compositor.resize(shown.id, 400.0, 200.0);
+    for width in [220, 260, 240] {
+        shown.answer(width);
+        shown.assert_corner_is_still();
+    }
+    shown.answer(240);
+    shown.answer(400);
+    shown.wait_for_the_end();
+    assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-40.0, -20.0)));
+}
+
+/// The same with a client that goes for that size at once, and never draws in the last one.
+pub fn late_client_that_skips_to_another_size() {
+    let shown = late_after(&[220, 260, 240]);
+    shown.fixture.compositor.resize(shown.id, 400.0, 200.0);
+    shown.answer(220);
+    shown.client.run(|state, qh| {
+        while state.ignored.len() > 1 {
+            state.ignored.pop_front();
+        }
+        state.answer_next(qh);
+    });
+    shown.wait_for_the_end();
+    assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-20.0, -10.0)));
+}
+
+/// The same when the UI leaves the size to the client.
+pub fn late_client_that_may_choose_its_size() {
+    let shown = late_after(&[220, 260, 240]);
+    shown.fixture.compositor.resize(shown.id, 0.0, 0.0);
+    shown.answer(220);
+    shown.client.run(|state, qh| {
+        while !state.ignored.is_empty() {
+            state.acknowledge_next();
+        }
+        state.paint(qh, 400, 200, BLUE);
+    });
+    shown.wait_for_the_end();
+    assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-20.0, -10.0)));
+}
+
+/// The commits of the client wait for a frame each (fifo-v1), but it has acknowledged all of the
+/// configures by the time the first one is applied.
+pub fn late_client_whose_commits_wait() {
+    let shown = late_after(&[220, 260, 240, 220]);
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let tell = told.clone();
+    *shown.told.borrow_mut() = Box::new(move |toplevel| {
+        let new = (toplevel.width, toplevel.resize_edges != 0);
+        if tell.borrow().last() != Some(&new) {
+            tell.borrow_mut().push(new);
+        }
+    });
+    shown.fixture.run_at_once(&shown.client, |state, qh| {
+        let fifo = state.bind_again::<WpFifoManagerV1>(qh, 1).get_fifo(state.surface(), qh, ());
+        while !state.ignored.is_empty() {
+            fifo.wait_barrier();
+            fifo.set_barrier();
+            state.answer_next(qh);
+        }
+    });
+    shown.wait_for_the_end();
+    assert_eq!(*told.borrow(), [(220.0, true), (260.0, true), (240.0, true), (220.0, true), (220.0, false)]);
+    assert_eq!((shown.size(), shown.moved()), ((220.0, 110.0), (-20.0, -10.0)));
 }

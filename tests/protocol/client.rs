@@ -199,6 +199,8 @@ pub struct State {
     pub follow_size: bool,
     /// Do not answer when the compositor configures a window or a popup, nor draw for it.
     pub ignore_configures: bool,
+    /// The serials and sizes of what was ignored for the window, for [`State::answer_next`].
+    pub ignored: std::collections::VecDeque<(u32, i32, i32)>,
     /// Ask for the next frame callback in each one, without drawing anything new.
     pub keep_asking: bool,
     /// A popup and the size and color it draws once it is configured.
@@ -288,6 +290,19 @@ impl State {
     pub fn paint(&mut self, qh: &QueueHandle<Self>, width: i32, height: i32, color: u32) {
         self.content = Some((width, height, color));
         self.draw(qh);
+    }
+
+    /// Acknowledges the oldest configure that was ignored, and tells the size in it.
+    pub fn acknowledge_next(&mut self) -> (i32, i32) {
+        let (serial, width, height) = self.ignored.pop_front().expect("a configure that was ignored");
+        self.xdg_surface.as_ref().expect("a window").ack_configure(serial);
+        (width, height)
+    }
+
+    /// The same, and draws in that size.
+    pub fn answer_next(&mut self, qh: &QueueHandle<Self>) {
+        let (width, height) = self.acknowledge_next();
+        self.paint(qh, width, height, 0xff0000ff);
     }
 
     pub fn set_title(&mut self, title: &str) {
@@ -1316,6 +1331,7 @@ impl Client {
             decoration: None,
             follow_size: true,
             ignore_configures: false,
+            ignored: Default::default(),
             keep_asking: false,
             popup: None,
             idle_manager: None,
@@ -1485,12 +1501,13 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            let asked = state.log.lock().unwrap().configures.last().map(|(w, h, _)| (*w, *h));
             if state.ignore_configures {
+                state.ignored.extend(asked.map(|(width, height)| (serial, width, height)));
                 return;
             }
             xdg_surface.ack_configure(serial);
             // Like a real client, follow the size the compositor asks for.
-            let asked = state.log.lock().unwrap().configures.last().map(|(w, h, _)| (*w, *h));
             if let (Some((width, height)), Some(content)) = (asked, &mut state.content) {
                 if width > 0 && height > 0 && state.follow_size {
                     (content.0, content.1) = (width, height);
