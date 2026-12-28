@@ -1,8 +1,8 @@
 # Publishing 0.1.0
 
-The owner's list. On 2026-12-28 the warnings of `cargo package` and the known faults that changed were
-checked at commit `9c24612` with Rust 1.100.1. A statement with an older commit or date was not
-checked again.
+The owner's list. On 2026-12-28 the warnings of `cargo package` and the lock file commands were
+run at commit `6f09a93` with Rust 1.100.1, and the known faults of section 3 were compared with its
+code, as far as reading it can tell (none was reproduced). A statement with an older commit or date was not checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
 Run the commands of section 1 only when section 2 is done: its decisions can change the code.
@@ -44,7 +44,7 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`9c24612`, clean checkout):
+are all the warnings it prints (`6f09a93`, clean checkout):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -64,9 +64,9 @@ The choice is yours, and no agent updates the lock file:
   `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
   each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
 
-Run in a scratch clone at `20f27f8`, the commands left `cargo package` without a warning and the
-checks below passed. Since then the lock file has only gained `libc` among the dependencies of the
-example `minimal`, and no version changed. Run them in this order:
+Run in a scratch clone at `6f09a93`, the commands left `cargo package` without a warning. The
+checks below passed after them at `20f27f8`, and were not repeated for this list. Run them in this
+order:
 
 ```sh
 git switch main && git pull --ff-only
