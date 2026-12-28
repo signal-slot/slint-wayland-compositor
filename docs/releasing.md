@@ -269,9 +269,8 @@ It does not have these:
   for that, can take the keys with a new menu.
 - Drags: programs with version 1 or 2 of `wl_data_device_manager` cannot drag to other programs
   either; a drag whose window unmaps, released where no window is, stays on until the next click,
-  which ends it without a drop; smithay sends a `leave` or `drop` to some clients the drag never
-  entered; the dragged icon is drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled
-  in GTK (Qt's fault).
+  which ends it without a drop; the dragged icon is drawn over the cursor; non-ASCII text from
+  Qt 6.4 arrives garbled in GTK (Qt's fault).
 - Ctrl held during a drag does not make it a copy: with Thunar, a file dragged onto a folder with
   Ctrl held was still moved.
 - After a drag that ends where no window is, the pointer can keep the shape it had until it moves.
@@ -289,6 +288,13 @@ It does not have these:
   a 64-bit kernel, without a Slint renderer or a GPU driver's buffers; armv7 was only type-checked,
   and `bind-wayland-display` and 32-bit hardware were not tried.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
+- A key that is held can go up early: if Shift or AltGr changes after it was pressed, and then the
+  release comes of a press that left nothing down (a character the clients' keymap lacks, or a key
+  that was released for them already). Looking for such a release earlier could leave a renamed key
+  down, which the client would repeat.
+- The popups of one client cost the square of their number in steps: an agent measured about 0.3 s
+  for 2000 in a release build. The limit of 4096 surfaces and other listed objects per client
+  bounds them.
 - After Escape gave up a drag whose window is gone, hovering and scrolling reach no client until a
   button is pressed.
 - From reading only, not tried for lack of a GPU: when rendering is torn down, an active window with
@@ -329,9 +335,6 @@ It does not have these:
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
 - CI builds with stable Rust only, so nothing checks `rust-version` (1.96).
-- On i686 the protocol test `random_requests` fails: the test itself multiplies past `usize`
-  (`set_shm_memory_limit` in `tests/protocol/random_requests.rs`; `saturating_mul` would do). The
-  other 970 protocol tests and the 153 unit tests passed there on 2026-12-28, at `8d91459`.
 - Mutation runs found changes to the library that no test notices.
 
 ### Rare faults and later work
@@ -359,3 +362,9 @@ Drafts for smithay and Slint are in the report of `upstream-texts`. smithay asks
 generative AI for the text of issues (its `AI.md`): take the smithay drafts as facts to check and
 rewrite in your own words, not to paste. smithay's main branch fixes much of what this crate works
 around, unreleased, so keep the workarounds for 0.7.x.
+
+A point for wayland-rs that no draft covers, for you to check and post: wayland-backend 0.3.17's own
+server (`src/rs/server_impl/client.rs`, `next_request()`) takes a message whose stated length has
+arrived, but whose arguments are missing from it, as incomplete and waits for more. Such a client
+gets no more answers instead of being disconnected, and so does one whose request lacks its file
+descriptor. Other clients are served, so this crate needs no change.
