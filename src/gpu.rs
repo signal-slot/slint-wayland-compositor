@@ -13,7 +13,8 @@
 //!
 //! Slint shows a texture whole and the way it is. For a surface that shows a part of its buffer,
 //! or one that is turned or flipped, what is to be seen is drawn into a texture of our own, see
-//! [`GpuImporter::draw_copy`].
+//! [`GpuImporter::draw_copy`]. So is every picture in NV12, whose planes are two textures that Slint
+//! could not show.
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -40,7 +41,7 @@ use smithay::wayland::compositor::{
 use smithay::wayland::dmabuf::get_dmabuf;
 
 use crate::buffer::GpuPart;
-use crate::gpu_pass::{self, Pass, Targets};
+use crate::gpu_pass::{self, Matrix, Nv12Source, Pass, Targets};
 use crate::{nv12, RefusalReason};
 
 pub type EglImage = egl_ffi::egl::types::EGLImage;
@@ -148,13 +149,40 @@ pub fn memory_size(plane: BorrowedFd) -> Option<u64> {
     Some(size)
 }
 
+/// What a dmabuf is to EGL: one image, or one for each plane of NV12.
+#[derive(Clone, Copy)]
+pub enum DmabufImages {
+    Rgb(EglImage),
+    Nv12 { luma: EglImage, chroma: EglImage },
+}
+
+/// What a buffer is to OpenGL.
 struct Texture {
-    id: NonZeroU32,
-    image: Image,
+    content: Content,
     size: (u32, u32),
     y_inverted: bool,
-    /// Its alpha means nothing.
-    opaque: bool,
+}
+
+enum Content {
+    Rgb {
+        id: NonZeroU32,
+        /// The texture as it is, for Slint.
+        image: Image,
+        /// Its alpha means nothing.
+        opaque: bool,
+    },
+    /// The planes, which only [`Pass::draw_nv12`] can make a picture of.
+    Nv12 { luma: NonZeroU32, chroma: NonZeroU32 },
+}
+
+impl Content {
+    fn textures(&self) -> impl Iterator<Item = NonZeroU32> {
+        let (first, second) = match *self {
+            Self::Rgb { id, .. } => (id, None),
+            Self::Nv12 { luma, chroma } => (luma, Some(chroma)),
+        };
+        std::iter::once(first).chain(second)
+    }
 }
 
 pub struct GpuImporter {
@@ -163,14 +191,16 @@ pub struct GpuImporter {
     context: egl_ffi::egl::types::EGLContext,
     gl: gl::Gles2,
     /// What became of the dmabufs clients created, by the id of their `wl_buffer`.
-    dmabuf_images: HashMap<ObjectId, EglImage>,
+    dmabuf_images: HashMap<ObjectId, DmabufImages>,
     textures: HashMap<ObjectId, Texture>,
     count: BufferCount,
     copies: Copies<Targets>,
     /// What draws the copies, made when the first is needed, or why there is nothing that does.
     pass: OnceCell<Result<Pass, String>>,
-    /// It was reported that a copy could not be drawn.
+    /// It was reported that a copy could not be drawn, of a buffer that is shown as it is then.
     failure_reported: bool,
+    /// The same for NV12, of which nothing is shown then.
+    nv12_failure_reported: bool,
     #[cfg(feature = "bind-wayland-display")]
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
     #[cfg(feature = "bind-wayland-display")]
@@ -587,6 +617,7 @@ impl GpuImporter {
             copies: Copies::default(),
             pass: OnceCell::new(),
             failure_reported: false,
+            nv12_failure_reported: false,
             #[cfg(feature = "bind-wayland-display")]
             reader: None,
             #[cfg(feature = "bind-wayland-display")]
@@ -636,13 +667,33 @@ impl GpuImporter {
     ///
     /// An error with a reason means that the buffer is one too many or too large, one
     /// without that it is nothing the GPU can show.
-    pub fn check_dmabuf(&self, dmabuf: &Dmabuf) -> Result<EglImage, Option<RefusalReason>> {
+    pub fn check_dmabuf(&self, dmabuf: &Dmabuf) -> Result<DmabufImages, Option<RefusalReason>> {
         self.count.admit_dmabuf(dmabuf)?;
-        // Checked, but nothing imports its planes yet. It is not offered, either, see `FORMATS`.
         if dmabuf.format().code == Fourcc::Nv12 {
-            return Err(None);
+            return self.import_planes(dmabuf).ok_or(None);
         }
-        self.egl.create_image_from_dmabuf(dmabuf).map_err(|_| None)
+        self.egl.create_image_from_dmabuf(dmabuf).map(DmabufImages::Rgb).map_err(|_| None)
+    }
+
+    /// Both planes of an NV12 dmabuf, or nothing.
+    fn import_planes(&self, dmabuf: &Dmabuf) -> Option<DmabufImages> {
+        let nv12::Layout { luma, chroma } = nv12::layout(dmabuf).ok()?;
+        let luma = self.import_plane(&luma, Fourcc::R8)?;
+        let Some(chroma) = self.import_plane(&chroma, Fourcc::Gr88) else {
+            self.destroy_image(DmabufImages::Rgb(luma));
+            return None;
+        };
+        Some(DmabufImages::Nv12 { luma, chroma })
+    }
+
+    /// A plane as a picture of its own. smithay takes only whole dmabufs, which own their file
+    /// descriptors, so this has one of its own until EGL has seen it.
+    fn import_plane(&self, plane: &nv12::Plane, format: Fourcc) -> Option<EglImage> {
+        let handle = plane.handle.try_clone_to_owned().ok()?;
+        let size = (i32::try_from(plane.width).ok()?, i32::try_from(plane.height).ok()?);
+        let mut dmabuf = Dmabuf::builder(size, format, Modifier::Linear, DmabufFlags::empty());
+        dmabuf.add_plane(handle, 0, plane.offset, plane.stride);
+        self.egl.create_image_from_dmabuf(&dmabuf.build()?).ok()
     }
 
     /// Sets how much memory the buffers and the copies may take, at four bytes per pixel.
@@ -651,9 +702,9 @@ impl GpuImporter {
     }
 
     /// Remembers what [`Self::check_dmabuf`] found out for the `wl_buffer` the dmabuf became.
-    pub fn register_dmabuf(&mut self, buffer: ObjectId, image: EglImage, dmabuf: &Dmabuf) {
+    pub fn register_dmabuf(&mut self, buffer: ObjectId, images: DmabufImages, dmabuf: &Dmabuf) {
         self.count.pixels.insert(buffer.clone(), dmabuf.width() as usize * dmabuf.height() as usize);
-        self.dmabuf_images.insert(buffer, image);
+        self.dmabuf_images.insert(buffer, images);
     }
 
     /// Takes hold of the content of a buffer of the driver's protocol, for when it is committed:
@@ -719,28 +770,49 @@ impl GpuImporter {
         self.dmabuf_images.contains_key(buffer) || self.textures.contains_key(buffer)
     }
 
-    /// The image of a buffer, if it has a texture already.
+    /// The image of a buffer, if it has a texture already. There is none for NV12, of which only
+    /// [`Self::draw_copy`] makes one.
     pub fn image(&self, buffer: &ObjectId) -> Option<Image> {
-        self.textures.get(buffer).map(|texture| texture.image.clone())
+        match &self.textures.get(buffer)?.content {
+            Content::Rgb { image, .. } => Some(image.clone()),
+            Content::Nv12 { .. } => None,
+        }
     }
 
-    /// Creates the texture and image of a buffer. The OpenGL context has to be current.
-    pub fn import(&mut self, buffer: &WlBuffer) -> Option<Image> {
+    /// Creates the textures of a buffer, and its image if it can have one. Tells whether it has the
+    /// textures. The OpenGL context has to be current.
+    pub fn import(&mut self, buffer: &WlBuffer) -> bool {
         let id = self.content_of(buffer.id());
-        if let Some(image) = self.image(&id) {
-            return Some(image);
+        if !self.textures.contains_key(&id) {
+            let Some(texture) = self.make_texture(buffer, &id) else { return false };
+            self.textures.insert(id, texture);
         }
+        true
+    }
+
+    /// `id` is that of the buffer whose content this one shows.
+    fn make_texture(&mut self, buffer: &WlBuffer, id: &ObjectId) -> Option<Texture> {
         // A stand-in is a dmabuf only to smithay.
-        let stands_in = id != buffer.id();
+        let stands_in = *id != buffer.id();
 
         if let Some(dmabuf) = get_dmabuf(buffer).ok().filter(|_| !stands_in) {
-            let egl_image = *self.dmabuf_images.get(&id)?;
-            let size = dmabuf.size();
-            let opaque = matches!(dmabuf.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888);
-            let texture = self.texture(egl_image, size.w, size.h, dmabuf.y_inverted(), opaque)?;
-            let image = texture.image.clone();
-            self.textures.insert(id, texture);
-            return Some(image);
+            let (size, y_inverted) = (dmabuf.size(), dmabuf.y_inverted());
+            return match *self.dmabuf_images.get(id)? {
+                DmabufImages::Rgb(egl_image) => {
+                    let opaque = matches!(dmabuf.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888);
+                    self.texture(egl_image, size.w, size.h, y_inverted, opaque)
+                }
+                DmabufImages::Nv12 { luma, chroma } => {
+                    let size = (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?);
+                    let luma = self.gl_texture(luma, false)?;
+                    let Some(chroma) = self.gl_texture(chroma, false) else {
+                        // SAFETY: the context is current, and nothing has seen this one.
+                        unsafe { self.gl.DeleteTextures(1, &luma.get()) };
+                        return None;
+                    };
+                    Some(Texture { content: Content::Nv12 { luma, chroma }, size, y_inverted })
+                }
+            };
         }
 
         #[cfg(feature = "bind-wayland-display")]
@@ -748,27 +820,42 @@ impl GpuImporter {
             use smithay::backend::egl::Format;
             // Held since the commit, unless there was no room then. If this fails below, it stays
             // held and counted until the buffer is destroyed, like a dmabuf.
-            let contents = if stands_in { self.driver_buffers.held.get(&id)? } else { self.driver_contents(buffer)? };
+            let contents = if stands_in { self.driver_buffers.held.get(id)? } else { self.driver_contents(buffer)? };
             let (egl_image, size) = (contents.image(0)?, contents.size);
             let (y_inverted, opaque) = (contents.y_inverted, contents.format == Format::RGB);
-            let texture = self.texture(egl_image, size.w, size.h, y_inverted, opaque)?;
-            let image = texture.image.clone();
-            self.textures.insert(id, texture);
-            Some(image)
+            self.texture(egl_image, size.w, size.h, y_inverted, opaque)
         }
 
         #[cfg(not(feature = "bind-wayland-display"))]
         None
     }
 
+    /// The texture and the image of a buffer with one plane. `opaque` is that of
+    /// [`Self::gl_texture`].
+    fn texture(&self, egl_image: EglImage, width: i32, height: i32, y_inverted: bool, opaque: bool) -> Option<Texture> {
+        let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+        let id = self.gl_texture(egl_image, opaque)?;
+        let origin =
+            if y_inverted { BorrowedOpenGLTextureOrigin::BottomLeft } else { BorrowedOpenGLTextureOrigin::TopLeft };
+        // SAFETY: the texture is in the context Slint renders with, and exists until `forget()`
+        // deletes it or that context ends. While the importer is used, `forget()` is only
+        // called for buffers that are destroyed and whose texture no image of a surface borrows
+        // anymore, and only after a frame before which the UI was told what is shown instead.
+        // An image the application keeps for longer is not known here: it shows nothing, or
+        // whatever texture has the name by then.
+        let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
+            .origin(origin)
+            .build();
+        let content = Content::Rgb { id, image, opaque };
+        Some(Texture { content, size: (width, height), y_inverted })
+    }
+
     /// `opaque` is for formats without alpha. What their fourth byte holds is undefined, and
     /// some drivers hand it out as alpha: Vulkan of the Raspberry Pi 4 leaves it at zero,
     /// which made the window transparent.
-    fn texture(&self, egl_image: EglImage, width: i32, height: i32, y_inverted: bool, opaque: bool) -> Option<Texture> {
-        let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-
+    fn gl_texture(&self, egl_image: EglImage, opaque: bool) -> Option<NonZeroU32> {
         // SAFETY: the context is current, and the binding Slint relies on is put back.
-        let id = unsafe {
+        unsafe {
             let mut previous = 0;
             self.gl.GetIntegerv(gl::TEXTURE_BINDING_2D, &mut previous);
             // Errors that are pending are not about what follows.
@@ -791,31 +878,22 @@ impl GpuImporter {
                 self.gl.DeleteTextures(1, &id);
                 return None;
             }
-            NonZeroU32::new(id)?
-        };
-
-        let origin =
-            if y_inverted { BorrowedOpenGLTextureOrigin::BottomLeft } else { BorrowedOpenGLTextureOrigin::TopLeft };
-        // SAFETY: the texture is in the context Slint renders with, and exists until `forget()`
-        // deletes it or that context ends. While the importer is used, `forget()` is only
-        // called for buffers that are destroyed and whose texture no image of a surface borrows
-        // anymore, and only after a frame before which the UI was told what is shown instead.
-        // An image the application keeps for longer is not known here: it shows nothing, or
-        // whatever texture has the name by then.
-        let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
-            .origin(origin)
-            .build();
-        Some(Texture { id, image, size: (width, height), y_inverted, opaque })
+            NonZeroU32::new(id)
+        }
     }
 
     /// What is to be drawn of a buffer that has a texture, for a surface that shows it. `None` if
-    /// the image of the buffer is right for the surface.
+    /// the image of the buffer is right for the surface, which it never is for NV12.
     pub fn part_to_draw(
         &self,
         buffer: &ObjectId,
         surface: &smithay::backend::renderer::utils::RendererSurfaceState,
     ) -> Option<GpuPart> {
-        GpuPart::of(surface, self.textures.get(buffer)?.size)
+        let texture = self.textures.get(buffer)?;
+        match texture.content {
+            Content::Rgb { .. } => GpuPart::of(surface, texture.size),
+            Content::Nv12 { .. } => GpuPart::or_whole(surface, texture.size),
+        }
     }
 
     /// Draws what a surface shows of a buffer into a texture of the surface, and returns the image
@@ -824,7 +902,8 @@ impl GpuImporter {
     /// for a frame, and the UI has to get the new image before that is rendered.
     ///
     /// An error with a reason means that there is no room, one without that it cannot be drawn,
-    /// which is reported once. The surface is then not to have copies anymore.
+    /// which is reported once. The surface is then not to have copies anymore: it shows the image of
+    /// the buffer, or nothing if that has none.
     pub fn draw_copy(
         &mut self,
         surface: &ObjectId,
@@ -834,16 +913,33 @@ impl GpuImporter {
         let Self { gl, textures, count, copies, pass, .. } = self;
         let texture = textures.get(buffer).ok_or(None)?;
         let (width, height) = part.size();
+        let (size, corners) = (texture.size, part.corners(texture.y_inverted));
+        let is_nv12 = matches!(texture.content, Content::Nv12 { .. });
         // SAFETY: the context is current, and `drop()` leaves the pass alone if it is not then.
-        let drawn = match pass.get_or_init(|| unsafe { Pass::new(gl.clone()) }) {
+        let pass = pass.get_or_init(|| unsafe { Pass::new(gl.clone()) }).as_ref().map_err(String::clone);
+        // Before anything is reserved: what cannot be drawn does not lack room.
+        // SAFETY: the context is current.
+        let pass = pass.and_then(|pass| if is_nv12 { unsafe { pass.prepare_nv12() }.map(|()| pass) } else { Ok(pass) });
+        let drawn = match pass {
             Ok(pass) => {
                 let targets = copies.reserve(count, surface, width as usize * height as usize).map_err(Some)?;
-                let source = gpu_pass::Source { texture: texture.id, size: texture.size, opaque: texture.opaque };
-                // SAFETY: the context is current, `texture()` made the texture in it, and all
+                // SAFETY: the context is current, `gl_texture()` made the textures in it, and all
                 // targets are of this pass.
-                unsafe { pass.draw(&source, &part.corners(texture.y_inverted), targets, (width, height)) }
+                unsafe {
+                    match texture.content {
+                        Content::Rgb { id, opaque, .. } => {
+                            let source = gpu_pass::Source { texture: id, size, opaque };
+                            pass.draw(&source, &corners, targets, (width, height))
+                        }
+                        Content::Nv12 { luma, chroma } => {
+                            // That of the video does not change with the part of it that is shown.
+                            let source = Nv12Source { luma, chroma, size, matrix: Matrix::for_size(size) };
+                            pass.draw_nv12(&source, &corners, targets, (width, height))
+                        }
+                    }
+                }
             }
-            Err(error) => Err(error.clone()),
+            Err(error) => Err(error),
         };
         match drawn {
             // SAFETY: the texture is in the context Slint renders with. It exists until it is
@@ -852,6 +948,15 @@ impl GpuImporter {
             Ok(id) => Ok(unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
                 .origin(BorrowedOpenGLTextureOrigin::TopLeft)
                 .build()),
+            Err(error) if is_nv12 => {
+                if !std::mem::replace(&mut self.nv12_failure_reported, true) {
+                    eprintln!(
+                        "slint-wayland-compositor: video in buffers on the GPU (NV12) is not shown, as it cannot be \
+                         converted: {error}"
+                    );
+                }
+                Err(None)
+            }
             Err(error) => {
                 if !std::mem::replace(&mut self.failure_reported, true) {
                     eprintln!(
@@ -925,12 +1030,14 @@ impl GpuImporter {
     fn forget(&mut self, buffer: &ObjectId) {
         if let Some(texture) = self.textures.remove(buffer) {
             if self.is_current() {
-                // SAFETY: the texture is one of ours, in the context that is current.
-                unsafe { self.gl.DeleteTextures(1, &texture.id.get()) };
+                for id in texture.content.textures() {
+                    // SAFETY: the texture is one of ours, in the context that is current.
+                    unsafe { self.gl.DeleteTextures(1, &id.get()) };
+                }
             }
         }
-        if let Some(image) = self.dmabuf_images.remove(buffer) {
-            self.destroy_image(image);
+        if let Some(images) = self.dmabuf_images.remove(buffer) {
+            self.destroy_image(images);
         }
         // This destroys its `EGLImage`.
         #[cfg(feature = "bind-wayland-display")]
@@ -938,10 +1045,16 @@ impl GpuImporter {
         self.stand_ins.forget(buffer);
     }
 
-    pub fn destroy_image(&self, image: EglImage) {
-        // SAFETY: the image was created on this display and is not used anymore. This needs no
-        // context, and a texture that was made of the image keeps the memory by itself.
-        unsafe { egl_ffi::egl::DestroyImageKHR(**self.egl.get_display_handle(), image) };
+    pub fn destroy_image(&self, images: DmabufImages) {
+        let (first, second) = match images {
+            DmabufImages::Rgb(image) => (image, None),
+            DmabufImages::Nv12 { luma, chroma } => (luma, Some(chroma)),
+        };
+        for image in std::iter::once(first).chain(second) {
+            // SAFETY: the image was created on this display and is not used anymore. This needs no
+            // context, and a texture that was made of the image keeps the memory by itself.
+            unsafe { egl_ffi::egl::DestroyImageKHR(**self.egl.get_display_handle(), image) };
+        }
     }
 }
 
@@ -951,8 +1064,17 @@ impl GpuImporter {
     pub fn add_texture(&mut self, buffer: ObjectId, id: NonZeroU32, size: (u32, u32), y_inverted: bool, opaque: bool) {
         // SAFETY: nothing draws the image in these tests.
         let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, size.into()) }.build();
+        self.add_content(buffer, Content::Rgb { id, image, opaque }, size, y_inverted);
+    }
+
+    /// The planes of a picture in NV12, luma first.
+    pub fn add_nv12(&mut self, buffer: ObjectId, [luma, chroma]: [NonZeroU32; 2], size: (u32, u32), y_inverted: bool) {
+        self.add_content(buffer, Content::Nv12 { luma, chroma }, size, y_inverted);
+    }
+
+    fn add_content(&mut self, buffer: ObjectId, content: Content, size: (u32, u32), y_inverted: bool) {
         self.count.pixels.insert(buffer.clone(), (size.0 * size.1) as usize);
-        self.textures.insert(buffer, Texture { id, image, size, y_inverted, opaque });
+        self.textures.insert(buffer, Texture { content, size, y_inverted });
     }
 
     pub fn has_pass(&self) -> bool {
@@ -962,6 +1084,14 @@ impl GpuImporter {
     /// Has the pass fail from now on.
     pub fn break_pass(&mut self) {
         self.pass = OnceCell::from(Err("broken by a test".to_string()));
+    }
+
+    /// Has only the conversion of NV12 fail from now on.
+    pub fn break_nv12(&mut self) {
+        // SAFETY: the context is current in these tests.
+        let pass = unsafe { Pass::new(self.gl.clone()) }.unwrap();
+        pass.break_nv12();
+        self.pass = OnceCell::from(Ok(pass));
     }
 
     /// The textures of the copies of a surface, the one that was drawn last first.

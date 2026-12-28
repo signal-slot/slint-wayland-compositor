@@ -16,7 +16,6 @@ use crate::gpu::memory_size;
 
 /// One plane, as a texture of its own.
 #[derive(Debug)]
-#[allow(dead_code)] // only checked so far, the import is still missing
 pub struct Plane<'a> {
     pub handle: BorrowedFd<'a>,
     /// Where it begins in the file, and from one row to the next, in bytes.
@@ -28,7 +27,6 @@ pub struct Plane<'a> {
 }
 
 #[derive(Debug)]
-#[allow(dead_code)] // see `Plane`
 pub struct Layout<'a> {
     pub luma: Plane<'a>,
     pub chroma: Plane<'a>,

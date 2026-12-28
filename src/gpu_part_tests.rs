@@ -25,6 +25,10 @@ use super::tests::{serve, show, Picture};
 use super::*;
 use crate::gpu_pass::tests::Context;
 
+/// The same for buffers in NV12.
+#[path = "nv12_tests.rs"]
+mod nv12_tests;
+
 const WIDTH: u32 = 8;
 const HEIGHT: u32 = 6;
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;
@@ -76,8 +80,12 @@ impl Fixture {
         let mut dmabuf =
             Dmabuf::builder((WIDTH as i32, HEIGHT as i32), Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
         dmabuf.add_plane(File::open("/dev/null").unwrap().into(), 0, 0, WIDTH * 4);
+        self.wl_buffer(dmabuf.build().unwrap())
+    }
+
+    fn wl_buffer(&self, dmabuf: Dmabuf) -> WlBuffer {
         let (client, handle) = (self.surface.client().unwrap(), self.display.handle());
-        let buffer = client.create_resource::<WlBuffer, Dmabuf, State>(&handle, 1, dmabuf.build().unwrap()).unwrap();
+        let buffer = client.create_resource::<WlBuffer, Dmabuf, State>(&handle, 1, dmabuf).unwrap();
         // Or the client, which knows nothing of it, would be told that it is released.
         handle.backend_handle().destroy_object::<State>(&buffer.id()).unwrap();
         buffer
