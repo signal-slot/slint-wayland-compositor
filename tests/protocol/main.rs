@@ -3971,6 +3971,14 @@ const TESTS: &[(&str, fn())] = &[
         "shell_change_waits_for_a_ui_that_is_bound_meanwhile",
         shell_answers::change_waits_for_a_ui_that_is_bound_meanwhile,
     ),
+    (
+        "shell_change_waits_whatever_comes_with_the_first_content",
+        shell_answers::change_waits_whatever_comes_with_the_first_content,
+    ),
+    (
+        "shell_size_before_filling_is_told_to_a_ui_that_is_bound_meanwhile",
+        shell_answers::size_before_filling_is_told_to_a_ui_that_is_bound_meanwhile,
+    ),
     ("shell_edges_go_before_the_size_of_the_answer", shell_answers::edges_go_before_the_size_of_the_answer),
     (
         "shell_unanswered_change_comes_with_the_size_drawn_last",
