@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use slint::{ComponentHandle, Model};
+use slint_wayland_compositor::ui;
 use wayland_client::{Connection, Dispatch};
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
@@ -462,4 +464,106 @@ pub fn negative_anchor_rectangle_is_an_error() {
         scene.hostile.run(move |state, qh| state.positioner(qh).set_anchor_rect(0, 0, width, height));
         scene.expect_error("xdg_positioner", xdg_positioner::Error::InvalidInput as u32);
     }
+}
+
+/// What a client asks for right before or after its first content is for the UI to answer, too,
+/// which hears of it in the same turn.
+pub fn change_waits_along_with_the_first_content() {
+    for is_ahead in [true, false] {
+        let fixture = Fixture::new();
+        answer_with(&fixture, |compositor, toplevel| {
+            // As in `change_waits_for_an_answer_that_comes_after_a_timer()`.
+            std::thread::sleep(Duration::from_millis(40));
+            answer_later(compositor, toplevel.id, 640.0, 480.0);
+        });
+        let client = fixture.client();
+        client.run(|state, qh| {
+            state.show(qh, "one", 200, 100, RED);
+            state.withhold_content();
+        });
+        fixture.wait("the first configure", || client.log(|log| !log.configures.is_empty()));
+        let configure = configure_for(&fixture, &client, move |state, qh| {
+            if is_ahead {
+                state.toplevel().set_maximized();
+            }
+            state.paint(qh, 200, 100, RED);
+            if !is_ahead {
+                state.toplevel().set_maximized();
+            }
+        });
+        assert_eq!(configure, (640, 480, vec![STATE_MAXIMIZED]));
+        fixture.compositor.set_event_handler(|_| {});
+    }
+}
+
+/// A UI that is bound while a change waits has as long to answer as the one before had.
+pub fn change_waits_for_a_ui_that_is_bound_meanwhile() {
+    // The timer may have ticked twice before the second `bind()`, if the machine is slow.
+    for _ in 0..10 {
+        let fixture = Fixture::new();
+        let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+        let uis = [(); 2].map(|_| ui::DragIcon::new().unwrap());
+        fixture.compositor.bind(&uis[0]);
+        fixture.settle();
+        let count = || client.log(|log| log.configures.len());
+        let before = count();
+        fixture.run_at_once(&client, |state, _| state.toplevel().set_maximized());
+        let toplevels = uis[0].global::<ui::WaylandCompositor>().get_toplevels();
+        fixture.wait("the request", || toplevels.iter().any(|toplevel| toplevel.maximized));
+        run_event_loop_for(Duration::from_millis(16));
+        if count() > before {
+            continue;
+        }
+        fixture.compositor.bind(&uis[1]);
+        std::thread::sleep(Duration::from_millis(40));
+        answer_later(&fixture.compositor, toplevel.id, 640.0, 480.0);
+        fixture.wait("a configure", || count() > before);
+        fixture.settle_for_ticks();
+        let configures = client.log(|log| log.configures[before..].to_vec());
+        assert_eq!(configures, [(640, 480, vec![STATE_MAXIMIZED])]);
+        return;
+    }
+    panic!("the timer was always faster");
+}
+
+/// The last size of a resize that ends while a change waits is never sent, so what the UI answers
+/// is no step of that resize: an item that is told the edges with it would move by the difference.
+pub fn edges_go_before_the_size_of_the_answer() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    let (id, compositor) = (toplevel.id, &fixture.compositor);
+    compositor.pointer_motion(id, 10.0, 10.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    client.run(|state, _| state.start_resize(ResizeEdge::TopLeft));
+    fixture.wait_for_toplevel("one", |t| t.resizing);
+
+    let edges = Rc::new(RefCell::new(None));
+    let (told, handle, mut is_answered) = (edges.clone(), compositor.clone(), false);
+    compositor.set_event_handler(move |event| {
+        let Event::ToplevelChanged(toplevel) = event else { return };
+        if toplevel.maximized && !std::mem::replace(&mut is_answered, true) {
+            handle.resize_drag(id, -40.0, -20.0);
+            handle.pointer_button(BTN_LEFT, false);
+            answer_later(&handle, id, 640.0, 480.0);
+        }
+        if toplevel.width == 640.0 {
+            told.borrow_mut().get_or_insert(toplevel.resize_edges);
+        }
+    });
+    client.run(|state, _| state.toplevel().set_maximized());
+    fixture.wait("the size of the answer", || edges.borrow().is_some());
+    fixture.compositor.set_event_handler(|_| {});
+    assert_eq!(*edges.borrow(), Some(0));
+}
+
+/// Without an answer the client is asked to stay as large as it is by then, not as it was.
+pub fn unanswered_change_comes_with_the_size_drawn_last() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+    client.run(|state, _| state.draw_when_configured = false);
+    let configure = configure_for(&fixture, &client, |state, qh| {
+        state.toplevel().set_maximized();
+        state.paint(qh, 400, 300, BLUE);
+    });
+    assert_eq!(configure, (400, 300, vec![STATE_MAXIMIZED]));
 }

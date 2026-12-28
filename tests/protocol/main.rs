@@ -3885,6 +3885,16 @@ const TESTS: &[(&str, fn())] = &[
     ("shell_changes_without_an_answer_are_told", shell_answers::changes_without_an_answer_are_told),
     ("shell_change_of_a_window_that_goes_leaves_nothing", shell_answers::change_of_a_window_that_goes_leaves_nothing),
     ("shell_change_the_ui_takes_back_is_answered", shell_answers::change_the_ui_takes_back_is_answered),
+    ("shell_change_waits_along_with_the_first_content", shell_answers::change_waits_along_with_the_first_content),
+    (
+        "shell_change_waits_for_a_ui_that_is_bound_meanwhile",
+        shell_answers::change_waits_for_a_ui_that_is_bound_meanwhile,
+    ),
+    ("shell_edges_go_before_the_size_of_the_answer", shell_answers::edges_go_before_the_size_of_the_answer),
+    (
+        "shell_unanswered_change_comes_with_the_size_drawn_last",
+        shell_answers::unanswered_change_comes_with_the_size_drawn_last,
+    ),
     ("shell_answers_that_change_nothing_are_limited", shell_answers::answers_that_change_nothing_are_limited),
     ("shell_decoration_goes_with_its_object", shell_answers::decoration_goes_with_its_object),
     ("shell_empty_anchor_rectangle_is_allowed", shell_answers::empty_anchor_rectangle_is_allowed),
