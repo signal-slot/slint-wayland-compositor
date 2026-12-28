@@ -358,6 +358,76 @@ pub fn late_client_that_may_choose_its_size() {
     assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-20.0, -10.0)));
 }
 
+/// The client asks to be maximized while it still has sizes of the resize to draw in.
+pub fn late_client_that_is_maximized() {
+    let shown = late_after(&[220, 260, 240]);
+    shown.answer(220);
+    let maximized = Rc::new(Cell::new(false));
+    let tell = maximized.clone();
+    *shown.told.borrow_mut() = Box::new(move |toplevel| tell.set(toplevel.maximized));
+    shown.client.run(|state, _| state.toplevel().set_maximized());
+    shown.fixture.wait("the request", || maximized.get());
+    shown.fixture.compositor.resize(shown.id, 800.0, 400.0);
+    for width in [260, 240, 240] {
+        shown.answer(width);
+        shown.assert_corner_is_still();
+    }
+    shown.answer(800);
+    shown.wait_for_the_end();
+    assert_eq!((shown.size(), shown.moved()), ((800.0, 400.0), (-40.0, -20.0)));
+}
+
+/// The client hides the window. What it draws when it is back has nothing to do with the resize.
+pub fn late_client_that_hides() {
+    let shown = late_after(&[220, 260, 240]);
+    shown.answer(220);
+    shown.client.run(|state, _| {
+        state.surface().attach(None, 0, 0);
+        state.commit();
+    });
+    shown.fixture.settle();
+    // The edges it comes back with.
+    let edges = Rc::new(Cell::new(None));
+    let tell = edges.clone();
+    *shown.told.borrow_mut() = Box::new(move |toplevel| tell.set(tell.get().or(Some(toplevel.resize_edges))));
+    shown.client.run(|state, _| {
+        state.ignored.clear();
+        state.ignore_configures = false;
+        state.commit();
+    });
+    shown.fixture.wait("the window to be back", || edges.get().is_some());
+    assert_eq!(edges.get(), Some(0));
+    shown.client.run(|state, qh| state.paint(qh, 300, 150, BLUE));
+    shown.fixture.wait("the new size", || shown.size() == (300.0, 150.0));
+    shown.fixture.settle();
+    assert_eq!(shown.moved(), (-20.0, -10.0));
+}
+
+/// The next resize begins before the client is done with this one, whose time does not end it.
+pub fn late_client_that_is_resized_again() {
+    let shown = late_after(&[220, 260, 240]);
+    shown.answer(220);
+    shown.fixture.compositor.pointer_motion(shown.id, 5.0, 5.0);
+    shown.fixture.compositor.pointer_button(BTN_LEFT, true);
+    shown.fixture.settle();
+    shown.client.run(|state, _| state.start_resize(ResizeEdge::TopLeft));
+    shown.fixture.wait("the next resize", || shown.item.get_resizing());
+    // From the 220 it has now.
+    shown.drag(-60.0, -30.0);
+    run_event_loop_for(SETTLE_TIME + Duration::from_millis(100));
+    assert!(!shown.is_over());
+    shown.release();
+    shown.fixture.settle();
+    for width in [260, 240, 240, 280] {
+        shown.answer(width);
+        shown.assert_corner_is_still();
+        assert!(!shown.is_over(), "over at {width} with configures left");
+    }
+    shown.answer(280);
+    shown.wait_for_the_end();
+    assert_eq!((shown.size(), shown.moved()), ((280.0, 140.0), (-80.0, -40.0)));
+}
+
 /// The commits of the client wait for a frame each (fifo-v1), but it has acknowledged all of the
 /// configures by the time the first one is applied.
 pub fn late_client_whose_commits_wait() {
