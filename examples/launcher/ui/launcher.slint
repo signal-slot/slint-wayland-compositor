@@ -512,6 +512,8 @@ component ClientWindow inherits Rectangle {
         // One that was dragged beyond the left edge stays in reach when its client makes it narrower.
         if !root.fill && !root.being-resized {
             root.float-x = max(root.float-x, root.least-x());
+            // One that grows can take its text field beyond the right edge.
+            root.reveal-sideways();
         }
     }
     changed client-height => {
@@ -563,6 +565,7 @@ component ClientWindow inherits Rectangle {
             root.lift-below-menu = root.wanted-fill-lift;
         }
         root.reveal-cursor();
+        root.reveal-sideways();
     }
     // A menu stays where it is in its window. When the keyboard comes or goes and the window moves up or
     // down for that, a menu that would leave the screen is closed: opened again, it is put where it has
@@ -755,7 +758,50 @@ component ClientWindow inherits Rectangle {
     changed has-text-field => {
         root.cursor-said = false;
         root.reveal-cursor();
+        root.reveal-sideways();
         root.show-part-with-cursor();
+    }
+
+    // How far a floating window is moved to the left, or with less than zero to the right, while
+    // it is typed into: a narrow screen cannot show all of a wide window. `float-x` stays where the
+    // user put the window.
+    property <length> slide;
+    // Whether the cursor, at `x` in the window, is in sight with the window moved by `by`. A window
+    // that does not reach beyond a side of the screen is not moved for a cursor close to that side.
+    pure function is-in-sight-sideways(x: length, by: length) -> bool {
+        let left = root.float-x - by;
+        return (left + x >= 24px || left >= 0)
+            && (left + x <= root.screen-width - 24px || left + max(root.least-width, toplevel.width) <= root.screen-width);
+    }
+    function reveal-sideways() {
+        if !root.liftable || root.fill {
+            // Not from under the finger that opened a menu.
+            if !root.held-by-menu {
+                root.slide = 0;
+            }
+        } else if !root.typed-by-keys && !root.being-resized && root.has-text-field && root.cursor-height > 0 {
+            let x = clamp(root.cursor-x, toplevel.input-x, toplevel.input-x + toplevel.input-width);
+            if !root.is-in-sight-sideways(x, root.slide) {
+                // Back to where the user had it if that will do, and else with the cursor in the
+                // middle, which leaves room to type on.
+                root.slide = root.is-in-sight-sideways(x, 0px) ? 0px : root.float-x + x - root.screen-width / 2;
+            }
+        }
+    }
+    // As for `keep-menu-on-screen`, but to the sides, which only this moves a window to.
+    pure function is-beside-screen(view: WaylandView) -> bool {
+        let left = root.float-x - root.slide + view.x;
+        return view.popup && (left < 0 || left + view.width > root.screen-width);
+    }
+    changed slide => {
+        if root.fill || !root.menu-open || root.has-text-field {
+            return;
+        }
+        let count = toplevel.views.length;
+        if is-beside-screen(toplevel.views[count - 1]) || is-beside-screen(toplevel.views[count - 2])
+            || is-beside-screen(toplevel.views[count - 3]) || is-beside-screen(toplevel.views[count - 4]) {
+            Menus.close();
+        }
     }
 
     // Moves the window no more than it takes, so that it stays where it is while the user goes
@@ -818,11 +864,13 @@ component ClientWindow inherits Rectangle {
     }
     changed liftable => {
         root.reveal-cursor();
+        root.reveal-sideways();
     }
     changed typed-by-keys => {
         // Not under the finger that opened a menu: reveal-cursor() sees to that.
         if !(root.typed-by-keys && root.menu-open && root.window-pressed-last) {
             root.lift = 0;
+            root.slide = 0;
         }
         if root.fill {
             root.apply-mode();
@@ -832,6 +880,7 @@ component ClientWindow inherits Rectangle {
     // Typing brings back a text field that was dragged below the keyboard.
     changed drawn-x => {
         root.reveal-cursor();
+        root.reveal-sideways();
         root.show-part-with-cursor();
     }
     changed drawn-y => {
@@ -849,7 +898,8 @@ component ClientWindow inherits Rectangle {
     }
     // Where the user drags the window is where it stays, also when the keyboard goes.
     function drag(delta-x: length, delta-y: length) {
-        root.float-x += delta-x;
+        root.float-x += delta-x - root.slide;
+        root.slide = 0;
         root.float-y += delta-y - root.lift;
         root.lift = 0;
         root.lifted-for-menu = false;
@@ -895,8 +945,12 @@ component ClientWindow inherits Rectangle {
     function apply-mode() {
         if root.fill {
             root.keep-float-size();
-            // Whole pixels, as the client is told them.
-            let width = round(root.area-width / 1px) * 1px;
+            // Whole pixels, as the client is told them. A narrow screen leaves hardly any width
+            // beside the list. A client that is asked to be that narrow may cut off its own
+            // content, and nothing leads to what is cut off. In full screen mode the window is
+            // therefore asked for enough to be of use, and shown in parts.
+            let least = root.fill-mode ? min(340px, root.screen-width) : 0px;
+            let width = round(max(least, root.area-width) / 1px) * 1px;
             let height = round((root.fill-height - root.bar-height) / 1px) * 1px;
             // A client with a grid of characters may stay a cell below what it is asked for.
             root.note-filled({ width: width, height: height, slack: 32px });
@@ -917,6 +971,7 @@ component ClientWindow inherits Rectangle {
     in property <length> screen-height;
     changed screen-width => {
         root.float-x = min(root.float-x, max(0px, root.screen-width - 120px));
+        root.reveal-sideways();
     }
     changed screen-height => {
         root.float-y = min(root.float-y, max(0px, root.screen-height - 48px));
@@ -948,7 +1003,7 @@ component ClientWindow inherits Rectangle {
     // rectangles: at a fractional scale factor there would be a gap between the client's part of
     // the window and the shadow.
     property <length> pixel: 1phx;
-    x: root.fill ? root.area-x : round(root.float-x / root.pixel) * root.pixel;
+    x: root.fill ? root.area-x : round((root.float-x - root.slide) / root.pixel) * root.pixel;
     y: root.fill ? root.area-y : round((root.float-y - root.lift) / root.pixel) * root.pixel;
     width: root.fill ? root.area-width : max(root.least-width, root.transitioning ? root.float-width : surface.width);
     height: root.fill ? root.area-height
@@ -1090,8 +1145,10 @@ component ClientWindow inherits Rectangle {
         root.part-column = 0;
         root.part-row = 0;
         root.lift = 0;
+        root.slide = 0;
         root.lift-below-menu = 0;
         root.reveal-cursor();
+        root.reveal-sideways();
         root.settled-fill = root.fill;
         if root.fill {
             root.keep-float-size();

@@ -983,6 +983,185 @@ fn text_field_stays_in_sight_in_a_later_part() {
     assert_shown(&fixture, 28.0, 30.0, "after a letter");
 }
 
+/// A screen that is narrower than the windows of the tests.
+const NARROW: (f32, f32) = (480.0, 800.0);
+
+/// The launcher on such a screen with a text field in its first window, which floats, and that
+/// window's place before there was one. The text cursor is `x` from the left of the window.
+fn narrow_screen(x: f32) -> (Fixture, (f32, f32)) {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(NARROW.0, NARROW.1));
+    fixture.settle();
+    let place = fixture.place(1);
+    enter_field_at(&fixture, x);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard");
+    (fixture, place)
+}
+
+/// A text field in the first window, with the cursor `x` from the left and near the top.
+fn enter_field_at(fixture: &Fixture, x: f32) {
+    let global = fixture.compositor();
+    global.set_text_input_toplevel(1);
+    global.set_text_input_x(x);
+    global.set_text_input_y(100.0);
+    global.set_text_input_height(16.0);
+    global.set_text_input_active(true);
+    fixture.settle();
+}
+
+/// What is `x` from the left of the first window is on the screen, with some room on both sides.
+fn assert_on_screen(fixture: &Fixture, x: f32, when: &str) {
+    let at = fixture.place(1).0 + x;
+    assert!((24.0..=NARROW.0 - 24.0).contains(&at), "{when}: {x} is at {at}");
+}
+
+/// A floating window that is wider than the screen is moved to the side for its text cursor, and
+/// goes back when it is not typed into anymore.
+fn floating_window_shows_its_cursor_on_a_narrow_screen() {
+    let (fixture, place) = narrow_screen(600.0);
+    assert!(place.0 + 600.0 > NARROW.0, "in sight to begin with: {place:?}");
+    assert_on_screen(&fixture, 600.0, "in a text field");
+    assert_eq!(fixture.place(1).1, place.1, "moved up or down");
+
+    // It stays where it is while the cursor stays in sight.
+    let moved = fixture.place(1);
+    fixture.set_cursor(640.0, 100.0, 16.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), moved, "for a cursor that was in sight");
+    fixture.set_cursor(690.0, 100.0, 16.0);
+    fixture.wait(A_WHILE);
+    assert_on_screen(&fixture, 690.0, "further to the right");
+    // Back to where the user had it, when that shows the cursor.
+    fixture.set_cursor(30.0, 100.0, 16.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place, "for a cursor at the left");
+    fixture.set_cursor(600.0, 100.0, 16.0);
+    fixture.wait(A_WHILE);
+
+    fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place, "after Hide");
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_on_screen(&fixture, 600.0, "with the keyboard again");
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place, "without the text field");
+}
+
+/// A window is not moved further than to what it has, whatever its client says about the cursor, and
+/// not at all for a cursor that is close to a side of the screen the window does not reach beyond.
+fn floating_window_is_not_moved_sideways_for_nothing() {
+    let (fixture, place) = narrow_screen(100_000.0);
+    assert_on_screen(&fixture, SIZE.0 - 30.0, "a cursor outside of the window");
+    assert!(fixture.place(1).0 + SIZE.0 > 0.0, "the window is gone: {:?}", fixture.place(1));
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place);
+
+    // On a wide screen, a text field at the left end of a window at the left edge, and one at the
+    // right end of a window that ends at the right edge.
+    for (x, cursor) in [(0.0, 2.0), (SCREEN.0 - SIZE.0, SIZE.0 - 2.0)] {
+        let fixture = Fixture::new();
+        fixture.change(1, |toplevel| toplevel.server_decorated = true);
+        fixture.wait(A_WHILE);
+        drag_window(&fixture, x - fixture.place(1).0);
+        let place = fixture.place(1);
+        assert_eq!(place.0, x, "not dragged there");
+        enter_field_at(&fixture, cursor);
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "no keyboard");
+        assert_eq!(fixture.place(1), place, "cursor {cursor} in a window at {x}");
+    }
+}
+
+/// Drags the first window by its title bar, this much to the side.
+fn drag_window(fixture: &Fixture, by: f32) {
+    let (x, y) = fixture.place(1);
+    // A part of the title bar that is on the screen.
+    let start = LogicalPosition::new(x.max(0.0) + 10.0, y - 24.0);
+    let end = LogicalPosition::new(start.x + by, start.y);
+    let button = PointerEventButton::Left;
+    fixture.send(WindowEvent::PointerMoved { position: start });
+    fixture.send(WindowEvent::PointerPressed { position: start, button });
+    fixture.send(WindowEvent::PointerMoved { position: end });
+    fixture.send(WindowEvent::PointerReleased { position: end, button });
+    fixture.wait(A_WHILE);
+    fixture.take();
+}
+
+/// Where the user drags a window that was moved for its cursor is where it stays.
+fn window_dragged_while_moved_sideways_stays_there() {
+    let (fixture, _) = narrow_screen(600.0);
+    fixture.change(1, |toplevel| toplevel.server_decorated = true);
+    fixture.wait(A_WHILE);
+    let moved = fixture.place(1);
+    drag_window(&fixture, 30.0);
+    assert_eq!(fixture.place(1), (moved.0 + 30.0, moved.1));
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), (moved.0 + 30.0, moved.1), "after the text field");
+}
+
+/// A menu was put where there was room for it with the window where it was: that stays until the menu
+/// is closed. A menu that would leave the screen to a side when the window goes back is closed.
+fn window_moved_sideways_stays_while_it_has_a_menu() {
+    let (fixture, place) = narrow_screen(600.0);
+    let moved = fixture.place(1);
+    // In sight where the window is now, and beyond the right edge without the move.
+    let open_menu = |fixture: &Fixture| {
+        fixture.open_popup(1);
+        let views = fixture.views(1);
+        let mut menu = views.row_data(1).unwrap();
+        menu.x = 500.0;
+        views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().set_row_data(1, menu);
+        fixture.settle();
+    };
+    open_menu(&fixture);
+    fixture.leave_field();
+    fixture.take();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), moved, "the window moved under the finger");
+    assert_eq!(fixture.take(), [], "the menu was closed");
+    fixture.close_popup(1);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place, "after the menu");
+
+    // The button that calls the keyboard up again moves the window back, which closes a menu that
+    // would be left beyond the screen.
+    let (fixture, place) = narrow_screen(600.0);
+    open_menu(&fixture);
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.tap("Keyboard"), [PointerButton(true), PointerButton(false)]);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).0, place.0, "with the keyboard for keys");
+}
+
+/// In full screen mode a narrow screen leaves too little beside the list for a client to show its text
+/// fields in. It is asked to be wider, and its window is shown in parts.
+fn full_screen_window_on_a_narrow_screen_shows_its_cursor() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(NARROW.0, NARROW.1));
+    let button = fixture.find_as(AccessibleRole::Text, "Full screen").expect("no \"Full screen\"");
+    fixture.take();
+    fixture.click_at(button);
+    fixture.wait(A_WHILE);
+    let (width, height) = fixture.size_asked_for(1).expect("no size was asked for");
+    assert_eq!(width, 340.0);
+    // The client cuts off what it draws to what it is asked for.
+    fixture.change(1, |toplevel| {
+        (toplevel.width, toplevel.height) = (width, height);
+        (toplevel.input_width, toplevel.input_height) = (width, height);
+    });
+    enter_field_at(&fixture, 300.0);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard");
+    let at = fixture.place(1).0 + 300.0;
+    assert!((378.0..480.0).contains(&at), "300 is at {at}");
+}
+
 /// The launcher with a window that floats or fills the area, and where that window is.
 fn window_to_move_up(fill: bool) -> (Fixture, (f32, f32)) {
     let fixture = Fixture::new();
@@ -2419,6 +2598,11 @@ const TESTS: &[(&str, fn())] = &[
         "input_method_takes_the_place_of_the_keyboard_that_sends_keys",
         input_method_takes_the_place_of_the_keyboard_that_sends_keys,
     ),
+    ("floating_window_shows_its_cursor_on_a_narrow_screen", floating_window_shows_its_cursor_on_a_narrow_screen),
+    ("floating_window_is_not_moved_sideways_for_nothing", floating_window_is_not_moved_sideways_for_nothing),
+    ("window_dragged_while_moved_sideways_stays_there", window_dragged_while_moved_sideways_stays_there),
+    ("window_moved_sideways_stays_while_it_has_a_menu", window_moved_sideways_stays_while_it_has_a_menu),
+    ("full_screen_window_on_a_narrow_screen_shows_its_cursor", full_screen_window_on_a_narrow_screen_shows_its_cursor),
     ("special_keys_arrive_as_themselves", special_keys_arrive_as_themselves),
     ("ctrl_is_for_one_key", ctrl_is_for_one_key),
     ("drags_do_not_go_through_the_keyboard", drags_do_not_go_through_the_keyboard),
