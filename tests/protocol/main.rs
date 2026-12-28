@@ -44,6 +44,7 @@ mod late_handler;
 mod late_pointer;
 mod look_under;
 mod lost_source;
+mod menu_drag;
 mod menu_focus;
 mod menu_other_window;
 mod menu_pointer;
@@ -4112,6 +4113,25 @@ const TESTS: &[(&str, fn())] = &[
         "pointer_that_comes_back_to_the_same_place_is_told",
         menu_pointer::pointer_that_comes_back_to_the_same_place_is_told,
     ),
+    ("menu_drag_is_dropped_on_another_window", menu_drag::is_dropped_on_another_window),
+    ("menu_drag_from_a_submenu_is_dropped_on_another_window", menu_drag::from_a_submenu_is_dropped_on_another_window),
+    ("menu_drag_is_cancelled_over_another_window", menu_drag::is_cancelled_over_another_window),
+    (
+        "menu_drag_from_a_submenu_is_cancelled_over_another_window",
+        menu_drag::from_a_submenu_is_cancelled_over_another_window,
+    ),
+    ("menu_drag_from_a_menu_with_an_open_submenu", menu_drag::from_a_menu_with_an_open_submenu),
+    (
+        "menu_drag_leaves_the_pointer_to_the_window_below_the_menu",
+        menu_drag::leaves_the_pointer_to_the_window_below_the_menu,
+    ),
+    ("menu_drag_leaves_the_keys_to_the_active_window", menu_drag::leaves_the_keys_to_the_active_window),
+    ("menu_drag_begins_after_the_menu_was_closed", menu_drag::begins_after_the_menu_was_closed),
+    ("menu_drag_needs_the_button_to_be_down", menu_drag::needs_the_button_to_be_down),
+    ("menu_drag_needs_the_right_serial", menu_drag::needs_the_right_serial),
+    ("menu_drag_is_not_for_another_client", menu_drag::is_not_for_another_client),
+    ("menu_drag_needs_a_press_that_became_nothing_else", menu_drag::needs_a_press_that_became_nothing_else),
+    ("menu_drag_leaves_the_menu_of_an_input_method_alone", menu_drag::leaves_the_menu_of_an_input_method_alone),
     ("menu_pointer_returns_to_the_window", menu_pointer::returns_to_the_window),
     ("menu_pointer_clicks_the_window_without_moving", menu_pointer::clicks_the_window_without_moving),
     ("menu_pointer_waits_for_the_button", menu_pointer::waits_for_the_button),
