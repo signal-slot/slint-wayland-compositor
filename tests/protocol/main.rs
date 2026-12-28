@@ -4191,6 +4191,18 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("menu_focus_follows_while_a_submenu_is_on_its_way", menu_focus::follows_while_a_submenu_is_on_its_way),
     ("menu_focus_is_with_a_menu_opened_again_right_away", menu_focus::is_with_a_menu_opened_again_right_away),
+    (
+        "menu_focus_is_not_taken_by_a_client_used_before_the_other_window",
+        menu_focus::is_not_taken_by_a_client_used_before_the_other_window,
+    ),
+    (
+        "menu_focus_is_with_a_menu_for_a_press_in_a_window_that_was_not_active",
+        menu_focus::is_with_a_menu_for_a_press_in_a_window_that_was_not_active,
+    ),
+    (
+        "menu_focus_is_with_a_menu_after_activating_a_window_of_no_other_program",
+        menu_focus::is_with_a_menu_after_activating_a_window_of_no_other_program,
+    ),
     ("menu_focus_leaves_the_submenu_of_an_input_method_open", menu_focus::leaves_the_submenu_of_an_input_method_open),
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
