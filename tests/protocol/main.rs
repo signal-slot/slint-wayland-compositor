@@ -862,6 +862,22 @@ fn keys_reach_the_active_window() {
     assert_eq!(client.log(|log| log.keys.clone()), [(KEY_A, true), (KEY_A, false)]);
 }
 
+fn nul_types_nothing() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    let compositor = &fixture.compositor;
+    compositor.activate(toplevel.id);
+    fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
+
+    // What Slint reports for a key it has no name for. The "a" after it shows that keys arrive.
+    compositor.key("\0", true);
+    compositor.key("\0", false);
+    compositor.key("a", true);
+    compositor.key("a", false);
+    fixture.wait("the keys", || client.log(|log| log.keys.len() == 2));
+    assert_eq!(client.log(|log| log.keys.clone()), [(KEY_A, true), (KEY_A, false)]);
+}
+
 fn shift_is_added_for_text_that_needs_it() {
     let fixture = Fixture::new();
     let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
@@ -3681,6 +3697,7 @@ const TESTS: &[(&str, fn())] = &[
     ("keypad_release_leaves_a_key_held_with_another", keypad_release::keypad_release_leaves_a_key_held_with_another),
     ("keypad_release_with_alt_gr_that_is_not_told", keypad_release::keypad_release_with_alt_gr_that_is_not_told),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
+    ("nul_types_nothing", nul_types_nothing),
     (
         "release_of_a_key_released_elsewhere_keeps_the_others",
         stale_keys::release_of_a_key_released_elsewhere_keeps_the_others,
