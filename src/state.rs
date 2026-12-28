@@ -549,6 +549,8 @@ pub struct State {
     drag_over: Option<WlSurface>,
     /// The client that started the last drag.
     drag_client: Option<ClientId>,
+    /// What is dragged is about to be dropped, and its target has to know where.
+    dropping: bool,
     /// A drag was given up while a button was down, see [`State::give_up_drag()`]. Until all
     /// buttons are up, no client gets the pointer.
     drag_given_up: bool,
@@ -715,6 +717,7 @@ impl State {
             unflushed: false,
             drag_over: None,
             drag_client: None,
+            dropping: false,
             drag_given_up: false,
             escape_kept: false,
             scrolled: (None, [0.0; 2]),
@@ -2158,16 +2161,27 @@ impl State {
     /// The toplevel at a position in the window of the UI, and the position relative to
     /// it. Of toplevels that overlap, it is the one the UI told to be on top; one it told
     /// about is above one it did not. Otherwise it is the one that was activated last.
+    ///
+    /// A toplevel is where its window is and, like for the pointer without a drag, where a popup or
+    /// something else of it that takes the pointer reaches out of that.
     fn toplevel_at(&self, x: f32, y: f32) -> Option<(u32, f32, f32)> {
         let recency = |id: u32| self.activation_order.iter().rposition(|other| *other == id);
         self.toplevels
             .iter()
-            .filter(|entry| entry.announced && !entry.minimized)
+            // One that is being hidden still has the size it had, see `follow_mapping()`.
+            .filter(|entry| entry.announced && entry.mapped && !entry.minimized)
+            .filter(|entry| !self.refused.contains_key(&entry.surface().id()))
             .filter_map(|entry| {
                 let (left, top) = *self.item_positions.get(&entry.id)?;
-                let size = entry.window.geometry().size;
-                let inside = x >= left && y >= top && x < left + size.w as f32 && y < top + size.h as f32;
-                inside.then_some((entry.id, x - left, y - top))
+                let geometry = entry.window.geometry();
+                let (x, y) = (x - left, y - top);
+                let inside = x >= 0.0 && y >= 0.0 && x < geometry.size.w as f32 && y < geometry.size.h as f32;
+                let reaches_out = || {
+                    let position = Point::<f64, Logical>::from((x as f64, y as f64)) + geometry.loc.to_f64();
+                    let is_shown = |surface: &WlSurface| self.images.contains_key(&surface.id());
+                    crate::popup_order::surface_under(&entry.window, position, is_shown).is_some()
+                };
+                (inside || reaches_out()).then_some((entry.id, x, y))
             })
             // `None`, which is what was not told, orders below every `Some`.
             .max_by_key(|(id, ..)| (self.item_stacking.get(id).copied(), recency(*id)))
@@ -2289,7 +2303,7 @@ impl State {
         if stays || !std::mem::take(&mut self.look_under_pointer) {
             return;
         }
-        let Some((id, mut x, mut y)) = self.pointer_over else { return };
+        let Some((id, mut x, mut y)) = self.pointer_over.or(self.kept_from_drag) else { return };
         // The item may have moved since the pointer was reported, which did not move. If the item
         // did not either, rounding must not make another position of it.
         if let (Some((at_x, at_y)), Some((left, top))) = (self.pointer_position, self.item_positions.get(&id)) {
@@ -2313,6 +2327,18 @@ impl State {
         let in_drag = self.dragging || self.drag_given_up;
         let id = if in_drag { self.pressed_toplevel? } else { self.pointer_over?.0 };
         Some((id, self.pointer_position?))
+    }
+
+    /// Takes a drag off a surface that is about to be destroyed, while the surface still says
+    /// which client it is of. smithay cannot send `leave` afterwards with libwayland-server.
+    /// `follow_pointer()` then tells what is under the drag.
+    pub fn leave_drag_target(&mut self, gone: &WlSurface) {
+        if !self.has_drag_grab() || self.drag_over.as_ref() != Some(gone) {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        self.look_under_pointer = true;
+        self.send_motion(None, pointer.current_location());
     }
 
     /// Has the pointer looked up again, as a subsurface was taken out of its tree.
@@ -2352,10 +2378,15 @@ impl State {
     /// Whether something is dragged that the client of this surface must not be told about. A
     /// drag without a source is only told to the client it is from, without any offer.
     fn is_kept_from_drag(&self, surface: &WlSurface) -> bool {
-        if !self.has_drag_grab() || !self.offers.drag_has_source() {
+        if !self.has_drag_grab() {
             return false;
         }
         let Some(client) = surface.client() else { return true };
+        if !self.offers.drag_has_source() {
+            // smithay does not tell another client that such a drag is over it, but at the end that
+            // it has left.
+            return self.drag_client.as_ref() != Some(&client.id());
+        }
         !can_take_drags(&client)
     }
 
@@ -2364,8 +2395,10 @@ impl State {
             let on = self.motion_target().map(|(surface, _)| surface);
             let same = on.as_ref() == focus.as_ref().map(|(surface, _)| surface);
             // The target of a drag is told of another place on the same surface with the next motion
-            // of the user only. Many draw whenever they are told, which would never end.
-            if same && self.has_drag_grab() {
+            // of the user only. Many draw whenever they are told, which would never end. The drop has
+            // to come where the drag is, and is the last that is told.
+            let is_news = self.dropping && !self.knows_pointer(focus.as_ref(), location);
+            if same && self.has_drag_grab() && !is_news {
                 // After the drag, the pointer is given the right place.
                 self.look_under_pointer = true;
                 return;
@@ -2705,6 +2738,14 @@ impl State {
             if let Some(menu) = pointer.with_grab(closed).flatten() {
                 self.close_menu(menu);
             }
+        }
+        if self.buttons_down.is_empty() && self.has_drag_grab() {
+            // The target can have moved what is below the drag since the last motion.
+            self.dropping = true;
+            self.follow_pointer();
+            self.dropping = false;
+            // Whether the target reads or not.
+            self.release_pointer();
         }
         if self.buttons_down.is_empty() {
             // This drops what is dragged.
@@ -3217,7 +3258,8 @@ impl State {
         }
         let windows: Vec<WlSurface> = self.toplevels.iter().map(|entry| entry.surface().clone()).collect();
         self.close_menu_of(|toplevel| !windows.contains(toplevel));
-        let with_pointer = [self.pressed_toplevel, self.pointer_over.map(|(id, ..)| id), self.pointer_taken_from];
+        let [over, kept] = [self.pointer_over, self.kept_from_drag].map(|over| over.map(|(id, ..)| id));
+        let with_pointer = [self.pressed_toplevel, over, kept, self.pointer_taken_from];
         for id in with_pointer.into_iter().flatten() {
             if self.entry(id).is_none() {
                 self.end_pointer_use(id);
@@ -3302,6 +3344,12 @@ impl State {
         // One that is left out of a drag would get the pointer when the drag is over.
         if [self.pointer_over, self.kept_from_drag].iter().flatten().any(|(over, ..)| *over == id) {
             self.pointer_leave();
+            // What is behind it is below the drag now, or gets the pointer once the button is up. The
+            // UI tells nothing of that, as it reports to the item that got the press.
+            if self.has_drag_grab() || self.drag_given_up {
+                self.pointer_over = self.pointer_position.and_then(|(x, y)| self.toplevel_at(x, y));
+                self.look_under_pointer = true;
+            }
         }
         if self.pointer_taken_from == Some(id) {
             self.pointer_taken_from = None;
@@ -3424,6 +3472,13 @@ impl State {
             && !self.has_drag_grab()
             && self.pressed_toplevel.is_some()
             && self.pressed_toplevel == self.id_of(toplevel)
+    }
+
+    /// The surface to have a drag begin in, in place of the popup or subsurface the client names: the
+    /// window with the press. smithay only asks which client the surface is of, to tell that one of a
+    /// drag without a source, and libwayland-server does not know once the surface is destroyed.
+    pub fn lasting_origin(&self, origin: WlSurface) -> WlSurface {
+        self.pressed_toplevel.and_then(|id| self.entry(id)).map_or(origin, |entry| entry.surface().clone())
     }
 
     /// Whether a client can start a drag from this surface of its own: only with the press that is
@@ -4088,6 +4143,9 @@ impl ClientDndGrabHandler for State {
 
     fn dropped(&mut self, target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
         self.dragging = false;
+        if validated {
+            self.offers.drag_dropped();
+        }
         self.offers.drag_ended();
         // File managers ask with a menu what to do with it. The pointer comes back after this.
         if validated {
