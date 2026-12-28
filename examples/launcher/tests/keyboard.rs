@@ -751,6 +751,107 @@ fn floating_window_shows_its_cursor() {
     assert_eq!(fixture.size_asked_for(1), None);
 }
 
+/// The launcher on a low screen, in full screen mode or not, with the keyboard for a text field in a
+/// window of this height. The text cursor is `y` below the top of the window, which has a shadow of
+/// its own while it floats.
+fn low_screen(fill: bool, height: f32, y: f32) -> Fixture {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    if fill {
+        fixture.full_screen();
+    }
+    draw(&fixture, height, if fill { 0.0 } else { SHADOW });
+    fixture.move_cursor(y);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, y, "before the switch");
+    fixture
+}
+
+const SHADOW: f32 = 23.0;
+
+/// The client draws the first window in another height, with a shadow or without.
+fn draw(fixture: &Fixture, height: f32, shadow: f32) {
+    fixture.change(1, |toplevel| {
+        (toplevel.height, toplevel.input_height) = (height, height);
+        let views = toplevel.views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap();
+        let view = WaylandView {
+            x: -shadow,
+            y: -shadow,
+            width: SIZE.0 + 2.0 * shadow,
+            height: height + 2.0 * shadow,
+            ..Default::default()
+        };
+        views.set_row_data(0, view);
+    });
+}
+
+/// The user goes to the other mode, and the client draws in another height and with the shadow it has
+/// there. It says nothing about its text cursor. The compositor places that by the corner of the
+/// window, which is not that of the shadow, so what it tells may change all the same.
+fn switch_mode(fixture: &Fixture, fill: bool, height: f32) {
+    let label = if fill { "Full screen" } else { "Windows" };
+    let button = fixture.find_as(AccessibleRole::Text, label).unwrap_or_else(|| panic!("no \"{label}\""));
+    fixture.click_at(button);
+    let shadow = if fill { 0.0 } else { SHADOW };
+    let global = fixture.compositor();
+    let shift = SHADOW - 2.0 * shadow;
+    global.set_text_input_x(global.get_text_input_x() + shift);
+    global.set_text_input_y(global.get_text_input_y() + shift);
+    draw(fixture, height, shadow);
+    fixture.wait(A_WHILE);
+}
+
+/// What is this far below the top of the first window's content is neither above the area of the
+/// windows nor behind the keyboard, and as high as a text cursor of the tests.
+fn assert_in_sight(fixture: &Fixture, y: f32, when: &str) {
+    let top = fixture.place(1).1 + y;
+    let area = if fixture.ui.get_fill_mode() { 52.0 } else { 0.0 };
+    // The first row of keys begins a little above the middle of a key.
+    let keys = fixture.position_of("q").y - 20.0;
+    assert!(top >= area && top + 16.0 <= keys, "{when}: {y} is at {top}, not between {area} and {keys}");
+}
+
+/// Not all clients say where their text cursor is when their window gets another size. The text field
+/// may have kept its distance from the top of the window or that from the bottom: both are in sight.
+fn text_field_stays_in_sight_when_the_mode_changes() {
+    for (fill, before, after, y) in
+        [(true, 300.0, 428.0, 264.0), (false, 428.0, 560.0, 392.0), (true, 560.0, 428.0, 380.0)]
+    {
+        let fixture = low_screen(!fill, before, y);
+        switch_mode(&fixture, fill, after);
+        let case = format!("full screen mode: {fill}, {before} to {after}");
+        assert_in_sight(&fixture, y, &format!("{case}, from the top"));
+        assert_in_sight(&fixture, y + after - before, &format!("{case}, from the bottom"));
+    }
+}
+
+/// Where there is no room for both places, the one the client told about stays in sight. If that is
+/// not in the window anymore, it is the other one.
+fn text_field_that_moves_far_with_the_mode() {
+    let fixture = low_screen(false, 200.0, 100.0);
+    switch_mode(&fixture, true, 428.0);
+    assert_in_sight(&fixture, 100.0, "from the top");
+
+    let fixture = low_screen(false, 700.0, 560.0);
+    switch_mode(&fixture, true, 428.0);
+    assert_in_sight(&fixture, 288.0, "from the bottom");
+}
+
+/// What the client says after the switch is all that counts.
+fn cursor_told_after_the_mode_changed() {
+    let fixture = low_screen(false, 300.0, 264.0);
+    switch_mode(&fixture, true, 428.0);
+    let unmoved = 52.0;
+    assert!(fixture.place(1).1 < unmoved, "not moved up");
+    fixture.move_cursor(10.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).1, unmoved);
+    fixture.move_cursor(392.0);
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, 392.0, "told");
+}
+
 /// The launcher with a window that floats or fills the area, and where that window is.
 fn window_to_move_up(fill: bool) -> (Fixture, (f32, f32)) {
     let fixture = Fixture::new();
@@ -1683,6 +1784,9 @@ const TESTS: &[(&str, fn())] = &[
     ("other_changes_do_not_end_hiding", other_changes_do_not_end_hiding),
     ("full_screen_windows_make_room", full_screen_windows_make_room),
     ("floating_window_shows_its_cursor", floating_window_shows_its_cursor),
+    ("text_field_stays_in_sight_when_the_mode_changes", text_field_stays_in_sight_when_the_mode_changes),
+    ("text_field_that_moves_far_with_the_mode", text_field_that_moves_far_with_the_mode),
+    ("cursor_told_after_the_mode_changed", cursor_told_after_the_mode_changed),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),

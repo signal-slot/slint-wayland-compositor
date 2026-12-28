@@ -468,6 +468,10 @@ component ClientWindow inherits Rectangle {
     }
     changed client-height => {
         root.note-drawn();
+        // Not while the user drags an edge, which is not to move away from the finger.
+        if !root.being-resized && !root.typed-by-keys {
+            root.reveal-cursor();
+        }
     }
 
     // How far a window is moved up for its text cursor to be above the keyboard, which begins
@@ -542,10 +546,39 @@ component ClientWindow inherits Rectangle {
     property <length> cursor-x: WaylandCompositor.text-input-x;
     property <length> cursor-y: WaylandCompositor.text-input-y;
     property <length> cursor-height: WaylandCompositor.text-input-height;
+    // The same from the corner of what the client draws first, its shadow included: the window begins
+    // elsewhere when a client drops its shadow to fill the area, which says nothing about the cursor.
+    property <length> drawn-x: root.cursor-x - toplevel.views[0].x;
+    property <length> drawn-y: root.cursor-y - toplevel.views[0].y;
+    // What the client said about the cursor last, and how high the window was then. Not all clients say
+    // it again when their window gets another size: those of GTK only do with the next letter.
+    property <bool> cursor-said;
+    property <length> said-x;
+    property <length> said-y;
+    property <length> said-cursor-height;
+    property <length> said-top;
+    property <length> said-window-height;
+
+    function note-cursor() {
+        if root.has-text-field && !(root.cursor-said && root.drawn-x == root.said-x && root.drawn-y == root.said-y
+            && root.cursor-height == root.said-cursor-height) {
+            root.cursor-said = true;
+            root.said-x = root.drawn-x;
+            root.said-y = root.drawn-y;
+            root.said-cursor-height = root.cursor-height;
+            root.said-top = root.cursor-y;
+            root.said-window-height = toplevel.height;
+        }
+    }
+    changed has-text-field => {
+        root.cursor-said = false;
+        root.reveal-cursor();
+    }
 
     // Moves the window no more than it takes, so that it stays where it is while the user goes
     // from one text field to the next.
     function reveal-cursor() {
+        root.note-cursor();
         if !root.liftable {
             if !root.held-by-menu {
                 root.lift = 0;
@@ -557,13 +590,39 @@ component ClientWindow inherits Rectangle {
                 reveal(root.float-y, root.float-y + root.bar-height + toplevel.height);
             }
         } else if WaylandCompositor.text-input-toplevel == toplevel.id && root.cursor-height > 0 {
-            // What a client says about a place outside of its window and popups is not followed.
-            // A window that fills the area is cut off at its top: the cursor stays below that.
-            reveal((root.fill ? 0px : root.float-y + root.bar-height) + clamp(root.cursor-y, toplevel.input-y, toplevel.input-y + toplevel.input-height), (root.fill ? root.area-y : root.float-y) + root.bar-height + clamp(root.cursor-y + root.cursor-height, toplevel.input-y, toplevel.input-y + toplevel.input-height));
+            // The window may have another size since the client said where the cursor is. Then it is
+            // where it was if the text field keeps its distance from the top, and has moved along if
+            // it keeps that from the bottom. Nobody knows which, and most others are in between.
+            let same = root.within-reach(root.said-top);
+            let moved = root.within-reach(root.said-top + toplevel.height - root.said-window-height);
+            if root.said-top + root.cursor-height <= toplevel.height {
+                root.reveal-both(same, moved);
+            } else {
+                // The window does not reach that far anymore.
+                root.reveal-both(moved, same);
+            }
         }
     }
+    // What a client says about a place outside of its window and popups is not followed.
+    pure function within-reach(top: length) -> length {
+        return max(toplevel.input-y, min(top, toplevel.input-y + toplevel.input-height - root.cursor-height));
+    }
+    // The cursor is at one of these places in the window. Both are to be in sight, but the second only
+    // as far as the first one stays there.
+    function reveal-both(first: length, second: length) {
+        // A window that fills the area is cut off at its top: the cursor stays below that.
+        let above = root.fill ? 0px : root.float-y + root.bar-height;
+        let below = (root.fill ? root.area-y : root.float-y) + root.bar-height + root.cursor-height;
+        root.lift = lift-for(
+            lift-for(lift-for(root.lift, above + first - 12px, below + first + 20px), above + second - 12px, below + second + 20px),
+            above + first, below + first);
+    }
+    // The lift closest to `lift` that shows what is between `top` and `bottom`.
+    pure function lift-for(lift: length, top: length, bottom: length) -> length {
+        return max(0px, min(max(lift, bottom - root.area-y - root.area-height), top));
+    }
     function reveal(top: length, bottom: length) {
-        root.lift = max(0px, min(max(root.lift, bottom + 20px - root.area-y - root.area-height), top - 12px));
+        root.lift = lift-for(root.lift, top - 12px, bottom + 20px);
     }
     changed liftable => {
         root.reveal-cursor();
@@ -576,7 +635,10 @@ component ClientWindow inherits Rectangle {
         root.reveal-cursor();
     }
     // Typing brings back a text field that was dragged below the keyboard.
-    changed cursor-x => {
+    changed drawn-x => {
+        root.reveal-cursor();
+    }
+    changed drawn-y => {
         root.reveal-cursor();
     }
     changed cursor-y => {
