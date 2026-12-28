@@ -28,7 +28,11 @@ export struct WaylandToplevel {
     // can be empty.
     title: string,
     app-id: string,
-    // Size of the window without shadows.
+    // Size of the window without shadows. It is what the client has drawn, so it follows
+    // maximized and fullscreen later and can still be the old one when they change. If the
+    // client of a window the UI already has asks for one of them while neither is set, the size
+    // from before stays here for a moment: save it in a `changed` callback of that property to
+    // have the size to go back to.
     width: length,
     height: length,
     // The toplevel is the one that got activated last.
