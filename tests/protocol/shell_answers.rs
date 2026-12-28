@@ -317,6 +317,68 @@ pub fn change_waits_when_a_resize_ends() {
     expect_one_configure(Held::start_resize, maximize, meanwhile, &[]);
 }
 
+/// SDL 2 asks for full screen before it draws, waits for one round trip and then draws in the size
+/// it knows. No UI knows the window by then. The same goes for one that has hidden itself.
+pub fn change_before_the_first_content_is_answered() {
+    for (fullscreen, was_shown) in [(true, false), (false, false), (true, true), (false, true)] {
+        let fixture = Fixture::new();
+        fixture.compositor.set_output_size(800, 600);
+        let client = fixture.client();
+        let connection = client.connection.clone();
+        let (done, is_done) = channel();
+        client.run(move |state, _| {
+            // A queue of its own, so that this can wait for a round trip like SDL.
+            let mut queue = connection.new_event_queue::<State>();
+            let qh = queue.handle();
+            state.draw_when_configured = false;
+            state.show(&qh, "one", 200, 100, RED);
+            queue.roundtrip(state).unwrap();
+            if was_shown {
+                state.paint(&qh, 200, 100, RED);
+                queue.roundtrip(state).unwrap();
+                state.surface().attach(None, 0, 0);
+                state.commit();
+                state.commit();
+                queue.roundtrip(state).unwrap();
+            }
+            let count = |state: &State| state.log.lock().unwrap().configures.len();
+            let before = count(state);
+            let ask = |state: &State, on: bool| match (fullscreen, on) {
+                (true, true) => state.toplevel().set_fullscreen(None),
+                (true, false) => state.toplevel().unset_fullscreen(),
+                (false, true) => state.toplevel().set_maximized(),
+                (false, false) => state.toplevel().unset_maximized(),
+            };
+            for on in [true, false, true] {
+                ask(state, on);
+                queue.roundtrip(state).unwrap();
+            }
+            let answers = state.log.lock().unwrap().configures[before..].to_vec();
+            // Nothing is left to be told once the window is shown.
+            state.paint(&qh, 800, 600, RED);
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(20));
+                queue.roundtrip(state).unwrap();
+            }
+            let bounds = state.log.lock().unwrap().bounds.last().copied();
+            done.send((answers, count(state) - before, bounds)).unwrap();
+        });
+        let result = RefCell::new(None);
+        fixture.wait("the client", || {
+            *result.borrow_mut() = is_done.try_recv().ok();
+            result.borrow().is_some()
+        });
+        let (answers, count, bounds) = result.take().unwrap();
+        let case = format!("fullscreen: {fullscreen}, was shown: {was_shown}");
+        let filling = (800, 600, vec![if fullscreen { STATE_FULLSCREEN } else { STATE_MAXIMIZED }]);
+        assert_eq!(answers, [filling.clone(), (0, 0, vec![]), filling], "{case}");
+        assert_eq!(count, 3, "{case}");
+        assert_eq!(bounds.map(|(_, width, height)| (width, height)), Some((800, 600)), "{case}");
+        // The UI is told with the content.
+        fixture.wait_for_toplevel("one", |t| (t.maximized, t.fullscreen, t.width) == (!fullscreen, fullscreen, 800.0));
+    }
+}
+
 pub fn changes_without_an_answer_are_told() {
     let fixture = Fixture::new();
     let (client, _) = fixture.client_with_window("one", 200, 100, RED);
