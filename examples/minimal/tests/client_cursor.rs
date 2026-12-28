@@ -11,17 +11,22 @@ mod resize_frames;
 mod resting_pointer;
 
 use std::any::Any;
+use std::cell::Cell;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use i_slint_backend_testing::testing_backend::TestingWindow;
 use i_slint_core::cursor::MouseCursorInner;
+use i_slint_core::input::TouchPhase;
 use i_slint_core::items::BuiltInMouseCursor;
+use i_slint_core::lengths::LogicalPoint;
+use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model};
@@ -389,6 +394,31 @@ fn move_to(ui: &TestWindow, (x, y): (f32, f32)) {
     ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
 }
 
+/// What the only finger does.
+fn touch(ui: &TestWindow, phase: TouchPhase, (x, y): (f32, f32)) {
+    ui.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+        id: 0,
+        position: LogicalPoint::new(x, y),
+        phase,
+        event_time: None,
+        history: Default::default(),
+    }));
+}
+
+/// Counts the motions of a mouse that Slint handles from now on, made up or not. After the first
+/// one, the linuxkms backend shows an arrow. What a finger does is none.
+fn count_mouse_motions() -> Rc<Cell<u32>> {
+    let motions = Rc::new(Cell::new(0));
+    let count = motions.clone();
+    let hook: i_slint_core::context::WindowEventHook = Box::new(move |_, event, _| {
+        if matches!(event, WindowEvent::PointerMoved { .. }) {
+            count.set(count.get() + 1);
+        }
+    });
+    i_slint_core::context::set_window_event_hook(Some(hook)).unwrap();
+    motions
+}
+
 /// The cursor Slint gave the window.
 fn cursor(ui: &TestWindow) -> MouseCursorInner {
     let adapter = WindowInner::from_pub(ui.window()).window_adapter();
@@ -460,6 +490,55 @@ fn alternating_client_comes_to_rest() {
     wait_for_cursor(&ui, BuiltInMouseCursor::Crosshair);
 }
 
+/// A client that names cursors, and a window that changes, while a finger is on it do not get the
+/// device a mouse arrow.
+fn finger_brings_up_no_mouse() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    let motions = count_mouse_motions();
+    let told = |name: &str| {
+        wait(name, || ui.global::<WaylandCompositor>().get_cursor_name() == name);
+        run_event_loop_for(Duration::from_millis(100));
+        assert_eq!(motions.get(), 0, "a mouse was made up for {name}");
+    };
+    touch(&ui, TouchPhase::Started, TEXT);
+    told("text");
+    touch(&ui, TouchPhase::Moved, CROSSHAIR);
+    told("crosshair");
+    *client.now.lock().unwrap() = Some(Shape::Help);
+    told("help");
+    ui.set_desk_x(-20.0);
+    run_event_loop_for(Duration::from_millis(300));
+    assert_eq!(motions.get(), 0, "a mouse was made up for the window");
+    touch(&ui, TouchPhase::Ended, CROSSHAIR);
+    ui.set_desk_x(-40.0);
+    run_event_loop_for(Duration::from_millis(300));
+    assert_eq!(motions.get(), 0, "a mouse was made up after the finger");
+}
+
+/// With both a mouse and a touch screen, what was used last counts.
+fn mouse_after_a_finger() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    touch(&ui, TouchPhase::Started, TEXT);
+    wait("the finger", || client.enters.load(SeqCst) == 1);
+    touch(&ui, TouchPhase::Ended, TEXT);
+    run_event_loop_for(Duration::from_millis(100));
+
+    move_to(&ui, CROSSHAIR);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Crosshair);
+    *client.now.lock().unwrap() = Some(Shape::Help);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Help);
+
+    let motions = count_mouse_motions();
+    touch(&ui, TouchPhase::Started, TEXT);
+    wait("the name", || ui.global::<WaylandCompositor>().get_cursor_name() == "text");
+    run_event_loop_for(Duration::from_millis(100));
+    assert_eq!(motions.get(), 0);
+}
+
 fn only_the_window_bound_last_is_moved_in() {
     let compositor = Compositor::new().unwrap();
     let client = Client::start(&compositor);
@@ -485,10 +564,13 @@ const TESTS: &[(&str, fn())] = &[
     ("cursor_follows_the_client", cursor_follows_the_client),
     ("cursor_follows_while_a_button_is_down", cursor_follows_while_a_button_is_down),
     ("alternating_client_comes_to_rest", alternating_client_comes_to_rest),
+    ("finger_brings_up_no_mouse", finger_brings_up_no_mouse),
+    ("mouse_after_a_finger", mouse_after_a_finger),
     ("only_the_window_bound_last_is_moved_in", only_the_window_bound_last_is_moved_in),
     ("window_that_moves_under_the_pointer", resting_pointer::window_that_moves_under_the_pointer),
     ("window_that_shrinks_under_the_pointer", resting_pointer::window_that_shrinks_under_the_pointer),
     ("another_window_comes_under_the_pointer", resting_pointer::another_window_comes_under_the_pointer),
+    ("nothing_for_a_finger", resting_pointer::nothing_for_a_finger),
     ("nothing_while_a_button_is_down", resting_pointer::nothing_while_a_button_is_down),
     ("nothing_during_a_drag", resting_pointer::nothing_during_a_drag),
     ("nothing_during_a_resize", resting_pointer::nothing_during_a_resize),

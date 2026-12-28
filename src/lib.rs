@@ -1549,6 +1549,9 @@ impl ToplevelModel {
 /// pointer already is. The client must not hear of that one: if it changes its cursor with
 /// every motion, this would never end.
 ///
+/// There is none for a finger: what is made up is the motion of a mouse, for which Slint's
+/// linuxkms backend draws an arrow that nothing takes away again.
+///
 /// Belongs to one [`Compositor::bind`], so that nothing of it is left for the next.
 #[derive(Default)]
 struct CursorNudge {
@@ -1563,7 +1566,11 @@ struct CursorNudge {
 
 impl CursorNudge {
     /// Makes up the motion once Slint is back in its event loop.
-    fn schedule<C: slint::ComponentHandle + 'static>(self: &Rc<Self>, inner: &Weak<Inner>, component: slint::Weak<C>) {
+    fn schedule<C>(self: &Rc<Self>, inner: &Weak<Inner>, component: slint::Weak<C>)
+    where
+        C: slint::ComponentHandle + 'static,
+        for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
+    {
         if self.pending.replace(true) {
             return;
         }
@@ -1582,11 +1589,18 @@ impl CursorNudge {
         });
     }
 
-    /// The toplevel the pointer is on and where that is in the window, if this is the window the
-    /// compositor is bound to.
-    fn position_in<C: slint::ComponentHandle>(&self, inner: &Inner, component: &C) -> Option<(u32, (f32, f32))> {
+    /// The toplevel the mouse is on and where that is in the window, if this is the window the
+    /// compositor is bound to. `None` while the pointer is a finger.
+    fn position_in<C>(&self, inner: &Inner, component: &C) -> Option<(u32, (f32, f32))>
+    where
+        C: slint::ComponentHandle,
+        for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
+    {
         // The callbacks of a component that was bound before keep this alive.
         if !std::ptr::eq(inner.bound_window.get(), component.window()) {
+            return None;
+        }
+        if component.global::<ui::WaylandCompositor>().get_pointer_is_finger() {
             return None;
         }
         // Not during a move or a resize, which take the pointer from the client.
