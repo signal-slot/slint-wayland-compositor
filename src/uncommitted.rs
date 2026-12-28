@@ -180,11 +180,10 @@ pub fn track_surface(surface: &WlSurface) {
 /// The state of a surface was applied: puts its subsurfaces where that has them, and itself where
 /// its parent has it. This has to come before smithay looks at the positions.
 pub fn place_subsurfaces(surface: &WlSurface) {
-    // smithay moves a synchronized one with its parent only.
-    if !is_sync_subsurface(surface) {
-        if let Some(position) = with_role(surface, |role| role.applied).flatten() {
-            with_position(surface, |state| state.location = position);
-        }
+    // A synchronized one, too: with the commit of the window, smithay applies the pending position
+    // of those further down, although their parent has not committed.
+    if let Some(position) = with_role(surface, |role| role.applied).flatten() {
+        with_position(surface, |state| state.location = position);
     }
     let positions = with_states(surface, |states| {
         if states.cached_state.has::<Positions>() {
@@ -260,6 +259,7 @@ pub fn apply_waiting(
     }
     // The commits had smithay look at the positions before they were put right.
     on_commit_buffer_handler::<State>(surface);
+    state.update_bounds(surface);
 }
 
 /// Commits what is left of the last commit of a surface once more, which has smithay apply those
