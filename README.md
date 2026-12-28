@@ -137,9 +137,10 @@ The names on other distributions:
 Arch Linux and Alpine install no font by themselves: add `ttf-dejavu` on Arch Linux and `font-dejavu`
 on Alpine.
 
-With these, the packaged crate was built and started on Xvfb on Fedora 45, Arch Linux (20261220) and
-Alpine 3.25.1, x86_64, on 2026-12-24. No Wayland client was connected to it. It was not run in a
-Wayland session. The linuxkms backend and `bind-wayland-display` were only built there.
+With these, and the Debian packages named above, the packaged crate was built and started on Xvfb on
+Debian 13, Fedora 45, Arch Linux (20261220) and Alpine 3.25.1, x86_64, on 2026-12-24. No Wayland
+client was connected to it. It was not run in a Wayland session. The linuxkms backend was not run
+there, and it and `bind-wayland-display` were only built.
 
 On Alpine, and other systems with musl, turn off the static linking that Rust does by default there,
 in `.cargo/config.toml` of your project:
@@ -151,6 +152,13 @@ rustflags = ["-C", "target-feature=-crt-static"]
 
 Without it the build does not find `-lxkbcommon` and `-lfontconfig`. A statically linked compositor
 is no option, as it cannot load the libraries of the window system.
+
+On 32-bit targets, where a process has few addresses, the shared memory pools of one client may
+take 512 MiB and those of all clients 1 GiB, a client that asks for more is disconnected, and the
+default of `Compositor::set_shm_memory_limit()` is 512 MiB instead of 1 GiB.
+
+Of 32-bit targets only i686 was run, on a 64-bit kernel, with the unit and protocol tests of the
+library: nothing was run there with a Slint renderer or a GPU driver, and nothing on 32-bit ARM.
 
 ## Slint versions
 
