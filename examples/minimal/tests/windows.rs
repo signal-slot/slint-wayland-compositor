@@ -17,7 +17,10 @@ use std::time::Duration;
 
 use i_slint_backend_testing::mock_elapsed_time;
 use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::input::TouchPhase;
 use i_slint_core::item_tree::ItemRc;
+use i_slint_core::lengths::LogicalPoint;
+use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, ModelRc, VecModel};
@@ -164,8 +167,24 @@ impl Fixture {
         self.release(x, y);
     }
 
+    fn touch(&self, finger: i32, phase: TouchPhase, (x, y): (f32, f32)) {
+        self.send(WindowEvent::internal(InternalEvent::Touch {
+            id: finger,
+            position: LogicalPoint::new(x, y),
+            phase,
+            event_time: None,
+            history: Default::default(),
+        }));
+    }
+
     /// Clicks on the entry of a toplevel in the task bar.
     fn click_task(&self, id: i32) {
+        let (x, y) = self.position_of(&format!("Client {id}"), DESK.1);
+        self.click(x, y);
+    }
+
+    /// The middle of the first text that is further down than `bottom`.
+    fn position_of(&self, label: &str, bottom: f32) -> (f32, f32) {
         fn find(item: ItemRc, label: &str, bottom: f32) -> Option<(f32, f32)> {
             if item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label) {
                 let middle = item.map_to_window(item.geometry().center());
@@ -183,8 +202,7 @@ impl Fixture {
             None
         }
         let root = ItemRc::new_root(WindowInner::from_pub(self.ui.window()).component());
-        let (x, y) = find(root, &format!("Client {id}"), DESK.1).expect("the toplevel is not in the task bar");
-        self.click(x, y);
+        find(root, label, bottom).unwrap_or_else(|| panic!("there is no {label:?}"))
     }
 
     fn above(&self, upper: i32, lower: i32) -> bool {
@@ -329,6 +347,172 @@ fn floating_size_of_a_slow_client() {
     assert_eq!(fixture.last_resize(), (1, 400.0, 300.0));
 }
 
+/// The buttons take the right end of the title bar.
+fn dragged_window_stays_in_reach() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    // The title bar is taken 52 from the left and 14 from the top.
+    fixture.press(100.0, 62.0);
+    for (pointer, expected) in [
+        ((-300.0, 200.0), (130.0 - 320.0, 186.0)),
+        ((1279.0, 200.0), (DESK.0 - 130.0, 186.0)),
+        ((300.0, -100.0), (248.0, 0.0)),
+        ((300.0, 799.0), (248.0, DESK.1 - BAR)),
+        // It is back at the pointer when that comes back.
+        ((300.0, 200.0), (248.0, 186.0)),
+    ] {
+        fixture.pointer(pointer.0, pointer.1);
+        assert_eq!(fixture.frame(1), expected, "{pointer:?}");
+    }
+    fixture.release(300.0, 200.0);
+
+    // The same when the client asks for the move, which starts 20 from the left and 40 from the top.
+    fixture.press(268.0, 254.0);
+    fixture.change(1, |toplevel| toplevel.moving = true);
+    fixture.pointer(268.0, 799.0);
+    assert_eq!(fixture.frame(1), (248.0, DESK.1 - BAR));
+}
+
+/// Without being dragged.
+fn window_stays_in_reach_when_sizes_change() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 600.0, 240.0));
+    fixture.press(100.0, 62.0);
+    fixture.pointer(-300.0, 700.0);
+    fixture.release(-300.0, 700.0);
+    let place = (-352.0, 686.0);
+    assert_eq!(fixture.frame(1), place);
+    // The client makes it narrower.
+    fixture.draw(1, 300.0, 240.0);
+    assert_eq!(fixture.frame(1), (130.0 - 300.0, place.1));
+
+    // The screen gets smaller, also while the window fills it.
+    fixture.ui.window().set_size(LogicalSize::new(1280.0, 600.0));
+    fixture.settle();
+    assert_eq!(fixture.frame(1), (130.0 - 300.0, 600.0 - 44.0 - BAR));
+    fixture.maximize(1, true);
+    fixture.ui.window().set_size(LogicalSize::new(1280.0, 500.0));
+    fixture.settle();
+    fixture.maximize(1, false);
+    assert_eq!(fixture.frame(1), (130.0 - 300.0, 500.0 - 44.0 - BAR));
+
+    // The top edge is dragged out of the screen, which counts when it is let go.
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 1));
+    fixture.draw(1, 320.0, 340.0);
+    assert_eq!(fixture.frame(1), (48.0, -52.0));
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    assert_eq!(fixture.frame(1), (48.0, 0.0));
+}
+
+/// The client starts to draw its own title bar, or stops, while the window fills the screen.
+fn maximized_window_that_changes_its_decoration() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    fixture.maximize(1, true);
+    assert_eq!(fixture.last_resize(), (1, DESK.0, DESK.1 - BAR));
+    fixture.change(1, |toplevel| toplevel.server_decorated = false);
+    assert_eq!(fixture.last_resize(), (1, DESK.0, DESK.1));
+    fixture.change(1, |toplevel| toplevel.server_decorated = true);
+    assert_eq!(fixture.last_resize(), (1, DESK.0, DESK.1 - BAR));
+}
+
+/// The size of the screen, which the client was told first, is none to go back to.
+fn window_that_starts_maximized_and_is_slow() {
+    let fixture = Fixture::new();
+    let mut maximized = toplevel(1, SCREEN.0, SCREEN.1);
+    maximized.maximized = true;
+    fixture.open(maximized);
+    fixture.maximize(1, false);
+    fixture.maximize(1, true);
+    fixture.maximize(1, false);
+    assert_eq!(fixture.last_resize(), (1, 0.0, 0.0));
+}
+
+/// The client has not answered to being maximized yet when the user takes an edge of the window.
+fn resize_of_a_slow_client() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 400.0, 300.0));
+    fixture.maximize(1, true);
+    fixture.maximize(1, false);
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 8));
+    fixture.draw(1, DESK.0, DESK.1 - BAR);
+    fixture.maximize(1, true);
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    fixture.maximize(1, false);
+    assert_eq!(fixture.last_resize(), (1, 400.0, 300.0));
+
+    // What the user resizes it to counts, also if it is a size of filling.
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 8));
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    fixture.maximize(1, true);
+    fixture.maximize(1, false);
+    assert_eq!(fixture.last_resize(), (1, DESK.0, DESK.1 - BAR));
+}
+
+/// The task bar is the only way back to a minimized window.
+fn task_bar_has_room_for_all_windows() {
+    let fixture = Fixture::new();
+    let activated = Rc::<RefCell<Vec<i32>>>::default();
+    let told = activated.clone();
+    fixture.ui.global::<WaylandCompositor>().on_activate(move |id| told.borrow_mut().push(id));
+    for (width, count) in [(SCREEN.0, 12), (480.0, 8)] {
+        fixture.ui.window().set_size(LogicalSize::new(width, SCREEN.1));
+        fixture.toplevels.set_vec(Vec::new());
+        fixture.settle();
+        for id in 1..=count {
+            fixture.open(toplevel(id, 320.0, 240.0));
+            fixture.change(id, |toplevel| toplevel.minimized = true);
+        }
+        for id in 1..=count {
+            activated.borrow_mut().clear();
+            let (x, _) = fixture.position_of(&format!("Client {id}"), DESK.1);
+            assert!(x < width, "{id} is at {x} of {width}");
+            fixture.click_task(id);
+            assert_eq!(*activated.borrow(), [id], "{width}");
+        }
+    }
+}
+
+/// A finger on a key, another one beside the keyboard, and the first is lifted before that: when it
+/// comes back to the key, it types again.
+fn second_finger_beside_the_keyboard() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    let typed = Rc::<RefCell<String>>::default();
+    let global = fixture.ui.global::<WaylandCompositor>();
+    let told = typed.clone();
+    global.on_commit_text(move |text| told.borrow_mut().push_str(&text));
+    global.set_text_input_active(true);
+    fixture.settle();
+    let key = fixture.position_of("a", 0.0);
+    let task = fixture.position_of("Client 1", DESK.1);
+    for (what, place) in [
+        ("content", (100.0, 200.0)),
+        ("title bar", (100.0, 62.0)),
+        ("button in the title bar", (48.0 + 320.0 - 39.0, 62.0)),
+        ("task", task),
+        ("task bar", (SCREEN.0 - 10.0, SCREEN.1 - 20.0)),
+        ("background", (SCREEN.0 - 10.0, 10.0)),
+    ] {
+        fixture.touch(0, TouchPhase::Started, key);
+        fixture.touch(1, TouchPhase::Started, place);
+        fixture.touch(0, TouchPhase::Ended, key);
+        fixture.touch(1, TouchPhase::Ended, place);
+        fixture.touch(0, TouchPhase::Started, key);
+        fixture.touch(0, TouchPhase::Ended, key);
+        assert_eq!(typed.take(), "aa", "{what}");
+
+        // The first one that stays does not type again.
+        fixture.touch(0, TouchPhase::Started, key);
+        fixture.touch(1, TouchPhase::Started, place);
+        fixture.touch(1, TouchPhase::Ended, place);
+        fixture.touch(0, TouchPhase::Ended, key);
+        assert_eq!(typed.take(), "a", "{what}");
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("small_first_window", small_first_window),
     ("large_window_is_moved_inside", large_window_is_moved_inside),
@@ -339,6 +523,13 @@ const TESTS: &[(&str, fn())] = &[
     ("new_active_window_is_raised", new_active_window_is_raised),
     ("dialogs_of_a_full_screen_window", dialogs_of_a_full_screen_window),
     ("floating_size_of_a_slow_client", floating_size_of_a_slow_client),
+    ("dragged_window_stays_in_reach", dragged_window_stays_in_reach),
+    ("window_stays_in_reach_when_sizes_change", window_stays_in_reach_when_sizes_change),
+    ("maximized_window_that_changes_its_decoration", maximized_window_that_changes_its_decoration),
+    ("window_that_starts_maximized_and_is_slow", window_that_starts_maximized_and_is_slow),
+    ("resize_of_a_slow_client", resize_of_a_slow_client),
+    ("task_bar_has_room_for_all_windows", task_bar_has_room_for_all_windows),
+    ("second_finger_beside_the_keyboard", second_finger_beside_the_keyboard),
 ];
 
 fn main() {
