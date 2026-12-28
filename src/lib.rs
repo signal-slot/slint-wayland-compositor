@@ -54,6 +54,7 @@ mod buffer;
 mod dmabuf_requests;
 mod drag_press;
 mod drag_targets;
+mod egl_planes;
 mod fifo;
 mod frames;
 mod gpu;
