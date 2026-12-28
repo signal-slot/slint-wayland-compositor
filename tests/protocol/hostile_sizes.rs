@@ -79,21 +79,29 @@ impl WithPopup {
         self.fixture.toplevel("one").expect("the window")
     }
 
-    /// Where on a surface of the client the pointer comes in at a position of the window.
     fn enters_at(&self, x: f32, y: f32) -> Option<(f64, f64)> {
-        let id = self.fixture.toplevel("one").expect("the window").id;
-        self.fixture.compositor.pointer_leave();
-        self.fixture.settle();
-        let before = self.client.log(|log| log.pointer.len());
-        self.fixture.compositor.pointer_motion(id, x, y);
-        self.fixture.settle();
-        self.client.log(|log| {
-            log.pointer[before..].iter().find_map(|event| match event {
-                PointerEvent::Enter(x, y) => Some((*x, *y)),
-                _ => None,
-            })
-        })
+        enters_at(&self.fixture, &self.client, x, y)
     }
+}
+
+/// Where on a surface of the client the pointer comes in at a position of the window.
+fn enters_at(fixture: &Fixture, client: &Client, x: f32, y: f32) -> Option<(f64, f64)> {
+    let id = fixture.toplevel("one").expect("the window").id;
+    fixture.compositor.pointer_leave();
+    fixture.settle();
+    let before = client.log(|log| log.pointer.len());
+    fixture.compositor.pointer_motion(id, x, y);
+    fixture.settle();
+    entered_since(client, before).first().copied()
+}
+
+/// Where the pointer has come in after so many events.
+fn entered_since(client: &Client, before: usize) -> Vec<(f64, f64)> {
+    let entered = |event: &PointerEvent| match event {
+        PointerEvent::Enter(x, y) => Some((*x, *y)),
+        _ => None,
+    };
+    client.log(|log| log.pointer[before..].iter().filter_map(entered).collect())
 }
 
 /// What a popup says is its window counts as far as there is something of the popup.
@@ -487,13 +495,7 @@ pub fn resting_pointer_follows_what_is_shown_of_a_popup() {
         scene.fixture.compositor.set_shm_memory_limit(bytes);
         scene.fixture.wait_for_toplevel("one", |t| t.views.len() == views);
         scene.fixture.settle();
-        scene.client.log(|log| {
-            let entered = |event: &PointerEvent| match event {
-                PointerEvent::Enter(x, y) => Some((*x, *y)),
-                _ => None,
-            };
-            log.pointer[before..].iter().filter_map(entered).collect::<Vec<_>>()
-        })
+        entered_since(&scene.client, before)
     };
     assert_eq!(enters_after(30_000, 1), [(31.0, 21.0)], "onto the window");
     assert_eq!(enters_after(1 << 20, 2), [(1.0, 1.0)], "back onto the popup");
@@ -589,4 +591,180 @@ pub fn popups_in_popups_end_at_the_limit() {
     assert_eq!(view(&toplevel, 5).0, (POPUP.0 + 4 * STEP) as f32);
     // The third submenu reaches across the limit, and the fourth is beyond it.
     assert_eq!(input_of(&toplevel), (0.0, 0.0, FAR, (POPUP.1 + 3 * STEP + 20) as f32));
+}
+
+/// A popup without a window geometry begins where its surfaces do, those that are not shown left out.
+pub fn popup_is_not_moved_by_a_subsurface_that_is_not_shown() {
+    let scene = WithPopup::new();
+    add_to_popup(&scene, (-20, -10), TOO_WIDE);
+    let toplevel = scene.fixture.toplevel("one").expect("the window");
+    assert_eq!(view(&toplevel, 1), floats(POPUP));
+    assert_eq!(input_of(&toplevel), WITH_POPUP);
+    assert_eq!(scene.enters_at(31.0, 21.0), Some((1.0, 1.0)));
+
+    // One that is shown does move it.
+    add_to_popup(&scene, (-20, -10), (30, 30));
+    let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 3);
+    assert_eq!(view(&toplevel, 1), (50.0, 30.0, 50.0, 40.0));
+    assert_eq!(scene.enters_at(65.0, 35.0), Some((15.0, 5.0)));
+}
+
+/// A window with a subsurface.
+struct WithSubsurface {
+    fixture: Fixture,
+    client: Client,
+    subsurface: Arc<OnceLock<WlSurface>>,
+}
+
+impl WithSubsurface {
+    /// The window says that it is its main surface if it `has_geometry`.
+    fn new(position: (i32, i32), size: (i32, i32), has_geometry: bool) -> Self {
+        let fixture = Fixture::new();
+        let (client, _) = fixture.client_with_window("one", WINDOW.0, WINDOW.1, RED);
+        let subsurface = Arc::new(OnceLock::new());
+        let made = subsurface.clone();
+        client.run(move |state, qh| {
+            if has_geometry {
+                state.set_window_geometry(0, 0, WINDOW.0, WINDOW.1);
+            }
+            let (surface, _) = state.subsurface_in(qh, state.surface(), position);
+            made.set(surface).unwrap();
+        });
+        let scene = Self { fixture, client, subsurface };
+        scene.draw(size);
+        scene
+    }
+
+    /// Draws in the subsurface and commits the window, and returns what the UI is told.
+    fn draw(&self, size: (i32, i32)) -> Toplevel {
+        let subsurface = self.subsurface.clone();
+        self.client.run(move |state, qh| {
+            state.paint_on(qh, subsurface.get().unwrap(), size, |_, _| BLUE);
+            state.commit();
+        });
+        self.fixture.settle();
+        self.toplevel()
+    }
+
+    fn toplevel(&self) -> Toplevel {
+        self.fixture.toplevel("one").expect("the window")
+    }
+
+    fn enters_at(&self, x: f32, y: f32) -> Option<(f64, f64)> {
+        enters_at(&self.fixture, &self.client, x, y)
+    }
+}
+
+fn size_of(toplevel: &Toplevel) -> (f32, f32) {
+    (toplevel.width, toplevel.height)
+}
+
+pub fn subsurface_that_is_not_shown_takes_no_input() {
+    for size in [TOO_WIDE, TOO_HIGH] {
+        // Like a border around the window, and with its first row or column within it.
+        let scene = WithSubsurface::new((10, 15), size, true);
+        let toplevel = scene.toplevel();
+        assert_eq!((toplevel.views.len(), size_of(&toplevel)), (1, (60.0, 50.0)));
+        assert_eq!(input_of(&toplevel), ALONE, "input area with {size:?}");
+        assert_eq!(scene.enters_at(10.5, 15.5), Some((10.5, 15.5)), "pointer with {size:?}");
+
+        let toplevel = scene.draw((70, 20));
+        assert_eq!((toplevel.views.len(), size_of(&toplevel)), (2, (60.0, 50.0)));
+        assert_eq!(input_of(&toplevel), (0.0, 0.0, 80.0, 50.0));
+        assert_eq!(scene.enters_at(10.5, 15.5), Some((0.5, 0.5)));
+        assert!(scene.client.connection.protocol_error().is_none());
+    }
+}
+
+/// Without a window geometry, a window is as large as its surfaces.
+pub fn subsurface_that_is_not_shown_makes_no_window_larger() {
+    for size in [TOO_WIDE, TOO_HIGH] {
+        let scene = WithSubsurface::new((-20, -10), size, false);
+        let toplevel = scene.toplevel();
+        assert_eq!(size_of(&toplevel), (60.0, 50.0), "size with {size:?}");
+        assert_eq!(view(&toplevel, 0), (0.0, 0.0, 60.0, 50.0));
+        assert_eq!(input_of(&toplevel), ALONE);
+        assert_eq!(scene.enters_at(5.0, 6.0), Some((5.0, 6.0)));
+
+        let toplevel = scene.draw((30, 30));
+        assert_eq!(size_of(&toplevel), (80.0, 60.0));
+        assert_eq!(view(&toplevel, 0), (20.0, 10.0, 60.0, 50.0));
+        assert_eq!(input_of(&toplevel), (0.0, 0.0, 80.0, 60.0));
+    }
+}
+
+/// Neither does it with a window geometry that has room for it.
+pub fn window_geometry_ends_with_what_is_shown() {
+    let scene = WithSubsurface::new((0, 40), TOO_WIDE, true);
+    scene.client.run(|state, _| state.set_window_geometry(0, 0, i32::MAX, i32::MAX));
+    scene.fixture.settle();
+    assert_eq!(size_of(&scene.toplevel()), (60.0, 50.0));
+    assert_eq!(size_of(&scene.draw((70, 30))), (70.0, 70.0));
+}
+
+/// Nobody commits anything when the limit changes, and the pointer rests.
+pub fn window_follows_the_limit_that_hides_its_subsurface() {
+    // 25600 bytes next to the 12000 of the window.
+    let scene = WithSubsurface::new((-20, -10), (80, 80), false);
+    let shown = scene.toplevel();
+    assert_eq!((shown.views.len(), size_of(&shown)), (2, (80.0, 80.0)));
+    assert_eq!(scene.enters_at(41.0, 31.0), Some((41.0, 31.0)));
+    for (bytes, views, size, position) in
+        [(30_000, 1, (60.0, 50.0), (41.0, 31.0)), (1 << 20, 2, (80.0, 80.0), (41.0, 31.0))]
+    {
+        let before = scene.client.log(|log| log.pointer.len());
+        scene.fixture.compositor.set_shm_memory_limit(bytes);
+        let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == views);
+        scene.fixture.settle();
+        assert_eq!(size_of(&toplevel), size, "size with a limit of {bytes}");
+        assert_eq!(input_of(&toplevel), (0.0, 0.0, size.0, size.1));
+        assert_eq!(entered_since(&scene.client, before), [position], "pointer with a limit of {bytes}");
+    }
+}
+
+/// The subsurfaces of one that is not shown are, so they count.
+pub fn subsurface_in_one_that_is_not_shown_counts() {
+    let scene = WithSubsurface::new((10, 15), TOO_WIDE, false);
+    let outer = scene.subsurface.clone();
+    scene.client.run(move |state, qh| {
+        let outer = outer.get().unwrap();
+        let (surface, _) = state.subsurface_in(qh, outer, (40, 30));
+        state.paint_on(qh, &surface, (20, 20), |_, _| BLUE);
+        outer.commit();
+        state.commit();
+    });
+    let toplevel = scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    assert_eq!(view(&toplevel, 1), (50.0, 45.0, 20.0, 20.0));
+    assert_eq!(size_of(&toplevel), (70.0, 65.0));
+    assert_eq!(input_of(&toplevel), (0.0, 0.0, 70.0, 65.0));
+    assert_eq!(scene.enters_at(51.0, 47.0), Some((1.0, 2.0)));
+}
+
+/// Every configure repeats the size the UI asked for, or the one the client chose since. What comes
+/// and goes with a subsurface that is refused is neither.
+pub fn subsurface_that_is_not_shown_changes_no_size_that_is_asked_for() {
+    let scene = WithSubsurface::new((10, 15), (20, 20), false);
+    let id = scene.toplevel().id;
+    let (_other, two) = scene.fixture.client_with_window("two", 50, 50, BLUE);
+    // The one that is activated or left is told a configure for it.
+    let asked = |activated: u32| {
+        scene.fixture.compositor.activate(activated);
+        scene.fixture.settle();
+        scene.client.log(|log| log.configures.last().map(|(width, height, _)| (*width, *height)))
+    };
+    scene.fixture.compositor.resize(id, 100.0, 80.0);
+    scene.fixture.wait_for_toplevel("one", |t| size_of(t) == (100.0, 80.0));
+    scene.draw(TOO_WIDE);
+    assert_eq!(asked(id), Some((100, 80)), "with one that is too large");
+
+    // The window itself stays as it is from here on, whatever it is told.
+    scene.fixture.run_at_once(&scene.client, |state, _| state.follow_size = false);
+    // 40000 bytes next to the 42000 of the windows, one of which is made larger by it. That is a size the
+    // client chose.
+    assert_eq!(size_of(&scene.draw((100, 100))), (110.0, 115.0));
+    assert_eq!(asked(two.id), Some((110, 115)));
+    scene.fixture.compositor.set_shm_memory_limit(50_000);
+    scene.fixture.wait_for_toplevel("one", |t| size_of(t) == (100.0, 80.0));
+    scene.client.run(|state, _| state.commit());
+    assert_eq!(asked(id), Some((110, 115)), "with one there is no room for");
 }

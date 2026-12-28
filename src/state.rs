@@ -16,7 +16,7 @@ use smithay::backend::renderer::utils::{
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager,
-    PopupUngrabStrategy, Window,
+    PopupUngrabStrategy,
 };
 use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
@@ -67,8 +67,8 @@ use smithay::wayland::viewporter::ViewporterState;
 use crate::activation::Activation;
 use crate::backlog::{is_behind, Backlog, HeldPointer, MAX_SCROLLED};
 use crate::buffer::{
-    attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, note_transforms,
-    shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
+    attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, is_small_enough,
+    note_transforms, shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::dmabuf_requests::DmabufPlanes;
 use crate::drag_press::DragPress;
@@ -82,6 +82,7 @@ use crate::limits::{
     bound_applied_damage, forget_queued_commit, newly_applied_commits, PoolSums, QueuedCommits, Regions,
     SelectionDevices, ShmPools,
 };
+use crate::measured::MeasuredWindow;
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
@@ -167,7 +168,7 @@ struct ToplevelEntry {
     id: u32,
     /// The process on the other end of the connection the toplevel came through.
     pid: u32,
-    window: Window,
+    window: MeasuredWindow,
     /// The client may be an input method. Its toplevels are used while typing into others,
     /// so they never get the keyboard focus and never are the active one.
     input_method: bool,
@@ -679,6 +680,9 @@ pub struct State {
     /// Surfaces whose buffer is not shown, and why. Those that did not fit into the limit
     /// are tried again when there is room.
     refused: HashMap<ObjectId, (WlSurface, RefusalReason)>,
+    /// The toplevels with surfaces that may count differently now for the size of their window, see
+    /// [`State::measure_again`].
+    to_measure: HashSet<u32>,
     /// There is more room for shm buffers than there was.
     shm_freed: bool,
     /// How much memory the buffers on the GPU may take, at four bytes per pixel.
@@ -832,6 +836,7 @@ impl State {
             shm_memory: ShmMemory::default(),
             shm_memory_limit: DEFAULT_SHM_MEMORY_LIMIT,
             refused: HashMap::new(),
+            to_measure: HashSet::new(),
             shm_freed: false,
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
             gpu_freed: false,
@@ -874,13 +879,61 @@ impl State {
         self.toplevels.iter().find(|t| *t.surface() == root).map(|t| t.id)
     }
 
-    /// Has smithay measure the window a surface is in anew, if that is a toplevel. Without a window
-    /// geometry it is as large as all of its surfaces, and desynchronized ones move and change
-    /// without a commit of the window.
-    pub fn update_bounds(&self, surface: &WlSurface) {
+    /// Measures the window a surface is in anew, if that is a toplevel. Without a window geometry it
+    /// is as large as all of its surfaces, and desynchronized ones move and change without a commit of
+    /// the window. Those that are not shown are left out, see [`State::counts`].
+    pub fn update_bounds(&mut self, surface: &WlSurface) {
         let root = root_surface(surface);
-        if let Some(entry) = self.toplevels.iter().find(|t| *t.surface() == root) {
-            entry.window.on_commit();
+        let Some(index) = self.toplevels.iter().position(|t| *t.surface() == root) else { return };
+        let bounds = crate::popup_order::counted_bounds(&root, |surface, states| self.counts(surface, states));
+        self.toplevels[index].window.set_bounds(bounds);
+    }
+
+    /// Whether a subsurface counts for the size of its window or popup, and for where that begins:
+    /// if it is shown, or is about to be. Of a buffer that was just committed that is an estimate, as
+    /// it is converted only later, but the size is needed with the commit (`keep_size()`). One that
+    /// waits for its texture counts from the start, or the window would change its size again with
+    /// the next frame, but not if it was refused before: it may well be again.
+    fn counts(&self, surface: &WlSurface, states: &SurfaceData) -> bool {
+        let id = surface.id();
+        if !self.committed.1.contains(&id) {
+            let waits = self.waits_for_texture(surface) && !self.refused.contains_key(&id);
+            return waits || self.images.contains_key(&id);
+        }
+        let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return false };
+        let data = data.lock().unwrap();
+        let Some(buffer) = data.buffer() else { return false };
+        match buffer_type(buffer) {
+            Some(BufferType::Shm) => {
+                let size = shm_layout(&data).and_then(|layout| layout.bytes()).filter(|_| is_small_enough(buffer));
+                size.is_some_and(|size| {
+                    self.shm_memory.of_others(surface).saturating_add(size) <= self.shm_memory_limit
+                })
+            }
+            Some(BufferType::SinglePixel) => true,
+            _ => self.importer.is_some() && !self.refused.contains_key(&id),
+        }
+    }
+
+    /// Measures the windows anew in which a surface is shown now that was not, or the other way
+    /// round. No client has changed its size by that, so `keep_size()` must not take it for one that
+    /// did with the next commit.
+    fn measure_again(&mut self) {
+        for id in std::mem::take(&mut self.to_measure) {
+            let Some(entry) = self.entry(id) else { continue };
+            let (surface, before) = (entry.surface().clone(), entry.window.geometry());
+            self.update_bounds(&surface);
+            let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { continue };
+            let now = entry.window.geometry();
+            if now == before {
+                continue;
+            }
+            if entry.drawn == before.size {
+                entry.drawn = now.size;
+            }
+            self.dirty.insert(id);
+            // The pointer is told relative to where the window begins.
+            self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
         }
     }
 
@@ -1390,7 +1443,7 @@ impl State {
         let (popup, location) =
             PopupManager::popups_for_surface(entry.surface()).find(|(popup, _)| popup.wl_surface() == surface)?;
         // The same as in describe(), which places what the popup shows.
-        Some((entry.id, location - crate::popup_order::popup_geometry(&popup).loc))
+        Some((entry.id, location - crate::popup_order::popup_geometry(&popup, |s, states| self.counts(s, states)).loc))
     }
 
     /// What the UI is told about a toplevel, and the surface of each of its views.
@@ -1409,7 +1462,7 @@ impl State {
         };
         self.collect_views(surface, Point::default() - geometry.loc, false, &mut add);
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
-            let origin = location - crate::popup_order::popup_geometry(&popup).loc;
+            let origin = location - crate::popup_order::popup_geometry(&popup, |s, states| self.counts(s, states)).loc;
             self.collect_views(popup.wl_surface(), origin, true, &mut add);
         }
         let input = self.input_area(entry);
@@ -1477,14 +1530,14 @@ impl State {
                 }
             }
         });
-        add_subsurface_input(surface, Point::default() - geometry.loc, &mut input);
+        let is_shown = |s: &WlSurface| self.images.contains_key(&s.id());
+        add_subsurface_input(surface, Point::default() - geometry.loc, is_shown, &mut input);
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
-            let popup_geometry = crate::popup_order::popup_geometry(&popup);
+            let popup_geometry = crate::popup_order::popup_geometry(&popup, |s, states| self.counts(s, states));
             let origin = location - popup_geometry.loc;
             // Only as far as there is something to see of it, and that within the limits, as
             // popups in popups can get ever further away.
-            let shown =
-                crate::popup_order::shown_bounds(popup.wl_surface(), origin, |s| self.images.contains_key(&s.id()));
+            let shown = crate::popup_order::shown_bounds(popup.wl_surface(), origin, is_shown);
             let area = Rectangle::new(location, popup_geometry.size);
             if let Some(area) = shown.and_then(|shown| area.intersection(shown)).and_then(within_limits) {
                 input = input.merge(area);
@@ -1592,6 +1645,8 @@ impl State {
             self.cursor_changed |= self.is_cursor(&surface);
         }
         self.mark_all_dirty();
+        self.to_measure.extend(self.toplevels.iter().map(|t| t.id));
+        self.measure_again();
         // What is not shown anymore does not keep the pointer.
         self.look_under_pointer = true;
         // Dropping a large buffer can make room for a smaller one that was refused before.
@@ -1656,6 +1711,7 @@ impl State {
                 self.cursor_changed |= self.is_cursor(&surface);
             }
         }
+        self.measure_again();
     }
 
     /// Remembers the surfaces of a tree that was committed for [`State::convert_committed`].
@@ -1712,6 +1768,7 @@ impl State {
         for surface in surfaces {
             self.update_image(&surface);
         }
+        self.measure_again();
     }
 
     /// Returns those of the surfaces that are to be converted now. The others stay in `committed`:
@@ -1917,12 +1974,18 @@ impl State {
             None => {}
         }
         self.forget_unused_copies(&surface.id());
-        // A popup takes the pointer only while it is shown, and this can change without a
+        // A popup or subsurface takes the pointer only while it is shown, and this can change without a
         // commit: its texture was made, or there is room for it again. Only for the toplevel the
         // pointer is on: the first image of the icon of a drag, say, would otherwise have the drag
         // told of its target before the pointer moved.
-        if was_shown != self.images.contains_key(&surface.id()) {
-            let toplevel = self.toplevel_of(surface);
+        let is_shown = self.images.contains_key(&surface.id());
+        if was_shown && is_shown {
+            return;
+        }
+        // Also if it was not shown before either: it may have counted until now.
+        let toplevel = self.toplevel_of(surface);
+        self.to_measure.extend(toplevel);
+        if was_shown != is_shown {
             self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| toplevel == Some(over));
         }
     }
@@ -1993,6 +2056,7 @@ impl State {
             }
         }
         self.rendering = false;
+        self.measure_again();
     }
 
     /// Frees the destroyed buffers and the copies that no surface shows anymore. This is for when
@@ -2050,6 +2114,9 @@ impl State {
         self.gpu_buffers.clear();
         self.dead_buffers.clear();
         self.waiting_buffers.clear();
+        // Also for those that waited.
+        self.to_measure.extend(self.toplevels.iter().map(|t| t.id));
+        self.measure_again();
     }
 
     /// Slint begins to render a frame, which shows the toplevels the UI knows by now. One
@@ -2307,7 +2374,10 @@ impl State {
                     let position = Point::<f64, Logical>::from((x as f64, y as f64));
                     let is_shown = |surface: &WlSurface| self.images.contains_key(&surface.id());
                     let in_surface = position + geometry.loc.to_f64();
-                    crate::popup_order::surface_under(&entry.window, in_surface, is_shown).is_some()
+                    crate::popup_order::surface_under(&entry.window, in_surface, is_shown, |s, states| {
+                        self.counts(s, states)
+                    })
+                    .is_some()
                         && self.input_area(entry).to_f64().contains(position)
                 };
                 (inside || reaches_out()).then_some((entry.id, x, y))
@@ -2357,9 +2427,13 @@ impl State {
         // The UI works relative to the window geometry, smithay relative to the surface.
         let offset = entry.window.geometry().loc.to_f64();
         let location = Point::<f64, Logical>::from((x as f64, y as f64));
-        let focus =
-            crate::popup_order::surface_under(&entry.window, location + offset, |s| self.images.contains_key(&s.id()))
-                .map(|(surface, origin)| (surface, origin.to_f64() - offset));
+        let focus = crate::popup_order::surface_under(
+            &entry.window,
+            location + offset,
+            |s| self.images.contains_key(&s.id()),
+            |s, states| self.counts(s, states),
+        )
+        .map(|(surface, origin)| (surface, origin.to_f64() - offset));
         self.pointer_over = Some((id, x, y));
         self.move_pointer(focus, location);
     }
@@ -3742,15 +3816,20 @@ fn within_limits(area: Rectangle<i32, Logical>) -> Option<Rectangle<i32, Logical
 }
 
 /// Makes the area in which a toplevel takes the pointer large enough for its subsurfaces: what
-/// each takes input in, which is all of it without an input region and nothing with an empty one.
-/// `origin` is where the main surface is in the area's coordinates.
+/// each takes input in, which is all of it without an input region and nothing with an empty one, or
+/// if it is not shown. `origin` is where the main surface is in the area's coordinates.
 ///
 /// Positions and rectangles are whatever clients like. The sums of smithay's points saturate,
 /// and nothing gets beyond [`crate::MAX_SIZE`] in either direction. The tree and each region are
 /// limited by `crate::limits`, so the worst is some four million rectangles for one toplevel: a
 /// thousand subsurfaces that are not within the area, with a full region each. That took 10 ms
 /// in a release build in a virtual machine.
-fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input: &mut Rectangle<i32, Logical>) {
+fn add_subsurface_input(
+    surface: &WlSurface,
+    origin: Point<i32, Logical>,
+    is_shown: impl Fn(&WlSurface) -> bool,
+    input: &mut Rectangle<i32, Logical>,
+) {
     let view_of = |states: &SurfaceData| {
         states.data_map.get::<RendererSurfaceStateUserData>().and_then(|data| data.lock().unwrap().view())
     };
@@ -3763,7 +3842,8 @@ fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input:
         },
         |child, states, location| {
             // The main surface is done by the caller, which keeps to the window without a region.
-            if child == surface {
+            // What is not shown takes nothing, but what is in it may.
+            if child == surface || !is_shown(child) {
                 return;
             }
             let Some(view) = view_of(states) else { return };
@@ -4010,7 +4090,7 @@ impl XdgShellHandler for State {
         self.toplevels.push(ToplevelEntry {
             id,
             pid,
-            window: Window::new_wayland_window(surface),
+            window: MeasuredWindow::new(surface),
             input_method,
             mapped: false,
             announced: false,

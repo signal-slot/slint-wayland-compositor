@@ -5,8 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
-use smithay::desktop::utils::bbox_from_surface_tree;
-use smithay::desktop::{PopupKind, PopupManager, Window};
+use smithay::desktop::{PopupKind, PopupManager};
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
@@ -14,6 +13,8 @@ use smithay::utils::{Logical, Point, Rectangle};
 use smithay::wayland::compositor::{
     with_states, with_surface_tree_downward, with_surface_tree_upward, SurfaceAttributes, SurfaceData, TraversalAction,
 };
+
+use crate::measured::MeasuredWindow;
 
 /// A popup, and where its window geometry is relative to that of its toplevel.
 type Placed = (PopupKind, Point<i32, Logical>);
@@ -80,10 +81,18 @@ pub fn bottom_to_top(toplevel: &WlSurface) -> Vec<Placed> {
 /// xdg_shell has it. Without one, or if it is nowhere near them, it is all that they cover.
 ///
 /// smithay does the same for a toplevel (`Window::geometry()`), but gives that of a popup the way
-/// it was set, which can be some two billion pixels wide and high.
-pub fn popup_geometry(popup: &PopupKind) -> Rectangle<i32, Logical> {
-    let covered = bbox_from_surface_tree(popup.wl_surface(), (0, 0));
+/// it was set, which can be some two billion pixels wide and high. Subsurfaces that do not count
+/// are left out, see [`counted_bounds`].
+pub fn popup_geometry(popup: &PopupKind, counts: impl Fn(&WlSurface, &SurfaceData) -> bool) -> Rectangle<i32, Logical> {
+    let covered = counted_bounds(popup.wl_surface(), counts);
     popup.geometry().intersection(covered).filter(|geometry| !geometry.is_empty()).unwrap_or(covered)
+}
+
+/// What a window or a popup covers, relative to its main surface: that, whatever becomes of its
+/// buffer, and the subsurfaces that count. One that is not shown does not (`State::counts()`), or
+/// it would make the window larger, or move what is shown, by something nobody can see.
+pub fn counted_bounds(root: &WlSurface, counts: impl Fn(&WlSurface, &SurfaceData) -> bool) -> Rectangle<i32, Logical> {
+    bounds_of(root, Point::default(), |surface, states| surface == root || counts(surface, states)).unwrap_or_default()
 }
 
 /// The rectangle around those surfaces of a tree that are shown, with the root at `origin`. None
@@ -92,6 +101,14 @@ pub fn shown_bounds(
     root: &WlSurface,
     origin: Point<i32, Logical>,
     is_shown: impl Fn(&WlSurface) -> bool,
+) -> Option<Rectangle<i32, Logical>> {
+    bounds_of(root, origin, |surface, _| is_shown(surface))
+}
+
+fn bounds_of(
+    root: &WlSurface,
+    origin: Point<i32, Logical>,
+    is_in: impl Fn(&WlSurface, &SurfaceData) -> bool,
 ) -> Option<Rectangle<i32, Logical>> {
     let mut bounds: Option<Rectangle<i32, Logical>> = None;
     with_surface_tree_upward(
@@ -102,7 +119,7 @@ pub fn shown_bounds(
             None => TraversalAction::SkipChildren,
         },
         |surface, states, location| {
-            let Some(area) = shown_area(states, *location).filter(|_| is_shown(surface)) else { return };
+            let Some(area) = shown_area(states, *location).filter(|_| is_in(surface, states)) else { return };
             bounds = Some(bounds.map_or(area, |bounds| bounds.merge(area)));
         },
         |_, _, _| true,
@@ -112,22 +129,24 @@ pub fn shown_bounds(
 
 /// The surface of a window or its popups that takes the pointer at a position, and where that
 /// surface is, both relative to the main surface. Of those that overlap it is the one that is
-/// drawn on top, among popups as well as among subsurfaces. What `is_shown` denies of a popup
-/// takes nothing: a client can keep a popup whose buffer is refused.
+/// drawn on top, among popups as well as among subsurfaces. What `is_shown` denies takes nothing:
+/// a client can keep a popup or a subsurface whose buffer is refused. `counts` is for where the
+/// popups are, see [`popup_geometry`].
 ///
 /// `Window::surface_under()` takes the lower one of two popups with the same parent, and a
 /// subsurface that is below its parent rather than the parent.
 pub fn surface_under(
-    window: &Window,
+    window: &MeasuredWindow,
     point: Point<f64, Logical>,
     is_shown: impl Fn(&WlSurface) -> bool,
+    counts: impl Fn(&WlSurface, &SurfaceData) -> bool,
 ) -> Option<(WlSurface, Point<i32, Logical>)> {
     let toplevel = window.toplevel()?.wl_surface();
     let in_popup = bottom_to_top(toplevel).into_iter().rev().find_map(|(popup, location)| {
-        let origin = window.geometry().loc + location - popup_geometry(&popup).loc;
+        let origin = window.geometry().loc + location - popup_geometry(&popup, &counts).loc;
         surface_in_tree(popup.wl_surface(), point, origin, &is_shown)
     });
-    in_popup.or_else(|| surface_in_tree(toplevel, point, Point::default(), &|_| true))
+    in_popup.or_else(|| surface_in_tree(toplevel, point, Point::default(), &is_shown))
 }
 
 /// The same for a surface at `origin` and its subsurfaces.
