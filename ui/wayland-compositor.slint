@@ -237,6 +237,20 @@ global HeldPress {
     in-out property <int> finger;
 }
 
+// The buttons that were told to be down.
+//
+// Slint cancels a press when the place that was pressed goes, as when the press closes a menu that
+// reached there. It does not say which button that was. The release can still come, in the item of
+// another toplevel as well, or in none: so the button is released with the cancel, and what comes
+// after that is not told again.
+global ButtonsDown {
+    in-out property <bool> left;
+    in-out property <bool> right;
+    in-out property <bool> middle;
+    in-out property <bool> back;
+    in-out property <bool> forward;
+}
+
 // The modifiers a client was told are down when it got the keyboard by a click with them held.
 //
 // Slint tells with the click which modifiers are held, but not whether with the left key or the
@@ -519,10 +533,64 @@ export component ShellSurfaceItem {
         return 0;
     }
 
+    // Tells that a button went down, unless Wayland has no code for it.
+    function press-button(button: PointerEventButton) {
+        if button == PointerEventButton.left {
+            ButtonsDown.left = true;
+        } else if button == PointerEventButton.right {
+            ButtonsDown.right = true;
+        } else if button == PointerEventButton.middle {
+            ButtonsDown.middle = true;
+        } else if button == PointerEventButton.back {
+            ButtonsDown.back = true;
+        } else if button == PointerEventButton.forward {
+            ButtonsDown.forward = true;
+        }
+        if root.button-code(button) != 0 {
+            WaylandCompositor.pointer-button(root.button-code(button), true);
+        }
+    }
+
+    // Tells that a button went up, unless that was told already.
+    function release-button(button: PointerEventButton) {
+        let down = (button == PointerEventButton.left && ButtonsDown.left)
+            || (button == PointerEventButton.right && ButtonsDown.right)
+            || (button == PointerEventButton.middle && ButtonsDown.middle)
+            || (button == PointerEventButton.back && ButtonsDown.back)
+            || (button == PointerEventButton.forward && ButtonsDown.forward);
+        if button == PointerEventButton.left {
+            ButtonsDown.left = false;
+        } else if button == PointerEventButton.right {
+            ButtonsDown.right = false;
+        } else if button == PointerEventButton.middle {
+            ButtonsDown.middle = false;
+        } else if button == PointerEventButton.back {
+            ButtonsDown.back = false;
+        } else if button == PointerEventButton.forward {
+            ButtonsDown.forward = false;
+        }
+        if down {
+            WaylandCompositor.pointer-button(root.button-code(button), false);
+        }
+    }
+
+    // Ends what Slint cancelled: all buttons, as it does not say which.
+    function release-all-buttons() {
+        if WaylandCompositor.drag-active {
+            // What is dragged is not to be dropped by this.
+            WaylandCompositor.pointer-left();
+        }
+        root.release-button(PointerEventButton.left);
+        root.release-button(PointerEventButton.right);
+        root.release-button(PointerEventButton.middle);
+        root.release-button(PointerEventButton.back);
+        root.release-button(PointerEventButton.forward);
+    }
+
     // Tells the client about the release that was held back, whichever toplevel it is for.
     function release-held-press() {
         HeldPress.toplevel = 0;
-        WaylandCompositor.pointer-button(root.button-code(PointerEventButton.left), false);
+        root.release-button(PointerEventButton.left);
     }
 
     // Whether the view is a popup that is at this place. There is none outside of the model.
@@ -747,17 +815,16 @@ export component ShellSurfaceItem {
                 }
                 root.pressed();
                 WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
-                if root.button-code(event.button) != 0 {
-                    WaylandCompositor.pointer-button(root.button-code(event.button), true);
-                }
-            } else if event.kind == PointerEventKind.up && event.touch-finger-id != root.press-finger && event.touch-finger-id != 0 && root.press-finger != 0 && !root.toplevel.moving && !root.toplevel.resizing {
-                // Another finger landed. A move or resize simply ends.
+                root.press-button(event.button);
+            } else if event.kind == PointerEventKind.up && ButtonsDown.left && event.touch-finger-id != root.press-finger && event.touch-finger-id != 0 && root.press-finger != 0 && !root.toplevel.moving && !root.toplevel.resizing {
+                // Another finger landed. A move or resize simply ends, and there is nothing to hold
+                // back if the press was cancelled before.
                 HeldPress.finger = root.press-finger;
                 HeldPress.toplevel = root.toplevel.id;
-            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
-                if root.button-code(event.button) != 0 {
-                    WaylandCompositor.pointer-button(root.button-code(event.button), false);
-                }
+            } else if event.kind == PointerEventKind.up {
+                root.release-button(event.button);
+            } else if event.kind == PointerEventKind.cancel {
+                root.release-all-buttons();
             }
         }
 

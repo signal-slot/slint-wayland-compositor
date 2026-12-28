@@ -730,6 +730,114 @@ fn held_press_on_a_large_menu_ends() {
     }
 }
 
+/// Only what was told about buttons.
+fn buttons(calls: Vec<Call>) -> Vec<Call> {
+    calls.into_iter().filter(|call| matches!(call, PointerButton(..))).collect()
+}
+
+/// A window with a menu below it that is wider than the window, and closed by any press. The place
+/// beside the window at 230, 50 is within the input area until then.
+fn menu_that_closes_with_a_press(others: Vec<WaylandToplevel>) -> Fixture {
+    let mut with_menu = toplevel(1);
+    let views = Rc::new(VecModel::from(vec![view(0.0, 0.0, 200.0, 100.0, false), view(0.0, 100.0, 250.0, 60.0, true)]));
+    with_menu.views = ModelRc::from(views.clone());
+    (with_menu.input_width, with_menu.input_height) = (250.0, 160.0);
+    let fixture = Fixture::new([vec![with_menu], others].concat());
+    let (calls, toplevels) = (fixture.calls.clone(), fixture.toplevels.clone());
+    // As the compositor does it: before the callback returns.
+    fixture.ui.global::<WaylandCompositor>().on_pointer_button(move |button, pressed| {
+        calls.borrow_mut().push(PointerButton(button, pressed));
+        if pressed && views.row_count() == 2 {
+            views.remove(1);
+            let mut toplevel = toplevels.row_data(0).unwrap();
+            (toplevel.input_width, toplevel.input_height) = (200.0, 100.0);
+            toplevels.set_row_data(0, toplevel);
+        }
+    });
+    fixture
+}
+
+/// The place that is pressed goes with the menu, and Slint cancels the press. The button comes up
+/// once, wherever the pointer is when it does.
+fn press_that_closes_a_menu_is_released_once() {
+    // Not moved, to where there is no item, into the window, and to that of another toplevel.
+    for to in [None, Some((230.0, 400.0)), Some((30.0, 40.0)), Some((330.0, 40.0))] {
+        for (button, code) in [
+            (PointerEventButton::Left, LEFT),
+            (PointerEventButton::Right, RIGHT),
+            (PointerEventButton::Middle, MIDDLE),
+            (PointerEventButton::Back, BACK),
+            (PointerEventButton::Forward, FORWARD),
+        ] {
+            let fixture = menu_that_closes_with_a_press(vec![toplevel(2)]);
+            fixture.move_to(FIRST, 230.0, 50.0);
+            fixture.take();
+            fixture.press(FIRST, 230.0, 50.0, button);
+            let mut calls = fixture.take();
+            if let Some((x, y)) = to {
+                fixture.move_to(FIRST, x, y);
+            }
+            let (x, y) = to.unwrap_or((230.0, 50.0));
+            fixture.release(FIRST, x, y, button);
+            calls.extend(fixture.take());
+            assert_eq!(buttons(calls), [PointerButton(code, true), PointerButton(code, false)], "moved to {to:?}");
+
+            // The next click is one like any other.
+            fixture.move_to(FIRST, 30.0, 40.0);
+            fixture.press(FIRST, 30.0, 40.0, button);
+            fixture.release(FIRST, 30.0, 40.0, button);
+            assert_eq!(buttons(fixture.take()), [PointerButton(code, true), PointerButton(code, false)]);
+        }
+    }
+}
+
+/// The same with a finger, and then another one: the release of the first is not held back, as it
+/// was told already.
+fn second_finger_after_a_cancelled_press() {
+    let fixture = menu_that_closes_with_a_press(vec![]);
+    // Slint only cancels the press if the item had the pointer before it.
+    fixture.move_to(FIRST, 230.0, 50.0);
+    fixture.touch(0, TouchPhase::Started, FIRST, 230.0, 50.0);
+    assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, true), PointerButton(LEFT, false)]);
+    fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
+    mock_elapsed_time(Duration::from_secs(2));
+    // Nor is the pointer moved, as at the end of a press that is held back.
+    assert_eq!(fixture.take(), [PointerLeft]);
+}
+
+/// Each of two buttons comes up once: with its own release, or when Slint cancels both.
+fn two_buttons() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    let press_both = || {
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Right);
+        assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, true), PointerButton(RIGHT, true)]);
+    };
+    let release = |button| {
+        fixture.release(FIRST, 30.0, 40.0, button);
+        buttons(fixture.take())
+    };
+    press_both();
+    assert_eq!(release(PointerEventButton::Right), [PointerButton(RIGHT, false)]);
+    assert_eq!(release(PointerEventButton::Left), [PointerButton(LEFT, false)]);
+
+    press_both();
+    fixture.send(WindowEvent::PointerExited);
+    assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, false), PointerButton(RIGHT, false)]);
+    assert_eq!(release(PointerEventButton::Right), []);
+    assert_eq!(release(PointerEventButton::Left), []);
+}
+
+/// The button of a drag comes up when Slint cancels its press, but over nothing it could drop on.
+fn cancelled_drag_drops_nothing() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
+    fixture.take();
+    fixture.send(WindowEvent::PointerExited);
+    assert_eq!(fixture.take()[..2], [PointerLeft, PointerButton(LEFT, false)]);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("click_and_motion", click_and_motion),
     ("other_buttons", other_buttons),
@@ -757,6 +865,10 @@ const TESTS: &[(&str, fn())] = &[
     ("finger_moves_on_without_a_drag", finger_moves_on_without_a_drag),
     ("held_press_on_a_menu_ends", held_press_on_a_menu_ends),
     ("held_press_on_a_large_menu_ends", held_press_on_a_large_menu_ends),
+    ("press_that_closes_a_menu_is_released_once", press_that_closes_a_menu_is_released_once),
+    ("second_finger_after_a_cancelled_press", second_finger_after_a_cancelled_press),
+    ("two_buttons", two_buttons),
+    ("cancelled_drag_drops_nothing", cancelled_drag_drops_nothing),
 ];
 
 fn main() {
