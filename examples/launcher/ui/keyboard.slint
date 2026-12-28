@@ -147,6 +147,8 @@ export component Keyboard inherits Rectangle {
 
     // The toplevel that keys go to, zero if there is none.
     in property <int> active-toplevel;
+    // Whether there is a menu, or another popup, of any window.
+    in property <bool> popup-open;
     // There is a window to type into, so there can be a keyboard: the moment for a control that
     // brings it up.
     out property <bool> available: (root.text-field || root.active-toplevel != 0) && !WaylandCompositor.input-method-connected;
@@ -184,8 +186,10 @@ export component Keyboard inherits Rectangle {
     // Clients that go from one text field to another do not always say that there is none in
     // between, and then all there is to notice is that the text cursor is somewhere else. A press
     // in the window that moves it once is a tap on a text field, which wants the keyboard. When
-    // the page is scrolled, the cursor moves many times.
+    // the page is scrolled, the cursor moves many times. A press that opens a popup, as on a combo
+    // box, is no tap on a text field: Qt then tells the cursor of the popup.
     property <bool> tapping;
+    property <bool> pressed-with-popup;
     property <int> cursor-moves;
     property <length> cursor-x;
     property <length> cursor-y;
@@ -216,6 +220,7 @@ export component Keyboard inherits Rectangle {
         if root.put-away && toplevel == root.toplevel {
             root.follow-cursor();
             root.cursor-moves = 0;
+            root.pressed-with-popup = root.popup-open;
             root.tapping = true;
             tap.restart();
         }
@@ -225,7 +230,7 @@ export component Keyboard inherits Rectangle {
         running: root.tapping;
         triggered => {
             root.tapping = false;
-            if root.put-away && root.cursor-moves == 1 {
+            if root.put-away && root.cursor-moves == 1 && (root.pressed-with-popup || !root.popup-open) {
                 root.bring-back();
             }
         }
@@ -238,6 +243,12 @@ export component Keyboard inherits Rectangle {
         interval: 250ms;
         running: root.shown != (root.wanted && !root.dismissed);
         triggered => {
+            // Qt tells about a text field anew, that of the popup, when the list of a combo box opens.
+            // A keyboard that was put away is not to cover the list.
+            if !root.shown && root.put-away-by-user && root.popup-open && root.text-field && root.toplevel == WaylandCompositor.text-input-toplevel {
+                root.dismissed = true;
+                return;
+            }
             root.shown = root.wanted && !root.dismissed;
         }
     }
