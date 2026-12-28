@@ -502,6 +502,52 @@ fn resized_window_stays_in_reach() {
     assert_eq!((fixture.at(1, 0.0, 0.0).x, fixture.at(1, 0.0, 0.0).y), (start.x, 0.0));
 }
 
+/// Beside the list there is no room for it then, but it has to be seen.
+fn new_window_without_a_title_bar_is_on_a_narrow_screen() {
+    for width in [333.0, 373.0, 411.0] {
+        let fixture = Fixture::new(&[]);
+        fixture.ui.window().set_size(LogicalSize::new(width, 800.0));
+        fixture.open(toplevel(1));
+        let x = fixture.at(1, 0.0, 0.0).x;
+        assert!((0.0..=width - 120.0).contains(&x), "at {x} of {width}");
+    }
+}
+
+/// Only its right part is to be seen, which goes when the client makes the window narrower.
+fn window_beyond_the_left_edge_stays_in_reach_when_it_gets_narrower() {
+    let fixture = Fixture::new(&[1]);
+    move_window(&fixture, 1, LogicalPosition::new(-230.0, 100.0));
+    assert!(fixture.at(1, 170.0, 0.0).x < 0.0);
+    fixture.change(1, |toplevel| resize(toplevel, (170.0, 184.0)));
+    let right = fixture.at(1, 170.0, 0.0).x;
+    assert!(right >= 120.0, "it ends at {right}");
+}
+
+/// The frame is still about as wide as the area then, the window is not.
+fn window_dragged_while_it_begins_to_float_stays_in_reach() {
+    let fixture = Fixture::new(&[]);
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+    fixture.activate(1);
+    fixture.click("Full screen");
+    let windows = fixture.find("Windows").unwrap();
+    fixture.click_at(windows);
+    fixture.run_callbacks();
+    let button = PointerEventButton::Left;
+    let position = fixture.at(1, 200.0, -24.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerPressed { position, button });
+    for x in [position.x - 300.0, 0.0] {
+        let position = LogicalPosition::new(x, 200.0);
+        fixture.send(WindowEvent::PointerMoved { position });
+        fixture.run_callbacks();
+    }
+    let position = LogicalPosition::new(0.0, 200.0);
+    fixture.send(WindowEvent::PointerReleased { position, button });
+    fixture.settle();
+    let right = fixture.at(1, SIZE.0, 0.0).x;
+    assert!(right >= 120.0, "it ends at {right}");
+}
+
 /// The buttons in the title bar of the only window can be seen as a whole, and do what they are for.
 fn assert_buttons_on_screen(fixture: &Fixture, id: i32, width: f32) {
     let client = fixture.toplevels.row_data(fixture.row(id)).unwrap().width;
@@ -873,6 +919,35 @@ fn menu_does_not_leave_the_screen_with_its_window() {
         let close = [PointerLeft, PointerButton(true), PointerButton(false)];
         assert_eq!(calls.windows(3).any(|calls| calls == close), closes, "{case}: {calls:?}");
     }
+}
+
+/// A menu holds its window where that was moved up to for a text field, until the keyboard is called
+/// up for keys: then the window comes down, and a menu that leaves the screen with it is closed.
+fn menu_does_not_leave_the_screen_when_keys_are_called_up() {
+    let fixture = Fixture::new(&[1]);
+    fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+    // Without tabs, so that the keyboard changes nothing about where the area begins.
+    fixture.change(1, |toplevel| toplevel.maximized = true);
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_toplevel(1);
+    global.set_text_input_y(SIZE.1 - 30.0);
+    global.set_text_input_height(20.0);
+    global.set_text_input_active(true);
+    fixture.settle();
+    let menu = SIZE.1 + 60.0;
+    open_menu(&fixture, 1, menu);
+    global.set_text_input_active(false);
+    global.set_text_input_toplevel(0);
+    global.set_text_input_height(0.0);
+    fixture.settle();
+    let on_screen = || fixture.at(1, 0.0, menu).y + 30.0 <= LOW_SCREEN.1;
+    assert!(on_screen(), "not on the screen to begin with");
+    let calls = fixture.calls.clone();
+    global.on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+    let calls = fixture.click("Keyboard");
+    assert!(!on_screen(), "the window did not come down");
+    let close = [PointerLeft, PointerButton(true), PointerButton(false)];
+    assert!(calls.windows(3).any(|calls| calls == close), "{calls:?}");
 }
 
 /// The window is moved up for its text field, below the tabs. What opens while typing, like a list of
@@ -2112,6 +2187,12 @@ const TESTS: &[(&str, fn())] = &[
     ("windows_have_a_name_of_one_line", windows_have_a_name_of_one_line),
     ("tiny_window_can_be_moved", tiny_window_can_be_moved),
     ("resized_window_stays_in_reach", resized_window_stays_in_reach),
+    ("new_window_without_a_title_bar_is_on_a_narrow_screen", new_window_without_a_title_bar_is_on_a_narrow_screen),
+    (
+        "window_beyond_the_left_edge_stays_in_reach_when_it_gets_narrower",
+        window_beyond_the_left_edge_stays_in_reach_when_it_gets_narrower,
+    ),
+    ("window_dragged_while_it_begins_to_float_stays_in_reach", window_dragged_while_it_begins_to_float_stays_in_reach),
     ("new_window_has_its_buttons_on_a_narrow_screen", new_window_has_its_buttons_on_a_narrow_screen),
     ("new_window_is_no_larger_than_the_screen", new_window_is_no_larger_than_the_screen),
     ("active_tab_stays_in_sight", active_tab_stays_in_sight),
@@ -2127,6 +2208,7 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_reaches_over_the_tabs", menu_reaches_over_the_tabs),
     ("menu_is_not_cut_off_by_the_keyboard", menu_is_not_cut_off_by_the_keyboard),
     ("menu_does_not_leave_the_screen_with_its_window", menu_does_not_leave_the_screen_with_its_window),
+    ("menu_does_not_leave_the_screen_when_keys_are_called_up", menu_does_not_leave_the_screen_when_keys_are_called_up),
     ("tabs_stay_in_reach_while_typing_with_a_popup", tabs_stay_in_reach_while_typing_with_a_popup),
     ("client_that_leaves_full_screen_is_sent_back", client_that_leaves_full_screen_is_sent_back),
     ("minimized_window_is_hidden", minimized_window_is_hidden),

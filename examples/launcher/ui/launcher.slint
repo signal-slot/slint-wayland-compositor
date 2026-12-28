@@ -509,6 +509,10 @@ component ClientWindow inherits Rectangle {
     }
     changed client-width => {
         root.note-drawn();
+        // One that was dragged beyond the left edge stays in reach when its client makes it narrower.
+        if !root.fill && !root.being-resized {
+            root.float-x = max(root.float-x, root.least-x());
+        }
     }
     changed client-height => {
         root.note-drawn();
@@ -530,7 +534,9 @@ component ClientWindow inherits Rectangle {
     in property <length> full-height;
     property <length> fill-limit: 440px;
     property <length> fill-height: root.typed-by-keys ? root.area-height : max(root.area-height, min(root.full-height, root.fill-limit));
-    property <length> wanted-fill-lift: root.fill ? max(0px, min(root.lift, surface.height + root.bar-height - root.area-height)) : 0px;
+    // Where the content ends, with a popup that can have the text field and hang below the window.
+    property <length> content-bottom: root.menu-open ? max(surface.height, toplevel.input-y + toplevel.input-height) : surface.height;
+    property <length> wanted-fill-lift: root.fill ? max(0px, min(root.lift, root.content-bottom + root.bar-height - root.area-height)) : 0px;
     property <length> fill-lift: !root.fill ? 0px : root.held-by-menu ? root.lift-below-menu : root.wanted-fill-lift;
     // A menu of the client is open, or another popup: they are above everything else of a window.
     property <bool> menu-open: toplevel.views[toplevel.views.length - 1].popup;
@@ -538,7 +544,11 @@ component ClientWindow inherits Rectangle {
     // the window where it was. So that stays until the menu is closed, or the menu would move away
     // under the finger. Not so for a popup that leaves the keyboard where it is, or has the text
     // field itself, and not when the user has put the keyboard away or gone to another window.
-    property <bool> held-by-menu: root.menu-open && !root.liftable && !root.keyboard-put-away && toplevel.activated;
+    property <bool> held-by-menu: root.menu-open && !root.liftable && !root.keyboard-put-away && toplevel.activated && root.menu-in-sight;
+    // The window can be so far up for the text field of another popup that this one is above the
+    // screen. Not by `content-lift`, which depends on this.
+    property <bool> menu-in-sight: (root.fill ? root.area-y - max(root.lift-below-menu, root.pan-y) : root.float-y - root.lift)
+        + root.bar-height + toplevel.views[toplevel.views.length - 1].y + toplevel.views[toplevel.views.length - 1].height > 0;
     in property <bool> keyboard-put-away;
     property <length> lift-below-menu;
     changed wanted-fill-lift => {
@@ -572,6 +582,11 @@ component ClientWindow inherits Rectangle {
         }
     }
     changed area-y => {
+        if root.fill {
+            root.keep-menu-on-screen();
+        }
+    }
+    changed content-lift => {
         if root.fill {
             root.keep-menu-on-screen();
         }
@@ -684,7 +699,7 @@ component ClientWindow inherits Rectangle {
             // it keeps that from the bottom. Nobody knows which, and most others are in between.
             let same = root.within-reach(root.said-top);
             let moved = root.within-reach(root.said-top + toplevel.height - root.said-window-height);
-            if root.said-top + root.cursor-height <= toplevel.height {
+            if root.said-top + root.cursor-height <= root.content-bottom {
                 root.reveal-both(same, moved);
             } else {
                 // The window does not reach that far anymore.
@@ -751,12 +766,20 @@ component ClientWindow inherits Rectangle {
         root.drag(delta-x, delta-y);
         root.keep-in-reach();
     }
+    // How far to the left it can be. Not by the width of the frame, which is still about that of the
+    // area for a moment after the window began to float.
+    pure function least-x() -> length {
+        return min(0px, 120px + root.buttons-width - max(root.least-width, root.transitioning ? root.float-width : toplevel.width));
+    }
     // Leaves enough of the title bar in the window of the launcher to drag the window back by:
     // all of its height, and 120px of its width beside the buttons. One that is too narrow for
     // that stays in on the left as a whole.
     function keep-in-reach() {
-        root.float-x = max(min(0px, 120px + root.buttons-width - root.width), min(root.float-x, root.drag-right - 120px));
+        root.keep-in-reach-sideways();
         root.float-y = max(0px, min(root.float-y - root.lift, root.drag-bottom - 48px)) + root.lift;
+    }
+    function keep-in-reach-sideways() {
+        root.float-x = max(root.least-x(), min(root.float-x, root.drag-right - 120px));
     }
     // Resizing goes wherever the pointer does, also out of the window of the launcher.
     property <bool> being-resized: toplevel.resize-edges != 0;
@@ -768,8 +791,12 @@ component ClientWindow inherits Rectangle {
             // Who drags an edge of a window chooses its size, whatever it was before.
             root.filled = [];
             root.settling = false;
-        } else {
+        } else if root.lift == 0px {
             root.keep-in-reach();
+        } else {
+            // Moved up for its text field, it can be above the screen, and comes back down with the
+            // keyboard. Dragging the top edge would have ended that.
+            root.keep-in-reach-sideways();
         }
     }
 
@@ -801,6 +828,8 @@ component ClientWindow inherits Rectangle {
     }
     changed screen-height => {
         root.float-y = min(root.float-y, max(0px, root.screen-height - 48px));
+        // With the area, that was done for where the window was before.
+        root.reveal-cursor();
     }
 
     // Switching between floating and filling moves the frame of the window from where it was
@@ -939,8 +968,9 @@ component ClientWindow inherits Rectangle {
         let rows = clamp(floor((root.drag-bottom - height - 40px) / 48px) + 1, 1, 6);
         // Beside the list, but where that leaves too little room for the title bar as it is seen
         // (see `bar-width`), over the list: its buttons have to be on the screen.
-        let bar = min(width, 120px + root.buttons-width);
-        let left = toplevel.server-decorated ? min(root.area-x, max(0px, root.drag-right - bar)) : root.area-x;
+        // Of one without a title bar of ours, as much as stays in sight when it is dragged.
+        let bar = min(width, toplevel.server-decorated ? 120px + root.buttons-width : 120px);
+        let left = min(root.area-x, max(0px, root.drag-right - bar));
         root.float-x = max(left, min(root.area-x + 16px + mod(place, columns) * 40px, root.drag-right - width));
         root.float-y = max(0px, min(40px + mod(place, rows) * 48px, root.drag-bottom - height));
     }
@@ -1001,6 +1031,8 @@ component ClientWindow inherits Rectangle {
         if root.fill {
             root.apply-mode();
         }
+        // A client that keeps its size says nothing about a title bar that appears above it.
+        root.reveal-cursor();
     }
     changed area-width => {
         if root.fill {
