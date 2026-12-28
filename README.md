@@ -325,8 +325,9 @@ connected.
 - While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
 - A menu of a client stays open, and keeps the keyboard, when the user interface is clicked outside
-  of the windows of clients, like on an empty desktop or a task bar; a click on a window of another
-  client closes it. Until there is a call for this, a user interface can do it on such a press with
+  of the windows of clients, like on an empty desktop, or on a title bar or a task bar where that
+  click activates no other window; a click on a window of another client closes it. Until there is
+  a call for this, a user interface can do it on such a press with
   `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
   a click of the left button (272) on nothing.
 - The clipboard and the primary selection are gone when the client they were copied in exits.

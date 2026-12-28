@@ -1,7 +1,7 @@
 # Publishing 0.1.0
 
 The owner's list. On 2026-12-28 the warnings of `cargo package` and the known faults that changed were
-checked at commit `1562f34` with Rust 1.100.1. A statement with an older commit or date was not
+checked at commit `9c24612` with Rust 1.100.1. A statement with an older commit or date was not
 checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
@@ -44,7 +44,7 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`1562f34`, clean checkout):
+are all the warnings it prints (`9c24612`, clean checkout):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -254,7 +254,8 @@ Nothing here has to be decided or done before publishing.
 
 `README.md` ("What does not") has these: touchpad scrolling moves a quarter as far as it should;
 dialogs are not tied to their windows (`set_parent` needs new API); a menu stays open after a click
-on the desktop (`dismiss_popups()`,
+on the desktop, and after one on a title bar or a task bar only if the UI activates no other window
+on that click (`dismiss_popups()`,
 [Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)); a drag passes over clients
 with less than version 3 of `wl_data_device_manager`; there is no pointer lock although browsers
 claim it; characters without a key in the clients' keymap are lost; a tab dragged out of Chrome
@@ -307,6 +308,8 @@ It does not have these:
 
 ### Not tried
 
+- `ci.yml` as it is now has not been seen to run on GitHub, with its cache or without (section 2,
+  "push and see GitHub pass").
 - No run in a Wayland session on a distribution other than Ubuntu.
 - Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate without a font on Slint's
   linuxkms backend.
@@ -330,6 +333,8 @@ It does not have these:
   `cargo test --test protocol --features bind-wayland-display`, three runs, each with one or two of
   756 failed, in two tests that have been fixed since.
 - `target/smoke-test` could be uploaded after a failure.
+- When the window is not drawn, `scripts/smoke-test.sh` takes about 90 s after the build to fail: it
+  waits that long for the window.
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
@@ -358,10 +363,11 @@ It does not have these:
 
 ### Upstream
 
-Drafts for smithay and Slint are in the report of `upstream-texts`. smithay asks people not to use
-generative AI for the text of issues (its `AI.md`): take the smithay drafts as facts to check and
-rewrite in your own words, not to paste. smithay's main branch fixes much of what this crate works
-around, unreleased, so keep the workarounds for 0.7.x.
+Drafts of issue texts for smithay and Slint were written by an agent. They are in the report of
+that agent's task, not in this repository. smithay asks people not to use generative AI for the
+text of issues (its `AI.md`): take the smithay drafts as facts to check and rewrite in your own
+words, not to paste. smithay's main branch fixes much of what this crate works around, unreleased,
+so keep the workarounds for 0.7.x.
 
 A point for wayland-rs that no draft covers, for you to check and post: wayland-backend 0.3.17's own
 server (`src/rs/server_impl/client.rs`, `next_request()`) takes a message whose stated length has
