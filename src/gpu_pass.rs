@@ -47,37 +47,59 @@ void main() {
 }
 ";
 
-/// For the two planes of NV12. `point` and `bounds` are fractions of the picture, which the luma
-/// plane is as large as. `chroma_scale` makes fractions of the chroma plane of them, as
-/// `chroma_bounds` are. `coefficients` are those of [`Matrix::coefficients`].
-///
-/// In limited range, black is 16 and white 235, colours reach from 16 to 240, and none is 128.
-const NV12_FRAGMENT_SHADER: &CStr = c"
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-precision highp float;
-#else
-precision mediump float;
-#endif
-uniform sampler2D luma;
-uniform sampler2D chroma;
-uniform vec4 bounds;
-uniform vec4 chroma_bounds;
+/// For the two planes of NV12. `point` is a fraction of the picture, which the luma plane is as
+/// large as. `chroma_scale` makes one of the chroma plane of it.
+const NV12_VERTEX_SHADER: &CStr = c"
+attribute vec2 position;
+attribute vec2 source_point;
 uniform vec2 chroma_scale;
-uniform vec4 coefficients;
 varying vec2 point;
+varying vec2 chroma_point;
 void main() {
-    float y = texture2D(luma, clamp(point, bounds.xy, bounds.zw)).r;
-    vec2 c = texture2D(chroma, clamp(point * chroma_scale, chroma_bounds.xy, chroma_bounds.zw)).rg;
-    y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    c = (c - 128.0 / 255.0) * (255.0 / 224.0);
-    vec3 color = vec3(
-        y + coefficients.x * c.g,
-        y - coefficients.y * c.r - coefficients.z * c.g,
-        y + coefficients.w * c.r
-    );
-    gl_FragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+    point = source_point;
+    chroma_point = source_point * chroma_scale;
+    gl_Position = vec4(position, 0.0, 1.0);
 }
 ";
+
+/// `bounds` and `chroma_bounds` are those of [`FRAGMENT_SHADER`] for the two planes, and only there
+/// with [`NV12_CROPPED`] before this. `conversion` and `offset` are
+/// [`Matrix::conversion`] and [`Matrix::OFFSET`].
+///
+/// Only the points need high precision: medium is at least 1/1024 for a colour, and most of the
+/// time this takes is saved by it on the GPUs that have both. What is above one or below zero
+/// is cut off when it is written.
+const NV12_FRAGMENT_SHADER: &CStr = c"
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+#define POINT highp
+#else
+#define POINT mediump
+#endif
+precision mediump float;
+uniform mediump sampler2D luma;
+uniform mediump sampler2D chroma;
+uniform mat3 conversion;
+uniform vec3 offset;
+varying POINT vec2 point;
+varying POINT vec2 chroma_point;
+#ifdef CROPPED
+uniform POINT vec4 bounds;
+uniform POINT vec4 chroma_bounds;
+#define LUMA_POINT clamp(point, bounds.xy, bounds.zw)
+#define CHROMA_POINT clamp(chroma_point, chroma_bounds.xy, chroma_bounds.zw)
+#else
+#define LUMA_POINT point
+#define CHROMA_POINT chroma_point
+#endif
+void main() {
+    vec3 color = vec3(texture2D(luma, LUMA_POINT).r, texture2D(chroma, CHROMA_POINT).rg);
+    gl_FragColor = vec4(conversion * (color - offset), 1.0);
+}
+";
+
+/// To be put before [`NV12_FRAGMENT_SHADER`] for a part of a picture. For a whole one, the edges of
+/// the textures keep the samples inside, which costs nothing.
+const NV12_CROPPED: &CStr = c"#define CROPPED\n";
 
 /// How many texture units are used: one for RGB, both for NV12.
 const UNITS: usize = 2;
@@ -132,6 +154,10 @@ pub enum Matrix {
 }
 
 impl Matrix {
+    /// Y of black, and Cb and Cr of no colour, in limited range: 16 to 235 for Y, 16 to 240 for the
+    /// others.
+    const OFFSET: [f32; 3] = [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0];
+
     /// The one to take for a buffer whose client did not say: BT.709 if it is at least 1280 wide
     /// or more than 576 high, as high definition is, and BT.601 otherwise. mpv has the same rule.
     pub fn for_size((width, height): (u32, u32)) -> Self {
@@ -142,17 +168,32 @@ impl Matrix {
         }
     }
 
-    /// What Cr adds to red, what Cb and what Cr take from green, and what Cb adds to blue, with
-    /// the brightness from 0 to 1 and Cb and Cr from -0.5 to 0.5.
-    pub fn coefficients(self) -> [f32; 4] {
-        // The shares of red and blue in the brightness, from the standards.
+    /// The shares of red, green and blue in the brightness, from the standards.
+    fn shares(self) -> [f64; 3] {
         let (red, blue) = match self {
             Self::Bt601 => (0.299, 0.114),
             Self::Bt709 => (0.2126, 0.0722),
         };
-        let green = 1.0 - red - blue;
+        [red, 1.0 - red - blue, blue]
+    }
+
+    /// What Cr adds to red, what Cb and what Cr take from green, and what Cb adds to blue, with
+    /// the brightness from 0 to 1 and Cb and Cr from -0.5 to 0.5.
+    pub fn coefficients(self) -> [f32; 4] {
+        let [red, green, blue] = self.shares();
         let (cr, cb) = (2.0 * (1.0 - red), 2.0 * (1.0 - blue));
         [cr, cb * blue / green, cr * red / green, cb].map(|coefficient: f64| coefficient as f32)
+    }
+
+    /// What Y, Cb and Cr each add to red, green and blue, once [`Self::OFFSET`] is taken off them.
+    /// These are the columns of a matrix, as OpenGL wants them.
+    fn conversion(self) -> [[f32; 3]; 3] {
+        let [red, green, blue] = self.shares();
+        // From black to white, and from the least of a colour to the most.
+        let (y, c) = (255.0 / 219.0, 255.0 / 224.0);
+        let (cb, cr) = (2.0 * (1.0 - blue) * c, 2.0 * (1.0 - red) * c);
+        let columns: [[f64; 3]; 3] = [[y; 3], [0.0, -cb * blue / green, cb], [cr, -cr * red / green, 0.0]];
+        columns.map(|column| column.map(|coefficient| coefficient as f32))
     }
 }
 
@@ -217,23 +258,32 @@ pub struct Pass {
     vertex_array: u32,
     /// Made when it is first asked for. What the driver did not like is kept, too, as it would
     /// not like it the next time either.
-    nv12: OnceCell<Result<Nv12Program, String>>,
+    nv12: OnceCell<Result<Nv12Programs, String>>,
 }
 
-/// The program for [`Nv12Source`], and where its uniforms are.
+/// The programs for [`Nv12Source`].
+struct Nv12Programs {
+    whole: Nv12Program,
+    /// Keeps out what is outside of the part that is shown, which takes the GPU longer.
+    cropped: Nv12Program,
+}
+
+/// One of them, and where its uniforms are.
 struct Nv12Program {
     program: u32,
+    /// These two are -1 in the program for whole pictures, which OpenGL ignores.
     bounds: i32,
     chroma_bounds: i32,
     chroma_scale: i32,
-    coefficients: i32,
+    conversion: i32,
+    offset: i32,
 }
 
 /// What to draw from, with what it takes to do so.
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Rgb(&'a Source),
-    Nv12(&'a Nv12Source, &'a Nv12Program),
+    Nv12(&'a Nv12Source, &'a Nv12Programs),
 }
 
 impl Input<'_> {
@@ -278,7 +328,7 @@ impl Pass {
     unsafe fn with_version(gl: gl::Gles2, es3: bool) -> Result<Self, String> {
         let saved = SavedState::new(&gl, es3);
         clear_errors(&gl);
-        let program = link_program(&gl, VERTEX_SHADER, FRAGMENT_SHADER)?;
+        let program = link_program(&gl, VERTEX_SHADER, &[FRAGMENT_SHADER])?;
         let (mut vertices, mut framebuffer, mut vertex_array) = (0, 0, 0);
         gl.GenBuffers(1, &mut vertices);
         gl.GenFramebuffers(1, &mut framebuffer);
@@ -307,7 +357,7 @@ impl Pass {
     ///
     /// The context the pass was created with has to be current.
     pub unsafe fn prepare_nv12(&self) -> Result<(), String> {
-        self.nv12_program(NV12_FRAGMENT_SHADER).map(|_| ())
+        self.nv12_programs(NV12_FRAGMENT_SHADER).map(|_| ())
     }
 
     /// As if the driver did not take the shaders for NV12.
@@ -317,14 +367,14 @@ impl Pass {
     }
 
     /// `shader` only counts the first time.
-    unsafe fn nv12_program(&self, shader: &CStr) -> Result<&Nv12Program, String> {
+    unsafe fn nv12_programs(&self, shader: &CStr) -> Result<&Nv12Programs, String> {
         // SAFETY: the context is current.
-        let program = self.nv12.get_or_init(|| unsafe {
+        let programs = self.nv12.get_or_init(|| unsafe {
             let _saved = SavedState::new(&self.gl, self.es3);
             clear_errors(&self.gl);
-            Nv12Program::new(&self.gl, shader)
+            Nv12Programs::new(&self.gl, shader)
         });
-        program.as_ref().map_err(String::clone)
+        programs.as_ref().map_err(String::clone)
     }
 
     /// Draws the part of `source` between `corners` into the next of `targets`, `width` and
@@ -368,8 +418,8 @@ impl Pass {
         targets: &mut Targets,
         size: (u32, u32),
     ) -> Result<NonZeroU32, String> {
-        let program = self.nv12_program(NV12_FRAGMENT_SHADER)?;
-        self.draw_input(Input::Nv12(source, program), corners, targets, size)
+        let programs = self.nv12_programs(NV12_FRAGMENT_SHADER)?;
+        self.draw_input(Input::Nv12(source, programs), corners, targets, size)
     }
 
     /// # Safety
@@ -495,14 +545,18 @@ impl Pass {
                 gl.Uniform4f(self.bounds, left, top, right, bottom);
                 gl.Uniform1f(self.opaque, if source.opaque { 1.0 } else { 0.0 });
             }
-            Input::Nv12(source, nv12) => {
+            Input::Nv12(source, programs) => {
+                let chroma = sampling.chroma(source.size);
+                let nv12 = if sampling.is_whole(source.size) { &programs.whole } else { &programs.cropped };
                 gl.UseProgram(nv12.program);
                 gl.Uniform4f(nv12.bounds, left, top, right, bottom);
-                let ChromaSampling { scale, bounds: [left, top, right, bottom] } = sampling.chroma(source.size);
+                let ChromaSampling { scale, bounds: [left, top, right, bottom] } = chroma;
                 gl.Uniform4f(nv12.chroma_bounds, left, top, right, bottom);
                 gl.Uniform2f(nv12.chroma_scale, scale[0], scale[1]);
-                let [red_cr, green_cb, green_cr, blue_cb] = source.matrix.coefficients();
-                gl.Uniform4f(nv12.coefficients, red_cr, green_cb, green_cr, blue_cb);
+                let conversion = source.matrix.conversion();
+                gl.UniformMatrix3fv(nv12.conversion, 1, gl::FALSE, conversion.as_flattened().as_ptr());
+                let [y, cb, cr] = Matrix::OFFSET;
+                gl.Uniform3f(nv12.offset, y, cb, cr);
             }
         }
         gl.DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
@@ -538,7 +592,8 @@ impl Drop for Pass {
         unsafe {
             self.gl.DeleteProgram(self.program);
             if let Some(Ok(nv12)) = self.nv12.get() {
-                self.gl.DeleteProgram(nv12.program);
+                self.gl.DeleteProgram(nv12.whole.program);
+                self.gl.DeleteProgram(nv12.cropped.program);
             }
             self.gl.DeleteBuffers(1, &self.vertices);
             self.gl.DeleteFramebuffers(1, &self.framebuffer);
@@ -549,14 +604,32 @@ impl Drop for Pass {
     }
 }
 
-impl Nv12Program {
-    /// Leaves the program in use, for [`SavedState`] to put back what was.
+impl Nv12Programs {
+    /// Leaves a program in use, for [`SavedState`] to put back what was.
     ///
     /// # Safety
     ///
     /// The context `gl` is for has to be current.
     unsafe fn new(gl: &gl::Gles2, shader: &CStr) -> Result<Self, String> {
-        let program = link_program(gl, VERTEX_SHADER, shader)?;
+        let whole = Nv12Program::new(gl, &[shader])?;
+        match Nv12Program::new(gl, &[NV12_CROPPED, shader]) {
+            Ok(cropped) => Ok(Self { whole, cropped }),
+            Err(error) => {
+                gl.DeleteProgram(whole.program);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Nv12Program {
+    /// `fragment` has the parts of the fragment shader. Leaves the program in use, for [`SavedState`] to put back what was.
+    ///
+    /// # Safety
+    ///
+    /// The context `gl` is for has to be current.
+    unsafe fn new(gl: &gl::Gles2, fragment: &[&CStr]) -> Result<Self, String> {
+        let program = link_program(gl, NV12_VERTEX_SHADER, fragment)?;
         let uniform = |name: &CStr| {
             // SAFETY: the context is current, and the program is linked.
             unsafe { gl.GetUniformLocation(program, name.as_ptr()) }
@@ -574,7 +647,8 @@ impl Nv12Program {
             bounds: uniform(c"bounds"),
             chroma_bounds: uniform(c"chroma_bounds"),
             chroma_scale: uniform(c"chroma_scale"),
-            coefficients: uniform(c"coefficients"),
+            conversion: uniform(c"conversion"),
+            offset: uniform(c"offset"),
         })
     }
 }
@@ -653,6 +727,15 @@ impl Sampling {
         };
         let ((left, right), (top, bottom)) = (range(0), range(1));
         [left, top, right, bottom]
+    }
+
+    /// Whether the part has pixels at all four edges of the source, whose size this takes. The
+    /// texture, which repeats its edges, then keeps the samples within `bounds` by itself, and that
+    /// of the chroma plane does the same for its part.
+    fn is_whole(&self, (width, height): (u32, u32)) -> bool {
+        let (width, height) = (f64::from(width), f64::from(height));
+        let corners = [[0.0, 0.0], [width, 0.0], [0.0, height], [width, height]];
+        self.bounds == Self::bounds(&corners, [width, height])
     }
 
     /// The same part in the chroma plane of a picture in NV12, whose size this takes.
@@ -905,7 +988,8 @@ fn check_functions(gl: &gl::Gles2) -> Result<(), String> {
         EnableVertexAttribArray FramebufferTexture2D GenBuffers GenFramebuffers GenTextures GetBooleanv GetError
         GetIntegerv GetProgramInfoLog GetProgramiv GetShaderInfoLog GetShaderiv GetString GetTexParameteriv
         GetUniformLocation GetVertexAttribPointerv GetVertexAttribiv IsEnabled LinkProgram ShaderSource TexImage2D
-        TexParameteri Uniform1f Uniform1i Uniform2f Uniform4f UseProgram VertexAttribPointer Viewport
+        TexParameteri Uniform1f Uniform1i Uniform2f Uniform3f Uniform4f UniformMatrix3fv UseProgram VertexAttribPointer
+        Viewport
     )
 }
 
@@ -959,11 +1043,13 @@ unsafe fn check_errors(gl: &gl::Gles2, doing: &str) -> Result<(), String> {
     Err(format!("OpenGL failed at {doing} (error {error:#x})"))
 }
 
+/// The fragment shader comes in parts, which count as one text.
+///
 /// # Safety
 ///
 /// The context `gl` is for has to be current.
-unsafe fn link_program(gl: &gl::Gles2, vertex: &CStr, fragment: &CStr) -> Result<u32, String> {
-    let vertex = compile_shader(gl, gl::VERTEX_SHADER, vertex)?;
+unsafe fn link_program(gl: &gl::Gles2, vertex: &CStr, fragment: &[&CStr]) -> Result<u32, String> {
+    let vertex = compile_shader(gl, gl::VERTEX_SHADER, &[vertex])?;
     let fragment = match compile_shader(gl, gl::FRAGMENT_SHADER, fragment) {
         Ok(fragment) => fragment,
         Err(error) => {
@@ -994,10 +1080,11 @@ unsafe fn link_program(gl: &gl::Gles2, vertex: &CStr, fragment: &CStr) -> Result
 /// # Safety
 ///
 /// The context `gl` is for has to be current.
-unsafe fn compile_shader(gl: &gl::Gles2, kind: u32, source: &CStr) -> Result<u32, String> {
+unsafe fn compile_shader(gl: &gl::Gles2, kind: u32, source: &[&CStr]) -> Result<u32, String> {
     let shader = gl.CreateShader(kind);
     // Without lengths, the sources end with a NUL byte.
-    gl.ShaderSource(shader, 1, &source.as_ptr(), std::ptr::null());
+    let source: Vec<_> = source.iter().map(|part| part.as_ptr()).collect();
+    gl.ShaderSource(shader, source.len() as i32, source.as_ptr(), std::ptr::null());
     gl.CompileShader(shader);
     let mut compiled = 0;
     gl.GetShaderiv(shader, gl::COMPILE_STATUS, &mut compiled);
@@ -1569,7 +1656,7 @@ pub mod tests {
         let mut framebuffer = 0;
         gl.GenFramebuffers(1, &mut framebuffer);
         gl.BindFramebuffer(gl::FRAMEBUFFER, framebuffer);
-        gl.UseProgram(link_program(gl, VERTEX_SHADER, FRAGMENT_SHADER).unwrap());
+        gl.UseProgram(link_program(gl, VERTEX_SHADER, &[FRAGMENT_SHADER]).unwrap());
 
         if context.es3 {
             let mut vertex_array = 0;
@@ -1697,13 +1784,13 @@ pub mod tests {
         let gl = &context.gl;
         // SAFETY: the context is current.
         unsafe {
-            let error = link_program(gl, VERTEX_SHADER, c"void main() { nonsense }").unwrap_err();
+            let error = link_program(gl, VERTEX_SHADER, &[c"void main() { nonsense }"]).unwrap_err();
             assert!(error.contains("compile"), "{error}");
-            let error = link_program(gl, c"nonsense", FRAGMENT_SHADER).unwrap_err();
+            let error = link_program(gl, c"nonsense", &[FRAGMENT_SHADER]).unwrap_err();
             assert!(error.contains("compile"), "{error}");
             // `point` is not what the other shader has.
             let vertex = c"varying vec4 point; void main() { point = vec4(0.0); gl_Position = point; }";
-            let error = link_program(gl, vertex, FRAGMENT_SHADER).unwrap_err();
+            let error = link_program(gl, vertex, &[FRAGMENT_SHADER]).unwrap_err();
             assert!(error.contains("link"), "{error}");
             assert_eq!(gl.GetError(), gl::NO_ERROR);
         }
@@ -1989,6 +2076,96 @@ pub mod tests {
         }
     }
 
+    /// Where a clamp could be left out by mistake: only one edge of the part is not one of the
+    /// picture.
+    #[test]
+    fn nv12_nothing_from_beyond_a_single_edge_gets_in() {
+        let Some(context) = Context::new() else { return };
+        let inside = [120, 100, 150];
+        let expected = rgb(inside.map(f64::from), Matrix::Bt709);
+        for size in [(8, 6), (9, 7)] {
+            let (width, height) = (f64::from(size.0), f64::from(size.1));
+            // A pixel of the chroma plane is for two of the picture, so by two and by three.
+            for cut in [2.0, 3.0] {
+                for part in [
+                    Part::new(cut, 0.0, width, height),
+                    Part::new(0.0, cut, width, height),
+                    Part::new(0.0, 0.0, width - cut, height),
+                    Part::new(0.0, 0.0, width, height - cut),
+                ] {
+                    let is_in =
+                        |x: f64, y: f64| (part.left..part.right).contains(&x) && (part.top..part.bottom).contains(&y);
+                    let picture = Nv12Picture::new(
+                        size,
+                        |x, y| if is_in(x.into(), y.into()) { inside[0] } else { 255 },
+                        |x, y| {
+                            let pixels = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| (2 * x + dx, 2 * y + dy));
+                            let belongs = pixels.iter().any(|(x, y)| is_in((*x).into(), (*y).into()));
+                            if belongs {
+                                [inside[1], inside[2]]
+                            } else {
+                                [255, 0]
+                            }
+                        },
+                    );
+                    let source = context.nv12_source(&picture);
+                    let check = |color, _, what: &str| {
+                        assert_close(color, expected, 0.6, &format!("{size:?}, {part:?}, {what}"))
+                    };
+                    let copy = |pass: &Pass, corners: &Corners, size| context.copy_nv12(pass, &source, corners, size);
+                    check_copies(&context, size, part, (30, 24), check, copy);
+                }
+            }
+        }
+    }
+
+    /// The program for whole pictures leaves the clamps to the textures.
+    #[test]
+    fn nv12_whole_picture_is_the_same_without_clamps() {
+        let Some(context) = Context::new() else { return };
+        for (pass, clamping) in context.passes().into_iter().zip(context.passes()) {
+            // SAFETY: the context is current.
+            unsafe {
+                let program = || Nv12Program::new(&context.gl, &[NV12_CROPPED, NV12_FRAGMENT_SHADER]).unwrap();
+                assert!(clamping.nv12.set(Ok(Nv12Programs { whole: program(), cropped: program() })).is_ok());
+            }
+            for size in [(8, 6), (7, 5), (1, 1), (3, 1)] {
+                let source = context.nv12_source(&Nv12Picture::pattern(size));
+                for (name, turned, orientation) in ORIENTATIONS {
+                    let corners = Part::whole(size).corners(orientation, size);
+                    for (width, height) in [size, (25, 20), (5, 4)] {
+                        let copy = if turned { (height, width) } else { (width, height) };
+                        let expected = context.copy_nv12(&clamping, &source, &corners, copy);
+                        assert_eq!(context.copy_nv12(&pass, &source, &corners, copy), expected, "{name}, {size:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_clamps_are_left_out_for_whole_pictures_only() {
+        for size in [(8, 6), (7, 5), (1920, 1080), (16384, 16384)] {
+            let is_whole = |part: Part| {
+                let sampling = Sampling::new(size, &part.corners(|u, v| (1.0 - v, u), size), (64, 64)).unwrap();
+                let plane = chroma_size(size);
+                let plane = [f64::from(plane.0), f64::from(plane.1)];
+                let whole = Sampling::bounds(&[[0.0, 0.0], [plane[0], 0.0], [0.0, plane[1]], plane], plane);
+                let is_whole = sampling.is_whole(size);
+                assert!(!is_whole || sampling.chroma(size).bounds == whole, "the chroma plane would need its clamp");
+                is_whole
+            };
+            let (width, height) = (f64::from(size.0), f64::from(size.1));
+            assert!(is_whole(Part::whole(size)));
+            // All pixels are in it.
+            assert!(is_whole(Part::new(0.25, 0.5, width - 0.75, height - 0.25)));
+            assert!(!is_whole(Part::new(1.0, 0.0, width, height)));
+            assert!(!is_whole(Part::new(0.0, 1.0, width, height)));
+            assert!(!is_whole(Part::new(0.0, 0.0, width - 1.0, height)));
+            assert!(!is_whole(Part::new(0.0, 0.0, width, height - 1.0)));
+        }
+    }
+
     #[test]
     fn nv12_chroma_goes_by_pixels_of_the_picture() {
         let whole = |size| Sampling::new(size, &Part::whole(size).corners(|u, v| (u, v), size), size).unwrap();
@@ -2128,11 +2305,13 @@ pub mod tests {
                 }
 
                 let before = state(&context);
-                let program = pass.nv12_program(NV12_FRAGMENT_SHADER).unwrap().program;
+                let programs = pass.nv12_programs(NV12_FRAGMENT_SHADER).unwrap();
+                let programs = [programs.whole.program, programs.cropped.program];
+                assert_ne!(programs[0], programs[1]);
                 targets.delete(&pass);
                 drop(pass);
                 assert_eq!(state(&context), before, "deleting everything");
-                assert_eq!(gl.IsProgram(program), gl::FALSE);
+                assert_eq!(programs.map(|program| gl.IsProgram(program)), [gl::FALSE; 2]);
             }
         }
     }
@@ -2148,7 +2327,7 @@ pub mod tests {
             let before = state(&context);
             // SAFETY: the context is current, and the source is made of textures of this test.
             unsafe {
-                let error = pass.nv12_program(c"void main() { nonsense }").err().unwrap();
+                let error = pass.nv12_programs(c"void main() { nonsense }").err().unwrap();
                 assert!(error.contains("compile"), "{error}");
                 assert_eq!(pass.prepare_nv12(), Err(error.clone()), "it is not tried again");
                 let mut targets = Targets::default();
@@ -2157,6 +2336,23 @@ pub mod tests {
             }
             assert_eq!(state(&context), before);
             assert_eq!(context.copy(&pass, &source, &corners, (8, 6)), picture);
+        }
+        // Only the one for a part of a picture fails.
+        for pass in context.passes() {
+            let before = state(&context);
+            let shader = c"
+                #ifdef CROPPED
+                nonsense
+                #endif
+                void main() { gl_FragColor = vec4(1.0); }
+            ";
+            // SAFETY: the context is current.
+            unsafe {
+                let error = pass.nv12_programs(shader).err().unwrap();
+                assert!(error.contains("compile"), "{error}");
+                assert_eq!(pass.prepare_nv12(), Err(error));
+            }
+            assert_eq!(state(&context), before);
         }
     }
 }
