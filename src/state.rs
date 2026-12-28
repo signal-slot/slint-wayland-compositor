@@ -71,7 +71,7 @@ use crate::buffer::{
 };
 use crate::dmabuf_requests::DmabufPlanes;
 use crate::drag_press::DragPress;
-use crate::drag_targets::can_take_drags;
+use crate::drag_targets::{can_take_drags, tell_own_client, DragOrigin};
 use crate::fifo::{self, Fifo};
 use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::GpuImporter;
@@ -547,8 +547,8 @@ pub struct State {
     unflushed: bool,
     /// The surface that was last told about the drag that is going on.
     drag_over: Option<WlSurface>,
-    /// The client that started the last drag.
-    drag_client: Option<ClientId>,
+    /// Where the last drag began, and its client.
+    drag_origin: Option<DragOrigin>,
     /// What is dragged is about to be dropped, and its target has to know where.
     dropping: bool,
     /// A drag was given up while a button was down, see [`State::give_up_drag()`]. Until all
@@ -716,7 +716,7 @@ impl State {
             held_pointer: None,
             unflushed: false,
             drag_over: None,
-            drag_client: None,
+            drag_origin: None,
             dropping: false,
             drag_given_up: false,
             escape_kept: false,
@@ -2398,7 +2398,7 @@ impl State {
         if !self.offers.drag_has_source() {
             // smithay does not tell another client that such a drag is over it, but at the end that
             // it has left.
-            return self.drag_client.as_ref() != Some(&client.id());
+            return self.drag_origin.as_ref().map(|origin| &origin.client) != Some(&client.id());
         }
         !can_take_drags(&client)
     }
@@ -2525,12 +2525,15 @@ impl State {
         let pressed = pointer.with_grab(|_, grab| {
             grab.downcast_ref::<ClickGrab<Self>>().map(|grab| PointerGrab::<Self>::start_data(grab).focus.clone())
         });
-        self.pointer_origins = [pressed.flatten().unwrap_or_else(|| focus.clone()), focus];
+        self.pointer_origins = [pressed.flatten().unwrap_or_else(|| focus.clone()), focus.clone()];
         self.used_with_pointer.moved(&pointer);
         pointer.frame(self);
         // Not `dragging`, which goes by the last drag that ended or began.
         if pointer.with_grab(|_, grab| grab.downcast_ref::<DnDGrab<Self>>().is_some()) == Some(true) {
             self.offers.drag_moved(&self.display_handle.backend_handle(), surface.as_ref());
+            if let Some(origin) = self.drag_origin.as_ref().filter(|_| !self.offers.drag_has_source()) {
+                tell_own_client(&self.display_handle, origin, self.drag_over.as_ref(), focus.as_ref(), &event);
+            }
             self.drag_over = surface;
         }
     }
@@ -2569,7 +2572,8 @@ impl State {
     /// Whether the client that drags something is gone. Without a source, nothing else tells.
     fn has_lost_drag_client(&self) -> bool {
         let handle = self.display_handle.backend_handle();
-        self.dragging && self.drag_client.clone().is_some_and(|client| handle.get_client_data(client).is_err())
+        let is_gone = |origin: &DragOrigin| handle.get_client_data(origin.client.clone()).is_err();
+        self.dragging && self.drag_origin.as_ref().is_some_and(is_gone)
     }
 
     /// Ends the drag that is going on without a drop, and tells whether there was one. Its target
@@ -3509,13 +3513,6 @@ impl State {
             && self.pressed_toplevel == self.id_of(toplevel)
     }
 
-    /// The surface to have a drag begin in, in place of the popup or subsurface the client names: the
-    /// window with the press. smithay only asks which client the surface is of, to tell that one of a
-    /// drag without a source, and libwayland-server does not know once the surface is destroyed.
-    pub fn lasting_origin(&self, origin: WlSurface) -> WlSurface {
-        self.pressed_toplevel.and_then(|id| self.entry(id)).map_or(origin, |entry| entry.surface().clone())
-    }
-
     /// Whether a client can start a drag from this surface of its own: only with the press that is
     /// going on in one of its toplevels, and only if nothing is being dragged yet and that press
     /// did not become a drag that was given up.
@@ -3555,7 +3552,7 @@ impl State {
         pointer.set_grab(self, DragPress::new(press), serial, Focus::Keep);
         // The pointer was on the menu, and may not move before the button is released.
         self.look_under_pointer |= of_menu == Some(true);
-        self.drag_client = origin.client().map(|client| client.id());
+        self.drag_origin = origin.client().map(|client| DragOrigin { client: client.id(), surface: origin.id() });
     }
 
     /// Whether the pointer is that of a drag.

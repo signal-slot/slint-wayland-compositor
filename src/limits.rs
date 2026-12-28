@@ -558,6 +558,11 @@ impl SelectionDevices {
     pub fn data_devices(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
         self.data_devices.values().copied()
     }
+
+    /// The `wl_data_device` objects the client has.
+    pub fn data_device_ids(&self) -> impl Iterator<Item = &ObjectId> {
+        self.data_devices.keys()
+    }
 }
 
 /// The pools of shared memory of one client, in numbers.

@@ -3830,6 +3830,11 @@ const TESTS: &[(&str, fn())] = &[
         "drag_target_gone_subsurface_of_the_press_with_a_busy_source",
         drag_target_gone::subsurface_of_the_press_with_a_busy_source,
     ),
+    ("drag_target_gone_window_of_a_drag_without_a_source", drag_target_gone::window_of_a_drag_without_a_source),
+    (
+        "drag_target_gone_window_of_a_drag_without_a_source_that_is_elsewhere",
+        drag_target_gone::window_of_a_drag_without_a_source_that_is_elsewhere,
+    ),
     ("drag_goes_on_when_its_client_asks_for_a_move", drag_goes_on::when_its_client_asks_for_a_move),
     ("drag_goes_on_when_its_client_asks_for_a_resize", drag_goes_on::when_its_client_asks_for_a_resize),
     ("drag_goes_on_when_its_client_opens_a_menu", drag_goes_on::when_its_client_opens_a_menu),

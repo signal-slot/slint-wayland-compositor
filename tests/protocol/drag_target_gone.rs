@@ -214,3 +214,117 @@ pub fn subsurface_of_the_press_with_a_busy_source() {
     assert_eq!(source.log(|log| log.drag_ends.clone()), ["cancelled"]);
     assert!(source.is_connected() && target.is_connected());
 }
+
+/// A client with two windows of 200x100 drags something without a source from the first, at 0,0.
+/// Only this client is told of it, whether or not that window is still there. Its other window is
+/// at 300,0, and one of another client at 600,0.
+struct Within {
+    fixture: Fixture,
+    client: Client,
+    one: Toplevel,
+    two: Toplevel,
+    other: Client,
+    three: Toplevel,
+}
+
+impl Within {
+    fn dragging() -> Self {
+        let fixture = Fixture::new();
+        let (client, two) = fixture.client_with_window("two", 200, 100, BLUE);
+        // The one made last is the one the client drags from and closes.
+        client.run(|state, qh| state.show(qh, "one", 200, 100, RED));
+        let one = fixture.wait_for_toplevel("one", |t| t.width == 200.0 && !t.views.is_empty());
+        let (other, three) = fixture.client_with_window("three", 200, 100, RED);
+        for (id, x) in [(one.id, 0.0), (two.id, 300.0), (three.id, 600.0)] {
+            fixture.compositor.set_item_position(id, x, 0.0);
+        }
+        fixture.compositor.pointer_motion(one.id, 10.0, 10.0);
+        fixture.compositor.pointer_button(BTN_LEFT, true);
+        fixture.wait("the button", || client.log(|log| log.pointer.len() == 2));
+        client.run(|state, _| state.start_drag_within());
+        fixture.wait("the drag", || fixture.drag.borrow().active);
+        Self { fixture, client, one, two, other, three }
+    }
+
+    fn close_window_of_the_press(&self) {
+        self.client.run(|state, _| state.close());
+        self.fixture.wait("the window to go", || self.fixture.toplevel("one").is_none());
+        self.fixture.settle();
+    }
+
+    fn move_to(&self, window: &Toplevel, x: f32, y: f32) {
+        self.fixture.compositor.pointer_motion(window.id, x, y);
+        self.fixture.settle();
+    }
+
+    fn told(&self) -> Vec<String> {
+        self.client.log(|log| log.drag.clone())
+    }
+
+    /// Releases the button over the second window at 70,80, where the drag is. The pointer is there
+    /// then, and works.
+    fn expect_end(&self) {
+        let Self { fixture, client, two, other, .. } = self;
+        let before = client.log(|log| log.pointer.len());
+        fixture.compositor.pointer_button(BTN_LEFT, false);
+        fixture.wait("the drag to end", || !fixture.drag.borrow().active);
+        fixture.settle();
+        assert_eq!(self.told().last().map(String::as_str), Some("leave"));
+        let told = self.told().len();
+        self.move_to(two, 71.0, 81.0);
+        fixture.compositor.pointer_button(BTN_LEFT, true);
+        fixture.compositor.pointer_button(BTN_LEFT, false);
+        fixture.settle();
+        let expected = [
+            PointerEvent::Enter(70.0, 80.0),
+            PointerEvent::Motion(71.0, 81.0),
+            PointerEvent::Button(BTN_LEFT, true),
+            PointerEvent::Button(BTN_LEFT, false),
+        ];
+        assert_eq!(client.log(|log| log.pointer[before..].to_vec()), expected);
+        assert_eq!(self.told().len(), told);
+        assert!(other.log(|log| log.drag.is_empty()));
+        assert!(client.is_connected() && other.is_connected());
+    }
+}
+
+/// The window goes before the drag is on another one of its client.
+pub fn window_of_a_drag_without_a_source() {
+    let scene = Within::dragging();
+    let Within { one, two, three, .. } = &scene;
+    scene.move_to(one, 20.0, 60.0);
+    scene.close_window_of_the_press();
+    assert_eq!(scene.told(), ["enter 20 60 without an offer", "leave"]);
+    scene.move_to(two, 50.0, 60.0);
+    scene.move_to(two, 60.0, 70.0);
+    scene.move_to(three, 50.0, 60.0);
+    scene.move_to(two, 70.0, 80.0);
+    let expected = [
+        "enter 20 60 without an offer",
+        "leave",
+        "enter 50 60 without an offer",
+        "motion 60 70",
+        "leave",
+        "enter 70 80 without an offer",
+    ];
+    assert_eq!(scene.told(), expected);
+    scene.expect_end();
+    assert_eq!(scene.told().len(), expected.len() + 1);
+}
+
+/// The window goes while the drag is on another one of its client.
+pub fn window_of_a_drag_without_a_source_that_is_elsewhere() {
+    let scene = Within::dragging();
+    let Within { one, two, three, .. } = &scene;
+    // Until the window is gone, the UI tells positions to the item that got the press.
+    scene.move_to(one, 350.0, 60.0);
+    scene.close_window_of_the_press();
+    assert_eq!(scene.told(), ["enter 50 60 without an offer"]);
+    scene.move_to(two, 60.0, 70.0);
+    scene.move_to(three, 50.0, 60.0);
+    scene.move_to(two, 70.0, 80.0);
+    let expected = ["enter 50 60 without an offer", "motion 60 70", "leave", "enter 70 80 without an offer"];
+    assert_eq!(scene.told(), expected);
+    scene.expect_end();
+    assert_eq!(scene.told().len(), expected.len() + 1);
+}
