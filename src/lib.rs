@@ -202,7 +202,8 @@ pub struct Toplevel {
     /// 4 left, 8 right, and their sums), otherwise zero. When the size changes, the edge
     /// opposite to a dragged one is what should stay in place: the bottom for top, the
     /// right for left. This stays set after [`Toplevel::resizing`] ended, until the client
-    /// has drawn in the last size it was asked for, or for half a second.
+    /// has drawn in the last size it was asked for, or has not answered for half a second. One
+    /// that goes on answering gets five seconds at the most.
     pub resize_edges: u32,
     /// Left edge of the area in which pointer events are of interest, relative to the
     /// toplevel, in logical pixels. It is one rectangle around the window, its popups, what
@@ -229,9 +230,10 @@ pub enum Event {
     /// appears once it has something to show.
     ToplevelChanged(Toplevel),
     /// A toplevel with this id is gone: it was closed, or it has nothing to show anymore,
-    /// because the client took its content away or its buffer is refused. In the latter
-    /// cases it can appear again, with the same id. One whose buffer is refused is not the
-    /// active one anymore: the one used before it is, if there is one.
+    /// because the client took its content away, its buffer is refused, or Slint stopped
+    /// rendering and what its window showed was on the GPU. In the latter cases it can appear
+    /// again, with the same id. One whose content was taken away or refused is not the active one
+    /// anymore: the one used before it is, if there is one.
     ToplevelRemoved(u32),
     /// The pointer is to look different while it is over a toplevel. While a client drags
     /// something with a data source, this tells whether it can be dropped where it is: the
@@ -242,7 +244,9 @@ pub enum Event {
     IdleInhibitedChanged(bool),
     /// A text field of the client with the keyboard focus takes text from now on, does not
     /// anymore, is a different one, or something about it changed, like where its cursor
-    /// is. [`Compositor::commit_text`] types into it.
+    /// is. There is no event if the [`TextInput`] stays the same, as when the client goes at
+    /// once from one text field to another that looks like it. [`Compositor::commit_text`]
+    /// types into it.
     TextInputChanged(TextInput),
     /// An input method that is a client is now there to type, or is gone, see
     /// [`Compositor::input_method_connected`].
@@ -266,7 +270,8 @@ pub enum Event {
         y: f32,
     },
     /// A buffer of a client is not shown. The client is not told: to it, its commit went
-    /// through. This is for the log of whoever wonders where a window went.
+    /// through. Only a dmabuf that is refused when it is created is refused to the client as
+    /// well. This is for the log of whoever wonders where a window went.
     ///
     /// For a surface this is told once, and again when the reason changes or after the
     /// surface showed a buffer, or was left without one, in between. Buffers on the GPU that are refused when they
@@ -303,7 +308,8 @@ pub enum RefusalReason {
     /// [`Compositor::set_shm_memory_limit`] and [`Compositor::set_gpu_memory_limit`]. A
     /// buffer in shared memory is shown as soon as there is room for it. A buffer on the
     /// GPU is also refused like this when there are 4096 of them already. One that exists is not
-    /// shown when there is no room for the copy it takes to crop, rotate or flip it, until there is.
+    /// shown when there is no room for the copy it takes to crop, rotate or flip it, or to show it
+    /// at all if it is in NV12, until there is.
     MemoryLimit,
 }
 
@@ -1160,9 +1166,9 @@ impl Compositor {
     ///
     /// The memory is the clients' own, the limit keeps them from asking for all of it. Of a
     /// buffer that a client has cropped, rotated or flipped (with a viewport or a buffer
-    /// transform), up to two copies are made on the GPU for each surface that shows it, of the
-    /// size of what is shown. They count as well, and without room for them the surface is not
-    /// shown until there is, which [`Event::BufferRefused`] tells.
+    /// transform), and of every buffer in NV12, up to two copies are made on the GPU for each
+    /// surface that shows it, of the size of what is shown. They count as well, and without room
+    /// for them the surface is not shown until there is, which [`Event::BufferRefused`] tells.
     ///
     /// A client is refused the dmabuf that does not fit when it creates it. A buffer of a
     /// driver's own protocol (the `bind-wayland-display` feature) that does not fit is not
@@ -1202,8 +1208,8 @@ impl Compositor {
         self.inner.with(|_, state| state.set_minimized(id, minimized));
     }
 
-    /// Moves the pointer while [`Toplevel::resizing`]: the size the client is asked for
-    /// follows it. The distance is how far the pointer is from where the button went
+    /// Tells how far the pointer has moved while [`Toplevel::resizing`]: the size the client is
+    /// asked for follows it. The distance is how far the pointer is from where the button went
     /// down, in logical pixels, measured in something that does not move with the toplevel.
     /// The size stays within the minimum and maximum the client set.
     pub fn resize_drag(&self, id: u32, delta_x: f32, delta_y: f32) {
@@ -1219,14 +1225,15 @@ impl Compositor {
     /// Makes a toplevel the active one, which is where key events go. One that is minimized
     /// is not anymore after that.
     ///
-    /// When the client destroys the active toplevel, or that is minimized, the compositor
-    /// activates the one that was in use before, if there is one.
+    /// When the client destroys the active toplevel or takes its content away, when the buffer
+    /// of its window is refused, or when it is minimized, the compositor activates the one that
+    /// was in use before, if there is one.
     ///
-    /// Activating a toplevel, here or in those two cases, closes an open menu (a popup with a
+    /// Activating a toplevel, here or in those cases, closes an open menu (a popup with a
     /// grab), so that keys do not go on to it, unless it is a menu of the toplevel that is
     /// activated. It is closed, too, if there is none to activate in those cases. Menus of
-    /// input methods are left open, except for one of a toplevel that is itself destroyed or
-    /// minimized.
+    /// input methods are left open, except for one of a toplevel that is itself destroyed,
+    /// hidden, refused or minimized.
     ///
     /// The toplevels of an input method are an exception ([`Toplevel::input_method`]): they
     /// stop being minimized, and the one that is active and has the keyboard stays that.
@@ -1273,6 +1280,10 @@ impl Compositor {
     /// told with [`Compositor::set_item_stacking`] or [`Compositor::set_stacking_order`],
     /// and without that the one that was activated last. `ShellSurfaceItem` tells its
     /// position by itself.
+    ///
+    /// The positions also keep popups within the output. When a popup of a toplevel whose
+    /// position was told opens, or its client has it repositioned, its place is adjusted for
+    /// that in the ways the client allows.
     pub fn set_item_position(&self, id: u32, x: f32, y: f32) {
         if x.is_finite() && y.is_finite() {
             self.inner.with(|_, state| state.set_item_position(id, x, y));
@@ -1354,10 +1365,15 @@ impl Compositor {
     ///
     /// The client gets the character of the text: Shift and AltGr are pressed or released around
     /// the key if what is held does not lead there. Letters of shortcuts with Control, Alt or
-    /// Super are the exception, they arrive with the Shift and AltGr that are held.
+    /// Super are the exception: no Shift is added for them and nothing that is held is released,
+    /// but AltGr is still pressed around a letter that the keymap has only with it.
     ///
     /// The release of a key may have another text than its press, if Shift or AltGr changed in
     /// between. Clients repeat keys on their own, so repeated presses are not to be passed on.
+    ///
+    /// Escape gives up a drag that a client has going on (see [`Event::DragChanged`]). Such an
+    /// Escape reaches no client, neither its press nor its repetitions nor its release. One that a
+    /// client has as down since before the drag gives up nothing.
     pub fn key(&self, text: &str, pressed: bool) {
         self.inner.with(|_, state| {
             state.told_at_rest = 0;

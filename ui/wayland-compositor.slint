@@ -66,8 +66,8 @@ export struct WaylandToplevel {
     resizing: bool,
     // The edges that are dragged meanwhile: 1 top, 2 bottom, 4 left, 8 right, and their
     // sums, otherwise zero. ShellSurfaceItem keeps the opposite edges where they are. This
-    // stays set after resizing ended until the client has caught up with the last size, or for
-    // half a second.
+    // stays set after resizing ended until the client has caught up with the last size, or has
+    // not answered for half a second. One that goes on answering gets five seconds at the most.
     resize-edges: int,
     // The area in which pointer events are of interest: one rectangle around the window, its
     // popups, what its subsurfaces take input in and, if the client set an input region, what
@@ -84,7 +84,8 @@ export struct WaylandToplevel {
 
 // The compositor. Its Rust counterpart is connected with Compositor::bind(), which sets the
 // properties and handles the callbacks: the application only reads the former and calls the
-// latter. A callback with the id of a toplevel does nothing if there is no such toplevel.
+// latter, except for pointer-is-finger, which the UI writes. A callback with the id of a
+// toplevel does nothing if there is no such toplevel.
 export global WaylandCompositor {
     // The value of WAYLAND_DISPLAY with which clients reach the compositor.
     in property <string> socket-name;
