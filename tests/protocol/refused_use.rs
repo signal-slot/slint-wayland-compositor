@@ -167,6 +167,7 @@ pub fn is_not_activated() {
 /// One pool for all buffers, as there is a limit on those, too.
 fn pool(state: &State, qh: &QueueHandle<State>, size: i32) -> WlShmPool {
     // SAFETY: plain libc calls on a file descriptor that is owned right away.
+    #[allow(clippy::useless_conversion)] // `off_t` is wider than `i32` on 64-bit targets only.
     let fd = unsafe {
         let fd = libc::memfd_create(c"test-refused".as_ptr(), libc::MFD_CLOEXEC);
         assert!(fd >= 0, "memfd_create failed");
