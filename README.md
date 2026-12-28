@@ -234,6 +234,8 @@ Slint's linuxkms backend, see its README.
 - Clipboard, primary selection and drag and drop between clients. What is dragged follows the
   pointer: put a `DragIcon` on top of everything in the window. There it also covers a cursor that
   is an image of the client's.
+  During a drag that other programs can take, the pointer shows whether a drop would be accepted,
+  and Escape gives a drag up.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and, where Slint renders with OpenGL ES on EGL, on the GPU
