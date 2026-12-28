@@ -281,10 +281,11 @@ windowing system on:
 | STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; with a Slint demo drawing with Skia and redrawing every frame, 42 to 47 in a window and 39 to 60 in full screen mode; 34 and 30 with energy-monitor on FemtoVG. 1920x1080 with energy-monitor on Skia: 30 in a window, 23 in full screen mode |
 | reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel), launcher on Skia: 59 fps with one Slint demo, at scale factors 1 and 1.5; with three demos redrawing, 59 to 60 at 1 and 39 at 1.5. Launcher on FemtoVG: 59 in full screen mode; one window 59 at 1 and 48 to 50 at 1.5. Touch was tried with uinput only, not with a finger; can be set up to boot into the launcher |
 
-All with Slint 1.19.0. Raspberry Pi 5: 2026-12-25, commit 79af26a, nine demos in the launcher's
-list, the demo in full screen mode. STM32MP257F-DK: 2026-12-25, commit 18f8187, ten entries in the
-list (three demos and seven placeholder scripts). reTerminal: 2026-12-25, commit 27bd90d, ten demos
-in the list, the demos built with Skia, with an HDMI display connected.
+All with Slint 1.19.0. Raspberry Pi 5: 2026-12-25, commit 79af26a, nine entries in the launcher's
+list (three demos and six placeholders), the demo in full screen mode. STM32MP257F-DK: 2026-12-25,
+commit 18f8187, ten entries in the list (three demos and seven placeholder scripts). reTerminal:
+2026-12-25, commit 27bd90d, ten demos in the list, the demos built with Skia, with an HDMI display
+connected.
 
 ## What does not
 
