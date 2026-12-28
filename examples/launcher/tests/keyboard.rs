@@ -1371,28 +1371,42 @@ fn popup_with_a_text_field_moves_above_the_keyboard() {
 
 /// An input method brings its own keyboard, and that of the launcher goes. A popup beside a text field in use
 /// does not keep the window up then. A menu does until it is closed, as it must not move under the finger.
+/// Nothing is left of either when the popup was closed before the input method came.
 fn window_with_a_popup_goes_back_for_an_input_method() {
     for fill in [false, true] {
         for menu in [false, true] {
-            let case = format!("full screen mode: {fill}, menu: {menu}");
-            let (fixture, place) = window_to_move_up(fill);
-            fixture.move_cursor(low_cursor(fill));
-            fixture.enter_field(1, "normal");
-            fixture.wait(A_WHILE);
-            let lifted = fixture.place(1);
-            assert!(lifted.1 < place.1, "not moved up");
-            fixture.open_popup(1);
-            if menu {
-                fixture.leave_field();
+            for closed_first in [false, true] {
+                let case = format!("full screen mode: {fill}, menu: {menu}, closed first: {closed_first}");
+                let (fixture, place) = window_to_move_up(fill);
+                fixture.move_cursor(low_cursor(fill));
+                fixture.enter_field(1, "normal");
+                fixture.wait(A_WHILE);
+                let lifted = fixture.place(1);
+                assert!(lifted.1 < place.1, "not moved up, {case}");
+                fixture.open_popup(1);
+                if menu {
+                    fixture.leave_field();
+                }
+                fixture.wait(A_WHILE);
+                if closed_first {
+                    fixture.close_popup(1);
+                    if menu {
+                        fixture.enter_field(1, "normal");
+                    }
+                    fixture.wait(A_WHILE);
+                    assert!(fixture.shown(), "no keyboard after the popup, {case}");
+                    assert_eq!(fixture.place(1), lifted, "after the popup, {case}");
+                }
+                fixture.compositor().set_input_method_connected(true);
+                fixture.wait(A_WHILE);
+                assert!(!fixture.shown(), "the keyboard is still there, {case}");
+                if !closed_first {
+                    assert_eq!(fixture.place(1), if menu { lifted } else { place }, "with the popup, {case}");
+                    fixture.close_popup(1);
+                    fixture.wait(A_WHILE);
+                }
+                assert_eq!(fixture.place(1), place, "in the end, {case}");
             }
-            fixture.wait(A_WHILE);
-            fixture.compositor().set_input_method_connected(true);
-            fixture.wait(A_WHILE);
-            assert!(!fixture.shown(), "the keyboard is still there");
-            assert_eq!(fixture.place(1), if menu { lifted } else { place }, "{case}");
-            fixture.close_popup(1);
-            fixture.wait(A_WHILE);
-            assert_eq!(fixture.place(1), place, "after the popup, {case}");
         }
     }
 }
