@@ -150,8 +150,8 @@ struct Source {
     shm: Option<ShmLayout>,
     /// The buffer if that was one on the GPU, whose texture the image borrows, unless it is a copy.
     gpu: Option<ObjectId>,
-    /// If the image is a copy of a part of that buffer, or upright unlike the buffer: what was
-    /// drawn, and what [`attached_buffers`] told then.
+    /// If the image is a copy of a part of that buffer, or upright unlike the buffer, or if that is
+    /// in NV12: what was drawn, and what [`attached_buffers`] told then.
     drawn: Option<(GpuPart, usize)>,
 }
 
@@ -1824,11 +1824,10 @@ impl State {
                 // though, so it has to be told.
                 let mut image = match importer {
                     Some(importer) if *rendering => {
-                        let image = importer.import(buffer);
-                        if image.is_some() {
+                        if importer.import(buffer) {
                             gpu_buffers.insert(id.clone(), content.clone());
                         }
-                        image
+                        importer.image(&content)
                     }
                     Some(importer) => {
                         *needs_redraw = true;
@@ -1838,7 +1837,7 @@ impl State {
                     None => None,
                 };
                 if let Some(importer) = importer {
-                    // Only of a surface that does not show all of its buffer the way it is.
+                    // Only of a surface that does not show all of its buffer the way it is, or NV12.
                     let part = importer.part_to_draw(&content, &data);
                     source.drawn = part.map(|part| (part, attached_buffers(states)));
                     if source.drawn.is_some() && images.get(&id).is_some_and(|(seen, _)| *seen == source) {
@@ -1868,7 +1867,11 @@ impl State {
                                 return Some(Err(reason));
                             }
                             // Shown whole and the way it is, which is better than nothing.
-                            Err(None) => source.drawn = None,
+                            Err(None) if image.is_some() => source.drawn = None,
+                            // Nothing else can be shown of NV12: as if the import had failed.
+                            Err(None) => {
+                                gpu_buffers.remove(&id);
+                            }
                         }
                     }
                 }

@@ -217,8 +217,9 @@ fn is_turned(transform: Transform) -> bool {
     matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270)
 }
 
-/// What a surface shows of a buffer on the GPU, if that is not all of it the way it is: Slint can
-/// only show such a buffer whole, so this is drawn into a texture of our own (`crate::gpu_pass`).
+/// What a surface shows of a buffer on the GPU, if that has to be drawn into a texture of our own
+/// (`crate::gpu_pass`). Slint can show such a buffer only whole and the way it is, and one in NV12
+/// not at all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuPart {
     /// The width and height of the buffer.
@@ -231,17 +232,33 @@ pub struct GpuPart {
 impl GpuPart {
     /// `size` is that of the buffer. `None` if the buffer is to be shown whole and the way it is.
     pub fn of(surface: &RendererSurfaceState, size: (u32, u32)) -> Option<Self> {
-        let in_buffer = |size| source_in_buffer(surface, size);
-        let source = in_buffer((i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?));
-        Self::new(source, surface.buffer_transform(), size)
+        Self::new(Self::source_of(surface, size)?, surface.buffer_transform(), size)
+    }
+
+    /// Like [`Self::of`], but also for a buffer that is shown whole and the way it is. `None` only if
+    /// there is nothing to be seen.
+    pub fn or_whole(surface: &RendererSurfaceState, size: (u32, u32)) -> Option<Self> {
+        Self::new_or_whole(Self::source_of(surface, size)?, surface.buffer_transform(), size)
+    }
+
+    /// [`source_in_buffer`], or `None` for a size that no buffer has.
+    fn source_of(surface: &RendererSurfaceState, size: (u32, u32)) -> Option<Option<Rectangle<f64, BufferCoord>>> {
+        Some(source_in_buffer(surface, (i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?)))
     }
 
     fn new(source: Option<Rectangle<f64, BufferCoord>>, transform: Transform, size: (u32, u32)) -> Option<Self> {
-        let (width, height) = (i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?);
-        let part = shown_part(width, height, source);
-        let is_whole = part == shown_part(width, height, None);
+        let whole = Self::new_or_whole(None, Transform::Normal, size);
+        Self::new_or_whole(source, transform, size).filter(|part| Some(*part) != whole)
+    }
+
+    fn new_or_whole(
+        source: Option<Rectangle<f64, BufferCoord>>,
+        transform: Transform,
+        size: (u32, u32),
+    ) -> Option<Self> {
+        let part = shown_part(i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?, source);
         let is_empty = part.width() == 0 || part.height() == 0;
-        (!is_empty && (!is_whole || transform != Transform::Normal)).then_some(Self { buffer: size, part, transform })
+        (!is_empty).then_some(Self { buffer: size, part, transform })
     }
 
     /// The width and height of what is shown, upright, in pixels of the buffer.

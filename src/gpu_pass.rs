@@ -134,7 +134,6 @@ pub enum Matrix {
 impl Matrix {
     /// The one to take for a buffer whose client did not say: BT.709 if it is at least 1280 wide
     /// or more than 576 high, as high definition is, and BT.601 otherwise. mpv has the same rule.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn for_size((width, height): (u32, u32)) -> Self {
         if width >= 1280 || height > 576 {
             Self::Bt709
@@ -307,9 +306,14 @@ impl Pass {
     /// # Safety
     ///
     /// The context the pass was created with has to be current.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub unsafe fn prepare_nv12(&self) -> Result<(), String> {
         self.nv12_program(NV12_FRAGMENT_SHADER).map(|_| ())
+    }
+
+    /// As if the driver did not take the shaders for NV12.
+    #[cfg(test)]
+    pub fn break_nv12(&self) {
+        assert!(self.nv12.set(Err("broken by a test".to_string())).is_ok(), "they are compiled already");
     }
 
     /// `shader` only counts the first time.
@@ -357,7 +361,6 @@ impl Pass {
     /// # Safety
     ///
     /// See [`Self::draw`], for both textures.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub unsafe fn draw_nv12(
         &self,
         source: &Nv12Source,
@@ -1164,7 +1167,7 @@ pub mod tests {
 
     #[derive(Debug, PartialEq)]
     pub struct Picture {
-        size: (u32, u32),
+        pub size: (u32, u32),
         pub pixels: Vec<[u8; 4]>,
     }
 
@@ -1208,7 +1211,7 @@ pub mod tests {
 
     /// A part of a picture, in pixels.
     #[derive(Clone, Copy, Debug)]
-    struct Part {
+    pub struct Part {
         left: f64,
         top: f64,
         right: f64,
@@ -1216,16 +1219,16 @@ pub mod tests {
     }
 
     impl Part {
-        const fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
+        pub const fn new(left: f64, top: f64, right: f64, bottom: f64) -> Self {
             Self { left, top, right, bottom }
         }
 
-        fn whole((width, height): (u32, u32)) -> Self {
+        pub fn whole((width, height): (u32, u32)) -> Self {
             Self::new(0.0, 0.0, width.into(), height.into())
         }
 
         /// The point in the picture for one in the copy, which is given in fractions.
-        fn point(self, orientation: Orientation, u: f64, v: f64) -> (f64, f64) {
+        pub fn point(self, orientation: Orientation, u: f64, v: f64) -> (f64, f64) {
             let (x, y) = orientation(u, v);
             (self.left + x * (self.right - self.left), self.top + y * (self.bottom - self.top))
         }
@@ -1239,10 +1242,10 @@ pub mod tests {
     }
 
     /// Where a point of the copy is in the part, both in fractions.
-    type Orientation = fn(f64, f64) -> (f64, f64);
+    pub type Orientation = fn(f64, f64) -> (f64, f64);
 
     /// All eight, and whether width and height change places.
-    const ORIENTATIONS: [(&str, bool, Orientation); 8] = [
+    pub const ORIENTATIONS: [(&str, bool, Orientation); 8] = [
         ("as it is", false, |u, v| (u, v)),
         ("turned by 90 degrees", true, |u, v| (v, 1.0 - u)),
         ("turned by 180 degrees", false, |u, v| (1.0 - u, 1.0 - v)),
@@ -1744,14 +1747,14 @@ pub mod tests {
 
     /// A picture in NV12: Y in the first number of the one, Cb and Cr in the first two of the
     /// other.
-    struct Nv12Picture {
-        luma: Picture,
-        chroma: Picture,
-        matrix: Matrix,
+    pub struct Nv12Picture {
+        pub luma: Picture,
+        pub chroma: Picture,
+        pub matrix: Matrix,
     }
 
     impl Nv12Picture {
-        fn new(size: (u32, u32), luma: impl Fn(u32, u32) -> u8, chroma: impl Fn(u32, u32) -> [u8; 2]) -> Self {
+        pub fn new(size: (u32, u32), luma: impl Fn(u32, u32) -> u8, chroma: impl Fn(u32, u32) -> [u8; 2]) -> Self {
             let luma = Picture::new(size, |x, y| [luma(x, y), 0, 0, 0]);
             let chroma = Picture::new((size.0.div_ceil(2), size.1.div_ceil(2)), |x, y| {
                 let [cb, cr] = chroma(x, y);
@@ -1778,7 +1781,7 @@ pub mod tests {
         }
 
         /// The colour at a point of the picture, as [`Picture::interpolated`] has it.
-        fn color(&self, x: f64, y: f64, part: Part) -> [f64; 3] {
+        pub fn color(&self, x: f64, y: f64, part: Part) -> [f64; 3] {
             let half = Part::new(part.left / 2.0, part.top / 2.0, part.right / 2.0, part.bottom / 2.0);
             let [luma, ..] = self.luma.interpolated(x, y, part);
             let [cb, cr, ..] = self.chroma.interpolated(x / 2.0, y / 2.0, half);
@@ -1796,7 +1799,7 @@ pub mod tests {
         color.map(|value| value.clamp(0.0, 255.0))
     }
 
-    fn assert_close(color: [u8; 4], expected: [f64; 3], tolerance: f64, what: &str) {
+    pub fn assert_close(color: [u8; 4], expected: [f64; 3], tolerance: f64, what: &str) {
         let close =
             color.iter().zip(expected).all(|(color, expected)| (f64::from(*color) - expected).abs() <= tolerance);
         assert!(close && color[3] == 255, "{what}: {color:?} instead of {expected:?}");
@@ -1837,7 +1840,7 @@ pub mod tests {
 
     /// Mesa's software rasterizer rounds what it interpolates to whole steps, so Y, Cb and Cr can
     /// be off by one each. The conversion makes at most 1.2 and 2.1 of that, and rounds again.
-    const NV12_INTERPOLATED: f64 = 3.8;
+    pub const NV12_INTERPOLATED: f64 = 3.8;
 
     #[test]
     fn nv12_colours() {
