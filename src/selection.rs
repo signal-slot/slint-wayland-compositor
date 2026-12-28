@@ -322,6 +322,13 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
             }
             state.detach_press(origin, (*serial).into());
         }
+        let request = match request {
+            wl_data_device::Request::StartDrag { source, origin, icon, serial } => {
+                let origin = state.lasting_origin(origin);
+                wl_data_device::Request::StartDrag { source, origin, icon, serial }
+            }
+            other => other,
+        };
         let is_selection = matches!(request, wl_data_device::Request::SetSelection { .. });
         if let wl_data_device::Request::SetSelection { source, .. } = &request {
             state.offers.selection_asked_for(source.as_ref().map(Resource::id));

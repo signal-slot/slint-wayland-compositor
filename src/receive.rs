@@ -49,7 +49,7 @@ use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, 
 use smithay::reexports::wayland_server::protocol::wl_data_device::WlDataDevice;
 use smithay::reexports::wayland_server::protocol::wl_data_device_manager::DndAction;
 use smithay::reexports::wayland_server::protocol::wl_data_offer::{self, WlDataOffer};
-use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
+use smithay::reexports::wayland_server::protocol::wl_data_source::{self, WlDataSource};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::SERIAL_COUNTER;
@@ -354,6 +354,14 @@ impl Offers {
         self.drag_actions = None;
     }
 
+    /// The target got the drop, and is to say when it has finished. To be called before
+    /// [`Offers::drag_ended`].
+    pub fn drag_dropped(&self) {
+        if let Some(actions) = &self.drag_actions {
+            actions.chosen.lock().unwrap().dropped = true;
+        }
+    }
+
     /// It was dropped, or is over without that. What becomes of the source is up to its client then.
     pub fn drag_ended(&mut self) {
         self.drag = None;
@@ -607,6 +615,8 @@ struct Chosen {
     held: Option<HeldAction>,
     /// The drag has left the client without a drop: what it says does not matter anymore.
     left: bool,
+    /// The target got the drop, and the source waits to hear what became of it.
+    dropped: bool,
     finished: bool,
 }
 
@@ -620,7 +630,7 @@ struct HeldAction {
 
 impl DragActions {
     fn new(source: WlDataSource) -> Self {
-        let chosen = Chosen { told: DndAction::empty(), held: None, left: false, finished: false };
+        let chosen = Chosen { told: DndAction::empty(), held: None, left: false, dropped: false, finished: false };
         Self { source, chosen: Mutex::new(chosen) }
     }
 
@@ -697,6 +707,19 @@ impl DragActions {
         let mut chosen = self.chosen.lock().unwrap();
         chosen.left = true;
         chosen.held = None;
+    }
+
+    /// To be called when an offer of this client was destroyed. smithay tells the source that nothing
+    /// comes of the drop if the client asks for that, but not if it disconnects.
+    fn offer_gone(&self, client: &ClientId) {
+        let mut chosen = self.chosen.lock().unwrap();
+        let is_waiting = std::mem::take(&mut chosen.dropped) && !chosen.finished;
+        // Not if the source goes with it, nor one that does not know of these events.
+        let to_be_told = self.source.client().is_some_and(|source| source.id() != *client)
+            && self.source.version() >= wl_data_source::EVT_DND_DROP_PERFORMED_SINCE;
+        if is_waiting && to_be_told {
+            self.source.cancelled();
+        }
     }
 }
 
@@ -808,6 +831,11 @@ impl ObjectData<State> for CheckedOffer {
                 drag.finish(handle, state);
                 request
             }
+            (Some(drag), wl_data_offer::REQ_DESTROY_OPCODE) => {
+                // smithay tells the source.
+                drag.chosen.lock().unwrap().dropped = false;
+                request
+            }
             _ => request,
         };
         let is_answer = request.sender_id.interface().name == WlDataOffer::interface().name
@@ -820,6 +848,9 @@ impl ObjectData<State> for CheckedOffer {
     }
 
     fn destroyed(self: Arc<Self>, handle: &Handle, state: &mut State, client: ClientId, offer: ObjectId) {
-        self.offer.clone().destroyed(handle, state, client, offer);
+        self.offer.clone().destroyed(handle, state, client.clone(), offer);
+        if let Some(drag) = &self.drag {
+            drag.offer_gone(&client);
+        }
     }
 }
