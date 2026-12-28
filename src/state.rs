@@ -1046,9 +1046,10 @@ impl State {
         self.mark_all_dirty();
         self.cursor_changed = true;
         self.drag_changed = true;
-        // It gets as long to answer as the one before had.
+        // It gets as long to answer, and to save the size from before, as the one before had.
         for entry in &mut self.toplevels {
             entry.unanswered = entry.unanswered.map(|_| false);
+            entry.size_before_filling = entry.size_before_filling.map(|(size, _)| (size, false));
         }
         self.refresh();
         if self.dragging {
@@ -3690,8 +3691,10 @@ impl State {
         let is_changed = (before.0, before.1) != (entry.maximized, entry.fullscreen);
         if !is_pending {
             entry.unanswered = None;
-        } else if !send && is_changed && entry.announced && toplevel.is_initial_configure_sent() {
+        } else if !send && is_changed && toplevel.is_initial_configure_sent() {
             // The UI is told, so it can answer. Asking for the same again does not put it off.
+            // A window it does not know yet is held, too: an activation or a decoration mode that
+            // comes with the first content would send the change ahead of the announcement.
             entry.unanswered = Some(false);
         }
         let toplevel = entry.toplevel();
