@@ -158,6 +158,8 @@ pub struct State {
     cursor: Option<wl_surface::WlSurface>,
     /// Serial of the last time the keyboard came to the window.
     pub keyboard_serial: u32,
+    /// Serial of the last key that went down or up.
+    pub key_serial: u32,
     activation: Option<xdg_activation_v1::XdgActivationV1>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -1295,6 +1297,7 @@ impl Client {
             pointer_serial: 0,
             cursor: None,
             keyboard_serial: 0,
+            key_serial: 0,
             activation: None,
             data_device_manager: None,
             data_device: None,
@@ -1621,7 +1624,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 log.selections_and_keyboard.push("keyboard");
             }
             wl_keyboard::Event::Leave { .. } => log.keyboard_focus = false,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(key_state), .. } => {
+                state.key_serial = serial;
                 log.keys.push((key, key_state == wl_keyboard::KeyState::Pressed));
                 let before = log.pointer.len();
                 log.pointer_before_keys.push(before);

@@ -20,6 +20,7 @@ mod drag_feedback;
 mod drag_goes_on;
 mod drag_leave;
 mod drag_rest;
+mod drag_serial;
 mod dropping;
 mod fill_size;
 mod fixed_size;
@@ -4099,6 +4100,16 @@ const TESTS: &[(&str, fn())] = &[
         "old_drags_pointer_that_left_does_not_come_back_after_a_drag",
         old_drags::pointer_that_left_does_not_come_back_after_a_drag,
     ),
+    ("drag_serial_begins_with_a_key_since_the_press", drag_serial::begins_with_a_key_since_the_press),
+    (
+        "drag_serial_begins_with_a_key_since_the_press_in_a_menu",
+        drag_serial::begins_with_a_key_since_the_press_in_a_menu,
+    ),
+    ("drag_serial_older_than_the_press", drag_serial::older_than_the_press),
+    ("drag_serial_from_the_future", drag_serial::from_the_future),
+    ("drag_serial_after_the_release", drag_serial::after_the_release),
+    ("drag_serial_of_a_client_without_the_press", drag_serial::of_a_client_without_the_press),
+    ("drag_serial_of_a_press_that_became_a_move", drag_serial::of_a_press_that_became_a_move),
     ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
     ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),
     ("stacking_of_unknown_toplevels_does_no_harm", stacking_of_unknown_toplevels_does_no_harm),

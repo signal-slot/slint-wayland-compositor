@@ -536,6 +536,8 @@ pub struct State {
     /// then has no grab of its own: see `detach_press()`. Until the button is up, or the press
     /// becomes a move or resize.
     menu_press: Option<(Serial, u32)>,
+    /// The serial of that press, in a menu or not, for as long: see `press_named_by()`.
+    press_serial: Option<Serial>,
     /// Who may open a menu because of the pointer.
     used_with_pointer: crate::popups::UsedWithPointer,
     /// The toplevel the pointer was taken from for a move or resize, until the pointer is
@@ -711,6 +713,7 @@ impl State {
             buttons_down: HashSet::new(),
             pressed_toplevel: None,
             menu_press: None,
+            press_serial: None,
             used_with_pointer: Default::default(),
             pointer_taken_from: None,
             held_pointer: None,
@@ -2711,6 +2714,7 @@ impl State {
     fn take_pointer_from(&mut self, surface: &WlSurface) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         self.menu_press = None;
+        self.press_serial = None;
         self.release_pointer();
         // The popup with the text field stays when it is the on-screen keyboard that is moved.
         if !self.popup_of_another_client_grabs(surface) {
@@ -2784,11 +2788,13 @@ impl State {
             let in_menu = self.open_menu().is_some()
                 && focus.as_ref().is_some_and(|surface| !self.popup_of_another_client_grabs(surface));
             self.menu_press = in_menu.then_some((event.serial, button));
+            self.press_serial = Some(event.serial);
             self.pressed_toplevel = focus.map_or(self.pointer_taken_from, |surface| self.toplevel_of(&surface));
         }
         if self.buttons_down.is_empty() {
             self.pressed_toplevel = None;
             self.menu_press = None;
+            self.press_serial = None;
             self.drag_given_up = false;
             for entry in self.toplevels.iter_mut().filter(|t| t.moving) {
                 entry.moving = false;
@@ -3531,6 +3537,15 @@ impl State {
         own && !self.drag_given_up && !self.has_drag_grab()
     }
 
+    /// The serial of the press that is going on, for a request that names one from since then: GTK
+    /// names that of the last event it got, which can be a key. Not for one from before the press, nor
+    /// for one that nobody was told yet. Which client got that event is not known, so this is only for
+    /// requests of the client with the press.
+    fn press_named_by(&self, serial: Serial) -> Option<Serial> {
+        let is_since = |press: &Serial| serial.is_no_older_than(press) && serial < SERIAL_COUNTER.next_serial();
+        self.press_serial.filter(is_since)
+    }
+
     /// Has the press that is going on forget its surface, which a client is about to start a drag
     /// with, see `crate::drag_press`. With the wrong serial it is left alone, as smithay does not
     /// start the drag then.
@@ -3539,16 +3554,20 @@ impl State {
     /// serial the menu was opened with. The client names that of the press, as the protocol has it.
     /// The grab of the menu ends, which closes it: it promises the client the pointer, which it does
     /// not get during a drag.
+    ///
+    /// A serial from since the press will do as well (`press_named_by()`): the grab made here has the serial
+    /// of the request, which is what smithay compares.
     pub fn detach_press(&mut self, origin: &WlSurface, serial: Serial) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         // Nothing if its client has closed the menu since, and the pointer has moved.
         let of_menu = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>().is_some());
-        let press = if pointer.has_grab(serial) {
+        let named = if pointer.has_grab(serial) { serial } else { self.press_named_by(serial).unwrap_or(serial) };
+        let press = if pointer.has_grab(named) {
             pointer.grab_start_data()
         } else {
             // An input method can have opened a menu of its own since, which is left alone.
             let is_free = of_menu != Some(false) && !self.popup_of_another_client_grabs(origin);
-            let press = self.menu_press.filter(|(pressed, _)| *pressed == serial && is_free);
+            let press = self.menu_press.filter(|(pressed, _)| *pressed == named && is_free);
             press.map(|(_, button)| GrabStartData { focus: None, button, location: pointer.current_location() })
         };
         let Some(press) = press else { return };
