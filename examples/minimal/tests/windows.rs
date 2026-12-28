@@ -223,6 +223,92 @@ fn window_larger_than_the_desk() {
     assert_eq!(fixture.frame(1), (0.0, 0.0));
 }
 
+/// What the buttons of title bars have called, in order.
+fn pressed_buttons(fixture: &Fixture) -> Rc<RefCell<Vec<(&'static str, i32)>>> {
+    let pressed = Rc::<RefCell<Vec<_>>>::default();
+    let global = fixture.ui.global::<WaylandCompositor>();
+    let told = pressed.clone();
+    global.on_set_minimized(move |id, _| told.borrow_mut().push(("minimize", id)));
+    let told = pressed.clone();
+    global.on_set_maximized(move |id, _| told.borrow_mut().push(("maximize", id)));
+    let told = pressed.clone();
+    global.on_close(move |id| told.borrow_mut().push(("close", id)));
+    pressed
+}
+
+/// Clicks where the three buttons are in a title bar that ends at `end`, and expects them.
+fn assert_buttons(fixture: &Fixture, pressed: &RefCell<Vec<(&'static str, i32)>>, id: i32, end: f32) {
+    let y = fixture.frame(id).1 + BAR / 2.0;
+    for (from_end, button) in [(63.0, "minimize"), (39.0, "maximize"), (15.0, "close")] {
+        pressed.borrow_mut().clear();
+        fixture.click(end - from_end, y);
+        assert_eq!(*pressed.borrow(), [(button, id)], "{button} of a title bar that ends at {end}");
+    }
+}
+
+fn buttons_of_a_window_that_fits_are_at_its_right_edge() {
+    let fixture = Fixture::new();
+    let pressed = pressed_buttons(&fixture);
+    fixture.open(toplevel(1, 320.0, 240.0));
+    assert_buttons(&fixture, &pressed, 1, 48.0 + 320.0);
+    // Narrower than the least width of a title bar.
+    fixture.draw(1, 100.0, 240.0);
+    assert_buttons(&fixture, &pressed, 1, 48.0 + 100.0);
+}
+
+fn buttons_of_a_wide_window_are_on_the_screen() {
+    let fixture = Fixture::new();
+    let pressed = pressed_buttons(&fixture);
+    fixture.open(toplevel(1, 1600.0, 1000.0));
+    assert_eq!(fixture.frame(1), (0.0, 0.0));
+    assert_buttons(&fixture, &pressed, 1, DESK.0);
+
+    // Restored from maximized, where it is as wide as the desk.
+    fixture.maximize(1, true);
+    fixture.draw(1, DESK.0, DESK.1 - BAR);
+    assert_buttons(&fixture, &pressed, 1, DESK.0);
+    fixture.maximize(1, false);
+    fixture.draw(1, 1600.0, 1000.0);
+    assert_buttons(&fixture, &pressed, 1, DESK.0);
+}
+
+fn buttons_stay_on_the_screen_while_a_window_is_moved() {
+    let fixture = Fixture::new();
+    let pressed = pressed_buttons(&fixture);
+    fixture.open(toplevel(1, 1600.0, 900.0));
+
+    // Taken just left of the buttons, which come to be under the pointer on the way.
+    let taken = DESK.0 - 80.0;
+    fixture.press(taken, 14.0);
+    fixture.pointer(taken + 50.0, 14.0);
+    assert_eq!(fixture.frame(1), (50.0, 0.0));
+    // The drag goes on, and letting go over a button does not press it.
+    fixture.pointer(taken + 60.0, 114.0);
+    assert_eq!(fixture.frame(1), (60.0, 100.0));
+    fixture.release(taken + 60.0, 114.0);
+    assert_eq!(*pressed.borrow(), []);
+    assert_buttons(&fixture, &pressed, 1, DESK.0);
+
+    // To the left, past where the whole window fits and back over the left edge.
+    fixture.press(200.0, 114.0);
+    fixture.pointer(100.0, 114.0);
+    fixture.release(100.0, 114.0);
+    assert_eq!(fixture.frame(1), (-40.0, 100.0));
+    assert_buttons(&fixture, &pressed, 1, DESK.0);
+    fixture.press(600.0, 114.0);
+    fixture.pointer(100.0, 114.0);
+    fixture.release(100.0, 114.0);
+    assert_eq!(fixture.frame(1), (-540.0, 100.0));
+    assert_buttons(&fixture, &pressed, 1, 1600.0 - 540.0);
+
+    // So far to the right that the least width of the title bar is left.
+    fixture.press(100.0, 114.0);
+    fixture.pointer(100.0 + 540.0 + DESK.0 - 130.0, 114.0);
+    fixture.release(100.0 + 540.0 + DESK.0 - 130.0, 114.0);
+    assert_eq!(fixture.frame(1), (DESK.0 - 130.0, 100.0));
+    assert_buttons(&fixture, &pressed, 1, DESK.0);
+}
+
 fn a_window_does_not_jump() {
     let fixture = Fixture::new();
     fixture.open(toplevel(1, 320.0, 240.0));
@@ -333,6 +419,9 @@ const TESTS: &[(&str, fn())] = &[
     ("small_first_window", small_first_window),
     ("large_window_is_moved_inside", large_window_is_moved_inside),
     ("window_larger_than_the_desk", window_larger_than_the_desk),
+    ("buttons_of_a_window_that_fits_are_at_its_right_edge", buttons_of_a_window_that_fits_are_at_its_right_edge),
+    ("buttons_of_a_wide_window_are_on_the_screen", buttons_of_a_wide_window_are_on_the_screen),
+    ("buttons_stay_on_the_screen_while_a_window_is_moved", buttons_stay_on_the_screen_while_a_window_is_moved),
     ("a_window_does_not_jump", a_window_does_not_jump),
     ("window_that_starts_maximized", window_that_starts_maximized),
     ("window_that_starts_maximized_and_draws_at_once", window_that_starts_maximized_and_draws_at_once),
