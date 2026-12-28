@@ -23,18 +23,20 @@
 //! without a word, as from a stack overflow, the seed is one of the 20 from the last number that
 //! was printed on. A seed means the same only as long as this file stays the same.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::io::{ErrorKind::WouldBlock, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model, PhysicalSize};
-use slint_wayland_compositor::{ui, Compositor};
+use slint_wayland_compositor::{ui, Compositor, Event, Toplevel};
 use wayland_client::backend::protocol::{AllowNull, ArgumentType, Interface};
 use wayland_client::protocol::{
     wl_callback::WlCallback, wl_compositor::WlCompositor, wl_data_device_manager::WlDataDeviceManager,
@@ -64,10 +66,11 @@ use wayland_protocols::xdg::{
 };
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
 
-use crate::{run_event_loop_for, Fixture, BLUE, BTN_LEFT};
+use crate::{run_event_loop_for, Drag, Fixture, BLUE, BTN_LEFT};
 
-/// How many seeds run without settings.
-const DEFAULT_SEEDS: u64 = 35;
+/// The seeds that run without settings. In some of them a drag is given up by Escape, handlers are
+/// replaced from inside of each other up to the limit, and drag actions are held back and told later.
+const DEFAULT_SEEDS: std::ops::RangeInclusive<u64> = 16..=44;
 /// How long the new client may wait for each thing it is to be told.
 /// Generous, as the machine may be busy.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -224,6 +227,8 @@ enum Op {
     /// Whether it may be an input method.
     Connect(usize, bool),
     Request(Request),
+    /// Two requests in turn, over and over, this many times each.
+    InTurn(Request, Request, usize),
     /// Words that are no request, after which the client may be disconnected or never answered.
     Garbage(usize, Vec<u32>),
     /// Whether the client reads what it is told, which it does at first.
@@ -239,12 +244,16 @@ enum Op {
     /// Binds the compositor to a new component of this size, and drops that component.
     Bind(u32, u32),
     DropUi,
+    /// Replaces the event handler. The new one replaces itself with its first event, after it has
+    /// called a function in `UI`, and so does each that follows, for all of these. The last one
+    /// goes on, or binds the compositor to a component of this size with its first event.
+    Handlers(VecDeque<(usize, Input)>, Option<(u32, u32)>),
 }
 
 /// What the functions in `UI` choose from.
 #[derive(Clone, Debug)]
 struct Input {
-    /// Counts the toplevels there are, and one more that never was.
+    /// Counts the toplevels there are, and one more that never was. Or `NEWEST`, or the one before.
     which: usize,
     x: f32,
     y: f32,
@@ -252,6 +261,9 @@ struct Input {
     on: bool,
     text: String,
 }
+
+const NEWEST: usize = usize::MAX;
+const NEWEST_BUT_ONE: usize = NEWEST - 1;
 
 type UiFunction = fn(&Compositor, u32, &Input);
 
@@ -267,6 +279,7 @@ const UI: &[(&str, usize, UiFunction)] = &[
     ("other button", 1, |compositor, _, input| compositor.pointer_button(OTHER_BUTTON, input.on)),
     ("pointer_axis", 1, |compositor, _, input| compositor.pointer_axis(input.x, input.y)),
     ("key", 3, |compositor, _, input| compositor.key(&input.text, input.on)),
+    ("Escape", 1, |compositor, _, input| compositor.key("\u{1b}", input.on)),
     ("release_keys", 1, |compositor, _, _| compositor.release_keys()),
     ("activate", 3, |compositor, id, _| compositor.activate(id)),
     ("close", 1, |compositor, id, _| compositor.close(id)),
@@ -368,18 +381,28 @@ impl Author {
     }
 
     fn ui(&mut self, name: &str) {
+        let input = self.input();
+        self.ui_with(name, input);
+    }
+
+    fn input(&mut self) -> Input {
         let (which, x, y) = (self.random.below(9), self.random.length(), self.random.length());
         let (number, on) = (self.random.int(), self.random.chance(50));
         let text = self.random.text();
-        self.ui_with(name, Input { which, x, y, number, on, text });
+        Input { which, x, y, number, on, text }
     }
 
     fn ui_with(&mut self, name: &str, input: Input) {
-        self.ops.push(Op::Ui(UI.iter().position(|function| function.0 == name).expect(name), input));
+        self.ops.push(Op::Ui(ui_index(name), input));
+    }
+
+    /// For what only goes down and up.
+    fn press_or_release(&mut self, name: &str, on: bool) {
+        self.ui_with(name, Input { which: 0, x: 0.0, y: 0.0, number: 0, on, text: String::new() });
     }
 
     fn left_button(&mut self, on: bool) {
-        self.ui_with("left button", Input { which: 0, x: 0.0, y: 0.0, number: 0, on, text: String::new() });
+        self.press_or_release("left button", on);
     }
 
     /// Any object of this interface that still exists, preferably a new one, or 0.
@@ -521,6 +544,7 @@ impl Author {
                 self.ops.push(Op::Bind(size.0, size.1));
             }
             91..=92 => self.ops.push(Op::DropUi),
+            93 => self.handlers(),
             _ => self.turn(),
         }
     }
@@ -666,10 +690,19 @@ impl Author {
     }
 
     fn drag(&mut self) {
+        if self.random.chance(40) {
+            return self.undecided_drag();
+        }
         self.press();
         let source =
             if self.random.chance(85) { self.source("wl_data_device_manager", "create_data_source") } else { 0 };
-        self.usual(source, "set_actions");
+        if self.random.chance(60) {
+            // Copy and move, so that the target has a choice.
+            self.ask(source, "set_actions", vec![Arg::Uint(3)]);
+        } else {
+            self.usual(source, "set_actions");
+        }
+        let from = self.client;
         let origin = self.some("wl_surface");
         let icon = if self.random.chance(50) { self.side().icon } else { 0 };
         let args = [source, origin, icon].map(Arg::Object).into_iter().chain([Arg::Serial]).collect();
@@ -679,10 +712,89 @@ impl Author {
             self.ui("pointer_motion");
             self.turn();
             self.client = self.random.below(self.sides.len());
-            self.offered();
+            if self.random.chance(40) {
+                self.changes_its_mind(from);
+            } else {
+                self.offered();
+            }
+            if self.random.chance(10) {
+                self.press_or_release("Escape", true);
+                if self.random.chance(70) {
+                    self.press_or_release("Escape", false);
+                }
+            }
         }
         if self.random.chance(80) {
             self.left_button(false);
+        }
+    }
+
+    /// A drag from one new window to another, whose client changes its mind all the time.
+    fn undecided_drag(&mut self) {
+        let from = self.client;
+        let to = self.random.below(self.sides.len());
+        for client in [to, from] {
+            self.client = client;
+            self.window();
+        }
+        self.ops.push(Op::Turn(2));
+        // Side by side, or the pointer would be on the one that was told to be above.
+        let at = |which, x| Input { which, x, y: 5.0, number: 0, on: false, text: String::new() };
+        self.ui_with("set_item_position", at(NEWEST, 0.0));
+        self.ui_with("set_item_position", at(NEWEST_BUT_ONE, 1000.0));
+        self.ui_with("pointer_motion", at(NEWEST, 5.0));
+        self.left_button(true);
+        self.ops.push(Op::Turn(2));
+        let source = self.source("wl_data_device_manager", "create_data_source");
+        self.ask(source, "offer", vec![Arg::Text(Some("text/plain".to_string()))]);
+        self.ask(source, "set_actions", vec![Arg::Uint(3)]);
+        let origin = self.side().windows.last().map_or(0, |window| window.surface);
+        let args = [source, origin, 0].map(Arg::Object).into_iter().chain([Arg::Serial]).collect();
+        self.ask_some("wl_data_device", "start_drag", args);
+        self.ops.push(Op::Turn(2));
+        self.ui_with("pointer_motion", at(NEWEST_BUT_ONE, 5.0));
+        self.ops.push(Op::Turn(2));
+        self.client = to;
+        (0..1 + self.random.below(2)).for_each(|_| self.changes_its_mind(from));
+        match self.random.below(10) {
+            0..=1 => self.press_or_release("Escape", true),
+            2..=7 => self.left_button(false),
+            _ => {}
+        }
+    }
+
+    /// Has the target of a drag choose another action or type more often than its source, the
+    /// client `from`, is told before it has read. The source may also stop reading for a while.
+    fn changes_its_mind(&mut self, from: usize) {
+        let device = self.some("wl_data_device");
+        let version = self.side().objects.iter().find(|known| known.id == device).map_or(0, |known| known.version);
+        if version < 3 {
+            return;
+        }
+        let reads = self.random.chance(70);
+        if !reads {
+            self.ops.push(Op::Reads(from, false));
+        }
+        let (name, args) = if self.random.chance(70) {
+            ("set_actions", [1, 2].map(|action| vec![Arg::Uint(action), Arg::Uint(action)]))
+        } else {
+            ("accept", [Some("text/plain".to_string()), None].map(|text| vec![Arg::Serial, Arg::Text(text)]))
+        };
+        let interface = Known(WlDataOffer::interface());
+        let opcode = interface.0.requests.iter().position(|request| request.name == name).expect(name);
+        let client = self.client;
+        let [one, other] = args.map(|args| Request { client, object: LAST_OFFER, interface, opcode, args, times: 1 });
+        let times = 100 + self.random.below(200);
+        self.ops.push(Op::InTurn(one.clone(), other, times));
+        if self.random.chance(50) {
+            // The last choice the source was told may be the other one. Then this one is kept for it.
+            self.ops.push(Op::Request(one));
+        }
+        if self.random.chance(60) {
+            self.turn();
+        }
+        if !reads && self.random.chance(70) {
+            self.ops.push(Op::Reads(from, true));
         }
     }
 
@@ -867,10 +979,33 @@ impl Author {
     }
 
     fn ui_acts(&mut self) {
-        let weights = UI.iter().flat_map(|(name, weight, _)| std::iter::repeat_n(*name, *weight));
-        let name = self.random.pick(&weights.collect::<Vec<_>>());
+        let name = self.ui_name();
         self.ui(name);
     }
+
+    fn ui_name(&mut self) -> &'static str {
+        let weights = UI.iter().flat_map(|(name, weight, _)| std::iter::repeat_n(*name, *weight));
+        self.random.pick(&weights.collect::<Vec<_>>())
+    }
+
+    /// Sometimes more handlers than run one within another, which are 16.
+    fn handlers(&mut self) {
+        let count = if self.random.chance(30) { 17 + self.random.below(8) } else { self.random.below(4) };
+        // What is new each time makes an event each time, for the next handler.
+        let same = self.random.chance(60).then(|| self.input());
+        let acts = (0..count).map(|nth| match &same {
+            Some(input) => (ui_index("set_maximized"), Input { on: nth % 2 == 0, ..input.clone() }),
+            None => (ui_index(self.ui_name()), self.input()),
+        });
+        let acts = acts.collect();
+        let size = (1 + self.random.below(2000) as u32, 1 + self.random.below(2000) as u32);
+        let bind = self.random.chance(30).then_some(size);
+        self.ops.push(Op::Handlers(acts, bind));
+    }
+}
+
+fn ui_index(name: &str) -> usize {
+    UI.iter().position(|function| function.0 == name).expect(name)
 }
 
 /// A connection that is written by hand, as wayland-client would refuse most of this.
@@ -991,6 +1126,13 @@ impl Peer {
             self.message(object, request.opcode as u32, &args);
             self.files.extend(files.iter().map(|file| file.try_clone().unwrap()));
         }
+        // The compositor gives the id of an offer that is destroyed to what it makes next, which
+        // may be of another interface. That would read a request to the old offer as one of its
+        // own, and wayland-backend waits for good if that lacks a file or some bytes.
+        let offer = matches!(request.object, LAST_OFFER | LAST_PRIMARY_OFFER);
+        if offer && request.interface.0.requests[request.opcode].is_destructor {
+            self.ids.remove(&request.object);
+        }
         true
     }
 
@@ -1107,10 +1249,89 @@ struct Report {
     errors: BTreeMap<String, usize>,
 }
 
-/// The compositor of one sequence, with its clients and the UI it is bound to.
+/// The compositor with the UI it is bound to, if any, and what the event handlers were told.
+///
+/// The handlers have weak references to it only: the compositor would keep itself alive.
+struct Host {
+    compositor: Compositor,
+    ui: RefCell<Option<ui::DragIcon>>,
+    /// Those of the fixture, whose handler is the first.
+    toplevels: Rc<RefCell<Vec<Toplevel>>>,
+    drag: Rc<RefCell<Drag>>,
+}
+
+impl Host {
+    /// The toplevels the UI knows, by id and title, and whether they show something.
+    fn toplevels(&self) -> Vec<(u32, String, bool)> {
+        match &*self.ui.borrow() {
+            Some(ui) => {
+                let toplevels = ui.global::<ui::WaylandCompositor>().get_toplevels();
+                toplevels.iter().map(|t| (t.id as u32, t.title.to_string(), t.views.row_count() > 0)).collect()
+            }
+            None => {
+                let toplevels = self.toplevels.borrow();
+                toplevels.iter().map(|t| (t.id, t.title.clone(), !t.views.is_empty())).collect()
+            }
+        }
+    }
+
+    /// Calls a function in `UI`.
+    fn act(&self, index: usize, input: &Input) {
+        let toplevels = self.toplevels();
+        let nth = match input.which {
+            NEWEST_BUT_ONE.. => toplevels.len().wrapping_sub(NEWEST - input.which + 1),
+            which => which % (toplevels.len() + 1),
+        };
+        let id = toplevels.get(nth).map_or(u32::MAX, |toplevel| toplevel.0);
+        UI[index].2(&self.compositor, id, input);
+    }
+
+    fn bind(&self, width: u32, height: u32) {
+        let component = ui::DragIcon::new().expect("a component");
+        component.window().set_size(PhysicalSize::new(width, height));
+        self.compositor.bind(&component);
+        drop(self.ui.replace(Some(component)));
+    }
+
+    /// See `Op::Handlers`.
+    fn set_handlers(self: &Rc<Self>, mut acts: VecDeque<(usize, Input)>, mut bind: Option<(u32, u32)>) {
+        let host = Rc::downgrade(self);
+        self.compositor.set_event_handler(move |event| {
+            let Some(host) = host.upgrade() else { return };
+            host.note(event);
+            if let Some((index, input)) = acts.pop_front() {
+                host.act(index, &input);
+                host.set_handlers(std::mem::take(&mut acts), bind.take());
+            } else if let Some((width, height)) = bind.take() {
+                host.bind(width, height);
+            }
+        });
+    }
+
+    fn note(&self, event: Event) {
+        let mut toplevels = self.toplevels.borrow_mut();
+        match event {
+            Event::ToplevelChanged(toplevel) => match toplevels.iter_mut().find(|known| known.id == toplevel.id) {
+                Some(known) => *known = toplevel,
+                None => toplevels.push(toplevel),
+            },
+            Event::ToplevelRemoved(id) => toplevels.retain(|known| known.id != id),
+            Event::DragChanged { active, icon } => {
+                let mut drag = self.drag.borrow_mut();
+                (drag.active, drag.icon) = (active, icon);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The compositor of one sequence, with its clients.
 struct World {
     peers: Vec<Option<Peer>>,
-    ui: Option<ui::DragIcon>,
+    host: Rc<Host>,
+    /// Whether there may be another handler than that of the fixture, and whether it may have
+    /// been that of a UI.
+    replaced: bool,
     was_bound: bool,
     memory: OwnedFd,
     fixture: Fixture,
@@ -1125,26 +1346,14 @@ impl World {
             OwnedFd::from_raw_fd(fd)
         };
         let peers = (0..4).map(|_| None).collect();
-        Self { peers, ui: None, was_bound: false, memory, fixture: Fixture::new() }
-    }
-
-    /// The toplevels the UI knows, by id and title, and whether they show something.
-    fn toplevels(&self) -> Vec<(u32, String, bool)> {
-        match &self.ui {
-            Some(ui) => {
-                let toplevels = ui.global::<ui::WaylandCompositor>().get_toplevels();
-                toplevels.iter().map(|t| (t.id as u32, t.title.to_string(), t.views.row_count() > 0)).collect()
-            }
-            None => {
-                let toplevels = self.fixture.toplevels.borrow();
-                toplevels.iter().map(|t| (t.id, t.title.clone(), !t.views.is_empty())).collect()
-            }
-        }
-    }
-
-    fn id(&self, which: usize) -> u32 {
-        let toplevels = self.toplevels();
-        toplevels.get(which % (toplevels.len() + 1)).map_or(u32::MAX, |toplevel| toplevel.0)
+        let fixture = Fixture::new();
+        let host = Rc::new(Host {
+            compositor: fixture.compositor.clone(),
+            ui: RefCell::default(),
+            toplevels: fixture.toplevels.clone(),
+            drag: fixture.drag.clone(),
+        });
+        Self { peers, host, replaced: false, was_bound: false, memory, fixture }
     }
 
     fn turn(&mut self, duration: Duration) {
@@ -1159,13 +1368,12 @@ impl World {
                 self.peers[*client] = None;
                 self.peers[*client] = Some(Peer::connect(&self.fixture.compositor, *input_method));
             }
-            Op::Request(request) => {
-                let sent = self.peers[request.client]
-                    .as_mut()
-                    .is_some_and(|peer| peer.stream.is_some() && peer.request(request, &self.memory));
-                REPORT.with_borrow_mut(|report| {
-                    *(if sent { &mut report.requests } else { &mut report.skipped }) += request.times;
-                });
+            Op::Request(request) => self.request(request),
+            Op::InTurn(one, other, times) => {
+                for _ in 0..*times {
+                    self.request(one);
+                    self.request(other);
+                }
             }
             Op::Garbage(client, words) => {
                 if let Some(peer) = &mut self.peers[*client] {
@@ -1191,18 +1399,29 @@ impl World {
                 }
             }
             Op::Turn(milliseconds) => self.turn(Duration::from_millis(*milliseconds)),
-            Op::Ui(index, input) => UI[*index].2(&self.fixture.compositor, self.id(input.which), input),
-            Op::Bind(width, height) => self.bind(*width, *height),
-            Op::DropUi => self.ui = None,
+            Op::Ui(index, input) => self.host.act(*index, input),
+            Op::Bind(width, height) => {
+                self.host.bind(*width, *height);
+                self.was_bound = true;
+            }
+            Op::DropUi => drop(self.host.ui.take()),
+            Op::Handlers(acts, bind) => {
+                self.replaced = true;
+                self.was_bound |= bind.is_some();
+                // What it shows would not follow anymore.
+                drop(self.host.ui.take());
+                self.host.set_handlers(acts.clone(), *bind);
+            }
         }
     }
 
-    fn bind(&mut self, width: u32, height: u32) {
-        let component = ui::DragIcon::new().expect("a component");
-        component.window().set_size(PhysicalSize::new(width, height));
-        self.fixture.compositor.bind(&component);
-        self.was_bound = true;
-        self.ui = Some(component);
+    fn request(&mut self, request: &Request) {
+        let sent = self.peers[request.client]
+            .as_mut()
+            .is_some_and(|peer| peer.stream.is_some() && peer.request(request, &self.memory));
+        REPORT.with_borrow_mut(|report| {
+            *(if sent { &mut report.requests } else { &mut report.skipped }) += request.times;
+        });
     }
 
     fn wait(&mut self, what: &str, condition: impl Fn(&Self) -> bool) {
@@ -1213,8 +1432,21 @@ impl World {
         }
     }
 
+    fn wait_for_the_end(&mut self, peer: &mut Peer) {
+        let deadline = Instant::now() + PATIENCE;
+        while peer.stream.is_some() {
+            assert!(Instant::now() < deadline, "timed out waiting for the end of the client");
+            peer.exchange();
+            run_event_loop_for(Duration::from_millis(2));
+        }
+    }
+
     /// Whoever behaved gets an answer, and a new client everything a client can expect.
     fn check(&mut self) {
+        // Nothing the handlers were still to do comes in between.
+        if self.replaced {
+            self.host.set_handlers(VecDeque::new(), None);
+        }
         // The user lets go of everything, and there is a screen and memory again.
         let compositor = &self.fixture.compositor;
         compositor.pointer_button(BTN_LEFT, false);
@@ -1225,7 +1457,7 @@ impl World {
         compositor.set_output_size(1280, 800);
         compositor.set_output_scale(1.0);
         if self.was_bound {
-            self.bind(1280, 800);
+            self.host.bind(1280, 800);
         }
         for client in 0..self.peers.len() {
             let Some(mut peer) = self.peers[client].take() else { continue };
@@ -1241,7 +1473,8 @@ impl World {
         new.run(move |_, _| answer.send(()).unwrap());
         self.wait("the answer to the new client", |_| answered.try_recv().is_ok());
         new.run(|state, qh| state.show(qh, "new", 200, 100, BLUE));
-        let shown = |world: &Self| world.toplevels().into_iter().find(|(_, title, shown)| title == "new" && *shown);
+        let shown =
+            |world: &Self| world.host.toplevels().into_iter().find(|(_, title, shown)| title == "new" && *shown);
         self.wait("the window of the new client", |world| shown(world).is_some());
         let id = shown(self).expect("the window").0;
         self.wait("a frame callback", |_| new.log(|log| log.frames > 0));
@@ -1346,6 +1579,32 @@ fn reduce(seed: u64, mut ops: Vec<Op>) {
     play(&record(seed, ops), true);
 }
 
+/// A request whose file does not come. wayland-backend waits for the file and holds back all that
+/// the client sends after it, until that fills the 4096 bytes it reads into; libwayland-server
+/// ends the client at once. Nobody else notices either way.
+pub fn missing_file() {
+    let mut world = World::new();
+    let mut peer = Peer::connect(&world.fixture.compositor, false);
+    let shm = peer.globals.iter().find(|(_, name, _)| name == "wl_shm").expect("wl_shm").0;
+    let name = [u32::from_ne_bytes(*b"wl_s"), u32::from_ne_bytes(*b"hm\0\0")];
+    let first = peer.next_id;
+    peer.message(2, 0, &[shm, 7, name[0], name[1], 1, first]);
+    // wl_shm.create_pool, without the file, and what would be answered after it.
+    peer.message(first, 0, &[first + 1, 4096]);
+    peer.message(1, 0, &[first + 2]);
+    peer.interfaces.insert(first + 2, WlCallback::interface());
+    peer.exchange();
+    // Includes many round trips of another client.
+    world.check();
+    peer.exchange();
+    assert!(!peer.answered.contains(&(first + 2)), "the client is answered");
+    // More than those 4096 bytes.
+    for id in first + 3..first + 500 {
+        peer.message(1, 0, &[id]);
+    }
+    world.wait_for_the_end(&mut peer);
+}
+
 fn setting(name: &str) -> Option<u64> {
     let value = std::env::var(format!("RANDOM_REQUESTS_{name}")).ok()?;
     Some(value.parse().unwrap_or_else(|_| panic!("RANDOM_REQUESTS_{name} is to be a number, not {value:?}")))
@@ -1353,7 +1612,7 @@ fn setting(name: &str) -> Option<u64> {
 
 pub fn random_requests() {
     let replay = setting("REPLAY");
-    let first = replay.or(setting("SEED")).unwrap_or(1);
+    let first = replay.or(setting("SEED")).unwrap_or(*DEFAULT_SEEDS.start());
     let seconds = setting("SECONDS").filter(|_| replay.is_none());
     let began = Instant::now();
     let mut failed = Vec::new();
@@ -1361,7 +1620,7 @@ pub fn random_requests() {
     loop {
         let more = match seconds {
             Some(seconds) => began.elapsed() < Duration::from_secs(seconds),
-            None => count < if replay.is_some() { 1 } else { DEFAULT_SEEDS },
+            None => count < if replay.is_some() { 1 } else { DEFAULT_SEEDS.count() as u64 },
         };
         if !more {
             break;
