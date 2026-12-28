@@ -1,4 +1,5 @@
-//! Tests of what each frame shows of a window that is resized by its client. They need a window
+//! Tests of what each frame shows of a window that is resized by its client, or whose commits take
+//! turns (fifo-v1). They need a window
 //! that renders as far as [`Compositor::bind`] can tell: [`Window::draw_contents`] of Slint, which
 //! runs the `changed` callbacks first, and the rendering notifier in it, as Slint's renderers have
 //! it. What a frame shows is read where they would draw it.
@@ -22,7 +23,7 @@ use slint::{ComponentHandle, GraphicsAPI, LogicalPosition, Model, PhysicalSize, 
 use slint_wayland_compositor::Compositor;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
-use super::{bound_window, move_to, wait, Client, Grab, Shared, TestWindow};
+use super::{bound_window, move_to, run_event_loop_for, wait, Client, Grab, Shared, TestWindow};
 use super::{WaylandCompositor, HEIGHT, ITEM, PATIENCE, WIDTH};
 
 /// Where the button goes down in the window of the client.
@@ -241,4 +242,76 @@ pub fn other_edges_show_the_size_at_once() {
     resized.drag(20.0, 10.0);
     resized.wait_for_commit(220.0, 110.0);
     assert_eq!(resized.window.frame(), shown_with(ITEM.0, ITEM.1, 220.0, 110.0));
+}
+
+/// Sizes that tell the commits of a client from each other.
+fn sizes(count: i32) -> Vec<(i32, i32)> {
+    (1..=count).map(|step| (WIDTH + step, HEIGHT)).collect()
+}
+
+/// A compositor in a window that renders, with a client that has one.
+fn rendered() -> (Compositor, std::sync::Arc<Shared>, TestWindow, Rc<RenderingWindow>) {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    WANTED.set(true);
+    let ui = bound_window(&compositor);
+    let window = MADE.take().expect("a window that renders");
+    // From now on frames are what the compositor goes by.
+    window.frame();
+    (compositor, client, ui, window)
+}
+
+/// Presenting a frame can take longer than the compositor waits for one, and Slint runs its timers
+/// before it renders the next. The commit that is to be in that must not be replaced there.
+pub fn queued_commits_survive_slow_frames() {
+    let (_compositor, client, ui, window) = rendered();
+    let queued = sizes(10);
+    *client.queue.lock().unwrap() = queued.clone();
+    let mut shown = Vec::new();
+    let deadline = Instant::now() + PATIENCE;
+    let width = || ui.global::<WaylandCompositor>().get_toplevels().row_data(0).unwrap().width as i32;
+    wait("the first commit", || width() > WIDTH);
+    while shown.last() != queued.last() {
+        assert!(Instant::now() < deadline, "only {shown:?} were shown");
+        let frame = window.frame();
+        let size = ((frame.right - frame.left) as i32, (frame.bottom - frame.top) as i32);
+        if shown.last() != Some(&size) {
+            shown.push(size);
+        }
+        // As long as it takes to present the frame, nothing else runs.
+        std::thread::sleep(Duration::from_millis(120));
+        // What is due by now does, but there is not enough time for another tick of the timer.
+        run_event_loop_for(Duration::ZERO);
+    }
+    assert_eq!(shown, queued);
+}
+
+/// The end of a resize takes ticks of the timer. They come late if every frame is slow, and must not
+/// be left out for that.
+pub fn resize_ends_during_slow_frames() {
+    let resized = Resized::by(ResizeEdge::BottomRight);
+    resized.drag(20.0, 10.0);
+    resized.button(false);
+    let mut frames = 0;
+    while resized.toplevel(|toplevel| toplevel.resize_edges != 0) {
+        assert!(frames < 40, "the resize goes on after {frames} frames");
+        frames += 1;
+        resized.window.frame();
+        std::thread::sleep(Duration::from_millis(120));
+        run_event_loop_for(Duration::ZERO);
+    }
+}
+
+/// The compositor stops waiting for frames if there are none, also when the event loop is always
+/// late.
+pub fn queued_commits_go_on_without_frames() {
+    let (_compositor, client, ui, _window) = rendered();
+    *client.queue.lock().unwrap() = sizes(5);
+    let started = Instant::now();
+    wait("the last commit", || {
+        std::thread::sleep(Duration::from_millis(120));
+        ui.global::<WaylandCompositor>().get_toplevels().row_data(0).unwrap().width as i32 == WIDTH + 5
+    });
+    // Each takes two turns of about 125 ms at the most, and there is room for a slow machine.
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
 }
