@@ -1,8 +1,14 @@
 //! Clients with so many objects that it would take long to remove them, and others that stay
 //! just below that. The limit is in `src/limits.rs`.
 
-use wayland_client::protocol::{wl_output::WlOutput, wl_seat::WlSeat};
-use wayland_client::{Connection, QueueHandle};
+use std::sync::Arc;
+
+use wayland_client::backend::protocol::Message;
+use wayland_client::backend::{Backend, ObjectData, ObjectId};
+use wayland_client::protocol::wl_keyboard::WlKeyboard;
+use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::{Connection, Proxy, QueueHandle};
 
 use super::client::State;
 use super::hostile_limits::wait_until_handled;
@@ -14,6 +20,20 @@ const MAX_LISTED_OBJECTS: usize = 4096;
 const OF_THE_WINDOW: usize = 5;
 
 type Destroy = Box<dyn FnOnce()>;
+
+/// For objects whose events nobody wants: they are dropped as they are read. Every new keyboard
+/// is sent the keymap in a file, and an event that waits in a queue keeps its file open. With the
+/// client and the compositor in one process, those of thousands of keyboards would be more than
+/// the usual limit of 1024 open files.
+struct Discard;
+
+impl ObjectData for Discard {
+    fn event(self: Arc<Self>, _: &Backend, _: Message<ObjectId, std::os::fd::OwnedFd>) -> Option<Arc<dyn ObjectData>> {
+        None
+    }
+
+    fn destroyed(&self, _: ObjectId) {}
+}
 
 /// Makes one more object, and returns what destroys it.
 type Make = fn(&State, &QueueHandle<State>) -> Destroy;
@@ -32,8 +52,13 @@ const KINDS: [(&str, Make); 6] = [
         let pointer = state.seat().get_pointer(qh, ());
         Box::new(move || pointer.release())
     }),
-    ("wl_seat", |state, qh| {
-        let keyboard = state.seat().get_keyboard(qh, ());
+    ("wl_seat", |state, _| {
+        let request = wl_seat::Request::GetKeyboard {};
+        let keyboard: WlKeyboard = match state.seat().send_constructor(request, Arc::new(Discard)) {
+            Ok(keyboard) => keyboard,
+            // As what `get_keyboard()` returns once the client is disconnected.
+            Err(_) => return Box::new(|| {}),
+        };
         Box::new(move || keyboard.release())
     }),
     ("wl_seat", |state, qh| {
