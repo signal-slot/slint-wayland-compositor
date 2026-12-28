@@ -30,12 +30,13 @@ too, and gives the keyboard to the one used last. A tab gives its window the key
 that window is the active one already.
 
 A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's
-menu. The Keyboard button does so only if the menu would be cut off by the window moving up. A menu
-may reach out of a window that fills the area, over the tabs, the list and the title
-bar. A popup that leaves the text field in use, like a list of completions, is cut off at such a
-window while its content is moved up for that field. Something a client drags that rests for 0.7
-seconds on the entry of a minimized window, or on the tab of a window that is not the active one,
-opens that window. Only one window opens from the entries until the drag has left them.
+menu. The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen
+with its window, which moves up or down for the keyboard. A menu may reach out of a window that
+fills the area, over the tabs, the list and the title bar. A popup that leaves the text field in use,
+like a list of completions, is cut off at such a window while its content is moved up for that field.
+Something a client drags that rests for 0.7 seconds on the entry of a minimized window, or on the
+tab of a window that is not the active one, opens that window. Only one window opens from the entries
+until the drag has left them.
 
 An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has a text field
 that takes text, for devices with only a touch screen. Windows make room for it, and it stays
