@@ -2298,6 +2298,18 @@ impl State {
         Some((id, self.pointer_position?))
     }
 
+    /// Takes a drag off a surface that is about to be destroyed, while the surface still says
+    /// which client it is of. smithay cannot send `leave` afterwards with libwayland-server.
+    /// `follow_pointer()` then tells what is under the drag.
+    pub fn leave_drag_target(&mut self, gone: &WlSurface) {
+        if !self.has_drag_grab() || self.drag_over.as_ref() != Some(gone) {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        self.look_under_pointer = true;
+        self.send_motion(None, pointer.current_location());
+    }
+
     /// Has the pointer looked up again, as a subsurface was taken out of its tree.
     pub fn subsurface_removed(&mut self) {
         self.look_under_pointer = true;

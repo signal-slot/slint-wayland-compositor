@@ -29,6 +29,8 @@ jobs:
           # The tests of src/gpu_pass.rs fail instead of being skipped where nothing can be drawn.
           REQUIRE_GPU_PASS_TESTS: 1
       - run: cargo test --test protocol
+      # The build for drivers' own buffers, with libwayland-server: wayland-backend behaves differently there.
+      - run: cargo test --test protocol --features bind-wayland-display
       - run: cargo test -p minimal --test shell_surface_item
       - run: cargo test -p minimal --test client_cursor
       - run: cargo test -p minimal --test windows
