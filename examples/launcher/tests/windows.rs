@@ -49,7 +49,7 @@ enum Call {
     SetMinimized(i32, bool),
     PointerMoved(i32),
     PointerButton(bool),
-    /// Only recorded by the test of what closes a menu.
+    /// Only recorded by the tests of what closes a menu and of what is dragged.
     PointerLeft,
     Key(String, bool),
     /// An entry of the list of demos, by its index.
@@ -624,6 +624,139 @@ fn wheel_scrolls_the_tabs() {
     assert!(fixture.find(&title(1)).is_some() && fixture.find(&title(6)).is_none());
     wheel(-60.0);
     assert!(fixture.find(&title(6)).is_some() && fixture.find(&title(1)).is_none());
+}
+
+/// A screen beside whose list there are 342 pixels.
+const PORTRAIT: (f32, f32) = (720.0, 1280.0);
+/// What the tab of a window shows that is larger than the area.
+const PARTS: &str = "↔";
+
+/// Two windows in full screen mode on such a screen, the second one active and larger than the area
+/// by this much, and where it is to begin with.
+fn cut_off_window(wider: f32, higher: f32) -> (Fixture, LogicalPosition) {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.ui.window().set_size(LogicalSize::new(PORTRAIT.0, PORTRAIT.1));
+    let (width, height) = size_asked_for(&fixture.click("Full screen"), 2);
+    for id in [1, 2] {
+        fixture.change(id, |toplevel| resize(toplevel, (width + wider, height + higher)));
+    }
+    let start = fixture.at(2, 0.0, 0.0);
+    assert_eq!(fixture.at(2, width, height), LogicalPosition::new(PORTRAIT.0, PORTRAIT.1));
+    (fixture, start)
+}
+
+/// Taps on the tab of the second window, the active one, and returns how far that has moved its content
+/// from where it began, to the left and up.
+fn tap_tab(fixture: &Fixture, start: LogicalPosition) -> (f32, f32) {
+    assert_eq!(requests(fixture.click(&title(2))), [Activate(2)]);
+    let now = fixture.at(2, 0.0, 0.0);
+    (start.x - now.x, start.y - now.y)
+}
+
+fn window_that_fits_is_not_moved_by_its_tab() {
+    // Where the area has no whole number of pixels, a client can be told a size a little larger.
+    for larger in [0.0, 0.5] {
+        let (fixture, start) = cut_off_window(larger, larger);
+        assert_eq!(fixture.find(PARTS), None);
+        for _ in 0..3 {
+            assert_eq!(tap_tab(&fixture, start), (0.0, 0.0));
+        }
+    }
+}
+
+/// Part by part to the right end, and back to the beginning. The tab gives it the keyboard as ever.
+fn tab_shows_the_parts_of_a_wide_window() {
+    let (fixture, start) = cut_off_window(400.0, 0.0);
+    assert!(fixture.find(PARTS).is_some(), "no mark on the tab");
+    fixture.click_background();
+    assert_eq!(tap_tab(&fixture, start), (342.0, 0.0));
+    fixture.assert_keys_go_to_a_window();
+    assert_eq!(tap_tab(&fixture, start), (400.0, 0.0));
+    assert_eq!(tap_tab(&fixture, start), (0.0, 0.0));
+    // Two quick taps show two parts.
+    let tab = fixture.find(&title(2)).unwrap();
+    fixture.click_at(tab);
+    fixture.run_callbacks();
+    fixture.click_at(tab);
+    fixture.settle();
+    assert_eq!(start.x - fixture.at(2, 0.0, 0.0).x, 400.0);
+    // A click in the content gets to the client, at the edge of the area, and none to the list.
+    fixture.take();
+    fixture.click_at(LogicalPosition::new(start.x + 5.0, start.y + 100.0));
+    assert!(fixture.take().contains(&PointerButton(true)));
+    assert_eq!(fixture.click("First"), [Launch(0)]);
+}
+
+fn tab_shows_the_lower_parts_after_the_right_ones() {
+    let (fixture, start) = cut_off_window(100.0, 200.0);
+    for part in [(100.0, 0.0), (0.0, 200.0), (100.0, 200.0), (0.0, 0.0)] {
+        assert_eq!(tap_tab(&fixture, start), part);
+    }
+    let (fixture, start) = cut_off_window(0.0, 200.0);
+    assert!(fixture.find(PARTS).is_some(), "no mark on the tab");
+    assert_eq!(tap_tab(&fixture, start), (0.0, 200.0));
+    assert_eq!(tap_tab(&fixture, start), (0.0, 0.0));
+}
+
+/// The first tap on a tab only switches to its window, which shows the part it did before.
+fn tab_of_another_window_moves_nothing() {
+    let (fixture, start) = cut_off_window(400.0, 0.0);
+    assert_eq!(tap_tab(&fixture, start), (342.0, 0.0));
+    let places = |fixture: &Fixture| (fixture.at(1, 0.0, 0.0), fixture.at(2, 0.0, 0.0));
+    let before = places(&fixture);
+    assert_eq!(fixture.click(&title(1)), [Activate(1)]);
+    fixture.activate(1);
+    assert_eq!(places(&fixture), before);
+    assert_eq!(fixture.click(&title(2)), [Activate(2)]);
+    fixture.activate(2);
+    assert_eq!(places(&fixture), before);
+}
+
+fn window_that_shrinks_shows_its_beginning() {
+    let (fixture, start) = cut_off_window(400.0, 200.0);
+    for _ in 0..4 {
+        tap_tab(&fixture, start);
+    }
+    assert_eq!(tap_tab(&fixture, start), (400.0, 200.0));
+    fixture.change(2, |toplevel| resize(toplevel, (442.0, 1328.0)));
+    let now = fixture.at(2, 0.0, 0.0);
+    assert_eq!((start.x - now.x, start.y - now.y), (100.0, 100.0), "beyond its end");
+    fixture.change(2, |toplevel| resize(toplevel, (342.0, 1228.0)));
+    assert_eq!(fixture.at(2, 0.0, 0.0), start);
+    assert_eq!(fixture.find(PARTS), None);
+}
+
+fn windows_mode_shows_the_beginning() {
+    let (fixture, start) = cut_off_window(400.0, 200.0);
+    fixture.click("Windows");
+    let floating = fixture.at(2, 0.0, 0.0);
+    fixture.click("Full screen");
+    for _ in 0..4 {
+        tap_tab(&fixture, start);
+    }
+    assert_eq!(tap_tab(&fixture, start), (400.0, 200.0));
+    fixture.click("Windows");
+    assert_eq!(fixture.at(2, 0.0, 0.0), floating);
+    fixture.click("Full screen");
+    assert_eq!(fixture.at(2, 0.0, 0.0), start);
+}
+
+/// The menu is not a reason to draw the parts of the window that are out of the area over the list.
+fn menu_leaves_the_list_free_in_a_later_part() {
+    let (fixture, start) = cut_off_window(400.0, 0.0);
+    assert_eq!(tap_tab(&fixture, start), (342.0, 0.0));
+    let views = fixture.toplevels.row_data(1).unwrap().views;
+    open_menu(&fixture, 2, 300.0);
+    let views = views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap();
+    let menu = WaylandView { x: 350.0, ..views.row_data(1).unwrap() };
+    views.set_row_data(1, menu);
+    fixture.settle();
+    assert!(fixture.shows(MENU), "the menu is cut off");
+    fixture.click_at(fixture.at(2, 400.0, 315.0));
+    assert!(fixture.take().contains(&PointerButton(true)));
+    assert_eq!(fixture.at(2, 342.0, 0.0), start, "the window moved for the menu");
+    let calls = fixture.click("First");
+    assert!(calls.contains(&Launch(0)) && !calls.contains(&PointerMoved(2)), "{calls:?}");
 }
 
 /// The tag of the image of a menu, as the id is that of a window.
@@ -1761,6 +1894,95 @@ fn drag_opens_no_minimized_window_out_of_sight() {
     assert_eq!(rest(&fixture, REST), []);
 }
 
+/// Whether what is dragged is taken from every window at this place, with each movement there.
+fn is_kept_off(fixture: &Fixture, position: LogicalPosition) -> bool {
+    let kept_off = [0.0, 1.0, 2.0].map(|further| {
+        fixture.calls.take();
+        drag_to(fixture, LogicalPosition::new(position.x + further, position.y));
+        fixture.calls.take().contains(&PointerLeft)
+    });
+    assert!(kept_off.iter().all(|other| *other == kept_off[0]), "not with each movement: {kept_off:?}");
+    kept_off[0]
+}
+
+fn record_pointer_left(fixture: &Fixture) {
+    let calls = fixture.calls.clone();
+    fixture.ui.global::<WaylandCompositor>().on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+}
+
+/// The compositor finds the part of a window that is under the list, although it is not to be seen.
+fn drags_do_not_reach_what_is_under_the_list() {
+    let (fixture, start) = cut_off_window(400.0, 0.0);
+    record_pointer_left(&fixture);
+    let on_list = LogicalPosition::new(start.x - 178.0, start.y + 300.0);
+    let on_heading = LogicalPosition::new(start.x - 178.0, start.y - 20.0);
+    let in_window = LogicalPosition::new(start.x + 100.0, start.y + 300.0);
+    assert!(!is_kept_off(&fixture, on_list), "nothing is there yet");
+    end_drag(&fixture);
+
+    assert_eq!(tap_tab(&fixture, start), (342.0, 0.0));
+    assert!(fixture.at(2, 0.0, 0.0).x < on_list.x);
+    for _ in 0..2 {
+        assert!(is_kept_off(&fixture, on_list) && is_kept_off(&fixture, on_heading));
+        assert!(!is_kept_off(&fixture, in_window));
+    }
+    // A drag that begins where the one before it ended.
+    drag_to(&fixture, on_list);
+    end_drag(&fixture);
+    fixture.calls.take();
+    drag_to(&fixture, on_list);
+    assert!(fixture.calls.take().contains(&PointerLeft));
+    end_drag(&fixture);
+
+    // The window of an input method lies over the list, and gets what is dropped there.
+    fixture.open(WaylandToplevel { server_decorated: false, ..input_method(3) });
+    move_window(&fixture, 3, LogicalPosition::new(on_list.x - 20.0, on_list.y - 20.0));
+    assert!(!is_kept_off(&fixture, on_list), "the input method is there");
+    assert!(is_kept_off(&fixture, LogicalPosition::new(on_list.x, on_list.y - 40.0)), "above the input method");
+    fixture.change(3, |toplevel| toplevel.minimized = true);
+    assert!(is_kept_off(&fixture, LogicalPosition::new(on_list.x, on_list.y + 1.0)), "without the input method");
+
+    // The other window shows its beginning, and so has nothing there.
+    fixture.activate(1);
+    assert!(!is_kept_off(&fixture, on_list));
+}
+
+/// The same for what is under the tabs, which open for a drag as ever.
+fn drags_do_not_reach_what_is_under_the_tabs() {
+    let (fixture, start) = cut_off_window(0.0, 200.0);
+    record_pointer_left(&fixture);
+    let tab = fixture.find(&title(1)).unwrap();
+    assert!(!is_kept_off(&fixture, tab), "nothing is there yet");
+    end_drag(&fixture);
+    assert_eq!(tap_tab(&fixture, start), (0.0, 200.0));
+    let tab = fixture.find(&title(1)).unwrap();
+    assert!(is_kept_off(&fixture, tab));
+    assert!(!is_kept_off(&fixture, LogicalPosition::new(tab.x, start.y + 50.0)), "in the window");
+    drag_to(&fixture, tab);
+    assert_eq!(rest(&fixture, REST), [Activate(1)]);
+}
+
+/// The keyboard moves the content of a window up as well.
+fn drags_do_not_reach_what_the_keyboard_moved_under_the_tabs() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+    fixture.click("Full screen");
+    record_pointer_left(&fixture);
+    let place = fixture.at(2, 0.0, 0.0).y;
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_toplevel(2);
+    global.set_text_input_y(SIZE.1 - 30.0);
+    global.set_text_input_height(20.0);
+    global.set_text_input_active(true);
+    fixture.settle();
+    assert!(fixture.at(2, 0.0, 0.0).y < place, "not moved up");
+    let tab = fixture.find(&title(1)).unwrap();
+    assert!(is_kept_off(&fixture, tab));
+    assert!(!is_kept_off(&fixture, LogicalPosition::new(tab.x, place + 20.0)), "in the window");
+    drag_to(&fixture, tab);
+    assert_eq!(rest(&fixture, REST), [Activate(1)]);
+}
+
 /// A state a window can fill the area in.
 #[derive(Clone, Copy)]
 enum Fill {
@@ -1894,6 +2116,13 @@ const TESTS: &[(&str, fn())] = &[
     ("new_window_is_no_larger_than_the_screen", new_window_is_no_larger_than_the_screen),
     ("active_tab_stays_in_sight", active_tab_stays_in_sight),
     ("wheel_scrolls_the_tabs", wheel_scrolls_the_tabs),
+    ("window_that_fits_is_not_moved_by_its_tab", window_that_fits_is_not_moved_by_its_tab),
+    ("tab_shows_the_parts_of_a_wide_window", tab_shows_the_parts_of_a_wide_window),
+    ("tab_shows_the_lower_parts_after_the_right_ones", tab_shows_the_lower_parts_after_the_right_ones),
+    ("tab_of_another_window_moves_nothing", tab_of_another_window_moves_nothing),
+    ("window_that_shrinks_shows_its_beginning", window_that_shrinks_shows_its_beginning),
+    ("windows_mode_shows_the_beginning", windows_mode_shows_the_beginning),
+    ("menu_leaves_the_list_free_in_a_later_part", menu_leaves_the_list_free_in_a_later_part),
     ("press_on_the_launcher_closes_a_menu", press_on_the_launcher_closes_a_menu),
     ("menu_reaches_over_the_tabs", menu_reaches_over_the_tabs),
     ("menu_is_not_cut_off_by_the_keyboard", menu_is_not_cut_off_by_the_keyboard),
@@ -1952,6 +2181,12 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_opens_a_minimized_window", drag_opens_a_minimized_window),
     ("drag_opens_no_minimized_window_below_another", drag_opens_no_minimized_window_below_another),
     ("drag_opens_no_minimized_window_out_of_sight", drag_opens_no_minimized_window_out_of_sight),
+    ("drags_do_not_reach_what_is_under_the_list", drags_do_not_reach_what_is_under_the_list),
+    ("drags_do_not_reach_what_is_under_the_tabs", drags_do_not_reach_what_is_under_the_tabs),
+    (
+        "drags_do_not_reach_what_the_keyboard_moved_under_the_tabs",
+        drags_do_not_reach_what_the_keyboard_moved_under_the_tabs,
+    ),
 ];
 
 fn main() {
