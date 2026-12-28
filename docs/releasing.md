@@ -277,9 +277,12 @@ It does not have these:
   (2026-12-28), and no cause is known.
 - A client that sends requests without a break keeps the compositor from serving anybody else while
   it does: the read loop of wayland-backend 0.3.17 has no limit.
-- On 32-bit targets two clients together can take the 1 GiB of shared memory pools there is, and
-  the next client that asks for some is disconnected. An application that raises
-  `set_shm_memory_limit()` there can still have Slint panic for want of addresses.
+- 32-bit targets: one connection may have 512 MiB of shared memory pools and all together 1 GiB, so
+  two can take all of it and others that then ask are disconnected, while the compositor goes on. An
+  application that raises `set_shm_memory_limit()` (512 MiB by default there) can still have Slint
+  panic for want of addresses. Only the unit and protocol tests of the library were run, on i686 on
+  a 64-bit kernel, without a Slint renderer or a GPU driver's buffers; armv7 was only type-checked,
+  and `bind-wayland-display` and 32-bit hardware were not tried.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
@@ -289,8 +292,6 @@ It does not have these:
 
 ### Not tried
 
-- 32-bit: nothing was run on ARM; on i686 there was no run with a Slint renderer, a GPU driver's
-  buffers or `bind-wayland-display`.
 - No run in a Wayland session on a distribution other than Ubuntu.
 - Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate without a font on Slint's
   linuxkms backend.
