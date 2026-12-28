@@ -553,6 +553,42 @@ fn new_window_has_its_buttons_on_a_narrow_screen() {
 }
 
 /// The tab of the active window and its close button are inside of the row.
+/// A window that came larger than the launcher's could not be moved up to reach its lower end.
+fn new_window_is_no_larger_than_the_screen() {
+    const LOW: (f32, f32) = (853.0, 480.0);
+    const LARGE: (f32, f32) = (1096.0, 859.0);
+    let low_launcher = || {
+        let fixture = Fixture::new(&[]);
+        fixture.ui.window().set_size(LogicalSize::new(LOW.0, LOW.1));
+        fixture.take();
+        fixture
+    };
+    let window = |id, server_decorated, size| {
+        let mut window = toplevel(id);
+        window.server_decorated = server_decorated;
+        resize(&mut window, size);
+        window
+    };
+
+    for (server_decorated, bar) in [(false, 0.0), (true, 48.0)] {
+        let fixture = low_launcher();
+        fixture.open(window(1, server_decorated, LARGE));
+        assert_eq!(size_asked_for(&fixture.take(), 1), (LOW.0, LOW.1 - bar));
+        fixture.open(window(2, server_decorated, (500.0, 400.0)));
+        let calls = fixture.take();
+        assert!(!calls.iter().any(|call| matches!(call, Resize(2, ..))), "{calls:?}");
+
+        // One that appears in full screen mode floats when windows mode is chosen.
+        let fixture = low_launcher();
+        fixture.click("Full screen");
+        fixture.open(window(1, server_decorated, LARGE));
+        let filled = size_asked_for(&fixture.take(), 1);
+        fixture.change(1, |toplevel| resize(toplevel, filled));
+        let calls = fixture.click("Windows");
+        assert_eq!(size_asked_for(&calls, 1), (LOW.0, LOW.1 - bar));
+    }
+}
+
 fn assert_tab_in_row(fixture: &Fixture, id: i32, width: f32) {
     let tab = fixture.find(&title(id)).unwrap_or_else(|| panic!("no tab of {id}"));
     assert!(tab.x > 380.0 && tab.x < width, "the tab of {id} is at {}", tab.x);
@@ -1855,6 +1891,7 @@ const TESTS: &[(&str, fn())] = &[
     ("tiny_window_can_be_moved", tiny_window_can_be_moved),
     ("resized_window_stays_in_reach", resized_window_stays_in_reach),
     ("new_window_has_its_buttons_on_a_narrow_screen", new_window_has_its_buttons_on_a_narrow_screen),
+    ("new_window_is_no_larger_than_the_screen", new_window_is_no_larger_than_the_screen),
     ("active_tab_stays_in_sight", active_tab_stays_in_sight),
     ("wheel_scrolls_the_tabs", wheel_scrolls_the_tabs),
     ("press_on_the_launcher_closes_a_menu", press_on_the_launcher_closes_a_menu),

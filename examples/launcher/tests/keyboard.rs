@@ -689,6 +689,54 @@ fn other_changes_do_not_end_hiding() {
     assert!(!fixture.shown(), "the page was scrolled");
 }
 
+/// Qt tells about a text field anew, that of the popup, when the list of a combo box opens. A keyboard
+/// that was put away would cover the list.
+fn list_of_a_combo_box_does_not_end_hiding() {
+    let open_list = |fixture: &Fixture| {
+        fixture.leave_field();
+        fixture.wait(A_MOMENT);
+        fixture.open_popup(1);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "the keyboard comes back over the list");
+    };
+
+    // Qt 6.4 still has the text field in use when the combo box is tapped, so the press is one that
+    // moves the text cursor, like a tap on a text field.
+    let fixture = put_away();
+    fixture.tap_window(1);
+    fixture.leave_field();
+    fixture.open_popup(1);
+    fixture.cursor.set(140.0);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert!(!fixture.shown(), "the tap on the combo box brings the keyboard up");
+
+    // A tap on a text field in a popup that is open already is one like any other.
+    let fixture = put_away();
+    fixture.open_popup(1);
+    fixture.tap_window(1);
+    fixture.move_cursor(140.0);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard for a text field of a popup");
+
+    let fixture = put_away();
+    open_list(&fixture);
+    fixture.tap("Keyboard");
+    assert!(fixture.shown(), "the button does nothing");
+
+    let fixture = put_away();
+    open_list(&fixture);
+    fixture.close_popup(1);
+    fixture.wait(A_WHILE);
+    assert!(!fixture.shown(), "the keyboard comes back when the list closes");
+    fixture.leave_field();
+    fixture.wait(A_MOMENT);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard for the next text field");
+}
+
 /// The window is asked to end above the keyboard while there is one.
 fn full_screen_windows_make_room() {
     let fixture = Fixture::new();
@@ -1782,6 +1830,7 @@ const TESTS: &[(&str, fn())] = &[
     ("tap_on_another_text_field_ends_hiding", tap_on_another_text_field_ends_hiding),
     ("tap_on_a_text_field_without_a_cursor_yet_ends_hiding", tap_on_a_text_field_without_a_cursor_yet_ends_hiding),
     ("other_changes_do_not_end_hiding", other_changes_do_not_end_hiding),
+    ("list_of_a_combo_box_does_not_end_hiding", list_of_a_combo_box_does_not_end_hiding),
     ("full_screen_windows_make_room", full_screen_windows_make_room),
     ("floating_window_shows_its_cursor", floating_window_shows_its_cursor),
     ("text_field_stays_in_sight_when_the_mode_changes", text_field_stays_in_sight_when_the_mode_changes),

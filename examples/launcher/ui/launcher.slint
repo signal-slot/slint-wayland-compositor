@@ -690,6 +690,9 @@ component ClientWindow inherits Rectangle {
             WaylandCompositor.resize(toplevel.id, width, height);
         } else {
             root.float-kept = false;
+            // It may have appeared filling the area, larger than it can float.
+            root.float-width = min(root.float-width, root.screen-width);
+            root.float-height = min(root.float-height, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
             WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
         }
     }
@@ -818,9 +821,16 @@ component ClientWindow inherits Rectangle {
             root.float-width = toplevel.width;
             root.float-height = toplevel.height;
         }
+        // A floating window that is larger than the launcher's could not be moved up to reach its
+        // lower end, so it is asked to be no larger. One with a minimum size of its own may not follow.
+        let client-width = min(toplevel.width, root.screen-width);
+        let client-height = min(toplevel.height, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
+        if !root.fill && (client-width < toplevel.width || client-height < toplevel.height) {
+            WaylandCompositor.resize(toplevel.id, client-width, client-height);
+        }
         // With the title bar it floats with, which can be wider than the client's part.
-        let width = max(toplevel.width, toplevel.server-decorated ? root.least-bar-width : 0px);
-        let height = toplevel.height + (toplevel.server-decorated ? 48px : 0px);
+        let width = max(client-width, toplevel.server-decorated ? root.least-bar-width : 0px);
+        let height = client-height + (toplevel.server-decorated ? 48px : 0px);
         if toplevel.input-method {
             // Like the keyboard of the launcher: at the bottom, beside the list if there is room.
             let room = root.drag-right - root.area-x;
@@ -1740,6 +1750,7 @@ export component LauncherWindow inherits Window {
         // Over the list where the space beside it is narrow, but not beyond a narrow screen.
         width: min(root.width, max(560px, root.width - root.area-x));
         active-toplevel: round(active-window.preferred-height / 1px);
+        popup-open: root.menu-open;
 
         DragShield {
             enabled: keyboard.shown;

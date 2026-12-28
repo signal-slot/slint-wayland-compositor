@@ -29,6 +29,12 @@ mode by its tab. Choosing a demo that runs brings all its windows to the front, 
 too, and gives the keyboard to the one used last. A tab gives its window the keyboard, also when
 that window is the active one already.
 
+A window that would float larger than the launcher's own, when it opens or when full screen mode
+ends, is asked to be no larger, title bar included: what is below the screen cannot be dragged
+into it. A window can still be partly off the screen to a side, and is dragged by its title bar to
+see that. A client with a minimum size may draw larger all the same, or, like Slint programs, cut
+off its own content.
+
 A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's
 menu. The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen
 with its window, which moves up or down for the keyboard. A menu may reach out of a window that
@@ -47,7 +53,8 @@ line as such a client, which learns what is typed into text fields, passwords in
 Its Hide key puts it away and gives the windows their space back, to reach what it covers. The
 text field stays in use. The Keyboard button at the bottom left brings the keyboard back, and it
 comes back by itself with the next text field, be it because the client says so or because a
-tap moves the text cursor.
+tap moves the text cursor. Opening a popup, like the list of a combo box, does not bring it back,
+although Qt then tells of a text field in the popup.
 
 It comes by itself for clients with the protocol text-input-v3 or text-input-v1. Slint has the
 former, and so were GTK 3, GTK 4 and Qt 6.12 seen to have; Qt 6.4 has the latter, Qt 5.15 and
