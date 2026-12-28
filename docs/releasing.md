@@ -112,6 +112,10 @@ The last runs of "CI" on GitHub recorded here were seen on 2026-12-27: it passed
 `1364d57`. Code, tests and `ci.yml` have changed since, and GitHub was not looked at again. It has
 to pass for what you publish. On 2026-12-27 "Newest Slint" had never run there.
 
+The steps of `ci.yml` were also rehearsed locally, in a clean `ubuntu:24.04` container at `df16449`
+(2026-12-25): every command passed, `Swatinem/rust-cache` was not run. `ci.yml` has gained steps and
+a variable since, which that rehearsal did not cover.
+
 ```sh
 git push origin main
 gh workflow run slint-latest.yml --ref main
@@ -284,6 +288,10 @@ It does not have these:
   a 64-bit kernel, without a Slint renderer or a GPU driver's buffers; armv7 was only type-checked,
   and `bind-wayland-display` and 32-bit hardware were not tried.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
+- After Escape gave up a drag whose window is gone, hovering and scrolling reach no client until a
+  button is pressed.
+- From reading only, not tried for lack of a GPU: when rendering is torn down, an active window with
+  a buffer on the GPU leaves the UI but seems to keep the keyboard focus.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
 - Several clients that are pasted from while they do not read can together reach the system's
@@ -309,6 +317,11 @@ It does not have these:
   `slint-latest.yml` has.
 - CI compiles the unit tests of `src/gpu.rs` with clippy but does not run them, which would take
   `cargo test --lib --features bind-wayland-display`.
+- CI runs the protocol tests with `bind-wayland-display`, but not in a release build. By hand at
+  `18f8187` (2026-12-25, rustc 1.100.1): `cargo test --release --test protocol`, three runs, 756
+  passed each; `cargo test --lib --features bind-wayland-display`, 148 passed;
+  `cargo test --test protocol --features bind-wayland-display`, three runs, each with one or two of
+  756 failed, in two tests that have been fixed since.
 - The protocol tests raise the soft limit of open files towards the hard one. Where the hard limit
   is 1024 (as after `ulimit -n 1024`), `hostile_objects_as_many_as_allowed_and_one_more` still
   fails.
