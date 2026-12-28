@@ -7,7 +7,7 @@
 
 import { Palette } from "std-widgets.slint";
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel, WaylandView } from "@wayland_compositor";
-import { Fingers, KeyCap, Keyboard } from "keyboard.slint";
+import { Fingers, KeyCap, Keyboard, TextFields } from "keyboard.slint";
 import "assets/Inter-VariableFont.ttf";
 
 export { WaylandCompositor }
@@ -544,7 +544,9 @@ component ClientWindow inherits Rectangle {
     // the window where it was. So that stays until the menu is closed, or the menu would move away
     // under the finger. Not so for a popup that leaves the keyboard where it is, or has the text
     // field itself, and not when the user has put the keyboard away or gone to another window.
-    property <bool> held-by-menu: root.menu-open && !root.liftable && !root.keyboard-put-away && toplevel.activated && root.menu-in-sight;
+    // Nor when an input method took the place of the keyboard while the text field is still in use.
+    property <bool> held-by-menu: root.menu-open && !root.liftable && !root.keyboard-put-away && toplevel.activated && root.menu-in-sight
+        && !(root.has-text-field && WaylandCompositor.input-method-connected);
     // The window can be so far up for the text field of another popup that this one is above the
     // screen. Not by `content-lift`, which depends on this.
     property <bool> menu-in-sight: (root.fill ? root.area-y - max(root.lift-below-menu, root.pan-y) : root.float-y - root.lift)
@@ -573,13 +575,89 @@ component ClientWindow inherits Rectangle {
         if !root.menu-open || root.has-text-field {
             return;
         }
-        let top = (root.fill ? root.area-y - root.content-lift : root.float-y - root.lift) + root.bar-height;
+        let top = root.content-top;
         // The menu and its submenus are the last views: more than four of them are not looked at.
         let count = toplevel.views.length;
         if is-cut-off(toplevel.views[count - 1], top) || is-cut-off(toplevel.views[count - 2], top)
             || is-cut-off(toplevel.views[count - 3], top) || is-cut-off(toplevel.views[count - 4], top) {
             Menus.close();
         }
+    }
+    // Where the client's part of the window begins on the screen.
+    property <length> content-top: (root.fill ? root.area-y - root.content-lift : root.float-y - root.lift) + root.bar-height;
+
+    // Where the menu and its submenus begin and end in the window, the same four of them.
+    pure function top-of(view: WaylandView) -> length {
+        return view.popup ? view.y : 1000000px;
+    }
+    pure function bottom-of(view: WaylandView) -> length {
+        return view.popup ? view.y + view.height : -1000000px;
+    }
+    property <length> menu-top: min(top-of(toplevel.views[toplevel.views.length - 1]), top-of(toplevel.views[toplevel.views.length - 2]),
+        top-of(toplevel.views[toplevel.views.length - 3]), top-of(toplevel.views[toplevel.views.length - 4]));
+    property <length> menu-bottom: max(bottom-of(toplevel.views[toplevel.views.length - 1]), bottom-of(toplevel.views[toplevel.views.length - 2]),
+        bottom-of(toplevel.views[toplevel.views.length - 3]), bottom-of(toplevel.views[toplevel.views.length - 4]));
+    // The compositor knows nothing about the keyboard and may put a menu behind it. One that the user
+    // opened in the window must not move away under the finger, so the keyboard goes until it is
+    // closed. Only the one that sends keys: a menu takes the text field away, and the other goes with that.
+    in property <bool> window-pressed-last;
+    callback make-room();
+    pure function is-behind-keyboard() -> bool {
+        return root.liftable && root.menu-open && root.content-top + root.menu-bottom > root.area-y + root.area-height;
+    }
+    function see-to-menu() {
+        root.popup-seen-to = false;
+        if !root.menu-open {
+            let back = root.lifted-for-menu && root.liftable;
+            root.lifted-for-menu = false;
+            if back {
+                root.lift = root.lift-before-menu;
+            }
+            if back || (root.typed-by-keys && root.liftable) {
+                root.reveal-cursor();
+            }
+        } else if root.typed-by-keys && root.is-behind-keyboard() {
+            if root.window-pressed-last {
+                root.make-room();
+            } else {
+                root.reveal-menu();
+            }
+        }
+    }
+    // A popup with a text field needs the keyboard, and is moved above it with its window. Not every client
+    // tells where in the popup the field is: those of GTK 4 do not. What opens while the user types, like
+    // a list of completions, is left alone, or the window would go up and down with it. The delay is
+    // for a finger to be lifted, and for Qt to tell that the text field is the list of a combo box.
+    property <bool> popup-seen-to;
+    Timer {
+        interval: 250ms;
+        running: root.has-text-field && !root.typed-by-keys && root.window-pressed-last && !root.popup-seen-to && root.is-behind-keyboard();
+        triggered => {
+            root.popup-seen-to = true;
+            root.reveal-menu();
+            root.reveal-cursor();
+        }
+    }
+    // One that keys opened, or that the keyboard was called up for, is moved above it with its window, or
+    // as much of it as there is room for. The window goes back when it is closed.
+    property <bool> lifted-for-menu;
+    property <length> lift-before-menu;
+    function reveal-menu() {
+        let top = (root.fill ? root.area-y : root.float-y) + root.bar-height;
+        let lift = lift-for(0px, top + root.menu-top - 12px, top + root.menu-bottom + 20px);
+        if lift > root.lift {
+            if !root.lifted-for-menu {
+                root.lifted-for-menu = true;
+                root.lift-before-menu = root.lift;
+            }
+            root.lift = lift;
+        }
+    }
+    changed menu-top => {
+        root.see-to-menu();
+    }
+    changed menu-bottom => {
+        root.see-to-menu();
     }
     changed area-y => {
         if root.fill {
@@ -596,8 +674,9 @@ component ClientWindow inherits Rectangle {
             root.keep-menu-on-screen();
         }
     }
-    // The text field in use is in this window or in a popup of it.
-    property <bool> has-text-field: WaylandCompositor.text-input-active && WaylandCompositor.text-input-toplevel == toplevel.id;
+    // The text field in use is in this window or in a popup of it. The list of a combo box is none.
+    property <bool> has-text-field: WaylandCompositor.text-input-active && WaylandCompositor.text-input-toplevel == toplevel.id
+        && !(root.menu-open && TextFields.entry-marked);
     // A menu is put where there is room in the window of the launcher, and may reach over the tabs,
     // the list and the title bar. Not while the window is moved up for a text field: its content
     // would cover them as well, for every list of completions that opens while typing. Nor while
@@ -687,13 +766,22 @@ component ClientWindow inherits Rectangle {
             if !root.held-by-menu {
                 root.lift = 0;
             }
+        } else if root.typed-by-keys && root.menu-open && root.window-pressed-last {
+            // Leaves the window where it is. The keyboard for keys is higher than that for text, and can
+            // be over the menu only once it has all of its rows.
+            if root.is-behind-keyboard() {
+                root.make-room();
+            }
         } else if root.typed-by-keys {
             // All of a floating window, or its upper part. One that fills the area is asked
             // to be as low as that is.
             if !root.fill {
                 reveal(root.float-y, root.float-y + root.bar-height + toplevel.height);
             }
-        } else if WaylandCompositor.text-input-toplevel == toplevel.id && root.cursor-height > 0 {
+            if root.is-behind-keyboard() {
+                root.reveal-menu();
+            }
+        } else if root.has-text-field && root.cursor-height > 0 {
             // The window may have another size since the client said where the cursor is. Then it is
             // where it was if the text field keeps its distance from the top, and has moved along if
             // it keeps that from the bottom. Nobody knows which, and most others are in between.
@@ -732,7 +820,10 @@ component ClientWindow inherits Rectangle {
         root.reveal-cursor();
     }
     changed typed-by-keys => {
-        root.lift = 0;
+        // Not under the finger that opened a menu: reveal-cursor() sees to that.
+        if !(root.typed-by-keys && root.menu-open && root.window-pressed-last) {
+            root.lift = 0;
+        }
         if root.fill {
             root.apply-mode();
         }
@@ -761,6 +852,7 @@ component ClientWindow inherits Rectangle {
         root.float-x += delta-x;
         root.float-y += delta-y - root.lift;
         root.lift = 0;
+        root.lifted-for-menu = false;
     }
     function move(delta-x: length, delta-y: length) {
         root.drag(delta-x, delta-y);
@@ -1466,7 +1558,9 @@ export component LauncherWindow inherits Window {
     // the window has the place of the tabs as well. Programs do not get as low as they are asked
     // to: weston-terminal draws 200px at least. What does not fit is behind the keyboard, and in
     // a terminal that is full it is the prompt.
-    property <bool> tabs-covered: root.fill-mode && keyboard.by-keys && root.area-bottom - root.tab-height < 200px;
+    // Also while the keyboard makes room for a menu, which is not to move.
+    property <bool> tabs-covered: root.fill-mode && keyboard.by-keys && (keyboard.shown || keyboard.making-room)
+        && keyboard.y - root.tab-height < 200px;
 
     init => {
         Palette.color-scheme = ColorScheme.dark;
@@ -1877,6 +1971,10 @@ export component LauncherWindow inherits Window {
             full-height: root.height - self.area-y;
             typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
             keyboard-put-away: keyboard.put-away-by-user;
+            window-pressed-last: keyboard.window-pressed-last;
+            make-room => {
+                keyboard.make-room();
+            }
             typed-by-keys: keyboard.by-keys && keyboard.toplevel == toplevel.id;
             screen-width: root.width;
             screen-height: root.height;

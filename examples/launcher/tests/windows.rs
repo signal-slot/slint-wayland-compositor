@@ -816,7 +816,7 @@ fn open_menu(fixture: &Fixture, id: i32, y: f32) {
     views.push(WaylandView { y, width: 100.0, height: 30.0, image, popup: true, ..Default::default() });
     fixture.change(id, |toplevel| {
         toplevel.input_y = y.min(0.0);
-        toplevel.input_height -= toplevel.input_y;
+        toplevel.input_height = toplevel.input_height.max(y + 30.0) - toplevel.input_y;
     });
 }
 
@@ -922,7 +922,7 @@ fn menu_does_not_leave_the_screen_with_its_window() {
 }
 
 /// A menu holds its window where that was moved up to for a text field, until the keyboard is called
-/// up for keys: then the window comes down, and a menu that leaves the screen with it is closed.
+/// up for keys: then the window goes where the menu is above the keyboard, and the menu stays open.
 fn menu_does_not_leave_the_screen_when_keys_are_called_up() {
     let fixture = Fixture::new(&[1]);
     fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
@@ -945,9 +945,11 @@ fn menu_does_not_leave_the_screen_when_keys_are_called_up() {
     let calls = fixture.calls.clone();
     global.on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
     let calls = fixture.click("Keyboard");
-    assert!(!on_screen(), "the window did not come down");
+    // The keyboard has five rows of keys.
+    let bottom = fixture.at(1, 0.0, menu).y + 30.0;
+    assert!((30.0..=LOW_SCREEN.1 - 276.0).contains(&bottom), "the menu ends at {bottom}");
     let close = [PointerLeft, PointerButton(true), PointerButton(false)];
-    assert!(calls.windows(3).any(|calls| calls == close), "{calls:?}");
+    assert!(!calls.windows(3).any(|calls| calls == close), "{calls:?}");
 }
 
 /// The window is moved up for its text field, below the tabs. What opens while typing, like a list of

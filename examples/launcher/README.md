@@ -46,12 +46,18 @@ nothing leads to the rest.
 
 A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's
 menu. The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen
-with its window, which moves up or down for the keyboard. A menu may reach out of a window that
+with its window, which can move up or down for the keyboard. A menu may reach out of a window that
 fills the area, over the tabs, the list and the title bar. A popup that leaves the text field in use,
 like a list of completions, is cut off at such a window while its content is moved up for that field.
 Something a client drags that rests for 0.7 seconds on the entry of a minimized window, or on the
 tab of a window that is not the active one, opens that window. Only one window opens from the entries
 until the drag has left them.
+
+A menu that is opened in the window, and would be behind the keyboard that sends keys, makes that go
+until it is closed. A popup that is opened with a key, or that the keyboard is called up over, is moved
+above the keyboard with its window instead, as far as there is room, and so is one with a text field in
+it that a press opened. The window goes back when the popup is closed. If an input method client connects
+while a popup is open beside a text field in use, the window comes down again.
 
 An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has a text field
 that takes text, for devices with only a touch screen. Windows make room for it, and it stays
@@ -63,7 +69,12 @@ Its Hide key puts it away and gives the windows their space back, to reach what 
 text field stays in use. The Keyboard button at the bottom left brings the keyboard back, and it
 comes back by itself with the next text field, be it because the client says so or because a
 tap moves the text cursor. Opening a popup, like the list of a combo box, does not bring it back,
-although Qt then tells of a text field in the popup.
+although Qt then tells of a text field in the popup, and neither does closing the list.
+
+The list of a Qt combo box is not taken for a text field: the keyboard goes while it is open, or does
+not come, so as not to cover it, and is back after it unless it was put away. The Keyboard button calls
+up the keyboard that sends keys over such a list. The list is told by the text cursor Qt reports, which
+is as wide as an entry.
 
 It comes by itself for clients with the protocol text-input-v3 or text-input-v1. Slint has the
 former, and so were GTK 3, GTK 4 and Qt 6.12 seen to have; Qt 6.4 has the latter, Qt 5.15 and
