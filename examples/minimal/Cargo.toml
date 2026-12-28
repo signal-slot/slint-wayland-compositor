@@ -17,7 +17,8 @@ slint-build = { workspace = true }
 # its backends use. It comes with slint anyway, which requires exactly its own version of it.
 i-slint-backend-testing = "1.19"
 i-slint-core = { version = "1.19", default-features = false }
-# For examples/solid-window.rs, the client of scripts/smoke-test.sh.
+# For examples/solid-window.rs, the client of scripts/smoke-test.sh, and examples/nv12-window.rs, which also needs libc.
+libc = "0.2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 
