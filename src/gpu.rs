@@ -24,6 +24,7 @@ use std::io::{Seek, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::sync::{Mutex, PoisonError};
 
 use slint::{BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin, Image};
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags, WeakDmabuf};
@@ -665,7 +666,7 @@ impl GpuImporter {
     /// be copied, if the driver names it, and the formats and modifiers that can be shown.
     /// The OpenGL context has to be current.
     pub fn dmabuf_support(&self) -> Result<(Option<libc::dev_t>, Vec<Format>), String> {
-        let device = EGLDevice::device_for_display(&self.egl).ok();
+        let device = self.device();
         let node = device.as_ref().and_then(|device| device.try_get_render_node().ok().flatten());
         let is_software = match (&device, &node) {
             (Some(device), _) if device.is_software() => true,
@@ -677,6 +678,23 @@ impl GpuImporter {
         }
         let formats = offered_formats(node.is_some(), self.egl.dmabuf_texture_formats().iter().copied())?;
         Ok((node.map(|node| node.dev_id()), formats))
+    }
+
+    /// The device of the EGL display, if the driver names it.
+    ///
+    /// Mesa before 26.2.4 forgets it when anybody asks for a display that is initialized already,
+    /// as Slint does for every window it creates, a window that is shown again included. All of
+    /// them have the same display, so what it said before still holds.
+    pub fn device(&self) -> Option<EGLDevice> {
+        static KNOWN: Mutex<Vec<(usize, EGLDevice)>> = Mutex::new(Vec::new());
+
+        let display = **self.egl.get_display_handle() as usize;
+        let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(device) = EGLDevice::device_for_display(&self.egl) {
+            known.retain(|(other, _)| *other != display);
+            known.push((display, device));
+        }
+        known.iter().find(|(other, _)| *other == display).map(|(_, device)| device.clone())
     }
 
     /// What the OpenGL context that is current says it draws with.
