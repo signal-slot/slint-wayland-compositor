@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU32;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
 
 use slint::{BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin, Image};
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags, WeakDmabuf};
@@ -41,7 +41,7 @@ use smithay::wayland::dmabuf::get_dmabuf;
 
 use crate::buffer::GpuPart;
 use crate::gpu_pass::{self, Pass, Targets};
-use crate::RefusalReason;
+use crate::{nv12, RefusalReason};
 
 pub type EglImage = egl_ffi::egl::types::EGLImage;
 
@@ -117,13 +117,11 @@ unsafe fn missing_egl_function(get_proc_address: Option<GetProcAddress>) -> Opti
 }
 
 /// Whether there is as much memory behind a dmabuf as its size needs. With less, the GPU would
-/// read past the end of it. smithay 0.7.0 compares the stride times the height with it, but only
-/// for a plane the client numbered 0. It does not ask for one, and EGL gets the plane the client
-/// added first as plane 0, whatever its number. For a tiled buffer a client can also say a stride
-/// that is too small.
+/// read past the end of it. smithay 0.7.0 compares the stride times the height with it, but for a
+/// tiled buffer a client can also say a stride that is too small.
 ///
-/// This is about [`FORMATS`], which have one plane with four bytes per pixel: with another
-/// format, this has to change. Tiling only adds to that, and so do further planes, which some
+/// This is about [`FORMATS`], which have one plane with four bytes per pixel; for NV12 there is
+/// [`nv12::layout`]. Tiling only adds to that, and so do further planes, which some
 /// modifiers have for data of their own: they are not looked at.
 fn has_memory(dmabuf: &Dmabuf) -> bool {
     let (Some(fd), Some(offset), Some(stride)) =
@@ -131,17 +129,23 @@ fn has_memory(dmabuf: &Dmabuf) -> bool {
     else {
         return false;
     };
-    // SAFETY: the descriptor is open for as long as `dmabuf` is borrowed, and never closed here.
-    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd.as_raw_fd()) });
     // Left to EGL if the kernel does not tell.
-    let Ok(size) = (&*file).seek(SeekFrom::End(0)) else { return true };
-    // The client has the same position. smithay puts it back to the start as well.
-    let _ = (&*file).seek(SeekFrom::Start(0));
+    let Some(size) = memory_size(fd) else { return true };
     let needed = u64::from(dmabuf.width())
         .checked_mul(4)
         .and_then(|row| row.max(stride.into()).checked_mul(dmabuf.height().into()))
         .and_then(|bytes| bytes.checked_add(offset.into()));
     needed.is_some_and(|needed| needed <= size)
+}
+
+/// How much memory there is behind a plane of a dmabuf, if the kernel tells.
+pub fn memory_size(plane: BorrowedFd) -> Option<u64> {
+    // SAFETY: the descriptor is open for as long as it is borrowed, and never closed here.
+    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(plane.as_raw_fd()) });
+    let size = (&*file).seek(SeekFrom::End(0)).ok()?;
+    // The client has the same position. smithay puts it back to the start as well.
+    let _ = (&*file).seek(SeekFrom::Start(0));
+    Some(size)
 }
 
 struct Texture {
@@ -204,11 +208,13 @@ impl BufferCount {
     /// What can be said about a dmabuf without the GPU. Errors are those of
     /// [`GpuImporter::check_dmabuf`].
     fn admit_dmabuf(&self, dmabuf: &Dmabuf) -> Result<(), Option<RefusalReason>> {
-        if !FORMATS.contains(&dmabuf.format().code) {
+        let format = dmabuf.format().code;
+        if format != Fourcc::Nv12 && !FORMATS.contains(&format) {
             return Err(None);
         }
         self.admit(dmabuf.width() as usize, dmabuf.height() as usize).map_err(Some)?;
-        if has_memory(dmabuf) {
+        let is_sound = if format == Fourcc::Nv12 { nv12::layout(dmabuf).is_ok() } else { has_memory(dmabuf) };
+        if is_sound {
             Ok(())
         } else {
             Err(None)
@@ -632,6 +638,10 @@ impl GpuImporter {
     /// without that it is nothing the GPU can show.
     pub fn check_dmabuf(&self, dmabuf: &Dmabuf) -> Result<EglImage, Option<RefusalReason>> {
         self.count.admit_dmabuf(dmabuf)?;
+        // Checked, but nothing imports its planes yet. It is not offered, either, see `FORMATS`.
+        if dmabuf.format().code == Fourcc::Nv12 {
+            return Err(None);
+        }
         self.egl.create_image_from_dmabuf(dmabuf).map_err(|_| None)
     }
 
@@ -988,7 +998,7 @@ impl Drop for GpuImporter {
 /// Dmabufs that have as much memory as they need, or not. A memfd stands in for the memory,
 /// so no GPU is involved.
 #[cfg(test)]
-mod memory_tests {
+pub mod memory_tests {
     use std::os::fd::OwnedFd;
 
     use smithay::backend::allocator::{dmabuf::DmabufFlags, Modifier};
@@ -997,7 +1007,7 @@ mod memory_tests {
     use crate::buffer::MAX_DIMENSION;
 
     /// Memory of this size. Nothing is written to it, so it takes none.
-    fn memory(size: u64) -> File {
+    pub fn memory(size: u64) -> File {
         // SAFETY: the name ends with a NUL byte, and the new descriptor belongs to nobody else.
         let file = unsafe {
             let fd = libc::memfd_create(c"dmabuf".as_ptr(), libc::MFD_CLOEXEC);
@@ -1020,7 +1030,7 @@ mod memory_tests {
         builder.build().unwrap()
     }
 
-    fn admit(dmabuf: &Dmabuf) -> Result<(), Option<RefusalReason>> {
+    pub fn admit(dmabuf: &Dmabuf) -> Result<(), Option<RefusalReason>> {
         BufferCount { pixels: HashMap::new(), copied: 0, pixel_limit: DEFAULT_GPU_MEMORY_LIMIT / 4 }
             .admit_dmabuf(dmabuf)
     }

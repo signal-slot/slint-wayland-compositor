@@ -7,28 +7,34 @@
 //! descriptors of planes without a limit, and a reference to every feedback object that was not
 //! destroyed by a request, also after its client is gone.
 //!
+//! It also numbers the planes of a buffer in the order they were added in, whatever numbers the
+//! client gave them, which can be any order. [`HeldPlanes`] therefore keeps them until a buffer is
+//! asked for, and smithay gets them in the order of their numbers then.
+//!
 //! The interfaces that is about are dispatched by hand below. The rest of the file is what
 //! `delegate_dmabuf!` stands for, without these interfaces.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 
-use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
+use smithay::backend::allocator::dmabuf::{self, Dmabuf, WeakDmabuf};
+use smithay::backend::allocator::Fourcc;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::{
-    zwp_linux_buffer_params_v1::{self, Error, ZwpLinuxBufferParamsV1},
+    zwp_linux_buffer_params_v1::{self, Error, Flags, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
 };
 use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::{
-    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
+    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource, WEnum,
 };
 use smithay::wayland::dmabuf::{DmabufData, DmabufFeedbackData, DmabufGlobalData, DmabufParamsData, DmabufState};
 
 use crate::limits::{end_client, identify};
-use crate::pool_files;
 use crate::state::{ClientState, State};
+use crate::{nv12, pool_files};
 
 /// How many planes the dmabufs of a client can have together, those included that are not a
 /// buffer yet. Each takes a file descriptor, of which a process often can have no more than
@@ -38,7 +44,7 @@ const MAX_PLANES: usize = 256;
 /// What a client did with an object for the parameters of a buffer.
 #[derive(Default)]
 struct Params {
-    /// The planes smithay was given and has not made a buffer of.
+    /// The numbers of the planes that no buffer was made of yet, see [`HeldPlanes`].
     planes: Vec<u32>,
     /// One of the planes is no dmabuf, and was not passed on.
     unusable: bool,
@@ -86,7 +92,7 @@ pub struct DmabufPlanes {
 }
 
 impl DmabufPlanes {
-    /// Counts another plane, which smithay is about to get.
+    /// Counts another plane, which is about to be held.
     fn add(&mut self, params: ObjectId, plane: u32) -> Result<(), &'static str> {
         self.params.entry(params).or_default().planes.push(plane);
         self.waiting += 1;
@@ -97,9 +103,9 @@ impl DmabufPlanes {
         Ok(())
     }
 
-    /// Checks a request for a buffer. If there is nothing wrong with it, smithay has to get it
-    /// next: it lets go of the planes, or makes a buffer of them, see [`Self::add_buffer`]. If
-    /// it is refused, smithay keeps the planes until the parameters are destroyed.
+    /// Checks a request for a buffer. If there is nothing wrong with it, the planes have to be
+    /// taken out of [`HeldPlanes`] next: smithay lets go of them, or makes a buffer of them, see
+    /// [`Self::add_buffer`]. If it is refused, they are held until the parameters are destroyed.
     fn create(&mut self, params: ObjectId, width: i32, height: i32) -> Result<(), Refusal> {
         let params = self.params.entry(params).or_default();
         let checked = params.check(width, height);
@@ -120,9 +126,62 @@ impl DmabufPlanes {
     }
 }
 
+/// A plane as the client described it.
+struct Plane {
+    fd: OwnedFd,
+    number: u32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+thread_local! {
+    static HELD: RefCell<HeldPlanes> = RefCell::default();
+}
+
+/// The planes clients added to their parameters, until they ask for a buffer.
+///
+/// They go by where smithay's data of the parameters is, which tells the objects of all compositors
+/// of the thread apart, and is the one thing that is still known in `destroyed()` when the client is
+/// gone. [`ClientState`] is no place for them: it is out of reach then, and smithay can hold on to it,
+/// and with it to the file descriptors.
+#[derive(Default)]
+struct HeldPlanes(HashMap<*const DmabufParamsData, Vec<Plane>>);
+
+impl HeldPlanes {
+    /// Holds another plane, or tells what smithay would find wrong with it at once.
+    fn add(&mut self, params: &DmabufParamsData, version: u32, plane: Plane) -> Result<(), (Error, String)> {
+        let number = plane.number;
+        if number as usize >= dmabuf::MAX_PLANES {
+            return Err((Error::PlaneIdx, format!("the plane number {number} is too high")));
+        }
+        let planes = self.0.entry(params).or_default();
+        if planes.iter().any(|other| other.number == number) {
+            return Err((Error::PlaneSet, format!("the plane {number} was added before")));
+        }
+        // Before version 5 of the protocol this was no error.
+        if version >= 5 && planes.iter().any(|other| other.modifier != plane.modifier) {
+            return Err((Error::InvalidFormat, "the planes have different modifiers".into()));
+        }
+        planes.push(plane);
+        Ok(())
+    }
+
+    /// The planes in the order of their numbers, which are not held any longer.
+    fn take(&mut self, params: &DmabufParamsData) -> Vec<Plane> {
+        let mut planes = self.0.remove(&std::ptr::from_ref(params)).unwrap_or_default();
+        planes.sort_by_key(|plane| plane.number);
+        planes
+    }
+}
+
 /// Whether a file descriptor is a dmabuf, without asking the file itself for anything. True if
 /// that cannot be told, as without `/proc`.
 fn is_dmabuf(fd: &OwnedFd) -> bool {
+    #[cfg(test)]
+    if tests::ANY_FILE_IS_A_DMABUF.get() {
+        return true;
+    }
     match std::fs::read(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())) {
         // Only the kernel's dma-buf code writes this line. The name in another one is up to the
         // client, and need not be UTF-8.
@@ -144,6 +203,37 @@ fn with_planes<R>(resource: &impl Resource, client: ClientId, f: impl FnOnce(&mu
     Some(f(&mut planes))
 }
 
+/// Gives smithay the planes a buffer is to be made of, for which it has to be asked next. False if
+/// there can be no such buffer: then the planes are closed, and smithay must not be asked.
+fn pass_on_planes(
+    state: &mut State,
+    client: &Client,
+    params: &ZwpLinuxBufferParamsV1,
+    (format, flags): (u32, WEnum<Flags>),
+    data: &DmabufParamsData,
+    display: &DisplayHandle,
+    data_init: &mut DataInit<'_, State>,
+) -> bool {
+    let planes = HELD.with_borrow_mut(|held| held.take(data));
+    let modifiers = planes.iter().map(|plane| plane.modifier.into());
+    if format == Fourcc::Nv12 as u32 && !nv12::can_be_shown(flags.into(), modifiers) {
+        return false;
+    }
+    for Plane { fd, number, offset, stride, modifier } in planes {
+        let (modifier_hi, modifier_lo) = ((modifier >> 32) as u32, modifier as u32);
+        let add = zwp_linux_buffer_params_v1::Request::Add {
+            fd,
+            plane_idx: number,
+            offset,
+            stride,
+            modifier_hi,
+            modifier_lo,
+        };
+        <DmabufState as Dispatch<_, _, State>>::request(state, client, params, add, data, display, data_init);
+    }
+    true
+}
+
 impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
     fn request(
         state: &mut Self,
@@ -157,10 +247,11 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
         use zwp_linux_buffer_params_v1::Request;
         let request = match request {
             Request::Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => {
-                let is_used = with_planes(params, client.id(), |planes| {
-                    planes.params.get(&params.id()).is_some_and(|params| params.used)
+                let known = with_planes(params, client.id(), |planes| {
+                    planes.params.get(&params.id()).map(|params| (params.used, params.planes.is_empty()))
                 });
-                if is_used == Some(true) {
+                let (is_used, is_first) = known.flatten().unwrap_or((false, true));
+                if is_used {
                     pool_files::close(fd);
                     return params.post_error(Error::AlreadyUsed, "the parameters were used for a buffer before");
                 }
@@ -175,14 +266,31 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
                 if let Some(Err(message)) = added {
                     return end_client(display, params, message);
                 }
-                Request::Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo }
+                let modifier = u64::from(modifier_hi) << 32 | u64::from(modifier_lo);
+                let plane = Plane { fd, number: plane_idx, offset, stride, modifier };
+                let held = HELD.with_borrow_mut(|held| {
+                    if is_first {
+                        // What was here before may never have been told that it is destroyed, if
+                        // its display was dropped.
+                        held.take(data);
+                    }
+                    held.add(data, params.version(), plane)
+                });
+                if let Err((error, message)) = held {
+                    params.post_error(error, message);
+                }
+                return;
             }
             Request::Create { width, height, format, flags } => {
                 match with_planes(params, client.id(), |planes| planes.create(params.id(), width, height)) {
                     Some(Err(Refusal::Error(error, message))) => return params.post_error(error, message),
                     Some(Err(Refusal::Failed)) => return params.failed(),
-                    Some(Ok(())) | None => Request::Create { width, height, format, flags },
+                    Some(Ok(())) | None => {}
                 }
+                if !pass_on_planes(state, client, params, (format, flags), data, display, data_init) {
+                    return params.failed();
+                }
+                Request::Create { width, height, format, flags }
             }
             Request::CreateImmed { buffer_id, width, height, format, flags } => {
                 // smithay does not initialize the buffer when it posts an error, either.
@@ -192,8 +300,12 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
                     Some(Err(Refusal::Failed)) => {
                         return params.post_error(Error::InvalidWlBuffer, "a plane is no dmabuf");
                     }
-                    Some(Ok(())) | None => Request::CreateImmed { buffer_id, width, height, format, flags },
+                    Some(Ok(())) | None => {}
                 }
+                if !pass_on_planes(state, client, params, (format, flags), data, display, data_init) {
+                    return params.post_error(Error::InvalidWlBuffer, "a buffer like this cannot be shown");
+                }
+                Request::CreateImmed { buffer_id, width, height, format, flags }
             }
             other => other,
         };
@@ -202,6 +314,8 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
 
     fn destroyed(state: &mut Self, client: ClientId, params: &ZwpLinuxBufferParamsV1, data: &DmabufParamsData) {
         with_planes(params, client.clone(), |planes| planes.params_destroyed(&params.id()));
+        // Fails if the compositor goes with its thread, whose planes are closed already.
+        let _ = HELD.try_with(|held| held.borrow_mut().take(data));
         <DmabufState as Dispatch<_, _, Self>>::destroyed(state, client, params, data);
     }
 }
@@ -263,6 +377,7 @@ delegate_dispatch!(State: [ZwpLinuxDmabufFeedbackV1: DmabufFeedbackData] => Dmab
 /// involved: what is tested comes before a dmabuf is imported, and nothing is imported here.
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::UnixStream;
@@ -279,6 +394,12 @@ mod tests {
     const DMABUF: u32 = 3;
     const PARAMS: u32 = 4;
     const NEXT: u32 = 5;
+
+    thread_local! {
+        /// Has the files of the tests on this thread pass for dmabufs, which cannot be made
+        /// everywhere.
+        pub static ANY_FILE_IS_A_DMABUF: Cell<bool> = const { Cell::new(false) };
+    }
 
     /// The sender, the opcode and the arguments.
     type Message = (u32, u32, Vec<u32>);
@@ -313,6 +434,10 @@ mod tests {
 
         /// A client with an object for the parameters of a buffer.
         fn connect(&mut self) -> TestClient {
+            self.connect_with_version(5)
+        }
+
+        fn connect_with_version(&mut self, version: u32) -> TestClient {
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
             let client = self.display.handle().insert_client(server, Arc::new(ClientState::default())).unwrap();
@@ -323,7 +448,7 @@ mod tests {
             let words: Vec<u32> = interface.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
             let events = self.dispatch(&mut client);
             let global = events.iter().find(|(_, _, args)| args[2..].starts_with(&words)).expect("the global");
-            let bind = [&[global.2[0], interface.len() as u32][..], &words, &[5, DMABUF]].concat();
+            let bind = [&[global.2[0], interface.len() as u32][..], &words, &[version, DMABUF]].concat();
             client.send(REGISTRY, 0, &bind, None);
             client.send(DMABUF, 1, &[PARAMS], None);
             assert_eq!(self.dispatch(&mut client), []);
@@ -332,8 +457,9 @@ mod tests {
 
         /// Has the requests handled and returns the answers to this client.
         fn dispatch(&mut self, client: &mut TestClient) -> Vec<Message> {
-            // libwayland reads once each time, and a message with a file descriptor ends that.
-            for _ in 0..4 {
+            // libwayland reads once each time, and a message with a file descriptor ends that:
+            // four planes and the request for a buffer take five times.
+            for _ in 0..6 {
                 self.display.dispatch_clients(&mut self.state).unwrap();
             }
             self.display.flush_clients().unwrap();
@@ -376,12 +502,22 @@ mod tests {
         }
 
         fn add_plane(&self, offset: u32, stride: u32) {
-            self.send(PARAMS, 1, &[0, offset, stride, 0, 0], Some(&memory()));
+            self.add_numbered_plane(0, offset, stride, Modifier::Linear);
+        }
+
+        fn add_numbered_plane(&self, number: u32, offset: u32, stride: u32, modifier: Modifier) {
+            let modifier = u64::from(modifier);
+            let args = [number, offset, stride, (modifier >> 32) as u32, modifier as u32];
+            self.send(PARAMS, 1, &args, Some(&memory()));
         }
 
         /// Asks for a buffer, in one of the two ways.
         fn create(&self, width: i32, height: i32, immediately: bool) {
-            let args = [NEXT, width as u32, height as u32, Fourcc::Xrgb8888 as u32, 0];
+            self.create_with(width, height, Fourcc::Xrgb8888, DmabufFlags::empty(), immediately);
+        }
+
+        fn create_with(&self, width: i32, height: i32, format: Fourcc, flags: DmabufFlags, immediately: bool) {
+            let args = [NEXT, width as u32, height as u32, format as u32, flags.bits()];
             let (opcode, args) = if immediately { (3, &args[..]) } else { (2, &args[1..]) };
             self.send(PARAMS, opcode, args, None);
         }
@@ -526,6 +662,117 @@ mod tests {
         assert_eq!(check(&[0]), Ok(()));
         assert_eq!(check(&[2, 0, 1]), Ok(()));
         assert!(is_incomplete(&[]) && is_incomplete(&[1]) && is_incomplete(&[0, 2]));
+    }
+
+    /// The text of the error a client was disconnected with.
+    fn error_text(messages: &[Message]) -> Option<String> {
+        let (_, _, args) = messages.iter().find(|(object, opcode, _)| (*object, *opcode) == (1, 0))?;
+        let bytes: Vec<u8> = args[3..].iter().flat_map(|word| word.to_ne_bytes()).collect();
+        Some(String::from_utf8(bytes[..args[2] as usize - 1].to_vec()).unwrap())
+    }
+
+    #[test]
+    fn nv12_planes_reach_smithay_in_the_order_of_their_numbers() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        // smithay looks at the planes in the order it is going to number them in, and tells the
+        // number the client gave the first with something wrong. Here that is every plane.
+        let beyond_the_end = 2 << 20;
+        for numbers in [&[0, 1][..], &[1, 0], &[2, 1, 0], &[1, 2, 0], &[3, 0, 2, 1]] {
+            for immediately in [false, true] {
+                let mut server = Server::new();
+                let mut client = server.connect();
+                for number in numbers {
+                    // So that the text has the offset of the plane, too.
+                    client.add_numbered_plane(*number, beyond_the_end + number, 256, Modifier::Linear);
+                }
+                client.create(64, 64, immediately);
+                let answer = server.dispatch(&mut client);
+                assert_eq!(error(&answer), Some((PARAMS, Error::OutOfBounds as u32)));
+                let expected = format!("Invalid offset {beyond_the_end} for plane 0.");
+                assert_eq!(error_text(&answer), Some(expected), "{numbers:?}, {immediately}");
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_that_is_interlaced_or_not_linear_is_refused() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
+        let (none, interlaced) = (DmabufFlags::empty(), DmabufFlags::INTERLACED);
+        // The modifier of the second plane, the flags and whether smithay gets to see the request. It
+        // refuses all NV12, as that is not offered, with another answer.
+        for (modifier, flags, is_passed_on) in [
+            (linear, none, true),
+            (linear, DmabufFlags::Y_INVERT, true),
+            (linear, interlaced, false),
+            (linear, interlaced | DmabufFlags::BOTTOM_FIRST, false),
+            (tiled, none, false),
+        ] {
+            for immediately in [false, true] {
+                let mut server = Server::new();
+                // The last version in which each plane can have a modifier of its own.
+                let mut client = server.connect_with_version(4);
+                client.add_numbered_plane(0, 0, 64, linear);
+                client.add_numbered_plane(1, 64 * 64, 64, modifier);
+                client.create_with(64, 64, Fourcc::Nv12, flags, immediately);
+                let answer = server.dispatch(&mut client);
+                let case = format!("{modifier:?}, {flags:?}, {immediately}");
+                if is_passed_on {
+                    assert_eq!(error(&answer), Some((PARAMS, Error::InvalidFormat as u32)), "{case}");
+                } else if immediately {
+                    assert_eq!(error(&answer), Some((PARAMS, Error::InvalidWlBuffer as u32)), "{case}");
+                } else {
+                    // The event `failed`, and nothing is left behind.
+                    assert_eq!(answer, [(PARAMS, 1, vec![])], "{case}");
+                    assert_eq!(client.planes(|planes| planes.waiting), 0, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planes_that_cannot_be_added_end_the_client_at_once() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
+        for (first, second, expected) in [
+            ((0, linear), (4, linear), Error::PlaneIdx),
+            ((0, linear), (u32::MAX, linear), Error::PlaneIdx),
+            ((0, linear), (0, linear), Error::PlaneSet),
+            ((1, linear), (1, linear), Error::PlaneSet),
+            ((1, linear), (0, tiled), Error::InvalidFormat),
+        ] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            client.add_numbered_plane(first.0, 0, 256, first.1);
+            assert_eq!(server.dispatch(&mut client), []);
+            client.add_numbered_plane(second.0, 0, 256, second.1);
+            assert_eq!(error(&server.dispatch(&mut client)), Some((PARAMS, expected as u32)), "{second:?}");
+        }
+    }
+
+    #[test]
+    fn held_planes_are_closed_with_their_parameters_or_client() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        for disconnects in [false, true] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            // Reading ends when the last writer is closed.
+            let (mut reader, writer) = std::io::pipe().unwrap();
+            client.send(PARAMS, 1, &[1, 0, 256, 0, 0], Some(&writer.into()));
+            assert_eq!(server.dispatch(&mut client), []);
+            // As if smithay had it for longer than the client is there.
+            let _data = client.client.get_data::<ClientState>().unwrap();
+            // SAFETY: the descriptor is open, and only gets a flag.
+            assert_eq!(unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+            assert!(reader.read(&mut [0]).is_err(), "the plane is not held");
+            if disconnects {
+                client.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            } else {
+                client.send(PARAMS, 0, &[], None);
+            }
+            server.dispatch(&mut client);
+            assert_eq!(reader.read(&mut [0]).unwrap(), 0, "{disconnects}");
+        }
     }
 
     #[test]
