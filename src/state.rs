@@ -3103,7 +3103,7 @@ impl State {
         pointer.frame(self);
 
         if pressed {
-            self.used_with_pointer.used(pointer.current_focus().as_ref());
+            self.turned_to(pointer.current_focus().as_ref());
         }
         if pressed && self.buttons_down.len() == 1 {
             // Asked for after the press, which may have ended the grab of a popup and so have
@@ -3508,6 +3508,25 @@ impl State {
                 self.tell_selections(focus.client());
                 keyboard.set_focus(self, Some(focus), SERIAL_COUNTER.next_serial());
             }
+        }
+    }
+
+    /// Something was pressed or dropped on this surface. If the window of another client waits to be
+    /// activated, that is not followed anymore: it would take the focus from what the user has just
+    /// turned to, and with it the menu that this client may be about to open. As in `activate()`, one
+    /// that has shown nothing yet goes on waiting. Input methods are not what the user turns to, and
+    /// their own windows take the focus from nobody.
+    fn turned_to(&mut self, surface: Option<&WlSurface>) {
+        self.used_with_pointer.used(surface);
+        let Some(client) = surface.and_then(|surface| surface.client()) else { return };
+        let waiting = self.activation.requested().and_then(|id| self.entry(id));
+        let gives_way = waiting.is_some_and(|entry| {
+            !entry.input_method
+                && self.images.contains_key(&entry.surface().id())
+                && entry.surface().client().as_ref() != Some(&client)
+        });
+        if gives_way && !ClientState::is_input_method(&client) {
+            self.activation.done();
         }
     }
 
@@ -4577,7 +4596,7 @@ impl ClientDndGrabHandler for State {
         self.offers.drag_ended();
         // File managers ask with a menu what to do with it. The pointer comes back after this.
         if validated {
-            self.used_with_pointer.used(target.as_ref());
+            self.turned_to(target.as_ref());
         }
         if let Some((icon, _)) = self.drag_icon.take() {
             self.leave_output(&icon);
