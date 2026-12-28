@@ -511,6 +511,14 @@ pub fn change_waits_for_a_ui_that_is_bound_meanwhile() {
         let toplevels = uis[0].global::<ui::WaylandCompositor>().get_toplevels();
         fixture.wait("the request", || toplevels.iter().any(|toplevel| toplevel.maximized));
         run_event_loop_for(Duration::from_millis(16));
+        // A configure that was sent may not have been read yet: once the client has read what is
+        // sent now, it has read that as well. The timer cannot tick meanwhile.
+        fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while client.log(|log| log.pointer.is_empty()) {
+            assert!(Instant::now() < deadline, "timed out waiting for the pointer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if count() > before {
             continue;
         }
