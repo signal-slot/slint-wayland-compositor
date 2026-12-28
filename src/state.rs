@@ -877,6 +877,10 @@ impl State {
         self.mark_all_dirty();
         self.cursor_changed = true;
         self.drag_changed = true;
+        // It gets as long to answer as the one before had.
+        for entry in &mut self.toplevels {
+            entry.unanswered = entry.unanswered.map(|_| false);
+        }
         self.refresh();
         if self.dragging {
             self.tell_drag_position();
@@ -1128,6 +1132,14 @@ impl State {
                 if !std::mem::replace(&mut self.toplevels[index].announced, true) {
                     self.toplevels[index].appeared = self.next_appearance;
                     self.next_appearance += 1;
+                    // What its client asked for just before or along with its first content is
+                    // for the UI to answer, too, which hears of it only now.
+                    let entry = &mut self.toplevels[index];
+                    let toplevel = entry.toplevel();
+                    let pending = toplevel.is_initial_configure_sent() && toplevel.has_pending_changes();
+                    if pending && (entry.maximized || entry.fullscreen) {
+                        entry.unanswered = Some(false);
+                    }
                 }
                 self.toplevels[index].told_views.clone_from(&surfaces);
                 let area = (self.toplevels[index].window.geometry(), self.toplevels[index].told_size());
@@ -2065,6 +2077,11 @@ impl State {
             if let (Occasion::Timer, Some(seen)) = (occasion, &mut entry.unanswered) {
                 if std::mem::replace(seen, true) {
                     entry.unanswered = None;
+                    // The client may have drawn in another size since it asked.
+                    if std::mem::take(&mut entry.filled_in) {
+                        entry.toplevel().with_pending_state(|state| state.size = None);
+                        entry.keep_filled(self.output_size);
+                    }
                 }
             }
             // What a client asked for and the UI did not answer with a size of its own, and the
@@ -3110,7 +3127,13 @@ impl State {
         let size = (width > 0 && height > 0).then(|| (width, height).into());
         entry.toplevel().with_pending_state(|state| state.size = size);
         entry.filled_in = false;
-        entry.unanswered = None;
+        // The last size of a resize that ended while the change waited was never sent. The client
+        // draws in this one instead, and the item must not move by what that changes.
+        let answered = entry.unanswered.take().is_some();
+        if answered && entry.resize_settling.as_ref().is_some_and(|last| !last.reached) {
+            (entry.resize_edges, entry.resize_settling) = (0, None);
+            self.dirty.insert(id);
+        }
         entry.keep_filled(output_size);
         // For a client that is behind, the last size is sent with `send_frames()`.
         if entry.toplevel().is_initial_configure_sent() && !is_behind(entry.surface()) {
