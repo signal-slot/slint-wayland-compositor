@@ -17,7 +17,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             libfontconfig1-dev libxkbcommon-dev libwayland-dev libinput-dev libudev-dev libgbm-dev libseat-dev \
-            xvfb libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libgl1-mesa-dri libglx-mesa0 libegl1 fonts-dejavu-core
+            xvfb libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libgl1-mesa-dri libglx-mesa0 libegl1 fonts-dejavu-core fuse3
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -27,6 +27,9 @@ jobs:
       - run: cargo test --lib
         env:
           # The tests of src/gpu_pass.rs fail instead of being skipped where nothing can be drawn.
+          REQUIRE_GPU_PASS_TESTS: 1
+      - run: cargo test --lib --features bind-wayland-display
+        env:
           REQUIRE_GPU_PASS_TESTS: 1
       - run: cargo test --test protocol
       # The build for drivers' own buffers, with libwayland-server: wayland-backend behaves differently there.
