@@ -165,6 +165,10 @@ pub fn leaves_its_drag_going() {
             let compositor = &two.fixture.compositor;
             two.start_drag(&two.second, &two.two);
             let move_to_target = || {
+                // The window it comes from may have been under the drag and taken the text as well. Its
+                // answer is not that of the target.
+                two.fixture.settle();
+                two.second.log.lock().unwrap().source.clear();
                 // Like a UI, which reports the pointer to the window the button went down in.
                 compositor.pointer_motion(two.two.id, 50.0 - LEFT, 60.0);
                 two.fixture.wait("the drag over the target", || two.first.log(|log| !log.drag.is_empty()));
