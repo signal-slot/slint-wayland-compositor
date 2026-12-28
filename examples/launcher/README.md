@@ -35,6 +35,13 @@ into it. A window can still be partly off the screen to a side, and is dragged b
 see that. A client with a minimum size may draw larger all the same, or, like Slint programs, cut
 off its own content.
 
+In full screen mode a client may not get as small as the space it is to fill. While that is so for
+the active window, its tab shows ↔, and each tap on that tab moves on by one part of the window: to
+the right, then to the rows below, and after the last part back to the beginning. A text field that
+comes into use, or is typed into, is brought into sight again. In a part other than the first, a menu
+is cut off where it would reach over the list or the tabs. Slint programs cut off their own content
+instead of drawing larger: they get no mark, and nothing leads to the rest.
+
 A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's
 menu. The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen
 with its window, which moves up or down for the keyboard. A menu may reach out of a window that
