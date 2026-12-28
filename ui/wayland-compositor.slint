@@ -179,6 +179,11 @@ export global WaylandCompositor {
     // reaches the client as a large unsigned number.
     callback pointer-moved(id: int, x: length, y: length);
     callback pointer-left();
+    // What pointer-moved tells is where a finger is, and not a mouse. ShellSurfaceItem sets this
+    // before it calls pointer-moved, and so should a UI that calls it by itself. While it is
+    // true, the compositor makes up no motion of a mouse, for which Slint would show an arrow on
+    // a device that has only a touch screen.
+    in-out property <bool> pointer-is-finger;
     callback pointer-button(button: int, pressed: bool);
     callback pointer-scrolled(delta-x: length, delta-y: length);
     callback key(text: string, pressed: bool);
@@ -696,6 +701,7 @@ export component ShellSurfaceItem {
             // events are cancelled.
             if event.kind != PointerEventKind.cancel {
                 PointerOn.toplevel = root.toplevel.id;
+                WaylandCompositor.pointer-is-finger = event.touch-finger-id != 0;
                 root.pointer-x = self.x + self.mouse-x;
                 root.pointer-y = self.y + self.mouse-y;
                 root.pointer-window-x = root.window-x;

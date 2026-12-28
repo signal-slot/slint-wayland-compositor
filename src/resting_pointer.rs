@@ -10,12 +10,15 @@
 //! What that leads to is told to the clients, unless it is what they know already. If the pointer
 //! is not on any toplevel anymore, that is all: it may move from there on without anybody hearing
 //! of it, so nothing is known about it until it is on one again.
+//!
+//! A finger does not rest: it is down, or it is gone, and Slint tells so at once. Nothing is made up
+//! for one, as that would be the motion of a mouse, see `CursorNudge`.
 
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use super::{Compositor, CursorNudge, Inner};
+use super::{ui, Compositor, CursorNudge, Inner};
 
 /// How long the windows have to stay what they are. A UI that gives a window another place and
 /// asks for another size does the former at once, and the client draws later.
@@ -40,12 +43,11 @@ pub(crate) struct RestingPointer {
 
 impl RestingPointer {
     /// A window has another place or size.
-    pub fn look_later<C: slint::ComponentHandle + 'static>(
-        self: &Rc<Self>,
-        nudge: &Rc<CursorNudge>,
-        inner: &Weak<Inner>,
-        component: &slint::Weak<C>,
-    ) {
+    pub fn look_later<C>(self: &Rc<Self>, nudge: &Rc<CursorNudge>, inner: &Weak<Inner>, component: &slint::Weak<C>)
+    where
+        C: slint::ComponentHandle + 'static,
+        for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
+    {
         // Also after `MAX_TOLD` times: only looking tells whether another window is there by now,
         // which is to hear of the pointer. `State::move_pointer()` keeps it from the one that knows.
         if nudge.pointer.get().is_none() {
@@ -64,7 +66,11 @@ impl RestingPointer {
         });
     }
 
-    fn look<C: slint::ComponentHandle>(&self, nudge: &CursorNudge, inner: Rc<Inner>, component: &C) {
+    fn look<C>(&self, nudge: &CursorNudge, inner: Rc<Inner>, component: &C)
+    where
+        C: slint::ComponentHandle,
+        for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
+    {
         let position = nudge.position_in(&inner, component);
         if let Some((id, _)) = position {
             let waits = self.waits.get();

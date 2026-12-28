@@ -3,13 +3,14 @@
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+use i_slint_core::input::TouchPhase;
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model};
 use slint_wayland_compositor::Compositor;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
-use super::{bound_window, move_to, run_event_loop_for, wait, Client, Grab, Heard, Shared, TestWindow};
-use super::{Shape, WaylandCompositor, HEIGHT, ITEM, WIDTH};
+use super::{bound_window, count_mouse_motions, move_to, run_event_loop_for, touch, wait};
+use super::{Client, Grab, Heard, Shape, Shared, TestWindow, WaylandCompositor, HEIGHT, ITEM, WIDTH};
 
 /// More than it takes for the pointer to be looked at again after a change.
 const LONG: Duration = Duration::from_millis(500);
@@ -97,6 +98,37 @@ pub fn another_window_comes_under_the_pointer() {
     ui.set_desk_x(-310.0);
     hears(&second, &[Heard::Motion(PLACE.0 + 10.0, PLACE.1)]);
     hears_only(&first, &[]);
+}
+
+/// A window that changes under a finger, or just before it is lifted, has no mouse made up. For
+/// the cursor that is `finger_brings_up_no_mouse`, which fails without what prevents it:
+/// here the button that is down is reason enough.
+pub fn nothing_for_a_finger() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    let motions = count_mouse_motions();
+    // The client names no other cursor from here on, for which there could be a motion as well.
+    touch(&ui, TouchPhase::Started, place());
+    hears(&client, &[Heard::Enter(PLACE.0, PLACE.1), Heard::Button(true)]);
+    motions.set(0);
+    ui.set_desk_x(-20.0);
+    resize_client(&ui, &client, WIDTH + 50, HEIGHT);
+    hears_only(&client, &[]);
+    assert_eq!(motions.get(), 0, "while the finger was down");
+    // The time to look comes after the release.
+    ui.set_desk_x(-10.0);
+    run_event_loop_for(Duration::from_millis(20));
+    touch(&ui, TouchPhase::Ended, place());
+    // The motion is that of the finger, which Slint reports again with the release.
+    hears(&client, &[Heard::Button(false), Heard::Motion(PLACE.0 + 10.0, PLACE.1), Heard::Leave]);
+    assert_eq!(motions.get(), 0, "after the finger was lifted");
+
+    // A mouse that comes to rest is looked for as ever.
+    move_to(&ui, place());
+    hears(&client, &[Heard::Enter(PLACE.0 + 10.0, PLACE.1)]);
+    ui.set_desk_x(-20.0);
+    hears(&client, &[Heard::Motion(PLACE.0 + 20.0, PLACE.1)]);
 }
 
 fn press(ui: &TestWindow) {
