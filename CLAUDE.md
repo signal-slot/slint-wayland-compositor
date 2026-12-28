@@ -419,7 +419,7 @@ sudo apt-get install --no-install-recommends libegl1 libgles2 libgbm1 libgl1-mes
 sudo apt-get install --no-install-recommends mesa-vulkan-drivers    # for clients that draw with wgpu, like the Bevy examples
 ```
 
-The sessions on the STM32MP257F-DK and the reTerminal needed no packages added to run the launcher and the demos. Two on the reTerminal installed test clients (`weston`, in one of them also `galculator`, with their libraries) and purged them afterwards.
+The sessions on the STM32MP257F-DK and the reTerminal needed no packages added to run the launcher and the demos. Three on the reTerminal installed test clients (`weston`, in two of them also `galculator`, with their libraries) and purged them afterwards (at commits 618fe06, 27bd90d and 037b958).
 
 ### STM32MP257F-DK
 
@@ -486,6 +486,7 @@ Raspberry Pi OS trixie, V3D 4.2 with Mesa 25.0, a 720x1280 DSI panel with a touc
 - `SLINT_KMS_ROTATION` rotates what is drawn, not where touches are. libinput has to rotate those: `LIBINPUT_CALIBRATION_MATRIX="0 1 0 -1 0 1"` as udev property of the touch screen, for this rotation on this panel.
 - What the panel shows is read back from the display controller: `sudo ffmpeg -device /dev/dri/by-path/platform-gpu-card -f kmsgrab -i - -vf hwdownload,format=bgr0 -frames:v 1 shot.png`, in the panel's orientation. Which of `card0` and `card1` is the display changes between boots; the by-path name does not. With an HDMI display connected, that command reads the console there and fails with `Invalid output format bgr0`: add `-plane_id <number>` before `-i -`, with the number of the panel's plane from `/sys/kernel/debug/dri/gpu/state` (79 on 2026-12-24).
 - All touches in the sessions came from uinput devices, one of them named `seeed-tp` with the panel's ranges so that the udev rule applies to it: no person has touched the panel.
+- The linuxkms backend of Slint 1.19 draws one arrow for every named cursor but `none`, so a mouse on this board never shows another shape (2026-12-28, commit e260866, Skia: a uinput mouse over a text field, whose client had named `text`, showed the ordinary arrow).
 - The kernel printed `swiotlb buffer is full` in bursts, when buffers of clients were imported. No lost frames were seen with it.
 - Vulkan of V3D 4.2 leaves the fourth byte of XRGB8888 buffers at zero. Shown as alpha, that made Bevy's window invisible; `GpuImporter` reads alpha as one for formats without alpha.
 - Bevy 0.19 draws no meshes on V3D 4.2, here and under labwc alike, with Slint drawing on the GPU or in software, without MSAA and without shadow maps, and without any warning: `bevy_hosts_slint_gpu` shows its background and its text, not the cube. Its OpenGL ES backend is not built into the examples. Not investigated further.
