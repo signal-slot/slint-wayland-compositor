@@ -594,14 +594,14 @@ mod tests {
         assert_eq!(error(&answer), Some((PARAMS, Error::InvalidWlBuffer as u32)));
     }
 
-    /// A connection that waits for five seconds when its last descriptor is closed, as the other
-    /// end does not read what is still to be sent.
+    /// A connection that waits for a minute when its last descriptor is closed, as the other end
+    /// does not read what is still to be sent. The wait is over when the other end is dropped.
     fn lingering() -> (OwnedFd, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         stream.set_nonblocking(true).unwrap();
         while stream.write(&[0; 1 << 16]).is_ok() {}
-        let linger = libc::linger { l_onoff: 1, l_linger: 5 };
+        let linger = libc::linger { l_onoff: 1, l_linger: 60 };
         let size = size_of::<libc::linger>() as libc::socklen_t;
         // SAFETY: the option is as large as said, and lives for the call.
         let set = unsafe {
@@ -626,7 +626,8 @@ mod tests {
             drop(plane);
             let started = Instant::now();
             server.dispatch(&mut client);
-            assert!(started.elapsed() < Duration::from_secs(2), "took {:?}, {is_used}", started.elapsed());
+            // Far less than closing takes, and far more than a busy machine can hold this up.
+            assert!(started.elapsed() < Duration::from_secs(30), "took {:?}, {is_used}", started.elapsed());
         }
     }
 
