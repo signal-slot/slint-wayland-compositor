@@ -350,6 +350,8 @@ in the list, the demos built with Skia, with an HDMI display connected.
   puts above that window covers it.
 - With Slint's linuxkms backend, every cursor a client asks for by name, like that of a text field,
   is drawn as the same arrow (seen on the STM32MP257F-DK).
+- Cursors of GTK 4 programs can look blurred on a scaled output, because the compositor does not
+  offer xdg-output yet (seen with GTK 4.14.5).
 - Media keys do not reach clients, as Slint has no name for them, and neither do F13 to F24: the
   keymap clients get has no key for them with the US layout.
 - With Slint's winit backend, a keypad 5 that is held while Num Lock is switched off is not released
