@@ -252,7 +252,6 @@ It does not have these:
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
-- GTK 4.14 draws blurred cursors on a scaled output, as xdg-output is not offered.
 - Several clients that are pasted from while they do not read can together reach the system's
   limit of file descriptors in flight; `mpv --vo=wlshm` may hit the limit of 512 pools after a
   stall of about 11 seconds (extrapolated).
@@ -286,6 +285,9 @@ It does not have these:
 
 - `Compositor::new()` panics when no thread can be made (`async-io`).
 - There is no limit on connections per program.
+- xdg-output (`zxdg_output_manager_v1`), without which GTK 4.14.5 draws blurred cursors on a scaled
+  output, can be added after 0.1.0: it is not a breaking change, and needs a protocol test and a
+  limit on the number of its objects.
 - A pool that its client shrank is reported as `RefusalReason::TooLarge`; a reason of its own would
   be new API.
 - The cost of an event grows with the number of windows, at most about 35 microseconds with twenty.
