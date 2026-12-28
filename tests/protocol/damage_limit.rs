@@ -128,11 +128,7 @@ pub fn of_commits_that_wait_for_the_parent_does_not_pile_up() {
         }
         flush(&connection);
     });
-    // This runs once the compositor has answered what came before.
-    let (send, handled) = std::sync::mpsc::channel();
-    client.run(move |_, _| send.send(()).unwrap());
-    fixture.wait("the commits", || handled.try_recv().is_ok());
-    fixture.settle();
+    wait_until_handled(&fixture, &client);
     let kept = ALLOCATED.load(Ordering::Relaxed).saturating_sub(before);
     // All of them would be 8 MB.
     assert!(kept < 2_000_000, "{kept} bytes kept for commits that wait");
@@ -160,11 +156,7 @@ pub fn that_is_not_committed_does_not_pile_up() {
         }
         flush(&connection);
     });
-    // This runs once the compositor has answered what came before.
-    let (send, handled) = std::sync::mpsc::channel();
-    client.run(move |_, _| send.send(()).unwrap());
-    fixture.wait("the damage", || handled.try_recv().is_ok());
-    fixture.settle();
+    wait_until_handled(&fixture, &client);
     let kept = ALLOCATED.load(Ordering::Relaxed).saturating_sub(before);
     // All of it would be 8 MB.
     assert!(kept < 2_000_000, "{kept} bytes kept for damage that is not committed");
@@ -191,14 +183,14 @@ fn commit_damage(fixture: &Fixture, client: &Client, surface: &WlSurface, commit
     wait_until_handled(fixture, client);
 }
 
-/// Waits until the compositor has answered what the client has sent. So many commits take seconds,
-/// more with libwayland-server, and more than half a minute on a machine that is busy.
+/// Waits until the compositor has answered what the client has sent. So many commits, or rectangles,
+/// take seconds, more with libwayland-server, and more than half a minute on a machine that is busy.
 fn wait_until_handled(fixture: &Fixture, client: &Client) {
     let (send, handled) = std::sync::mpsc::channel();
     client.run(move |_, _| send.send(()).unwrap());
     let deadline = Instant::now() + Duration::from_secs(120);
     while handled.try_recv().is_err() {
-        assert!(Instant::now() < deadline, "timed out waiting for the commits");
+        assert!(Instant::now() < deadline, "timed out waiting for what the client has sent");
         run_event_loop_for(Duration::from_millis(5));
     }
     fixture.settle();

@@ -16,7 +16,9 @@ use wayland_client::protocol::{
     wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface, wl_touch,
 };
-use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{
+    delegate_noop, event_created_child, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
+};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::primary_selection::zv1::client::{
@@ -1361,13 +1363,13 @@ impl Client {
             // Ends when the compositor is gone or the test dropped its handle.
             loop {
                 // First of all this is what makes the globals known.
-                if queue.roundtrip(&mut state).is_err() {
+                if roundtrip(&mut queue, &mut state).is_err() {
                     return;
                 }
                 state.in_flight.clear();
                 if !state.catching_up.is_empty() {
                     // Once more, for what was sent in answer to what the client just said.
-                    if queue.roundtrip(&mut state).is_err() {
+                    if roundtrip(&mut queue, &mut state).is_err() {
                         return;
                     }
                     for answer in state.catching_up.drain(..) {
@@ -2039,6 +2041,24 @@ fn ask_often(offer: &impl Proxy, times: usize, receive: impl Fn(BorrowedFd)) {
         // Neither the connection nor the system takes all of the file descriptors at once.
         if asked % 100 == 0 {
             connection.roundtrip().expect("the compositor to read the requests");
+        }
+    }
+}
+
+/// Like that of the queue, which fails if the connection has no room for its request. That is so
+/// when a command has just sent more than the compositor has read, and then this waits for it.
+fn roundtrip(queue: &mut EventQueue<State>, state: &mut State) -> Result<(), DispatchError> {
+    let is_full = |error: &WaylandError| match error {
+        WaylandError::Io(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+        _ => false,
+    };
+    loop {
+        match queue.roundtrip(state) {
+            Err(DispatchError::Backend(error)) if is_full(&error) => {}
+            result => return result.map(|_| ()),
+        }
+        while queue.flush().is_err_and(|error| is_full(&error)) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
