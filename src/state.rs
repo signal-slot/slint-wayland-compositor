@@ -2573,6 +2573,10 @@ impl State {
         self.toplevels.iter().find(|entry| entry.is_active()).map(ToplevelEntry::surface)
     }
 
+    pub fn is_active_toplevel(&self, id: u32) -> bool {
+        self.entry(id).is_some_and(ToplevelEntry::is_active)
+    }
+
     /// Whether the active toplevel is of the client of this surface. The keyboard can be
     /// elsewhere: a client that has only the pointer can open a menu, which takes it.
     fn has_active_toplevel(&self, surface: &WlSurface) -> bool {
@@ -3054,10 +3058,23 @@ impl State {
         keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| FilterResult::Forward);
     }
 
+    /// Activates a toplevel for the UI. If the keyboard comes to it with that, the user has turned
+    /// to it, and a client that asked for another one before does not get that anymore once its
+    /// menu is closed. One that has shown nothing yet does: a program that was started takes its
+    /// time, whatever the user does meanwhile.
+    pub fn activate(&mut self, id: u32) {
+        let before = self.activation.focused_toplevel();
+        self.activate_toplevel(id);
+        let is_new = before != Some(id) && self.activation.focused_toplevel() == Some(id);
+        if is_new && self.activation.requested().is_some_and(|requested| self.has_image(requested)) {
+            self.activation.done();
+        }
+    }
+
     /// Gives a toplevel the keyboard focus and makes it the one that looks active. One of an
     /// input method only comes back from being minimized: the focus stays in the text field
     /// it types into.
-    pub fn activate(&mut self, id: u32) {
+    fn activate_toplevel(&mut self, id: u32) {
         // An id of a toplevel that is gone, hidden or refused must not take the focus from the one
         // that has it.
         let can_be_seen = |t: &ToplevelEntry| t.mapped && !self.refused.contains_key(&t.surface().id());
@@ -3107,19 +3124,24 @@ impl State {
         }
     }
 
+    /// Whether a toplevel has something to show.
+    fn has_image(&self, id: u32) -> bool {
+        self.entry(id).is_some_and(|entry| self.images.contains_key(&entry.surface().id()))
+    }
+
     /// Activates the toplevel a client asked for with a valid token, once it has something to
     /// show and nothing is going on that needs the focus to stay where it is.
     fn follow_activation(&mut self) {
         self.activation.forget_expired();
         let Some(id) = self.activation.requested() else { return };
-        let has_content = self.entry(id).is_some_and(|entry| self.images.contains_key(&entry.surface().id()));
+        let has_content = self.has_image(id);
         let busy = self.dragging || self.resize.is_some() || self.toplevels.iter().any(|entry| entry.moving);
         let menu_is_open = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.is_grabbed());
         if !has_content || busy || menu_is_open {
             return;
         }
         self.activation.done();
-        self.activate(id);
+        self.activate_toplevel(id);
         // What was held back while it was minimized is told along with its return.
         self.convert_committed();
     }
@@ -3210,7 +3232,7 @@ impl State {
         // newest is taken.
         let last_used = |t: &&ToplevelEntry| self.activation_order.iter().position(|other| *other == t.id);
         match self.toplevels.iter().filter(can_be_active).max_by_key(last_used).map(|t| t.id) {
-            Some(next) => self.activate(next),
+            Some(next) => self.activate_toplevel(next),
             None => self.clear_keyboard_focus(),
         }
     }

@@ -44,6 +44,7 @@ mod late_handler;
 mod late_pointer;
 mod look_under;
 mod lost_source;
+mod menu_activation;
 mod menu_drag;
 mod menu_focus;
 mod menu_other_window;
@@ -4167,6 +4168,27 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_drag_is_not_for_another_client", menu_drag::is_not_for_another_client),
     ("menu_drag_needs_a_press_that_became_nothing_else", menu_drag::needs_a_press_that_became_nothing_else),
     ("menu_drag_leaves_the_menu_of_an_input_method_alone", menu_drag::leaves_the_menu_of_an_input_method_alone),
+    (
+        "menu_activation_of_the_menu_itself_does_not_undo_a_click_elsewhere",
+        menu_activation::of_the_menu_itself_does_not_undo_a_click_elsewhere,
+    ),
+    (
+        "menu_activation_of_the_menu_itself_does_not_bring_back_a_minimized_window",
+        menu_activation::of_the_menu_itself_does_not_bring_back_a_minimized_window,
+    ),
+    (
+        "menu_activation_of_another_window_does_not_undo_a_click_elsewhere",
+        menu_activation::of_another_window_does_not_undo_a_click_elsewhere,
+    ),
+    (
+        "menu_activation_of_another_window_outlasts_a_click_in_the_same_one",
+        menu_activation::of_another_window_outlasts_a_click_in_the_same_one,
+    ),
+    ("menu_activation_asked_for_after_the_click_is_followed", menu_activation::asked_for_after_the_click_is_followed),
+    (
+        "menu_activation_of_a_started_program_outlasts_a_click_elsewhere",
+        menu_activation::of_a_started_program_outlasts_a_click_elsewhere,
+    ),
     ("menu_pointer_returns_to_the_window", menu_pointer::returns_to_the_window),
     ("menu_pointer_clicks_the_window_without_moving", menu_pointer::clicks_the_window_without_moving),
     ("menu_pointer_waits_for_the_button", menu_pointer::waits_for_the_button),

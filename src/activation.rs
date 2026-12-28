@@ -63,12 +63,17 @@ impl Activation {
         self.focused_client.as_ref() == Some(client)
     }
 
+    /// The toplevel that has the keyboard, itself or with a menu.
+    pub fn focused_toplevel(&self) -> Option<u32> {
+        self.focused_toplevel.map(|(id, _)| id)
+    }
+
     /// The toplevel that is to be activated as soon as that is possible.
     pub fn requested(&self) -> Option<u32> {
         self.requested.map(|(id, _)| id)
     }
 
-    /// The request was followed.
+    /// The request was followed, or the user has chosen another toplevel since.
     pub fn done(&mut self) {
         self.requested = None;
     }
@@ -130,7 +135,10 @@ impl XdgActivationHandler for State {
             return;
         }
         if let Some(id) = self.toplevel_of(&surface) {
-            self.activation.requested = Some((id, Instant::now()));
+            // One that is active already has nothing to wait for. Qt asks for this whenever it opens
+            // a menu, and by the time that is closed, the user may have turned to another window.
+            // It still is the last request, which takes the place of an earlier one.
+            self.activation.requested = (!self.is_active_toplevel(id)).then(|| (id, Instant::now()));
         }
     }
 }
