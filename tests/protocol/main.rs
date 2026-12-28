@@ -6,6 +6,7 @@
 mod accept;
 mod activated_state;
 mod activation_order;
+mod activation_timing;
 mod address_space;
 mod border_subsurfaces;
 mod bound_ui;
@@ -4195,6 +4196,27 @@ const TESTS: &[(&str, fn())] = &[
     (
         "activation_order_activates_nothing_after_a_window_put_aside_closes_without_answering",
         activation_order::activates_nothing_after_a_window_put_aside_closes_without_answering,
+    ),
+    ("activation_timing_menu_opens_after_a_drop", activation_timing::menu_opens_after_a_drop),
+    ("activation_timing_next_menu_opens_after_a_press", activation_timing::next_menu_opens_after_a_press),
+    ("activation_timing_menu_opens_after_a_press_elsewhere", activation_timing::menu_opens_after_a_press_elsewhere),
+    (
+        "activation_timing_use_of_the_client_that_asked_keeps_its_request",
+        activation_timing::use_of_the_client_that_asked_keeps_its_request,
+    ),
+    (
+        "activation_timing_menu_that_activates_itself_brings_its_window",
+        activation_timing::menu_that_activates_itself_brings_its_window,
+    ),
+    ("activation_timing_started_program_outlasts_a_drop", activation_timing::started_program_outlasts_a_drop),
+    (
+        "activation_timing_press_on_an_input_method_keeps_the_request",
+        activation_timing::press_on_an_input_method_keeps_the_request,
+    ),
+    ("activation_timing_drop_on_nothing_keeps_the_request", activation_timing::drop_on_nothing_keeps_the_request),
+    (
+        "activation_timing_asked_for_after_the_press_is_followed",
+        activation_timing::asked_for_after_the_press_is_followed,
     ),
     ("activation_token_hands_over_the_focus", activation_token_hands_over_the_focus),
     ("activation_token_brings_back_a_minimized_toplevel", activation_token_brings_back_a_minimized_toplevel),
