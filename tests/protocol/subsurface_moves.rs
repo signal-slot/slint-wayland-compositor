@@ -115,6 +115,52 @@ pub fn nested_in_a_synchronized_one_only_with_the_window() {
     wait_for_views(&fixture, &[(0.0, 0.0), (10.0, 10.0), (15.0, 15.0)]);
 }
 
+/// A window that has set no window geometry is as large as all of its surfaces, also when one of
+/// them is shown, changes or goes without a commit of the window.
+pub fn window_follows_a_desynchronized_one() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    client.run(move |state, qh| {
+        let (surface, subsurface) = state.empty_subsurface(qh);
+        subsurface.set_desync();
+        subsurface.set_position(-30, -20);
+        state.commit();
+        sender.send((surface, subsurface)).unwrap();
+    });
+    // The client may need the compositor before it gets to this.
+    fixture.settle();
+    let (surface, subsurface) = receiver.recv().unwrap();
+    let wait_for = |size: (f32, f32), expected: &[(f32, f32)]| {
+        fixture.wait(&format!("a size of {size:?} and views at {expected:?}"), || {
+            let toplevel = fixture.toplevel("one").unwrap();
+            (toplevel.width, toplevel.height) == size && views(&fixture) == expected
+        });
+    };
+    wait_for((200.0, 100.0), &[(0.0, 0.0)]);
+
+    let shown = surface.clone();
+    client.run(move |state, qh| paint(state, qh, &shown));
+    wait_for((230.0, 120.0), &[(30.0, 20.0), (0.0, 0.0)]);
+
+    let hidden = surface.clone();
+    client.run(move |_, _| {
+        hidden.attach(None, 0, 0);
+        hidden.commit();
+    });
+    wait_for((200.0, 100.0), &[(0.0, 0.0)]);
+
+    // What waited for the window is applied when the subsurface becomes desynchronized. The
+    // position it is told meanwhile still waits.
+    client.run(move |state, qh| {
+        subsurface.set_sync();
+        paint(state, qh, &surface);
+        subsurface.set_position(-50, -40);
+        subsurface.set_desync();
+    });
+    wait_for((230.0, 120.0), &[(30.0, 20.0), (0.0, 0.0)]);
+}
+
 /// The surface stays, only its role as a subsurface goes, and nothing is committed.
 pub fn destroyed_leaves_at_once() {
     for desync in [true, false] {

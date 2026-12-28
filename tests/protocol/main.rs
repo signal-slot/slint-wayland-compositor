@@ -3464,6 +3464,10 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("uncommitted_regions_wait_for_their_commit", uncommitted::regions_wait_for_their_commit),
     ("uncommitted_position_goes_with_the_parent", uncommitted::position_goes_with_the_parent),
+    (
+        "uncommitted_position_in_a_subsurface_waits_for_the_commit_of_that",
+        uncommitted::position_in_a_subsurface_waits_for_the_commit_of_that,
+    ),
     ("uncommitted_frame_callback_waits_for_its_commit", uncommitted::frame_callback_waits_for_its_commit),
     ("uncommitted_feedback_waits_for_its_commit", uncommitted::feedback_waits_for_its_commit),
     (
@@ -4415,6 +4419,7 @@ const TESTS: &[(&str, fn())] = &[
         "subsurface_moves_nested_in_a_synchronized_one_only_with_the_window",
         subsurface_moves::nested_in_a_synchronized_one_only_with_the_window,
     ),
+    ("subsurface_moves_window_follows_a_desynchronized_one", subsurface_moves::window_follows_a_desynchronized_one),
     ("subsurface_moves_destroyed_leaves_at_once", subsurface_moves::destroyed_leaves_at_once),
     ("pointer_order_subsurface_below_its_parent", pointer_order::subsurface_below_its_parent),
     ("pointer_order_subsurface_above_its_parent", pointer_order::subsurface_above_its_parent),

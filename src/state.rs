@@ -771,6 +771,16 @@ impl State {
         self.toplevels.iter().find(|t| *t.surface() == root).map(|t| t.id)
     }
 
+    /// Has smithay measure the window a surface is in anew, if that is a toplevel. Without a window
+    /// geometry it is as large as all of its surfaces, and desynchronized ones move and change
+    /// without a commit of the window.
+    pub fn update_bounds(&self, surface: &WlSurface) {
+        let root = root_surface(surface);
+        if let Some(entry) = self.toplevels.iter().find(|t| *t.surface() == root) {
+            entry.window.on_commit();
+        }
+    }
+
     /// Where a popup is to be, relative to the window geometry of its parent. If the UI told where
     /// the toplevel is, the popup is kept within the output in the ways its client allows.
     fn place_popup(&self, surface: &PopupSurface, positioner: PositionerState) -> Rectangle<i32, Logical> {
@@ -3709,6 +3719,7 @@ impl CompositorHandler for State {
         // The state of a synchronized subsurface is applied when its parent commits.
         if !is_sync_subsurface(surface) {
             self.note_commit(surface);
+            self.update_bounds(surface);
         }
         self.popups.commit(surface);
         if had_content && !has_content(surface) {
@@ -3720,7 +3731,6 @@ impl CompositorHandler for State {
         self.commit_drag_icon(surface);
 
         if let Some(entry) = self.toplevels.iter_mut().find(|t| t.surface() == surface) {
-            entry.window.on_commit();
             // The commit that hides a toplevel is not the one that asks to be configured again.
             if !unmapped && !entry.toplevel().is_initial_configure_sent() {
                 send_configure(entry.toplevel(), self.output_size);
