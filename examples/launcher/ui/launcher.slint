@@ -37,6 +37,23 @@ export global Launcher {
         self.chosen = id;
         self.choices += 1;
     }
+
+    // The toplevel that is to show its next part. The count tells when, as above.
+    out property <int> panned;
+    out property <int> pans;
+    public function pan(id: int) {
+        self.panned = id;
+        self.pans += 1;
+    }
+}
+
+// A window that does not get as small as the area in full screen mode is shown there in parts.
+global Parts {
+    // How many there are in one direction. What is a pixel larger at the most counts as fitting:
+    // clients are told whole pixels, which the area need not have.
+    public pure function count(size: length, room: length) -> int {
+        return 1 + max(0, ceil((size - room - 1px) / max(1px, room)));
+    }
 }
 
 global Style {
@@ -123,6 +140,33 @@ component DragCover inherits DragArea {
 component DragShield inherits DragCover {
     covers => {
         WaylandCompositor.pointer-left();
+    }
+}
+
+// Keeps what is dragged from the content of a window that was moved out of the frame of that window:
+// it is not drawn there, but the compositor still finds it. Works wherever no window is to be seen,
+// and leaves alone what is there: the windows of input methods, and the tabs that a drag can open.
+component DragLimit inherits Rectangle {
+    in property <bool> enabled;
+    property <bool> active: root.enabled && WaylandCompositor.drag-active;
+    property <length> drag-x: WaylandCompositor.drag-x;
+    property <length> drag-y: WaylandCompositor.drag-y;
+    // A `changed` handler that is set off by another one runs after all that were due with that. So
+    // every `DragCover` has told by then whether it is where the drag is.
+    property <int> movements;
+    changed active => {
+        root.movements += 1;
+    }
+    changed drag-x => {
+        root.movements += 1;
+    }
+    changed drag-y => {
+        root.movements += 1;
+    }
+    changed movements => {
+        if root.active && !Drags.covered {
+            WaylandCompositor.pointer-left();
+        }
     }
 }
 
@@ -519,7 +563,7 @@ component ClientWindow inherits Rectangle {
         if !root.menu-open || root.has-text-field {
             return;
         }
-        let top = (root.fill ? root.area-y - root.fill-lift : root.float-y - root.lift) + root.bar-height;
+        let top = (root.fill ? root.area-y - root.content-lift : root.float-y - root.lift) + root.bar-height;
         // The menu and its submenus are the last views: more than four of them are not looked at.
         let count = toplevel.views.length;
         if is-cut-off(toplevel.views[count - 1], top) || is-cut-off(toplevel.views[count - 2], top)
@@ -541,8 +585,52 @@ component ClientWindow inherits Rectangle {
     property <bool> has-text-field: WaylandCompositor.text-input-active && WaylandCompositor.text-input-toplevel == toplevel.id;
     // A menu is put where there is room in the window of the launcher, and may reach over the tabs,
     // the list and the title bar. Not while the window is moved up for a text field: its content
-    // would cover them as well, for every list of completions that opens while typing.
-    property <bool> menu-reaches-out: root.menu-open && !(root.has-text-field && root.fill-lift > 0px);
+    // would cover them as well, for every list of completions that opens while typing. Nor while
+    // another part of the window than the first is shown, for the same reason.
+    property <bool> menu-reaches-out: root.menu-open && !(root.has-text-field && root.fill-lift > 0px)
+        && root.pan-x == 0px && root.pan-y == 0px;
+
+    // In full screen mode, the part that is shown of a window that is larger than the area without
+    // the keyboard. A tap on the tab shows the next one, row by row. The last ones begin where they
+    // still fill the area.
+    property <int> part-column;
+    property <int> part-row;
+    property <int> columns: root.fill-mode ? Parts.count(surface.width, root.area-width) : 1;
+    property <int> rows: root.fill-mode ? Parts.count(surface.height, root.full-height) : 1;
+    property <length> pan-x: root.columns > 1 ? min(surface.width - root.area-width, root.part-column * root.area-width) : 0px;
+    property <length> pan-y: root.rows > 1 ? min(surface.height - root.full-height, root.part-row * root.full-height) : 0px;
+    property <length> content-lift: max(root.fill-lift, root.pan-y);
+    property <int> pans: Launcher.pans;
+    changed pans => {
+        if Launcher.panned != toplevel.id {
+            return;
+        }
+        if root.part-column + 1 < root.columns {
+            root.part-column += 1;
+        } else {
+            root.part-column = 0;
+            root.part-row = root.part-row + 1 < root.rows ? root.part-row + 1 : 0;
+        }
+    }
+    // One that grows again later begins at its left end. Not so for the rows: a window is lower only
+    // while there is a keyboard, and goes back to what it showed.
+    changed columns => {
+        root.part-column = min(root.part-column, root.columns - 1);
+    }
+    // Shows the part with the text cursor if that is out of sight: when a text field comes into use
+    // and when the cursor moves. Not at other times, as the user may have gone on to another part.
+    function show-part-with-cursor() {
+        if !root.has-text-field || root.cursor-height <= 0 || root.held-by-menu {
+            return;
+        }
+        if root.cursor-x < root.pan-x || root.cursor-x > root.pan-x + root.area-width {
+            root.part-column = clamp(floor(root.cursor-x / root.area-width), 0, root.columns - 1);
+        }
+        let middle = root.cursor-y + root.cursor-height / 2;
+        if middle < root.pan-y || middle > root.pan-y + root.full-height {
+            root.part-row = clamp(floor(middle / root.full-height), 0, root.rows - 1);
+        }
+    }
     property <length> cursor-x: WaylandCompositor.text-input-x;
     property <length> cursor-y: WaylandCompositor.text-input-y;
     property <length> cursor-height: WaylandCompositor.text-input-height;
@@ -573,6 +661,7 @@ component ClientWindow inherits Rectangle {
     changed has-text-field => {
         root.cursor-said = false;
         root.reveal-cursor();
+        root.show-part-with-cursor();
     }
 
     // Moves the window no more than it takes, so that it stays where it is while the user goes
@@ -637,9 +726,14 @@ component ClientWindow inherits Rectangle {
     // Typing brings back a text field that was dragged below the keyboard.
     changed drawn-x => {
         root.reveal-cursor();
+        root.show-part-with-cursor();
     }
     changed drawn-y => {
         root.reveal-cursor();
+        // Putting the keyboard away makes the window higher again, which can move the text field.
+        if root.liftable {
+            root.show-part-with-cursor();
+        }
     }
     changed cursor-y => {
         root.reveal-cursor();
@@ -871,6 +965,8 @@ component ClientWindow inherits Rectangle {
         WaylandCompositor.set-fullscreen(toplevel.id, root.fill-mode);
     }
     changed fill => {
+        root.part-column = 0;
+        root.part-row = 0;
         root.lift = 0;
         root.lift-below-menu = 0;
         root.reveal-cursor();
@@ -1011,8 +1107,8 @@ component ClientWindow inherits Rectangle {
     }
 
     surface := ShellSurfaceItem {
-        x: root.out-of-the-way ? -100000px : 0;
-        y: root.bar-height - root.fill-lift;
+        x: root.out-of-the-way ? -100000px : -root.pan-x;
+        y: root.bar-height - root.content-lift;
         toplevel: root.toplevel;
         stacking: root.stacking;
         // Activating would bring back a window that starts out minimized.
@@ -1055,6 +1151,13 @@ component ClientWindow inherits Rectangle {
         y: surface.y + toplevel.input-y;
         width: toplevel.input-width;
         height: toplevel.input-height;
+    }
+
+    // The parts of the window that are under the list and the tabs.
+    DragLimit {
+        enabled: root.visible && root.fill-mode && (root.pan-x > 0px || root.content-lift > 0px);
+        width: 0;
+        height: 0;
     }
 }
 
@@ -1104,7 +1207,12 @@ component WindowTab inherits Rectangle {
     in property <bool> drag-in-row;
 
     property <bool> active: toplevel.activated;
-    property <length> mark-width: toplevel.minimized ? 16px : 0px;
+    // The height of the area below the tabs, without the keyboard.
+    in property <length> full-height;
+    // The window is larger than the area, and a tap on the tab shows the next part of it.
+    property <bool> in-parts: root.active && !toplevel.minimized
+        && (Parts.count(toplevel.width, root.row-width) > 1 || Parts.count(toplevel.height, root.full-height) > 1);
+    property <length> mark-width: toplevel.minimized ? 16px : root.in-parts ? 18px : 0px;
 
     // Left of the close button there is at least as much to hit as the button is.
     width: clamp(label.preferred-width + 64px + self.mark-width, 96px, 220px);
@@ -1150,6 +1258,9 @@ component WindowTab inherits Rectangle {
         width: parent.width - 48px;
         clicked => {
             ListKeys.in-use = false;
+            if root.in-parts {
+                Launcher.pan(toplevel.id);
+            }
             WaylandCompositor.activate(toplevel.id);
             Launcher.give-keys(toplevel.id);
         }
@@ -1157,6 +1268,13 @@ component WindowTab inherits Rectangle {
 
     if toplevel.minimized: MinimizedMark {
         x: 12px;
+    }
+
+    if root.in-parts: Text {
+        x: 12px;
+        text: "↔";
+        font-size: 0.82rem;
+        color: Palette.accent-foreground;
     }
 
     label := Text {
@@ -1673,6 +1791,7 @@ export component LauncherWindow inherits Window {
                         drag-in-row: tab-area.over;
                         row-x: parent.x;
                         row-width: tabs.width;
+                        full-height: root.height - root.tab-height;
                         reveal(left, right) => {
                             tabs.reveal(left, right);
                         }

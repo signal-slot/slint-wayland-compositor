@@ -900,6 +900,89 @@ fn cursor_told_after_the_mode_changed() {
     assert_in_sight(&fixture, 392.0, "told");
 }
 
+/// A window that is larger than the area shows the part its text field is in, above the keyboard, and
+/// goes back to where it was with the keyboard. A tap on the tab still leads to the other parts.
+fn text_field_stays_in_sight_in_a_later_part() {
+    // As in `assert_in_sight`, and beside the list. The cursor is `x` from the left.
+    let assert_shown = |fixture: &Fixture, x: f32, y: f32, when: &str| {
+        assert_in_sight(fixture, y, when);
+        let left = fixture.place(1).0 + x;
+        assert!((378.0..853.0).contains(&left), "{when}: {x} is at {left}");
+    };
+    let cut_off = || {
+        let fixture = Fixture::new();
+        fixture.ui.global::<Launcher>().on_window_name(|title, _| title);
+        fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+        fixture.full_screen();
+        fixture.change(1, |toplevel| {
+            (toplevel.width, toplevel.height) = (875.0, 700.0);
+            (toplevel.input_width, toplevel.input_height) = (875.0, 700.0);
+            toplevel.title = "Large".into();
+        });
+        fixture.wait(A_WHILE);
+        let tap_tab = |fixture: &Fixture| {
+            let tab = fixture.find_as(AccessibleRole::Text, "Large").expect("no tab");
+            fixture.click_at(tab);
+            fixture.wait(A_WHILE);
+        };
+        (fixture, tap_tab)
+    };
+    // The client says where the cursor is along with the text field.
+    let enter_field = |fixture: &Fixture, x: f32, y: f32| {
+        let global = fixture.compositor();
+        global.set_text_input_toplevel(1);
+        global.set_text_input_x(x);
+        global.set_text_input_y(y);
+        global.set_text_input_height(16.0);
+        global.set_text_input_active(true);
+    };
+
+    // The user goes to the last part, and into a text field there.
+    let start = (378.0, 52.0);
+    let last = (start.0 - 400.0, start.1 - 272.0);
+    for y in [280.0, 450.0, 670.0] {
+        let (fixture, tap_tab) = cut_off();
+        assert_eq!(fixture.place(1), start);
+        for _ in 0..3 {
+            tap_tab(&fixture);
+        }
+        assert_eq!(fixture.place(1), last);
+        enter_field(&fixture, 700.0, y);
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "no keyboard");
+        assert_shown(&fixture, 700.0, y, "in the last part");
+        fixture.tap("Hide");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), last, "after Hide");
+        fixture.tap("Keyboard");
+        fixture.wait(A_WHILE);
+        assert_shown(&fixture, 700.0, y, "with the keyboard again");
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), last, "without the text field");
+    }
+
+    // The text field is in another part than the one that is shown.
+    let (fixture, tap_tab) = cut_off();
+    for _ in 0..3 {
+        tap_tab(&fixture);
+    }
+    enter_field(&fixture, 20.0, 30.0);
+    fixture.wait(A_WHILE);
+    assert_shown(&fixture, 20.0, 30.0, "in the first part");
+    // The user looks at another part, also without the keyboard, and types on.
+    tap_tab(&fixture);
+    assert_eq!(fixture.place(1).0, last.0);
+    fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).0, last.0);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    fixture.set_cursor(28.0, 30.0, 16.0);
+    fixture.wait(A_WHILE);
+    assert_shown(&fixture, 28.0, 30.0, "after a letter");
+}
+
 /// The launcher with a window that floats or fills the area, and where that window is.
 fn window_to_move_up(fill: bool) -> (Fixture, (f32, f32)) {
     let fixture = Fixture::new();
@@ -1836,6 +1919,7 @@ const TESTS: &[(&str, fn())] = &[
     ("text_field_stays_in_sight_when_the_mode_changes", text_field_stays_in_sight_when_the_mode_changes),
     ("text_field_that_moves_far_with_the_mode", text_field_that_moves_far_with_the_mode),
     ("cursor_told_after_the_mode_changed", cursor_told_after_the_mode_changed),
+    ("text_field_stays_in_sight_in_a_later_part", text_field_stays_in_sight_in_a_later_part),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),
