@@ -107,3 +107,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = ui.hide();
     Ok(result?)
 }
+
+#[cfg(test)]
+mod tests;
