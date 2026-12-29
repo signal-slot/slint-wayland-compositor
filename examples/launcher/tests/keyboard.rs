@@ -1155,6 +1155,24 @@ fn menu_does_not_move_a_filling_window() {
     assert_eq!(fixture.place(1), place);
 }
 
+/// The keyboard comes after the top edge was dragged, and before it is let go.
+fn window_resized_beyond_the_top_is_back_after_the_keyboard() {
+    let fixture = Fixture::new();
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 1));
+    draw(&fixture, 1000.0, 0.0);
+    fixture.wait(A_WHILE);
+    assert!(fixture.place(1).1 < 0.0);
+    fixture.go_to(1, Some("normal"));
+    fixture.move_cursor(950.0);
+    fixture.wait(A_WHILE);
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, 950.0, "after the resize");
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert!(fixture.place(1).1 >= 0.0, "above the screen: {:?}", fixture.place(1));
+}
+
 /// A screen that is narrower than the windows of the tests.
 const NARROW: (f32, f32) = (480.0, 800.0);
 
@@ -3296,6 +3314,10 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("cursor_told_late_shows_its_part", cursor_told_late_shows_its_part),
     ("menu_does_not_move_a_filling_window", menu_does_not_move_a_filling_window),
+    (
+        "window_resized_beyond_the_top_is_back_after_the_keyboard",
+        window_resized_beyond_the_top_is_back_after_the_keyboard,
+    ),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),

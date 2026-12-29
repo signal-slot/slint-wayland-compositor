@@ -999,8 +999,10 @@ component ClientWindow inherits Rectangle {
             root.keep-in-reach();
         } else {
             // Moved up for its text field, it can be above the screen, and comes back down with the
-            // keyboard. Dragging the top edge would have ended that.
+            // keyboard: to a place on the screen, also if the keyboard came after the top edge was dragged.
             root.keep-in-reach-sideways();
+            root.float-y = max(0px, root.float-y);
+            root.reveal-cursor();
         }
     }
 
