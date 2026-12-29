@@ -29,7 +29,7 @@ use i_slint_backend_testing::mock_elapsed_time;
 use i_slint_core::accessibility::AccessibleStringProperty;
 use i_slint_core::input::TouchPhase;
 use i_slint_core::item_tree::ItemRc;
-use i_slint_core::items::{AccessibleRole, ImageItem};
+use i_slint_core::items::{AccessibleRole, BasicBorderRectangle, ImageItem};
 use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
@@ -102,6 +102,14 @@ struct Fixture {
     positions: Rc<RefCell<HashMap<i32, (f32, f32)>>>,
     /// Higher is nearer to the user.
     stacking: Rc<RefCell<HashMap<i32, i32>>>,
+}
+
+/// A window that is shown stays alive, and every step of time would be for those of all tests
+/// before as well, which makes the tests slower the more there are.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.ui.hide();
+    }
 }
 
 impl Fixture {
@@ -2937,6 +2945,168 @@ fn list_keeps_the_keys_while_a_window_is_out_of_its_frame() {
     fixture.assert_keys_go_to_the_list();
 }
 
+/// Sideways as well, for what is wider than its window. The pointer counts as a finger, or Slint would show
+/// the arrow of a mouse after the motion that is made up for the client's cursor.
+fn finger_scrolls_to_the_side() {
+    for fill in [false, true] {
+        let finger = Finger::new(fill);
+        finger.choose("Scroll");
+        let global = finger.fixture.ui.global::<WaylandCompositor>();
+        global.set_pointer_is_finger(false);
+        finger.touch(0, TouchPhase::Started, 100.0, 300.0);
+        finger.touch(0, TouchPhase::Moved, 130.0, 300.0);
+        finger.touch(0, TouchPhase::Moved, 90.0, 300.0);
+        finger.touch(0, TouchPhase::Ended, 90.0, 300.0);
+        let scrolls = [Told::Moved(100.0, 300.0), Told::Scrolled(30.0, 0.0), Told::Scrolled(-40.0, 0.0), Told::Left];
+        assert_eq!(finger.take(), scrolls, "fill {fill}");
+        assert!(global.get_pointer_is_finger(), "fill {fill}");
+    }
+}
+
+/// While a key is on, clients hear nothing of a mouse that moves. Its wheel scrolls what is below it all
+/// the same, and its other buttons are no taps. It does not go on with what a finger scrolled when Slint took
+/// the pointer away from that, which the client is told.
+fn mouse_beside_a_finger_that_scrolls() {
+    for fill in [false, true] {
+        let finger = Finger::new(fill);
+        finger.choose("Scroll");
+        let position = finger.fixture.at(1, 100.0, 300.0);
+        finger.fixture.send(WindowEvent::PointerMoved { position });
+        for (delta_x, delta_y) in [(0.0, -60.0), (30.0, 0.0)] {
+            finger.fixture.send(WindowEvent::PointerScrolled { position, delta_x, delta_y });
+            let told = [Told::Moved(100.0, 300.0), Told::Scrolled(delta_x, delta_y), Told::Left];
+            assert_eq!(finger.take(), told, "fill {fill}");
+        }
+        for button in [PointerEventButton::Right, PointerEventButton::Middle] {
+            finger.fixture.send(WindowEvent::PointerPressed { position, button });
+            finger.fixture.send(WindowEvent::PointerReleased { position, button });
+            assert_eq!(buttons(&finger.take()), [], "{button:?}, fill {fill}");
+        }
+
+        finger.touch(0, TouchPhase::Started, 100.0, 300.0);
+        finger.touch(0, TouchPhase::Moved, 100.0, 250.0);
+        assert_eq!(finger.scrolled(), (0.0, -50.0), "fill {fill}");
+        finger.take();
+        finger.fixture.send(WindowEvent::PointerExited);
+        assert_eq!(finger.take(), [Told::Left], "cancelled, fill {fill}");
+        finger.fixture.send(WindowEvent::PointerMoved { position: finger.fixture.at(1, 100.0, 200.0) });
+        assert_eq!(finger.take(), [], "after it was cancelled, fill {fill}");
+    }
+}
+
+/// A menu that opens to the left reaches out of its window there, which moves what the client's input
+/// begins with. It is used with a finger like the rest.
+fn finger_that_scrolls_uses_a_menu_left_of_its_window() {
+    let finger = Finger::new(false);
+    open_menu(&finger.fixture, 1, 200.0);
+    finger.fixture.change(1, |toplevel| {
+        let views = toplevel.views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap();
+        let mut menu = views.row_data(1).unwrap();
+        menu.x = -40.0;
+        views.set_row_data(1, menu);
+        toplevel.input_x = -40.0;
+        toplevel.input_width += 40.0;
+    });
+    finger.choose("Scroll");
+    for x in [-20.0, 30.0] {
+        finger.touch(0, TouchPhase::Started, x, 215.0);
+        finger.touch(0, TouchPhase::Ended, x, 215.0);
+        let told = [Told::Moved(x, 215.0), LEFT_CLICK[0], LEFT_CLICK[1], Told::Left];
+        assert_eq!(finger.take(), told);
+    }
+}
+
+/// A finger that slides off a key changes its mind, and each of the two shows whether it is on.
+fn finger_sees_which_key_is_on() {
+    let finger = Finger::new(false);
+    let color = |label: &str| {
+        let items = finger.fixture.visible_items();
+        let key = items.iter().find(|item| {
+            item.accessible_role() == AccessibleRole::Button
+                && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+        });
+        key.unwrap().downcast::<BasicBorderRectangle>().expect("no key").as_pin_ref().background().color()
+    };
+    let off = color("Scroll");
+    assert_eq!(color("Right click"), off);
+    let key = finger.fixture.find("Scroll").unwrap();
+    finger.touch_at(0, TouchPhase::Started, key);
+    finger.touch_at(0, TouchPhase::Moved, LogicalPosition::new(key.x, key.y - 100.0));
+    finger.touch_at(0, TouchPhase::Ended, LogicalPosition::new(key.x, key.y - 100.0));
+    assert_eq!(buttons(&finger.drag()), LEFT_CLICK, "on although the finger slid off");
+
+    for (tapped, scroll, right_click) in
+        [("Scroll", true, false), ("Right click", true, true), ("Scroll", false, true), ("Right click", false, false)]
+    {
+        finger.choose(tapped);
+        assert_eq!((color("Scroll") != off, color("Right click") != off), (scroll, right_click), "after {tapped}");
+    }
+}
+
+/// Whatever the width of the screen, as a scale factor makes any of them: both keys are wide enough for a
+/// finger and on the screen, and nothing of them is under the keyboard.
+fn finger_reaches_the_keys_on_all_widths() {
+    let area = |fixture: &Fixture, label: &str| {
+        let items = fixture.visible_items();
+        let key = items.iter().find(|item| {
+            item.accessible_role() == AccessibleRole::Button
+                && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+        });
+        let key = key.unwrap_or_else(|| panic!("no \"{label}\" is to be seen"));
+        let (start, size) = (key.map_to_window(key.geometry().origin), key.geometry().size);
+        (start.x, start.y, start.x + size.width, start.y + size.height)
+    };
+    let fixture = Fixture::new(&[1]);
+    for keyboard in [false, true] {
+        if keyboard {
+            fixture.click("Keyboard");
+        }
+        for width in (320..=1000).step_by(10) {
+            let width = width as f32;
+            fixture.ui.window().set_size(LogicalSize::new(width, 800.0));
+            fixture.run_callbacks();
+            let (scroll, right_click) = (area(&fixture, "Scroll"), area(&fixture, "Right click"));
+            let what = format!("{scroll:?} and {right_click:?}, {width} wide, keyboard {keyboard}");
+            assert!(scroll.2 - scroll.0 >= 48.0 && right_click.2 - right_click.0 >= 48.0, "{what}");
+            assert!(scroll.0 >= 0.0 && scroll.2 <= right_click.0 && right_click.2 <= width, "{what}");
+            if keyboard {
+                let first = area(&fixture, "Esc");
+                assert!(right_click.2 <= first.0 || right_click.3 <= first.1, "{what}: the keyboard is at {first:?}");
+            }
+        }
+    }
+}
+
+/// The two keys lie above the windows, and like with the keyboard's what is dropped on them is not for
+/// those. They cover nothing of the list, also with an input method, when there is no Keyboard button that
+/// the list leaves room for.
+fn finger_keys_are_above_windows_and_below_the_list() {
+    let fixture = Fixture::new(&[1]);
+    record_pointer_left(&fixture);
+    let keys = ["Scroll", "Right click"].map(|key| fixture.find(key).unwrap());
+    move_window(&fixture, 1, LogicalPosition::new(keys[0].x - 50.0, keys[0].y - 200.0));
+    assert!(!is_kept_off(&fixture, LogicalPosition::new(keys[0].x, keys[0].y - 60.0)), "above the keys");
+    for key in keys {
+        assert!(is_kept_off(&fixture, key), "on a key at {key:?}");
+    }
+    end_drag(&fixture);
+
+    for connected in [false, true] {
+        fixture.ui.global::<WaylandCompositor>().set_input_method_connected(connected);
+        fixture.settle();
+        // The list ends with the number of windows.
+        let items = fixture.visible_items();
+        let status = items.iter().find(|item| {
+            let label = item.accessible_string_property(AccessibleStringProperty::Label);
+            label.is_some_and(|label| label.ends_with("1 client window"))
+        });
+        let status = status.expect("no number of windows");
+        let end = status.map_to_window(status.geometry().max()).y;
+        let top = fixture.find("Scroll").unwrap().y - 24.0;
+        assert!(end <= top, "the list ends at {end}, the keys begin at {top}, input method: {connected}");
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("keys_while_a_window_is_out_of_its_frame", keys_while_a_window_is_out_of_its_frame),
     ("pointer_while_a_window_is_out_of_its_frame", pointer_while_a_window_is_out_of_its_frame),
@@ -3086,6 +3256,12 @@ const TESTS: &[(&str, fn())] = &[
         drags_do_not_go_through_the_title_bar_of_an_input_method,
     ),
     ("drags_do_not_go_between_an_input_method_and_its_menu", drags_do_not_go_between_an_input_method_and_its_menu),
+    ("finger_scrolls_to_the_side", finger_scrolls_to_the_side),
+    ("mouse_beside_a_finger_that_scrolls", mouse_beside_a_finger_that_scrolls),
+    ("finger_that_scrolls_uses_a_menu_left_of_its_window", finger_that_scrolls_uses_a_menu_left_of_its_window),
+    ("finger_sees_which_key_is_on", finger_sees_which_key_is_on),
+    ("finger_reaches_the_keys_on_all_widths", finger_reaches_the_keys_on_all_widths),
+    ("finger_keys_are_above_windows_and_below_the_list", finger_keys_are_above_windows_and_below_the_list),
 ];
 
 fn main() {
