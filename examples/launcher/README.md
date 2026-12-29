@@ -87,8 +87,14 @@ former, and so were GTK 3, GTK 4 and Qt 6.12 seen to have; Qt 6.4 has the latter
 weston-terminal have neither. For those the Keyboard button calls it up: the button is there
 whenever a window is in use and the keyboard is not, unless an input method client is connected.
 The keyboard then sends keys, and has a row more with Esc, Tab, Ctrl (for the next key only) and
-the arrows. It does so only while the window it was called up for is in use, and until Hide. On a
-low screen in full screen mode the window covers the tabs while keys are typed, for a program
+the arrows. It does so only while the window it was called up for is in use, and until Hide.
+
+That keyboard also comes by itself, like the one for text fields, for terminals that tell of a text
+field with the purpose `terminal`, as foot and xfce4-terminal do. What is typed without Ctrl arrives
+there as text, and only the other keys as keys. There is no Edit key on it: Copy would interrupt the
+program in the terminal.
+
+On a low screen in full screen mode the window covers the tabs while keys are typed, for a program
 like a terminal to have its prompt above the keyboard. Hide brings the tabs back.
 
 Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the

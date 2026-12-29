@@ -2559,11 +2559,177 @@ fn ctrl_and_a_capital_press_shift() {
         fixture.sent("Ctrl");
         let [down, up] = expected;
         assert_eq!(fixture.sent(label), [ctrl_down.clone(), down, up, ctrl_up.clone()], "\"{label}\"");
-        // Space has taken the Shift along, which the other two have not.
-        if fixture.find("C").is_some() {
-            fixture.sent("Shift");
+        // The Shift is used up all the same.
+        assert_eq!(fixture.sent("c"), letter("c"), "after \"{label}\"");
+    }
+}
+
+/// Shift would otherwise be there for the next letter, after a key that does not show it.
+fn shift_is_used_up_with_ctrl_and_an_arrow() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    for fill in [false, true] {
+        let fixture = by_keys_in(fill);
+        fixture.sent("Ctrl");
+        fixture.sent("Shift");
+        let [down, up] = key(Key::UpArrow);
+        assert_eq!(fixture.sent("↑"), [ctrl_down.clone(), down, up, ctrl_up.clone()]);
+        assert_eq!(fixture.sent("c"), letter("c"));
+    }
+}
+
+/// A terminal tells of a text field with the purpose `terminal`. Its programs need more than text.
+fn terminal_gets_keys_by_itself() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        let assert_for_terminals = || {
+            assert_eq!(fixture.rows(), 5, "not the keyboard that sends keys, full screen: {fill}");
+            // Text, which arrives whatever the layout of the keymap.
+            assert_eq!(fixture.sent("a"), [text("a")]);
+            assert_eq!(fixture.sent("Space"), [text(" ")]);
+            for (label, expected) in
+                [("Esc", Key::Escape), ("Tab", Key::Tab), ("↑", Key::UpArrow), ("Return", Key::Return)]
+            {
+                assert_eq!(fixture.sent(label), key(expected), "\"{label}\"");
+            }
+            assert_eq!(fixture.sent("Ctrl"), []);
+            let [down, up] = letter("c");
+            assert_eq!(fixture.sent("c"), [ctrl_down.clone(), down, up, ctrl_up.clone()]);
+            assert_eq!(fixture.sent("c"), [text("c")]);
+        };
+        fixture.enter_field(1, "terminal");
+        fixture.wait(A_WHILE);
+        assert_for_terminals();
+        fixture.tap("Hide");
+        fixture.wait(4 * A_WHILE);
+        fixture.assert_only_the_button();
+        fixture.tap("Keyboard");
+        fixture.wait(A_WHILE);
+        assert_for_terminals();
+
+        // It may have a text field for a search, or a window that asks something.
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.assert_types_text();
+        fixture.go_to(2, Some("terminal"));
+        fixture.wait(A_WHILE);
+        assert_for_terminals();
+        // Ctrl is not for another terminal.
+        fixture.sent("Ctrl");
+        fixture.go_to(1, Some("terminal"));
+        assert_eq!(fixture.sent("c"), [text("c")]);
+        // Nobody has called it up.
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+
+        fixture.enter_field(2, "terminal");
+        fixture.compositor().set_input_method_connected(true);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "beside an input method");
+    }
+}
+
+/// Copy would interrupt the program in a terminal, and Undo suspend it.
+fn terminal_has_no_edit_page() {
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        let assert_no_edit_page = |when: &str| {
+            for label in ["Edit", "Copy", "Undo"] {
+                assert_eq!(fixture.find(label), None, "\"{label}\" {when}, full screen: {fill}");
+            }
+            assert_eq!(fixture.rows(), 5, "{when}");
+        };
+        fixture.enter_field(1, "terminal");
+        fixture.wait(A_WHILE);
+        assert_no_edit_page("among the letters");
+        fixture.sent("?123");
+        assert_eq!(fixture.find("Edit"), None, "among the symbols");
+
+        // Nor does one that is open stay for a terminal, in the same window or another one.
+        for window in [1, 2] {
+            fixture.go_to(1, Some("normal"));
+            fixture.wait(A_WHILE);
+            fixture.sent("Edit");
+            assert!(fixture.find("Copy").is_some());
+            fixture.go_to(window, Some("terminal"));
+            assert_no_edit_page("right after a text field");
+            fixture.wait(A_WHILE);
+            assert_no_edit_page("after a text field");
         }
     }
+}
+
+/// The prompt of a terminal is at its lower end. One that fills the area may not get as low as that.
+fn terminal_shows_its_cursor() {
+    for (fill, height) in [(false, 700.0), (true, 294.0)] {
+        let fixture = Fixture::new();
+        if fill {
+            fixture.ui.window().set_size(LogicalSize::new(800.0, 480.0));
+            fixture.full_screen();
+        }
+        draw(&fixture, height, 0.0);
+        fixture.move_cursor(height - 20.0);
+        fixture.enter_field(1, "terminal");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.rows(), 5);
+        let bottom = fixture.place(1).1 + height - 4.0;
+        assert!(bottom <= top_of_keys(&fixture), "the cursor ends at {bottom}, full screen: {fill}");
+    }
+}
+
+/// So it is to the sides, also when the keyboard was there for a text field before.
+fn terminal_shows_its_cursor_on_a_narrow_screen() {
+    let (fixture, place) = narrow_screen(600.0);
+    fixture.compositor().set_text_input_purpose("terminal".into());
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.rows(), 5);
+    assert_on_screen(&fixture, 600.0, "after a text field");
+    fixture.set_cursor(690.0, 100.0, 16.0);
+    fixture.wait(A_WHILE);
+    assert_on_screen(&fixture, 690.0, "further to the right");
+    fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place, "after Hide");
+}
+
+/// On a low screen the window of a terminal covers the tabs. GTK tells of no text field while a menu is
+/// open: the tabs do not come back then, or the menu would move away under the finger.
+fn menu_of_a_terminal_stays_where_it_is() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(800.0, 480.0));
+    fixture.full_screen();
+    draw(&fixture, 204.0, 0.0);
+    fixture.enter_field(1, "terminal");
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    assert_eq!(place.1, 0.0, "beside the tabs");
+    fixture.tap_window(1);
+    fixture.leave_field();
+    fixture.wait(A_MOMENT);
+    open_popup_at(&fixture, 26.0, 160.0);
+    fixture.wait(4 * A_WHILE);
+    assert!(!fixture.shown(), "the keyboard covers the menu");
+    assert_eq!(fixture.place(1), place, "with the menu");
+    fixture.close_popup(1);
+    fixture.wait(A_MOMENT);
+    assert_eq!(fixture.place(1), place, "right after the menu");
+    fixture.enter_field(1, "terminal");
+    for _ in 0..50 {
+        fixture.wait(Duration::from_millis(20));
+        assert_eq!(fixture.place(1), place, "on the way back");
+    }
+    assert!(fixture.shown());
+    // The tabs are back with Hide, and when the terminal has the keyboard no more.
+    fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).1, 52.0);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place);
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).1, 52.0);
 }
 
 /// The keyboard called up for the first window, which does not tell about text fields.
@@ -2816,6 +2982,12 @@ const TESTS: &[(&str, fn())] = &[
     ("ctrl_is_for_one_key", ctrl_is_for_one_key),
     ("edit_page", edit_page),
     ("ctrl_and_a_capital_press_shift", ctrl_and_a_capital_press_shift),
+    ("shift_is_used_up_with_ctrl_and_an_arrow", shift_is_used_up_with_ctrl_and_an_arrow),
+    ("terminal_gets_keys_by_itself", terminal_gets_keys_by_itself),
+    ("terminal_has_no_edit_page", terminal_has_no_edit_page),
+    ("terminal_shows_its_cursor", terminal_shows_its_cursor),
+    ("terminal_shows_its_cursor_on_a_narrow_screen", terminal_shows_its_cursor_on_a_narrow_screen),
+    ("menu_of_a_terminal_stays_where_it_is", menu_of_a_terminal_stays_where_it_is),
     ("drags_do_not_go_through_the_keyboard", drags_do_not_go_through_the_keyboard),
 ];
 
