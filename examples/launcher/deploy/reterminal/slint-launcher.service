@@ -34,6 +34,9 @@ StandardOutput=journal
 StandardError=journal
 Restart=always
 RestartSec=2
+# A program that ignores SIGTERM, such as one started in the terminal, would otherwise keep a new
+# launcher away for 90 seconds after this one has ended.
+TimeoutStopSec=10
 
 [Install]
 WantedBy=multi-user.target
