@@ -810,6 +810,9 @@ pub struct State {
     /// Surfaces with a buffer on the GPU that is not shown for another reason: it got no texture, or
     /// is in NV12 and could not be converted. The UI is told no reason, and only another commit helps.
     unshown: HashSet<ObjectId>,
+    /// Surfaces with a buffer on the GPU that show nothing because Slint has stopped to render. They
+    /// are looked at again when it renders again, and are in here until they have an image.
+    lost: HashMap<ObjectId, WlSurface>,
     /// The toplevels with surfaces that may count differently now for the size of their window, see
     /// [`State::measure_again`].
     to_measure: HashSet<u32>,
@@ -979,6 +982,7 @@ impl State {
             shm_memory_limit: DEFAULT_SHM_MEMORY_LIMIT,
             refused: HashMap::new(),
             unshown: HashSet::new(),
+            lost: HashMap::new(),
             to_measure: HashSet::new(),
             removed_from: HashSet::new(),
             shm_freed: false,
@@ -1390,7 +1394,7 @@ impl State {
             CursorImageStatus::Surface(surface) => {
                 let Some(shown @ (_, image)) = self.images.get(&surface.id()) else {
                     // A picture that is not shown must not take the pointer away.
-                    let unseen = self.cannot_be_seen(surface);
+                    let unseen = self.is_out_of_sight(surface);
                     return if unseen { Cursor::Named("default") } else { Cursor::Hidden };
                 };
                 with_states(surface, |states| {
@@ -1562,8 +1566,9 @@ impl State {
     }
 
     /// Keys and the pointer must not go on into what cannot be seen, because its buffer is
-    /// refused or cannot be shown: a window hands the focus on, like one that is minimized, and a
-    /// menu is closed. A press, move or resize ends with the item that got it.
+    /// refused or cannot be shown, or because Slint has stopped to render: a window hands the focus
+    /// on, like one that is minimized, and a menu is closed. A press, move or resize ends with the
+    /// item that got it.
     ///
     /// Handing on the focus configures windows, and a client can have that again and again. It
     /// cannot be ended here, see [`State::limit_configures_of_client`]: its next commit is.
@@ -1571,7 +1576,7 @@ impl State {
         let gone: Vec<u32> = self
             .toplevels
             .iter()
-            .filter(|entry| entry.announced && self.cannot_be_seen(entry.surface()))
+            .filter(|entry| entry.announced && self.is_out_of_sight(entry.surface()))
             .map(|entry| entry.id)
             .collect();
         for entry in self.toplevels.iter_mut().filter(|entry| gone.contains(&entry.id)) {
@@ -1591,15 +1596,21 @@ impl State {
         self.refused.contains_key(&surface.id()) || self.unshown.contains(&surface.id())
     }
 
+    /// Whether nothing of a surface can be seen although it has a buffer: that is not shown, or was
+    /// lost when Slint stopped to render. Not for one that waits for its first texture.
+    fn is_out_of_sight(&self, surface: &WlSurface) -> bool {
+        self.cannot_be_seen(surface) || self.lost.contains_key(&surface.id())
+    }
+
     /// Closes the menu that has a grab if it cannot be seen, or what it is a menu of.
     fn close_refused_menu(&mut self) {
-        if self.refused.is_empty() && self.unshown.is_empty() {
+        if self.refused.is_empty() && self.unshown.is_empty() && self.lost.is_empty() {
             return;
         }
         let Some(popup) = self.open_menu() else { return };
         // From the menu that has the keyboard down to the window, until something cannot be seen.
         let Some(mut part) = popup.current_grab() else { return };
-        while !self.cannot_be_seen(&part) {
+        while !self.is_out_of_sight(&part) {
             let parent = match self.popups.find_popup(&part) {
                 Some(PopupKind::Xdg(menu)) => menu.get_parent_surface(),
                 _ => None,
@@ -2155,8 +2166,14 @@ impl State {
                 // though, so it has to be told.
                 let mut image = match importer {
                     Some(importer) if *rendering => {
+                        let knew = importer.knows(&content);
                         if importer.import(buffer) {
                             gpu_buffers.insert(id.clone(), content.clone());
+                        }
+                        // One from before a teardown, whose client may have destroyed it since:
+                        // nobody tells of that again.
+                        if !knew && importer.knows(&content) && !buffer.is_alive() {
+                            dead_buffers.push(content.clone());
                         }
                         importer.image(&content)
                     }
@@ -2245,12 +2262,17 @@ impl State {
         });
         if let Some(shown) = shown {
             self.unshown.remove(&surface.id());
+            self.lost.remove(&surface.id());
             match shown {
                 Err(reason) => self.refuse(surface, reason),
                 Ok(()) => {
                     self.refused.remove(&surface.id());
-                    if self.importer.is_some() && !self.images.contains_key(&surface.id()) && has_content(surface) {
-                        self.unshown.insert(surface.id());
+                    if !self.images.contains_key(&surface.id()) && has_content(surface) {
+                        if self.importer.is_some() {
+                            self.unshown.insert(surface.id());
+                        } else {
+                            self.lost.insert(surface.id(), surface.clone());
+                        }
                     }
                 }
             }
@@ -2309,6 +2331,17 @@ impl State {
         }
         importer.set_memory_limit(self.gpu_memory_limit);
         self.importer = Some(importer);
+        self.look_at_lost();
+    }
+
+    /// Has the surfaces shown again that were lost when Slint stopped to render: their clients may
+    /// have no reason to commit anything. They get their textures with the next frame.
+    fn look_at_lost(&mut self) {
+        for surface in self.lost.values().cloned().collect::<Vec<_>>() {
+            self.update_image(&surface);
+            self.dirty.extend(self.toplevel_of(&surface));
+        }
+        self.measure_again(false);
     }
 
     /// Notes whether clients are offered dmabufs in NV12. While they are, `wl_shm` lists the format as
@@ -2441,7 +2474,12 @@ impl State {
             self.gpu_unavailable = Some("Slint has stopped to render".into());
         }
         self.pending_imports.clear();
-        self.gpu_buffers.clear();
+        // Including those that waited for a texture.
+        for id in std::mem::take(&mut self.gpu_buffers).into_keys() {
+            if let Ok(surface) = WlSurface::from_id(&self.display_handle, id.clone()) {
+                self.lost.insert(id, surface);
+            }
+        }
         self.dead_buffers.clear();
         self.waiting_buffers.clear();
         // Also for those that waited.
@@ -2450,13 +2488,12 @@ impl State {
     }
 
     /// Drops the images from before of the surfaces whose buffer was to get its texture with the next
-    /// frame. Like others whose buffer is not shown, they come back with another commit.
+    /// frame. They are lost like those that showed theirs, see [`State::rendering_teardown`].
     fn drop_outdated_images(&mut self) {
         // One that got another buffer since may still be in `pending_imports`.
         for surface in self.pending_imports.iter().filter(|surface| self.gpu_buffers.contains_key(&surface.id())) {
             if self.images.remove(&surface.id()).is_some() {
                 self.shm_freed |= self.shm_memory.remove(surface);
-                self.unshown.insert(surface.id());
             }
         }
     }
@@ -2723,7 +2760,7 @@ impl State {
             .iter()
             // One that is being hidden still has the size it had, see `follow_mapping()`.
             .filter(|entry| entry.announced && entry.mapped && !entry.minimized)
-            .filter(|entry| !self.cannot_be_seen(entry.surface()))
+            .filter(|entry| !self.is_out_of_sight(entry.surface()))
             .filter_map(|entry| {
                 let (left, top) = *self.item_positions.get(&entry.id)?;
                 let geometry = entry.window.geometry();
@@ -2775,7 +2812,7 @@ impl State {
             return;
         }
         // An application may go on reporting the pointer for a window that is gone from the UI.
-        if !entry.mapped || entry.minimized || self.cannot_be_seen(entry.surface()) {
+        if !entry.mapped || entry.minimized || self.is_out_of_sight(entry.surface()) {
             return self.pointer_leave();
         }
         // Popups and subsurfaces are of the same client.
@@ -3740,7 +3777,7 @@ impl State {
         // An id of a toplevel that is gone, hidden or refused must not take the focus from the one
         // that has it.
         let Some(index) = self.toplevels.iter().position(|t| t.id == id) else { return };
-        if !self.toplevels[index].mapped || self.cannot_be_seen(self.toplevels[index].surface()) {
+        if !self.toplevels[index].mapped || self.is_out_of_sight(self.toplevels[index].surface()) {
             return;
         }
         let entry = &mut self.toplevels[index];
@@ -3913,7 +3950,7 @@ impl State {
     /// Activates the toplevel that was used before the one with this id, if there is one.
     fn activate_next(&mut self, id: u32) {
         let can_be_active = |t: &&ToplevelEntry| {
-            let unseen = self.cannot_be_seen(t.surface());
+            let unseen = self.is_out_of_sight(t.surface());
             t.id != id && t.announced && t.mapped && !t.minimized && !t.input_method && !unseen
         };
         // `None`, one that was never activated, orders below every `Some`, and of those the
@@ -4463,6 +4500,7 @@ impl CompositorHandler for State {
         self.shm_freed |= self.shm_memory.remove(surface);
         self.refused.remove(&surface.id());
         self.unshown.remove(&surface.id());
+        self.lost.remove(&surface.id());
         self.idle.forget(surface);
         self.presentation.forget(surface);
         self.waiting_buffers.forget(surface);

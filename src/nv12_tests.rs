@@ -606,6 +606,63 @@ fn the_planes_of_a_dmabuf_are_imported() {
     }
 }
 
+/// The images of a dmabuf go with the importer. Its client goes on with the buffers it has, so they are
+/// made again. This takes what the test above takes, or says that it was skipped.
+#[test]
+fn the_planes_of_a_dmabuf_from_before_a_teardown_are_imported_again() {
+    let Some(mut f) = Fixture::new() else { return };
+    const STRIDE: usize = 256;
+    let pixels: Vec<u8> = (0..HEIGHT)
+        .flat_map(|y| {
+            // Blue comes first in the memory of this format.
+            let mut row: Vec<u8> = (0..WIDTH)
+                .flat_map(|x| {
+                    let [red, green, blue, alpha] = color(5, x, y);
+                    [blue, green, red, alpha]
+                })
+                .collect();
+            row.resize(STRIDE, 0);
+            row
+        })
+        .collect();
+    let Some(file) = dmabuf_of(&pixels) else {
+        eprintln!("SKIPPED, no dmabuf was imported: /dev/udmabuf cannot be used");
+        return;
+    };
+    let size = (WIDTH as i32, HEIGHT as i32);
+    let mut dmabuf = Dmabuf::builder(size, Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+    dmabuf.add_plane(file, 0, 0, STRIDE as u32);
+    let dmabuf = dmabuf.build().unwrap();
+    let Ok(images) = f.importer().check_dmabuf(&dmabuf) else {
+        eprintln!("SKIPPED, no dmabuf was imported: this EGL takes none");
+        return;
+    };
+    let buffer = f.wl_buffer(dmabuf.clone());
+    f.state.importer.as_mut().unwrap().register_dmabuf(buffer.id(), images, &dmabuf);
+    // Upside down, which takes a copy, whose pixels can be read.
+    f.commit(|attributes, _| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        attributes.buffer_transform = WlTransform::Flipped180;
+    });
+    f.frame();
+    f.assert_shows((WIDTH, HEIGHT), |x, y| color(5, x, HEIGHT - 1 - y));
+
+    f.state.rendering_teardown();
+    f.state.refresh();
+    assert!(f.source().is_none());
+    // SAFETY: the context is current, and these are its functions.
+    unsafe { f.state.rendering_setup(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+    f.state.refresh();
+    f.frame();
+    f.assert_shows((WIDTH, HEIGHT), |x, y| color(5, x, HEIGHT - 1 - y));
+    assert_eq!(f.importer().counted(), (2 * PIXELS, PIXELS));
+
+    // The client destroyed the buffer long ago, which is not told again.
+    f.commit(|attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
+    f.frame();
+    assert_eq!(f.importer().counted(), (0, 0));
+}
+
 /// An image EGL makes of an ordinary texture is as good as that of a plane of a dmabuf. The texture can
 /// go then.
 pub(super) fn egl_image_of(texture: NonZeroU32, gl: &gl::Gles2) -> crate::gpu::EglImage {
@@ -873,4 +930,25 @@ fn each_plane_is_an_image_of_its_own() {
         assert_eq!(std::mem::take(&mut *CREATED.lock().unwrap()), created, "{format:?}");
         assert_eq!(std::mem::take(&mut *DESTROYED.lock().unwrap()), destroyed, "{format:?}");
     }
+
+    // They are made again if rendering ended since, and go although the buffer was destroyed long ago.
+    // OpenGL makes no texture of what is no image.
+    *REFUSED.lock().unwrap() = None;
+    let buffer = f.wl_buffer(dmabuf.clone());
+    f.state.importer.as_mut().unwrap().register_dmabuf(buffer.id(), images, &dmabuf);
+    f.attach(&buffer);
+    f.state.rendering_teardown();
+    f.state.refresh();
+    DESTROYED.lock().unwrap().clear();
+    // SAFETY: the context is current, and these are its functions.
+    let importer = unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+    f.state.importer = Some(importer.unwrap());
+    f.state.look_at_lost();
+    assert!(CREATED.lock().unwrap().is_empty(), "before there is a frame");
+    f.frame();
+    assert_eq!(std::mem::take(&mut *CREATED.lock().unwrap()), [luma, chroma]);
+    f.commit(|attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
+    f.frame();
+    assert_eq!(std::mem::take(&mut *DESTROYED.lock().unwrap()), [1, 2]);
+    assert_eq!(f.importer().counted(), (0, 0));
 }
