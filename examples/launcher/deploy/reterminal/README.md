@@ -39,8 +39,10 @@ The files go to these places on the board:
 | `99-slint-touch-rotation.rules` | `/etc/udev/rules.d` |
 
 The unit runs as the user `pi`, with the groups `video`, `render` and `input`: change `User=` and
-`Group=` if your board has another user. With `launcher` and the demos in `/opt/slint-demo`, and
-the unit and the rule in the current directory of the board:
+`Group=` if your board has another user. The `ExecStop=` line names the unit itself,
+`slint-launcher.service`: if you install it under another name, change the name there too, or
+stopping it does not bring the login prompt back. With `launcher` and the demos in
+`/opt/slint-demo`, and the unit and the rule in the current directory of the board:
 
 ```sh
 sudo cp slint-launcher.service /etc/systemd/system/
@@ -61,6 +63,12 @@ sudo systemctl start slint-launcher
 sudo systemctl stop slint-launcher              # frees the display
 sudo systemctl disable --now slint-launcher     # and no start at boot
 ```
+
+Starting takes `tty1` from the login prompt. Stopping ends the launcher with its demos and brings
+the prompt back, with `disable --now` as well. A restart of the unit does not bring the prompt
+back, and neither does the launcher ending by itself, after which the unit starts it again. If the launcher was not
+running when you stopped the unit, as while it keeps failing and waits for its next start, the
+prompt stays away: `sudo systemctl start getty@tty1` brings it back.
 
 To remove it all:
 
@@ -89,6 +97,9 @@ The turning of the touches stays until the board is restarted. The removal was n
   two pixels and are blurred.
 - `--fill`: the launcher starts in full screen mode. What is left beside the list is narrower than
   most windows, and this gives them its size.
+- `StandardInput=null`: the keys of a keyboard go to `tty1` as well. With the console as the
+  input of the launcher, Ctrl+C would end it with all its demos.
+- `ExecStop=`: brings the login prompt on `tty1` back when the unit is stopped, see above.
 
 ## Why touches need the udev rule
 
@@ -159,3 +170,5 @@ the binaries together.
 
 Not tried: **real fingers**. All touches came from uinput devices, one of them named `seeed-tp`
 with the ranges of the panel, so that the udev rule applies to it.
+
+Nor were the unit's `StandardInput=null` and `ExecStop=` lines tried on a reTerminal.
