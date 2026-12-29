@@ -410,10 +410,24 @@ delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
 /// What `delegate_shm!` leaves to smithay, which would list every format it takes: one of them
 /// only stands in for another, see `crate::buffer::nv12_shm`.
 impl GlobalDispatch<WlShm, ()> for State {
-    fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, shm: New<WlShm>, _: &(), data_init: &mut DataInit<'_, Self>) {
+    fn bind(
+        state: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        shm: New<WlShm>,
+        _: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
         let shm = data_init.init(shm, ());
         for format in SHM_FORMATS {
             shm.format(format);
+        }
+        // GStreamer's waylandsink before 1.24.1 uses dmabufs in NV12 only if it is listed here as well.
+        // Not listed without them: programs that decode in software would switch to it from RGB, and
+        // converting it costs more here than it saves them. Who has bound wl_shm before the dmabufs were
+        // offered, which is when Slint sets up its rendering, is not told later.
+        if state.nv12_in_dmabufs.is_ok() {
+            shm.format(wl_shm::Format::Nv12);
         }
     }
 }
