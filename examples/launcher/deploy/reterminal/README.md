@@ -163,6 +163,15 @@ the session or else of that commit.
 - **A mouse** (2026-12-28, commit e260866): a mouse made with uinput showed the ordinary arrow over
   a text field, whose client had asked for another cursor. Slint's linuxkms backend draws one arrow
   for every named cursor but `none`.
+- **Keys and the login prompt** (2026-12-29, commit e116f01, Slint 1.19.0): tried with the unit of
+  the repository under another name, a launcher built with `backend-linuxkms-noseat,renderer-skia`,
+  and `gallery` started with it. Ctrl+C on a keyboard made with uinput left the launcher and
+  `gallery` running, and `gallery` got the keys. With `StandardInput=tty` instead, the same keys
+  ended both. After `systemctl stop` the panel showed `tty1` again, logged in as `pi`, as that board
+  is set up to do. `systemctl restart`, and killing the launcher with SIGKILL, started the launcher
+  again and no getty. Starting the unit after a stop ended the getty, and the launcher drew.
+  Stopping the unit while it was waiting to start the launcher again left the panel black, with no
+  prompt. `disable --now` was not tried.
 
 On 2026-12-25 the unit on that board was disabled and inactive, and it and the binaries in
 `/opt/slint-demo` (of 2026-11-15) were older than what the repository had then: update the unit and
@@ -170,5 +179,3 @@ the binaries together.
 
 Not tried: **real fingers**. All touches came from uinput devices, one of them named `seeed-tp`
 with the ranges of the panel, so that the udev rule applies to it.
-
-Nor were the unit's `StandardInput=null` and `ExecStop=` lines tried on a reTerminal.
