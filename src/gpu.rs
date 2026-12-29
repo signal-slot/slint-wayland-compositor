@@ -986,7 +986,7 @@ impl GpuImporter {
         let is_nv12 = matches!(self.dmabuf_images.get(buffer), Some(DmabufImages::Nv12 { .. }));
         if !std::mem::replace(&mut self.no_texture_reported[usize::from(is_nv12)], true) {
             let what = if is_nv12 { "video in a buffer (NV12)" } else { "a buffer" };
-            eprintln!("slint-wayland-compositor: {what} on the GPU is not shown, as OpenGL makes no texture of it");
+            report!("slint-wayland-compositor: {what} on the GPU is not shown, as OpenGL makes no texture of it");
         }
     }
 
@@ -1160,7 +1160,7 @@ impl GpuImporter {
                 .build()),
             Err(error) if is_nv12 => {
                 if !std::mem::replace(&mut self.nv12_failure_reported, true) {
-                    eprintln!(
+                    report!(
                         "slint-wayland-compositor: video in buffers on the GPU (NV12) is not shown, as it cannot be \
                          converted: {error}"
                     );
@@ -1169,7 +1169,7 @@ impl GpuImporter {
             }
             Err(error) => {
                 if !std::mem::replace(&mut self.failure_reported, true) {
-                    eprintln!(
+                    report!(
                         "slint-wayland-compositor: buffers on the GPU are shown whole and the way they are, also \
                          where clients crop, rotate or flip them: {error}"
                     );

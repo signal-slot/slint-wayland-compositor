@@ -838,7 +838,7 @@ impl State {
         let keymap = if has_context && seat.add_keyboard(XkbConfig::default(), 400, 25).is_ok() {
             Keymap::new()
         } else {
-            eprintln!(
+            report!(
                 "slint-wayland-compositor: no keyboard layout could be loaded, clients get no keyboard; \
                  check that the XKB data (xkeyboard-config) is installed and that files can be opened"
             );
@@ -2291,7 +2291,7 @@ impl State {
         let dmabuf = dmabuf.map(|_| ());
         let driver = importer.bind_wayland_display(&self.display_handle);
         if let Some(message) = self.note_gpu_support(dmabuf, driver) {
-            eprintln!("slint-wayland-compositor: {message}");
+            report!("slint-wayland-compositor: {message}");
         }
         importer.set_memory_limit(self.gpu_memory_limit);
         self.importer = Some(importer);

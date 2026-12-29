@@ -505,6 +505,7 @@ As of December 2026, smithay's main branch has fixed several of the faults that 
 - `Compositor::spawn_program()` and `WaylandCompositor.launch-program()` start a program with arguments. `spawn_shell_command()` and `launch-shell-command()` run a shell command line and are named for it: they are for text the application made up itself.
 - Programs are started by `Compositor::spawn()`, which makes the thread that waits for them before the program, so that none runs if there is no thread, and catches std's panic for a command with a `pre_exec` that cannot be executed while `SIGCHLD` is ignored. `spawn_program()` removes `WAYLAND_SOCKET`, which would be a connection to another compositor.
 
+- The library prints with `report!` (`src/lib.rs`) and never with `eprintln!`, which panics when stderr cannot be written, for instance to a pipe whose reader is gone, and so would end the compositor with all its clients, for a line a client can cause (`tests/protocol/broken_stderr.rs`).
 - `.slint` has no hexadecimal number literals, and a component must be declared before the component that uses it.
 - `cargo update` may resolve bindgen (built for Skia) with syn 3 and prettyplease 0.2, which do not fit together and break `--all-features`. The lock file has prettyplease 0.3; keep it there.
 - The user's global git ignore contains `build`: a directory of that name is silently not tracked.

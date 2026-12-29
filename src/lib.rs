@@ -44,6 +44,15 @@
 //! }
 //! ```
 
+/// `eprintln!` for the library, which ignores that stderr cannot be written: `eprintln!` panics then.
+/// Before the modules, which see it only that way.
+macro_rules! report {
+    ($($argument:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($argument)*);
+    }};
+}
+
 // Stands in for `delegate_xdg_shell!` and `delegate_xdg_decoration!` of smithay.
 mod xdg_requests;
 
@@ -888,7 +897,7 @@ impl Compositor {
                 });
                 if let Some(error) = error {
                     if !std::mem::replace(&mut reported, true) {
-                        eprintln!("slint-wayland-compositor: cannot accept clients, trying again: {error}");
+                        report!("slint-wayland-compositor: cannot accept clients, trying again: {error}");
                     }
                     // The socket stays readable, so waiting for it would not wait at all.
                     drop(inner);
@@ -1585,7 +1594,7 @@ impl ToplevelModel {
                 // Nothing a UI could do about it, but whoever looks for a window that
                 // does not show up finds this.
                 let whose = refusal.toplevel.map_or("a client".to_string(), |id| format!("toplevel {id}"));
-                eprintln!("slint-wayland-compositor: a buffer of {whose} is not shown: {:?}", refusal.reason);
+                report!("slint-wayland-compositor: a buffer of {whose} is not shown: {:?}", refusal.reason);
             }
         }
     }
@@ -2023,14 +2032,14 @@ impl Compositor {
         let c = self.clone();
         global.on_launch_shell_command(move |command| {
             if let Err(error) = c.spawn_shell_command(&command) {
-                eprintln!("slint-wayland-compositor: cannot start sh to launch {command}: {error}");
+                report!("slint-wayland-compositor: cannot start sh to launch {command}: {error}");
             }
         });
         let c = self.clone();
         global.on_launch_program(move |program, arguments| {
             let arguments: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
             if let Err(error) = c.spawn_program(program.as_str(), &arguments) {
-                eprintln!("slint-wayland-compositor: cannot launch {program:?}: {error}");
+                report!("slint-wayland-compositor: cannot launch {program:?}: {error}");
             }
         });
     }
