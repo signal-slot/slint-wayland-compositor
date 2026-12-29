@@ -599,6 +599,58 @@ fn a_buffer_is_shown_as_it_is_when_it_cannot_be_drawn() {
     assert_eq!(f.importer().counted(), (0, PIXELS));
 }
 
+/// `glTexParameteri` of OpenGL ES 2.0 as far as swizzles go, which came with 3.0.
+unsafe extern "system" fn tex_parameter_without_swizzle(target: u32, name: u32, value: i32) {
+    type TexParameteri = unsafe extern "system" fn(u32, u32, i32);
+    let real = egl::GetProcAddress(c"glTexParameteri".as_ptr());
+    let real = std::mem::transmute::<*const std::ffi::c_void, TexParameteri>(real.cast());
+    // Zero is no name of a parameter, so the context says what 2.0 says of one it does not know.
+    real(target, if name == gl::TEXTURE_SWIZZLE_A { 0 } else { name }, value);
+}
+
+#[test]
+fn a_buffer_without_alpha_is_opaque_where_the_swizzle_is_refused() {
+    let Some(mut f) = Fixture::new() else { return };
+    let functions = gl::Gles2::load_with(|name| {
+        if name == "glTexParameteri" {
+            return tex_parameter_without_swizzle as *const _;
+        }
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: EGL is loaded, and the name ends with a NUL byte.
+        unsafe { egl::GetProcAddress(name.as_ptr()).cast() }
+    });
+    f.state.importer.as_mut().unwrap().set_functions(functions);
+
+    // The fourth byte of XRGB8888 is what the client left there.
+    let pixels: Vec<u8> =
+        (0..HEIGHT).flat_map(|y| (0..WIDTH).flat_map(move |x| [x as u8 * 10, y as u8 * 10, 1, 0])).collect();
+    let content = f.context.texture(gl::RGBA, (WIDTH, HEIGHT), &pixels);
+    // `EGL_GL_TEXTURE_2D_KHR`, which the bindings leave out.
+    let texture_2d = 0x30B1;
+    // SAFETY: the display and the context are current, and the texture is complete.
+    let (display, egl_image) = unsafe {
+        let display = egl::GetCurrentDisplay();
+        let attributes = [egl::NONE as i32];
+        let content = content.get() as usize as egl::types::EGLClientBuffer;
+        let context = egl::GetCurrentContext();
+        (display, egl::CreateImageKHR(display, context, texture_2d, content, attributes.as_ptr()))
+    };
+    assert!(!egl_image.is_null(), "EGL makes no image of a texture");
+
+    let buffer = f.buffer_without_texture();
+    let importer = f.state.importer.as_mut().unwrap();
+    assert!(importer.add_opaque_image(buffer.id(), egl_image, (WIDTH, HEIGHT)));
+    // SAFETY: the context is current.
+    assert_eq!(unsafe { f.context.gl.GetError() }, gl::NO_ERROR, "the error of the swizzle is left behind");
+
+    f.attach(&buffer);
+    f.frame();
+    f.assert_shows((WIDTH, HEIGHT), |x, y| color(1, x, y));
+
+    // SAFETY: the image is one of this test, and the texture made of it keeps its memory.
+    unsafe { egl::DestroyImageKHR(display, egl_image) };
+}
+
 /// From what EGL made of a dmabuf to what Slint gets. No dmabuf is needed for this.
 #[test]
 fn the_image_of_a_dmabuf_tells_its_top_and_whether_its_alpha_counts() {

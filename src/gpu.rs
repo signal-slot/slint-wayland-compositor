@@ -15,7 +15,8 @@
 //! Slint shows a texture whole and the way it is. For a surface that shows a part of its buffer,
 //! or one that is turned or flipped, what is to be seen is drawn into a texture of our own, see
 //! [`GpuImporter::draw_copy`]. So is every picture in NV12, whose planes are two textures that Slint
-//! could not show.
+//! could not show, and a buffer without alpha where OpenGL reads its fourth byte as alpha all the
+//! same, as OpenGL ES 2.0 has no texture swizzle.
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -264,6 +265,8 @@ enum Content {
         image: Image,
         /// Its alpha means nothing.
         opaque: bool,
+        /// It does and OpenGL reads it all the same: only a copy is right.
+        reads_alpha: bool,
     },
     /// The planes, which only [`Pass::draw_nv12`] can make a picture of.
     Nv12 { luma: NonZeroU32, chroma: NonZeroU32 },
@@ -1026,8 +1029,8 @@ impl GpuImporter {
     /// The textures of both planes of NV12, luma first, or none.
     fn nv12_textures(&self, images: DmabufImages) -> Option<[NonZeroU32; 2]> {
         let DmabufImages::Nv12 { luma, chroma } = images else { return None };
-        let luma = self.gl_texture(luma, false)?;
-        let Some(chroma) = self.gl_texture(chroma, false) else {
+        let (luma, _) = self.gl_texture(luma, false)?;
+        let Some((chroma, _)) = self.gl_texture(chroma, false) else {
             // SAFETY: the context is current, and nothing has seen this one.
             unsafe { self.gl.DeleteTextures(1, &luma.get()) };
             return None;
@@ -1039,7 +1042,7 @@ impl GpuImporter {
     /// [`Self::gl_texture`].
     fn texture(&self, egl_image: EglImage, width: i32, height: i32, y_inverted: bool, opaque: bool) -> Option<Texture> {
         let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-        let id = self.gl_texture(egl_image, opaque)?;
+        let (id, reads_alpha) = self.gl_texture(egl_image, opaque)?;
         let origin =
             if y_inverted { BorrowedOpenGLTextureOrigin::BottomLeft } else { BorrowedOpenGLTextureOrigin::TopLeft };
         // SAFETY: the texture is in the context Slint renders with, and exists until `forget()`
@@ -1051,14 +1054,16 @@ impl GpuImporter {
         let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, [width, height].into()) }
             .origin(origin)
             .build();
-        let content = Content::Rgb { id, image, opaque };
+        let content = Content::Rgb { id, image, opaque, reads_alpha };
         Some(Texture { content, size: (width, height), y_inverted })
     }
 
     /// `opaque` is for formats without alpha. What their fourth byte holds is undefined, and
     /// some drivers hand it out as alpha: Vulkan of the Raspberry Pi 4 leaves it at zero,
-    /// which made the window transparent.
-    fn gl_texture(&self, egl_image: EglImage, opaque: bool) -> Option<NonZeroU32> {
+    /// which made the window transparent. The swizzle that has it read as one came with OpenGL ES
+    /// 3.0, and Slint may render with 2.0. Where it is refused, the texture is returned with
+    /// `true`: its alpha is still read, and only a copy of [`Self::draw_copy`] is opaque.
+    fn gl_texture(&self, egl_image: EglImage, opaque: bool) -> Option<(NonZeroU32, bool)> {
         // SAFETY: the context is current, and the binding Slint relies on is put back.
         unsafe {
             let mut previous = 0;
@@ -1073,22 +1078,25 @@ impl GpuImporter {
             self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
             self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
             self.gl.EGLImageTargetTexture2DOES(gl::TEXTURE_2D, egl_image);
-            if opaque {
-                self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_SWIZZLE_A, gl::ONE as i32);
-            }
             let failed = self.gl.GetError() != gl::NO_ERROR;
+            // This also takes the error of a refused swizzle off the context.
+            let reads_alpha = opaque && !failed && {
+                self.gl.TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_SWIZZLE_A, gl::ONE as i32);
+                self.gl.GetError() != gl::NO_ERROR
+            };
             self.gl.BindTexture(gl::TEXTURE_2D, previous as u32);
             if failed {
                 // A texture the driver did not fill would be shown as garbage or black.
                 self.gl.DeleteTextures(1, &id);
                 return None;
             }
-            NonZeroU32::new(id)
+            Some((NonZeroU32::new(id)?, reads_alpha))
         }
     }
 
     /// What is to be drawn of a buffer that has a texture, for a surface that shows it. `None` if
-    /// the image of the buffer is right for the surface, which it never is for NV12.
+    /// the image of the buffer is right for the surface, which it never is for NV12, nor for a
+    /// format without alpha where OpenGL reads one nonetheless (see [`Self::gl_texture`]).
     pub fn part_to_draw(
         &self,
         buffer: &ObjectId,
@@ -1096,8 +1104,8 @@ impl GpuImporter {
     ) -> Option<GpuPart> {
         let texture = self.textures.get(buffer)?;
         match texture.content {
-            Content::Rgb { .. } => GpuPart::of(surface, texture.size),
-            Content::Nv12 { .. } => GpuPart::or_whole(surface, texture.size),
+            Content::Rgb { reads_alpha: false, .. } => GpuPart::of(surface, texture.size),
+            Content::Rgb { reads_alpha: true, .. } | Content::Nv12 { .. } => GpuPart::or_whole(surface, texture.size),
         }
     }
 
@@ -1266,7 +1274,21 @@ impl GpuImporter {
     pub fn add_texture(&mut self, buffer: ObjectId, id: NonZeroU32, size: (u32, u32), y_inverted: bool, opaque: bool) {
         // SAFETY: nothing draws the image in these tests.
         let image = unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(id, size.into()) }.build();
-        self.add_content(buffer, Content::Rgb { id, image, opaque }, size, y_inverted);
+        self.add_content(buffer, Content::Rgb { id, image, opaque, reads_alpha: false }, size, y_inverted);
+    }
+
+    /// What `import()` does for a buffer without alpha, whose `EGLImage` is all that matters here.
+    /// Tells whether there is a texture.
+    pub fn add_opaque_image(&mut self, buffer: ObjectId, egl_image: EglImage, size: (u32, u32)) -> bool {
+        let Some(texture) = self.texture(egl_image, size.0 as i32, size.1 as i32, false, true) else { return false };
+        self.count.pixels.insert(buffer.clone(), (size.0 * size.1) as usize);
+        self.textures.insert(buffer, texture);
+        true
+    }
+
+    /// Has the context refuse what `glTexParameteri` of these functions refuses.
+    pub fn set_functions(&mut self, gl: gl::Gles2) {
+        self.gl = gl;
     }
 
     /// The planes of a picture in NV12, luma first.
