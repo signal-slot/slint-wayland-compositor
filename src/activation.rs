@@ -73,6 +73,17 @@ impl Activation {
         self.requested.map(|(id, _)| id)
     }
 
+    /// Whether a request or the focus is still noted for the toplevel with this id.
+    pub fn refers_to(&self, id: u32) -> bool {
+        self.requested() == Some(id) || self.focused_toplevel() == Some(id)
+    }
+
+    #[cfg(test)]
+    pub fn refer_to(&mut self, requested: Option<u32>, focused: Option<u32>) {
+        self.requested = requested.map(|id| (id, Instant::now()));
+        self.focused_toplevel = focused.map(|id| (id, SERIAL_COUNTER.next_serial()));
+    }
+
     /// The request was followed, or the user has chosen another toplevel since.
     pub fn done(&mut self) {
         self.requested = None;
@@ -100,10 +111,20 @@ impl Activation {
             return false;
         };
         let has_focus = data.client_id.is_some() && data.client_id == self.focused_client;
-        let is_recent = serial.is_no_older_than(&enter)
-            || self.focused_toplevel.is_some_and(|(_, since)| serial.is_no_older_than(&since));
-        has_focus && is_recent && *serial < SERIAL_COUNTER.next_serial()
+        let since = self.focused_toplevel.map(|(_, since)| since.into());
+        has_focus && is_recent((*serial).into(), SERIAL_COUNTER.next_serial().into(), enter.into(), since)
     }
+}
+
+/// Whether `serial` was handed out before `now`, and no earlier than the older of `enter` and
+/// `since`.
+///
+/// Compares ages, as smithay's order of serials turns around once two are 2^31 apart, and a window
+/// can keep the keyboard for longer than that: every motion of the pointer takes a serial.
+fn is_recent(serial: u32, now: u32, enter: u32, since: Option<u32>) -> bool {
+    let age = |serial| now.wrapping_sub(serial);
+    let oldest = since.map_or(age(enter), |since| age(enter).max(age(since)));
+    (1..=oldest).contains(&age(serial))
 }
 
 impl XdgActivationHandler for State {
@@ -147,7 +168,7 @@ smithay::delegate_xdg_activation!(State);
 
 /// Tokens and requests that are too old. The protocol tests cannot make any old without waiting.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
 
@@ -226,17 +247,39 @@ mod tests {
     delegate_noop!(Window: ignore xdg_surface::XdgSurface);
     delegate_noop!(Window: ignore xdg_toplevel::XdgToplevel);
 
-    /// Makes a toplevel, and returns the connection, which has to stay open.
-    fn open_window(stream: UnixStream) -> Connection {
+    /// Makes toplevels, and returns the connection, which has to stay open.
+    pub fn open_windows(stream: UnixStream, count: usize) -> Connection {
         let connection = Connection::from_socket(stream).unwrap();
         let (globals, mut queue) = registry_queue_init::<Window>(&connection).unwrap();
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=1, ()).unwrap();
         let shell: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=1, ()).unwrap();
-        let surface = compositor.create_surface(&qh, ());
-        shell.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
+        for _ in 0..count {
+            let surface = compositor.create_surface(&qh, ());
+            shell.get_xdg_surface(&surface, &qh, ()).get_toplevel(&qh, ());
+        }
         queue.roundtrip(&mut Window).unwrap();
         connection
+    }
+
+    #[test]
+    fn serials_are_compared_by_their_age() {
+        // Wherever the counter is, also just after it has started over.
+        for now in [5, 1 << 30, 1 << 31, u32::MAX] {
+            let before = |age: u32| now.wrapping_sub(age);
+            for age in [1, 1 << 30, 1 << 31, 3 << 30] {
+                // The keyboard has been here all that time, with an enter from then on or since.
+                assert!(is_recent(before(1), now, before(age), None), "{now} {age}");
+                assert!(is_recent(before(age), now, before(age), None), "{now} {age}");
+                assert!(is_recent(before(age), now, before(1), Some(before(age))), "{now} {age}");
+                // Older than the focus.
+                assert!(!is_recent(before(age + 1), now, before(age), Some(before(age))), "{now} {age}");
+            }
+            // Not handed out yet.
+            for ahead in [0, 1, 1000] {
+                assert!(!is_recent(now.wrapping_add(ahead), now, before(1000), Some(before(2000))), "{now} {ahead}");
+            }
+        }
     }
 
     /// The token itself is too old when it is used, which `forget_expired()` may not have seen:
@@ -248,7 +291,7 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
 
-        let client = std::thread::spawn(move || open_window(theirs));
+        let client = std::thread::spawn(move || open_windows(theirs, 1));
         // No deadline: how long this takes is up to the machine. A client that fails ends its
         // thread, too, and join() tells.
         while !client.is_finished() {

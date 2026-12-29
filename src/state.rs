@@ -1448,8 +1448,11 @@ impl State {
         let mut dirty: Vec<u32> = self.dirty.drain().collect();
         // In the order they appeared in, which `tell_everything()` has to keep. Those that
         // appear now come last, in the order they were made.
+        // Ids start over at some point, so it is the place in the list that tells which was made first.
         dirty.sort_by_cached_key(|&id| {
-            (self.entry(id).filter(|entry| entry.announced).map_or(u64::MAX, |entry| entry.appeared), id)
+            let index = self.toplevels.iter().position(|t| t.id == id);
+            let entry = index.map(|index| &self.toplevels[index]).filter(|entry| entry.announced);
+            (entry.map_or(u64::MAX, |entry| entry.appeared), index)
         });
         for id in dirty {
             let Some(index) = self.toplevels.iter().position(|t| t.id == id) else { continue };
@@ -3820,6 +3823,28 @@ impl State {
         }
     }
 
+    /// The id for a new toplevel. They count up to `i32::MAX`, as the UI has them as `int` and takes
+    /// zero for none, and then start over at 1, passing over those that are still in use.
+    fn new_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_id;
+            self.next_id = if id >= i32::MAX as u32 { 1 } else { id + 1 };
+            if !self.is_id_in_use(id) {
+                return id;
+            }
+        }
+    }
+
+    /// Whether a toplevel has this id, or one that is gone still goes by it: some of what refers to
+    /// a destroyed toplevel is only dealt with later, and would take a new one for it.
+    fn is_id_in_use(&self, id: u32) -> bool {
+        let with_pointer = [self.pointer_over, self.kept_from_drag].map(|over| over.map(|(id, ..)| id));
+        let noted = [self.destroyed_active, self.pressed_toplevel, self.pointer_taken_from];
+        self.entry(id).is_some()
+            || with_pointer.into_iter().chain(noted).any(|other| other == Some(id))
+            || self.activation.refers_to(id)
+    }
+
     /// Makes up for toplevels that were destroyed: the one that was used before becomes the
     /// active one again, a menu does not outlive its window, and neither does a press.
     ///
@@ -4415,8 +4440,7 @@ impl XdgShellHandler for State {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.new_id();
         let client = self.display_handle.get_client(surface.wl_surface().id()).ok();
         if let Some(client) = &client {
             crate::receive::note_shell(client, surface.client());
@@ -4890,5 +4914,59 @@ mod tests {
         });
         let _queue = serve(&mut display, &mut state, client);
         assert!(state.images.is_empty());
+    }
+
+    /// Has a client of its own make toplevels, and returns their ids and the connection.
+    fn open_windows(display: &mut Display<State>, state: &mut State, count: usize) -> (Vec<u32>, Connection) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        let before = state.toplevels.len();
+        let client = std::thread::spawn(move || crate::activation::tests::open_windows(theirs, count));
+        let connection = serve(display, state, client);
+        (state.toplevels[before..].iter().map(|entry| entry.id).collect(), connection)
+    }
+
+    #[test]
+    fn ids_start_over_without_taking_one_that_is_in_use() {
+        let mut display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let (first, _first) = open_windows(&mut display, &mut state, 1);
+        assert_eq!(first, [1]);
+
+        state.next_id = i32::MAX as u32 - 1;
+        let (ids, _second) = open_windows(&mut display, &mut state, 4);
+        assert_eq!(ids, [i32::MAX as u32 - 1, i32::MAX as u32, 2, 3]);
+
+        // All of them appear at once: in the order they were made, not in that of their ids.
+        for entry in &state.toplevels {
+            let source = Source { commit: None, shm: None, gpu: None, drawn: None };
+            state.images.insert(entry.surface().id(), (source, Image::default()));
+        }
+        state.mark_all_dirty();
+        state.refresh();
+        let told: Vec<u32> = state
+            .events
+            .iter()
+            .filter_map(|queued| match &queued.event {
+                Event::ToplevelChanged(toplevel) => Some(toplevel.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [1, i32::MAX as u32 - 1, i32::MAX as u32, 2, 3]);
+    }
+
+    /// What is left of a toplevel that is gone must not be taken to mean a new one.
+    #[test]
+    fn ids_that_are_still_referred_to_are_passed_over() {
+        let mut display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        state.destroyed_active = Some(1);
+        state.pressed_toplevel = Some(2);
+        state.pointer_over = Some((3, 0.0, 0.0));
+        state.kept_from_drag = Some((4, 0.0, 0.0));
+        state.pointer_taken_from = Some(5);
+        state.activation.refer_to(Some(6), Some(7));
+        let (ids, _connection) = open_windows(&mut display, &mut state, 1);
+        assert_eq!(ids, [8]);
     }
 }
