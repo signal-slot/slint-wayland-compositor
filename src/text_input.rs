@@ -305,6 +305,17 @@ pub struct Pending {
     pub cause: Option<ChangeCause>,
     pub content_type: Option<(ContentHint, ContentPurpose)>,
     pub rectangle: Option<Rectangle>,
+    /// The client said where the cursor is before it said what the text field is for.
+    pub rectangle_first: bool,
+}
+
+impl Pending {
+    /// Whether the client that enables a text field with this is a program of Qt, if that can be told.
+    /// Version 3 of the protocol has nothing to tell by, but the requests of Qt come in an order nobody
+    /// else was seen to use, and it never says who changed the text.
+    fn is_of_qt(&self) -> Option<bool> {
+        self.content_type.map(|_| self.rectangle_first && self.cause.is_none())
+    }
 }
 
 /// A `zwp_text_input_v3` of a client.
@@ -313,6 +324,9 @@ struct Instance {
     /// The number of commits, which is the serial of `done`.
     commits: u32,
     pending: Pending,
+    /// The client is a program of Qt, as of the last text field it said the purpose of: Qt leaves that
+    /// out while it stays the same. It says it with the first one after each `enter`.
+    is_qt: bool,
 }
 
 /// The object of a client that stands for a text input, of either protocol.
@@ -392,14 +406,24 @@ const ASK_PAUSE: Duration = Duration::from_secs(1);
 /// `enter`. Seen with Qt 6.4 and 6.12.
 ///
 /// A client is therefore asked when the cursor of a new text field is in the row it was in before,
-/// once for each text field. A client that takes the `enter` for a reason to go on to yet another
-/// text field would be asked forever, hence [`MAX_ASKED`].
+/// once for each text field.
+///
+/// With version 3, Qt (seen with 6.12) goes by whatever had the focus last in any window of the program,
+/// text field or not, or by the top left corner of the window if there was nothing. That can be
+/// anywhere, so it is asked for every text field, also the first one after it got the keyboard. Others
+/// are not, as an `enter` in the middle of a composition has GTK drop its preedit text. One that is
+/// taken for Qt is asked more often than it has to be.
+///
+/// A client that takes the `enter` for a reason to go on to yet another text field would be asked
+/// forever, hence [`MAX_ASKED`].
 #[derive(Default)]
 pub struct Doubt {
     /// Top and height of the cursor when it was told last, on the same surface.
     row: Option<(i32, i32)>,
     /// The text field is another one since the end of the last turn.
     pub is_new: bool,
+    /// The client places that text field wrongly, wherever it says it is.
+    is_misplaced: bool,
     /// The client that was asked has not answered yet.
     asked: Option<Asked>,
     /// The text input that is asked, disabled by its client. That is the first half of the answer if
@@ -538,10 +562,25 @@ impl TextInputs {
         if self.doubt.disabled.take().is_some() {
             self.input_method.update(self.active.as_ref(), false);
         }
-        if std::mem::take(&mut self.doubt.is_new) && self.is_in_doubt() {
+        let is_misplaced = std::mem::take(&mut self.doubt.is_misplaced);
+        if std::mem::take(&mut self.doubt.is_new) && (is_misplaced || self.is_in_doubt()) {
             self.ask_for_cursor();
         }
         self.note_row();
+    }
+
+    /// Qt commits a text field only if it has something new to say about it. Told right about the text
+    /// field before, it takes the place of the next one, which is the same at first, for no news: what
+    /// it says then ends with `enable`. That is taken for a text field at the end of the turn, about
+    /// which Qt is asked like about any other. Returns whether there was one.
+    fn enable_uncommitted(&mut self) -> bool {
+        let (None, Some(focus)) = (&self.active, &self.focus) else { return false };
+        let waits =
+            |i: &&mut Instance| i.is_qt && i.pending.enable == Some(true) && i.object.id().same_client_as(&focus.id());
+        let Some(instance) = self.instances.iter_mut().find(waits) else { return false };
+        let (object, pending) = (instance.object.clone(), std::mem::take(&mut instance.pending));
+        self.enable(TextInputObject::V3(object), pending, true);
+        true
     }
 
     /// Whether the cursor is in the row it was in with the text field before.
@@ -613,7 +652,7 @@ impl TextInputs {
     }
 
     /// A text input of version 3 is enabled, for the first time or because it was asked.
-    fn enable(&mut self, object: TextInputObject, pending: Pending) {
+    fn enable(&mut self, object: TextInputObject, pending: Pending, is_qt: bool) {
         self.note_row();
         let asked = self.take_question(&object);
         let disabled = self.doubt.disabled.take();
@@ -633,6 +672,7 @@ impl TextInputs {
             None => {
                 self.start(object);
                 self.doubt.is_new = true;
+                self.doubt.is_misplaced = is_qt;
                 self.update(pending);
             }
         }
@@ -680,7 +720,13 @@ impl TextInputs {
     /// toplevel the active text input is in and the position of its surface relative to it.
     pub fn changes(&mut self, place: Option<(u32, Point<i32, Logical>)>) -> Option<TextInput> {
         self.settle_old();
+        let is_late = self.enable_uncommitted();
         self.settle_doubt();
+        // Nobody has looked for the place of that one yet. The UI keeps what it knows until the answer,
+        // or it would put its keyboard away for a moment.
+        if is_late && place.is_none() {
+            return None;
+        }
         let now = match (&self.active, place) {
             (Some(active), Some((toplevel, origin))) => TextInput {
                 enabled: true,
@@ -801,7 +847,7 @@ impl TextInputs {
         if let Some(focus) = self.focus.as_ref().filter(|focus| focus.id().same_client_as(&object.id())) {
             object.enter(focus);
         }
-        self.instances.push(Instance { object, commits: 0, pending: Pending::default() });
+        self.instances.push(Instance { object, commits: 0, pending: Pending::default(), is_qt: false });
     }
 
     fn destroyed(&mut self, object: &ZwpTextInputV3) {
@@ -839,6 +885,7 @@ impl TextInputs {
                     WEnum::Value(hint) => hint,
                     WEnum::Unknown(bits) => ContentHint::from_bits_truncate(bits),
                 };
+                pending.rectangle_first |= pending.rectangle.is_some() && pending.content_type.is_none();
                 pending.content_type = Some((hint, purpose.into_result().unwrap_or(ContentPurpose::Normal)));
             }
             Request::SetCursorRectangle { x, y, width, height } => {
@@ -846,13 +893,17 @@ impl TextInputs {
             }
             Request::Commit => {
                 let pending = std::mem::take(pending);
-                self.apply(object, pending);
+                if pending.enable == Some(true) {
+                    instance.is_qt = pending.is_of_qt().unwrap_or(instance.is_qt);
+                }
+                let is_qt = instance.is_qt;
+                self.apply(object, pending, is_qt);
             }
             _ => {}
         }
     }
 
-    fn apply(&mut self, object: &ZwpTextInputV3, pending: Pending) {
+    fn apply(&mut self, object: &ZwpTextInputV3, pending: Pending, is_qt: bool) {
         // As long as one text input is active, others are none of anybody's business.
         match self.active.as_ref().map(|active| &active.object) {
             Some(TextInputObject::V3(active)) if active != object => return,
@@ -862,7 +913,7 @@ impl TextInputs {
             _ => {}
         }
         match pending.enable {
-            Some(true) => self.enable(TextInputObject::V3(object.clone()), pending),
+            Some(true) => self.enable(TextInputObject::V3(object.clone()), pending, is_qt),
             // An answer begins like that, too.
             Some(false) if self.doubt.asked.is_some() && self.active.is_some() => {
                 self.note_row();
