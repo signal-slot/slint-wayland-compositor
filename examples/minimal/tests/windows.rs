@@ -599,6 +599,87 @@ fn second_finger_beside_the_keyboard() {
     }
 }
 
+/// What the example calls in `WaylandCompositor` for the pointer, the keyboard and what is typed.
+fn told_of_presses(fixture: &Fixture) -> Rc<RefCell<Vec<&'static str>>> {
+    let calls = Rc::<RefCell<Vec<&str>>>::default();
+    let global = fixture.ui.global::<WaylandCompositor>();
+    let told = calls.clone();
+    global.on_pointer_left(move || told.borrow_mut().push("left"));
+    let told = calls.clone();
+    global.on_pointer_button(move |_, pressed| told.borrow_mut().push(if pressed { "press" } else { "release" }));
+    let told = calls.clone();
+    global.on_activate(move |_| told.borrow_mut().push("activate"));
+    let told = calls.clone();
+    global.on_commit_text(move |_| told.borrow_mut().push("text"));
+    calls
+}
+
+/// The client opens a menu on top of its window.
+fn open_menu(toplevel: &mut WaylandToplevel) {
+    resize(toplevel, toplevel.width, toplevel.height);
+    let window = toplevel.views.row_data(0).unwrap();
+    let menu = WaylandView { y: 20.0, width: 100.0, height: 30.0, popup: true, ..Default::default() };
+    toplevel.views = ModelRc::new(VecModel::from(vec![window, menu]));
+}
+
+/// The example keeps a press beside the windows to itself, so it has to tell the compositor about it: as
+/// one on no window, before anything else happens. A menu would stay open, and get the keys.
+fn press_beside_the_windows_closes_a_menu() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    let calls = told_of_presses(&fixture);
+    fixture.ui.global::<WaylandCompositor>().set_text_input_active(true);
+    fixture.settle();
+
+    let press = |(x, y): (f32, f32)| {
+        fixture.pointer(x, y);
+        calls.borrow_mut().clear();
+        let position = LogicalPosition::new(x, y);
+        fixture.send(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        let told = calls.take();
+        // Away from what was pressed, for nothing to be clicked.
+        fixture.pointer(SCREEN.0 - 1.0, 1.0);
+        fixture.release(SCREEN.0 - 1.0, 1.0);
+        told
+    };
+    let places = [
+        ("background", (SCREEN.0 - 10.0, 10.0)),
+        ("title bar", (100.0, 62.0)),
+        ("button in the title bar", (48.0 + 320.0 - 39.0, 62.0)),
+        ("task", fixture.position_of("Client 1", DESK.1)),
+        ("task bar", (SCREEN.0 - 10.0, SCREEN.1 - 20.0)),
+    ];
+    let key = fixture.position_of("a", 0.0);
+    let frame = fixture.frame(1);
+    // Once more without the menu at the end: it is gone again then.
+    for menu in [false, true, false] {
+        fixture.change(1, |toplevel| if menu { open_menu(toplevel) } else { resize(toplevel, 320.0, 240.0) });
+        for (what, place) in places {
+            let told = press(place);
+            assert_eq!(told.starts_with(&["left", "press", "release"]), menu, "{what}, menu {menu}: {told:?}");
+            assert_eq!(told.contains(&"press"), menu, "{what}, menu {menu}: {told:?}");
+        }
+        // The keyboard types into what is open, which may be a popup with a text field.
+        assert_eq!(press(key), ["text"], "menu {menu}");
+        // The title bar was dragged by the way.
+        fixture.press(fixture.frame(1).0 + 52.0, fixture.frame(1).1 + 14.0);
+        fixture.pointer(frame.0 + 52.0, frame.1 + 14.0);
+        fixture.release(frame.0 + 52.0, frame.1 + 14.0);
+        assert_eq!(fixture.frame(1), frame);
+    }
+
+    // A window that has nothing to show has no popup.
+    fixture.change(1, |toplevel| toplevel.views = ModelRc::new(VecModel::<WaylandView>::default()));
+    assert_eq!(press(places[0].1), [""; 0]);
+    // A menu of any window counts, and it is gone with its window.
+    fixture.change(1, open_menu);
+    fixture.open(toplevel(2, 320.0, 240.0));
+    assert_eq!(press(places[0].1), ["left", "press", "release"]);
+    fixture.toplevels.remove(fixture.row(1));
+    fixture.settle();
+    assert_eq!(press(places[0].1), [""; 0]);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("small_first_window", small_first_window),
     ("large_window_is_moved_inside", large_window_is_moved_inside),
@@ -619,6 +700,7 @@ const TESTS: &[(&str, fn())] = &[
     ("resize_of_a_slow_client", resize_of_a_slow_client),
     ("task_bar_has_room_for_all_windows", task_bar_has_room_for_all_windows),
     ("second_finger_beside_the_keyboard", second_finger_beside_the_keyboard),
+    ("press_beside_the_windows_closes_a_menu", press_beside_the_windows_closes_a_menu),
 ];
 
 fn main() {
