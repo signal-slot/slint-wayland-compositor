@@ -221,6 +221,20 @@ pub fn position_goes_with_the_parent() {
     assert_eq!((toplevel.views[2].x, toplevel.views[2].y), (50.0, 52.0));
 }
 
+/// smithay 0.7.0 would apply the position with the commit of the window.
+pub fn position_in_a_subsurface_waits_for_the_commit_of_that() {
+    let window = Window::new();
+    // Relative to the window. The outer one is at 5, 6 and the inner one at 5, 6 in that.
+    let place_after = |change: fn(&Sub, &Sub)| {
+        window.widths_after(change);
+        let toplevel = window.fixture.toplevel("one").unwrap();
+        (toplevel.views[2].x, toplevel.views[2].y)
+    };
+    assert_eq!(place_after(|_, inner| inner.role.set_position(30, 31)), (10.0, 12.0), "the outer one did not commit");
+    assert_eq!(place_after(|_, inner| inner.surface.commit()), (10.0, 12.0), "its own commit does not count");
+    assert_eq!(place_after(|outer, _| outer.surface.commit()), (35.0, 37.0));
+}
+
 pub fn frame_callback_waits_for_its_commit() {
     let window = Window::new();
     // The window has asked for a callback of its own when it was drawn.

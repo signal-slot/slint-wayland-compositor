@@ -80,6 +80,7 @@ fn run_and_wait(
 fn paint_sparse(state: &mut State, qh: &QueueHandle<State>, width: i32, height: i32) {
     let size = i32::try_from(i64::from(width) * i64::from(height) * 4).expect("a pool of that size");
     // SAFETY: plain libc calls on a file descriptor that is owned right away.
+    #[allow(clippy::useless_conversion)] // `off_t` is wider than `i32` on 64-bit targets only.
     let fd = unsafe {
         let fd = libc::memfd_create(c"test-sparse".as_ptr(), libc::MFD_CLOEXEC);
         assert!(fd >= 0, "memfd_create failed");

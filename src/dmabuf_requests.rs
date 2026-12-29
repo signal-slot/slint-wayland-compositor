@@ -7,28 +7,34 @@
 //! descriptors of planes without a limit, and a reference to every feedback object that was not
 //! destroyed by a request, also after its client is gone.
 //!
+//! It also numbers the planes of a buffer in the order they were added in, whatever numbers the
+//! client gave them, which can be any order. [`HeldPlanes`] therefore keeps them until a buffer is
+//! asked for, and smithay gets them in the order of their numbers then.
+//!
 //! The interfaces that is about are dispatched by hand below. The rest of the file is what
 //! `delegate_dmabuf!` stands for, without these interfaces.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 
-use smithay::backend::allocator::dmabuf::{Dmabuf, WeakDmabuf};
+use smithay::backend::allocator::dmabuf::{self, Dmabuf, WeakDmabuf};
+use smithay::backend::allocator::Fourcc;
 use smithay::reexports::wayland_protocols::wp::linux_dmabuf::zv1::server::{
-    zwp_linux_buffer_params_v1::{self, Error, ZwpLinuxBufferParamsV1},
+    zwp_linux_buffer_params_v1::{self, Error, Flags, ZwpLinuxBufferParamsV1},
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
 };
 use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::{
-    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
+    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource, WEnum,
 };
 use smithay::wayland::dmabuf::{DmabufData, DmabufFeedbackData, DmabufGlobalData, DmabufParamsData, DmabufState};
 
 use crate::limits::{end_client, identify};
-use crate::pool_files;
 use crate::state::{ClientState, State};
+use crate::{nv12, pool_files};
 
 /// How many planes the dmabufs of a client can have together, those included that are not a
 /// buffer yet. Each takes a file descriptor, of which a process often can have no more than
@@ -38,7 +44,7 @@ const MAX_PLANES: usize = 256;
 /// What a client did with an object for the parameters of a buffer.
 #[derive(Default)]
 struct Params {
-    /// The planes smithay was given and has not made a buffer of.
+    /// The numbers of the planes that no buffer was made of yet, see [`HeldPlanes`].
     planes: Vec<u32>,
     /// One of the planes is no dmabuf, and was not passed on.
     unusable: bool,
@@ -86,7 +92,7 @@ pub struct DmabufPlanes {
 }
 
 impl DmabufPlanes {
-    /// Counts another plane, which smithay is about to get.
+    /// Counts another plane, which is about to be held.
     fn add(&mut self, params: ObjectId, plane: u32) -> Result<(), &'static str> {
         self.params.entry(params).or_default().planes.push(plane);
         self.waiting += 1;
@@ -97,9 +103,9 @@ impl DmabufPlanes {
         Ok(())
     }
 
-    /// Checks a request for a buffer. If there is nothing wrong with it, smithay has to get it
-    /// next: it lets go of the planes, or makes a buffer of them, see [`Self::add_buffer`]. If
-    /// it is refused, smithay keeps the planes until the parameters are destroyed.
+    /// Checks a request for a buffer. If there is nothing wrong with it, the planes have to be
+    /// taken out of [`HeldPlanes`] next: smithay lets go of them, or makes a buffer of them, see
+    /// [`Self::add_buffer`]. If it is refused, they are held until the parameters are destroyed.
     fn create(&mut self, params: ObjectId, width: i32, height: i32) -> Result<(), Refusal> {
         let params = self.params.entry(params).or_default();
         let checked = params.check(width, height);
@@ -120,9 +126,62 @@ impl DmabufPlanes {
     }
 }
 
+/// A plane as the client described it.
+struct Plane {
+    fd: OwnedFd,
+    number: u32,
+    offset: u32,
+    stride: u32,
+    modifier: u64,
+}
+
+thread_local! {
+    static HELD: RefCell<HeldPlanes> = RefCell::default();
+}
+
+/// The planes clients added to their parameters, until they ask for a buffer.
+///
+/// They go by where smithay's data of the parameters is, which tells the objects of all compositors
+/// of the thread apart, and is the one thing that is still known in `destroyed()` when the client is
+/// gone. [`ClientState`] is no place for them: it is out of reach then, and smithay can hold on to it,
+/// and with it to the file descriptors.
+#[derive(Default)]
+struct HeldPlanes(HashMap<*const DmabufParamsData, Vec<Plane>>);
+
+impl HeldPlanes {
+    /// Holds another plane, or tells what smithay would find wrong with it at once.
+    fn add(&mut self, params: &DmabufParamsData, version: u32, plane: Plane) -> Result<(), (Error, String)> {
+        let number = plane.number;
+        if number as usize >= dmabuf::MAX_PLANES {
+            return Err((Error::PlaneIdx, format!("the plane number {number} is too high")));
+        }
+        let planes = self.0.entry(params).or_default();
+        if planes.iter().any(|other| other.number == number) {
+            return Err((Error::PlaneSet, format!("the plane {number} was added before")));
+        }
+        // Before version 5 of the protocol this was no error.
+        if version >= 5 && planes.iter().any(|other| other.modifier != plane.modifier) {
+            return Err((Error::InvalidFormat, "the planes have different modifiers".into()));
+        }
+        planes.push(plane);
+        Ok(())
+    }
+
+    /// The planes in the order of their numbers, which are not held any longer.
+    fn take(&mut self, params: &DmabufParamsData) -> Vec<Plane> {
+        let mut planes = self.0.remove(&std::ptr::from_ref(params)).unwrap_or_default();
+        planes.sort_by_key(|plane| plane.number);
+        planes
+    }
+}
+
 /// Whether a file descriptor is a dmabuf, without asking the file itself for anything. True if
 /// that cannot be told, as without `/proc`.
 fn is_dmabuf(fd: &OwnedFd) -> bool {
+    #[cfg(test)]
+    if tests::ANY_FILE_IS_A_DMABUF.get() {
+        return true;
+    }
     match std::fs::read(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())) {
         // Only the kernel's dma-buf code writes this line. The name in another one is up to the
         // client, and need not be UTF-8.
@@ -144,6 +203,37 @@ fn with_planes<R>(resource: &impl Resource, client: ClientId, f: impl FnOnce(&mu
     Some(f(&mut planes))
 }
 
+/// Gives smithay the planes a buffer is to be made of, for which it has to be asked next. False if
+/// there can be no such buffer: then the planes are closed, and smithay must not be asked.
+fn pass_on_planes(
+    state: &mut State,
+    client: &Client,
+    params: &ZwpLinuxBufferParamsV1,
+    (format, flags): (u32, WEnum<Flags>),
+    data: &DmabufParamsData,
+    display: &DisplayHandle,
+    data_init: &mut DataInit<'_, State>,
+) -> bool {
+    let planes = HELD.with_borrow_mut(|held| held.take(data));
+    let modifiers = planes.iter().map(|plane| plane.modifier.into());
+    if format == Fourcc::Nv12 as u32 && !nv12::can_be_shown(flags.into(), modifiers) {
+        return false;
+    }
+    for Plane { fd, number, offset, stride, modifier } in planes {
+        let (modifier_hi, modifier_lo) = ((modifier >> 32) as u32, modifier as u32);
+        let add = zwp_linux_buffer_params_v1::Request::Add {
+            fd,
+            plane_idx: number,
+            offset,
+            stride,
+            modifier_hi,
+            modifier_lo,
+        };
+        <DmabufState as Dispatch<_, _, State>>::request(state, client, params, add, data, display, data_init);
+    }
+    true
+}
+
 impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
     fn request(
         state: &mut Self,
@@ -157,10 +247,11 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
         use zwp_linux_buffer_params_v1::Request;
         let request = match request {
             Request::Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => {
-                let is_used = with_planes(params, client.id(), |planes| {
-                    planes.params.get(&params.id()).is_some_and(|params| params.used)
+                let known = with_planes(params, client.id(), |planes| {
+                    planes.params.get(&params.id()).map(|params| (params.used, params.planes.is_empty()))
                 });
-                if is_used == Some(true) {
+                let (is_used, is_first) = known.flatten().unwrap_or((false, true));
+                if is_used {
                     pool_files::close(fd);
                     return params.post_error(Error::AlreadyUsed, "the parameters were used for a buffer before");
                 }
@@ -175,14 +266,31 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
                 if let Some(Err(message)) = added {
                     return end_client(display, params, message);
                 }
-                Request::Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo }
+                let modifier = u64::from(modifier_hi) << 32 | u64::from(modifier_lo);
+                let plane = Plane { fd, number: plane_idx, offset, stride, modifier };
+                let held = HELD.with_borrow_mut(|held| {
+                    if is_first {
+                        // What was here before may never have been told that it is destroyed, if
+                        // its display was dropped.
+                        held.take(data);
+                    }
+                    held.add(data, params.version(), plane)
+                });
+                if let Err((error, message)) = held {
+                    params.post_error(error, message);
+                }
+                return;
             }
             Request::Create { width, height, format, flags } => {
                 match with_planes(params, client.id(), |planes| planes.create(params.id(), width, height)) {
                     Some(Err(Refusal::Error(error, message))) => return params.post_error(error, message),
                     Some(Err(Refusal::Failed)) => return params.failed(),
-                    Some(Ok(())) | None => Request::Create { width, height, format, flags },
+                    Some(Ok(())) | None => {}
                 }
+                if !pass_on_planes(state, client, params, (format, flags), data, display, data_init) {
+                    return params.failed();
+                }
+                Request::Create { width, height, format, flags }
             }
             Request::CreateImmed { buffer_id, width, height, format, flags } => {
                 // smithay does not initialize the buffer when it posts an error, either.
@@ -192,8 +300,12 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
                     Some(Err(Refusal::Failed)) => {
                         return params.post_error(Error::InvalidWlBuffer, "a plane is no dmabuf");
                     }
-                    Some(Ok(())) | None => Request::CreateImmed { buffer_id, width, height, format, flags },
+                    Some(Ok(())) | None => {}
                 }
+                if !pass_on_planes(state, client, params, (format, flags), data, display, data_init) {
+                    return params.post_error(Error::InvalidWlBuffer, "a buffer like this cannot be shown");
+                }
+                Request::CreateImmed { buffer_id, width, height, format, flags }
             }
             other => other,
         };
@@ -202,6 +314,8 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
 
     fn destroyed(state: &mut Self, client: ClientId, params: &ZwpLinuxBufferParamsV1, data: &DmabufParamsData) {
         with_planes(params, client.clone(), |planes| planes.params_destroyed(&params.id()));
+        // Fails if the compositor goes with its thread, whose planes are closed already.
+        let _ = HELD.try_with(|held| held.borrow_mut().take(data));
         <DmabufState as Dispatch<_, _, Self>>::destroyed(state, client, params, data);
     }
 }
@@ -262,7 +376,8 @@ delegate_dispatch!(State: [ZwpLinuxDmabufFeedbackV1: DmabufFeedbackData] => Dmab
 /// A client that writes to its connection by hand, and the state it is served by. No GPU is
 /// involved: what is tested comes before a dmabuf is imported, and nothing is imported here.
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::cell::Cell;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::UnixStream;
@@ -279,6 +394,15 @@ mod tests {
     const DMABUF: u32 = 3;
     const PARAMS: u32 = 4;
     const NEXT: u32 = 5;
+
+    /// Offered besides the linear modifier.
+    const TILED: Modifier = Modifier::Broadcom_vc4_t_tiled;
+
+    thread_local! {
+        /// Has the files of the tests on this thread pass for dmabufs, which cannot be made
+        /// everywhere.
+        pub static ANY_FILE_IS_A_DMABUF: Cell<bool> = const { Cell::new(false) };
+    }
 
     /// The sender, the opcode and the arguments.
     type Message = (u32, u32, Vec<u32>);
@@ -304,15 +428,36 @@ mod tests {
 
     impl Server {
         fn new() -> Self {
+            Self::with_device(Some(0))
+        }
+
+        fn with_device(device: Option<libc::dev_t>) -> Self {
             let display = Display::new().unwrap();
-            let mut state = State::new(display.handle());
-            let format = Format { code: Fourcc::Xrgb8888, modifier: Modifier::Linear };
-            state.offer_dmabufs(0, vec![format]).unwrap();
-            Self { display, state }
+            let state = State::new(display.handle());
+            let mut server = Self { display, state };
+            server.offer(device);
+            server
+        }
+
+        fn offer(&mut self, device: Option<libc::dev_t>) {
+            let format = |modifier| Format { code: Fourcc::Xrgb8888, modifier };
+            self.state.offer_dmabufs(device, vec![format(Modifier::Linear), format(TILED)]).unwrap();
         }
 
         /// A client with an object for the parameters of a buffer.
         fn connect(&mut self) -> TestClient {
+            self.connect_with_version(5)
+        }
+
+        fn connect_with_version(&mut self, version: u32) -> TestClient {
+            let (client, _, events) = self.bind(version);
+            // What is offered is told by feedback from version 4 on.
+            assert!(version < 4 || events.is_empty(), "{events:?}");
+            client
+        }
+
+        /// The same, with the version of the global and what the client is told when it binds it.
+        fn bind(&mut self, version: u32) -> (TestClient, u32, Vec<Message>) {
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
             let client = self.display.handle().insert_client(server, Arc::new(ClientState::default())).unwrap();
@@ -322,18 +467,19 @@ mod tests {
             let interface = b"zwp_linux_dmabuf_v1\0";
             let words: Vec<u32> = interface.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
             let events = self.dispatch(&mut client);
-            let global = events.iter().find(|(_, _, args)| args[2..].starts_with(&words)).expect("the global");
-            let bind = [&[global.2[0], interface.len() as u32][..], &words, &[5, DMABUF]].concat();
+            let global = events.iter().rfind(|(_, _, args)| args[2..].starts_with(&words)).expect("the global");
+            let bind = [&[global.2[0], interface.len() as u32][..], &words, &[version, DMABUF]].concat();
             client.send(REGISTRY, 0, &bind, None);
             client.send(DMABUF, 1, &[PARAMS], None);
-            assert_eq!(self.dispatch(&mut client), []);
-            client
+            let told = self.dispatch(&mut client);
+            (client, *global.2.last().unwrap(), told)
         }
 
         /// Has the requests handled and returns the answers to this client.
         fn dispatch(&mut self, client: &mut TestClient) -> Vec<Message> {
-            // libwayland reads once each time, and a message with a file descriptor ends that.
-            for _ in 0..4 {
+            // libwayland reads once each time, and a message with a file descriptor ends that:
+            // four planes and the request for a buffer take five times.
+            for _ in 0..6 {
                 self.display.dispatch_clients(&mut self.state).unwrap();
             }
             self.display.flush_clients().unwrap();
@@ -376,12 +522,22 @@ mod tests {
         }
 
         fn add_plane(&self, offset: u32, stride: u32) {
-            self.send(PARAMS, 1, &[0, offset, stride, 0, 0], Some(&memory()));
+            self.add_numbered_plane(0, offset, stride, Modifier::Linear);
+        }
+
+        fn add_numbered_plane(&self, number: u32, offset: u32, stride: u32, modifier: Modifier) {
+            let modifier = u64::from(modifier);
+            let args = [number, offset, stride, (modifier >> 32) as u32, modifier as u32];
+            self.send(PARAMS, 1, &args, Some(&memory()));
         }
 
         /// Asks for a buffer, in one of the two ways.
         fn create(&self, width: i32, height: i32, immediately: bool) {
-            let args = [NEXT, width as u32, height as u32, Fourcc::Xrgb8888 as u32, 0];
+            self.create_with(width, height, Fourcc::Xrgb8888, DmabufFlags::empty(), immediately);
+        }
+
+        fn create_with(&self, width: i32, height: i32, format: Fourcc, flags: DmabufFlags, immediately: bool) {
+            let args = [NEXT, width as u32, height as u32, format as u32, flags.bits()];
             let (opcode, args) = if immediately { (3, &args[..]) } else { (2, &args[1..]) };
             self.send(PARAMS, opcode, args, None);
         }
@@ -458,14 +614,14 @@ mod tests {
         assert_eq!(error(&answer), Some((PARAMS, Error::InvalidWlBuffer as u32)));
     }
 
-    /// A connection that waits for five seconds when its last descriptor is closed, as the other
-    /// end does not read what is still to be sent.
+    /// A connection that waits for a minute when its last descriptor is closed, as the other end
+    /// does not read what is still to be sent. The wait is over when the other end is dropped.
     fn lingering() -> (OwnedFd, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         stream.set_nonblocking(true).unwrap();
         while stream.write(&[0; 1 << 16]).is_ok() {}
-        let linger = libc::linger { l_onoff: 1, l_linger: 5 };
+        let linger = libc::linger { l_onoff: 1, l_linger: 60 };
         let size = size_of::<libc::linger>() as libc::socklen_t;
         // SAFETY: the option is as large as said, and lives for the call.
         let set = unsafe {
@@ -490,7 +646,8 @@ mod tests {
             drop(plane);
             let started = Instant::now();
             server.dispatch(&mut client);
-            assert!(started.elapsed() < Duration::from_secs(2), "took {:?}, {is_used}", started.elapsed());
+            // Far less than closing takes, and far more than a busy machine can hold this up.
+            assert!(started.elapsed() < Duration::from_secs(30), "took {:?}, {is_used}", started.elapsed());
         }
     }
 
@@ -526,6 +683,117 @@ mod tests {
         assert_eq!(check(&[0]), Ok(()));
         assert_eq!(check(&[2, 0, 1]), Ok(()));
         assert!(is_incomplete(&[]) && is_incomplete(&[1]) && is_incomplete(&[0, 2]));
+    }
+
+    /// The text of the error a client was disconnected with.
+    fn error_text(messages: &[Message]) -> Option<String> {
+        let (_, _, args) = messages.iter().find(|(object, opcode, _)| (*object, *opcode) == (1, 0))?;
+        let bytes: Vec<u8> = args[3..].iter().flat_map(|word| word.to_ne_bytes()).collect();
+        Some(String::from_utf8(bytes[..args[2] as usize - 1].to_vec()).unwrap())
+    }
+
+    #[test]
+    fn nv12_planes_reach_smithay_in_the_order_of_their_numbers() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        // smithay looks at the planes in the order it is going to number them in, and tells the
+        // number the client gave the first with something wrong. Here that is every plane.
+        let beyond_the_end = 2 << 20;
+        for numbers in [&[0, 1][..], &[1, 0], &[2, 1, 0], &[1, 2, 0], &[3, 0, 2, 1]] {
+            for immediately in [false, true] {
+                let mut server = Server::new();
+                let mut client = server.connect();
+                for number in numbers {
+                    // So that the text has the offset of the plane, too.
+                    client.add_numbered_plane(*number, beyond_the_end + number, 256, Modifier::Linear);
+                }
+                client.create(64, 64, immediately);
+                let answer = server.dispatch(&mut client);
+                assert_eq!(error(&answer), Some((PARAMS, Error::OutOfBounds as u32)));
+                let expected = format!("Invalid offset {beyond_the_end} for plane 0.");
+                assert_eq!(error_text(&answer), Some(expected), "{numbers:?}, {immediately}");
+            }
+        }
+    }
+
+    #[test]
+    fn nv12_that_is_interlaced_or_not_linear_is_refused() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
+        let (none, interlaced) = (DmabufFlags::empty(), DmabufFlags::INTERLACED);
+        // The modifier of the second plane, the flags and whether smithay gets to see the request. This
+        // server offers no NV12, for which smithay has an answer of its own.
+        for (modifier, flags, is_passed_on) in [
+            (linear, none, true),
+            (linear, DmabufFlags::Y_INVERT, true),
+            (linear, interlaced, false),
+            (linear, interlaced | DmabufFlags::BOTTOM_FIRST, false),
+            (tiled, none, false),
+        ] {
+            for immediately in [false, true] {
+                let mut server = Server::new();
+                // The last version in which each plane can have a modifier of its own.
+                let mut client = server.connect_with_version(4);
+                client.add_numbered_plane(0, 0, 64, linear);
+                client.add_numbered_plane(1, 64 * 64, 64, modifier);
+                client.create_with(64, 64, Fourcc::Nv12, flags, immediately);
+                let answer = server.dispatch(&mut client);
+                let case = format!("{modifier:?}, {flags:?}, {immediately}");
+                if is_passed_on {
+                    assert_eq!(error(&answer), Some((PARAMS, Error::InvalidFormat as u32)), "{case}");
+                } else if immediately {
+                    assert_eq!(error(&answer), Some((PARAMS, Error::InvalidWlBuffer as u32)), "{case}");
+                } else {
+                    // The event `failed`, and nothing is left behind.
+                    assert_eq!(answer, [(PARAMS, 1, vec![])], "{case}");
+                    assert_eq!(client.planes(|planes| planes.waiting), 0, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planes_that_cannot_be_added_end_the_client_at_once() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
+        for (first, second, expected) in [
+            ((0, linear), (4, linear), Error::PlaneIdx),
+            ((0, linear), (u32::MAX, linear), Error::PlaneIdx),
+            ((0, linear), (0, linear), Error::PlaneSet),
+            ((1, linear), (1, linear), Error::PlaneSet),
+            ((1, linear), (0, tiled), Error::InvalidFormat),
+        ] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            client.add_numbered_plane(first.0, 0, 256, first.1);
+            assert_eq!(server.dispatch(&mut client), []);
+            client.add_numbered_plane(second.0, 0, 256, second.1);
+            assert_eq!(error(&server.dispatch(&mut client)), Some((PARAMS, expected as u32)), "{second:?}");
+        }
+    }
+
+    #[test]
+    fn held_planes_are_closed_with_their_parameters_or_client() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        for disconnects in [false, true] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            // Reading ends when the last writer is closed.
+            let (mut reader, writer) = std::io::pipe().unwrap();
+            client.send(PARAMS, 1, &[1, 0, 256, 0, 0], Some(&writer.into()));
+            assert_eq!(server.dispatch(&mut client), []);
+            // As if smithay had it for longer than the client is there.
+            let _data = client.client.get_data::<ClientState>().unwrap();
+            // SAFETY: the descriptor is open, and only gets a flag.
+            assert_eq!(unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+            assert!(reader.read(&mut [0]).is_err(), "the plane is not held");
+            if disconnects {
+                client.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            } else {
+                client.send(PARAMS, 0, &[], None);
+            }
+            server.dispatch(&mut client);
+            assert_eq!(reader.read(&mut [0]).unwrap(), 0, "{disconnects}");
+        }
     }
 
     #[test]
@@ -589,6 +857,149 @@ mod tests {
     }
 
     #[test]
+    fn without_a_device_version_3_tells_the_formats() {
+        let format = Fourcc::Xrgb8888 as u32;
+        let modifier = |modifier| {
+            let modifier = u64::from(modifier);
+            (DMABUF, 1, vec![format, (modifier >> 32) as u32, modifier as u32])
+        };
+        // From version 3 on a client is told the modifiers, before that only the format.
+        let told = [
+            (1, vec![(DMABUF, 0, vec![format])]),
+            (3, vec![modifier(Modifier::Linear), modifier(TILED)]),
+            (4, vec![]),
+            (5, vec![]),
+        ];
+        for (device, version) in [(None, 3), (Some(0), 5)] {
+            let mut server = Server::with_device(device);
+            assert_eq!(server.state.dmabuf_feedback.is_some(), device.is_some());
+            for (bound, expected) in told.iter().filter(|(bound, _)| *bound <= version) {
+                let (_, announced, events) = server.bind(*bound);
+                assert_eq!((announced, &events), (version, expected), "{device:?}, version {bound}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_dmabufs_are_reported_once() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let no = |reason: &str| Err(reason.to_string());
+
+        // This can be asked for.
+        assert_eq!(state.note_gpu_support(no("one"), no("other")), None);
+        assert_eq!(state.gpu_unavailable.as_deref(), Some("no dmabufs (one), no protocol of the driver (other)"));
+
+        state.nv12_in_dmabufs = Ok(());
+        assert_eq!(state.note_gpu_support(Ok(()), no("other")), None);
+        assert_eq!(state.gpu_unavailable, None);
+        state.nv12_in_dmabufs = no("no NV12");
+
+        let message = state.note_gpu_support(no("the reason"), Ok(())).unwrap();
+        assert!(message.ends_with(": the reason"), "{message}");
+        assert_eq!(state.gpu_unavailable, None);
+        assert_eq!(state.note_gpu_support(no("the reason"), Ok(())), None);
+    }
+
+    #[test]
+    fn missing_nv12_is_reported_once() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        assert!(state.nv12_in_dmabufs.is_err(), "nothing is offered yet");
+
+        // With dmabufs in RGB, whether or not the driver has a protocol.
+        for driver in [Ok(()), Err("other".to_string())] {
+            state = State::new(display.handle());
+            state.nv12_in_dmabufs = Err("the reason".into());
+            let message = state.note_gpu_support(Ok(()), driver.clone()).unwrap();
+            assert!(message.contains("NV12") && message.ends_with(": the reason"), "{message}");
+            assert_eq!(state.gpu_unavailable, None);
+            assert_eq!(state.note_gpu_support(Ok(()), driver), None);
+        }
+
+        // Nothing is offered once Slint has stopped to render.
+        state.nv12_in_dmabufs = Ok(());
+        state.rendering_teardown();
+        assert!(state.nv12_in_dmabufs.is_err());
+    }
+
+    #[test]
+    fn requests_are_checked_the_same_without_a_device() {
+        type Planes<'a> = &'a [(u32, u32, Modifier)];
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let linear = Modifier::Linear;
+        let (rgb, nv12, none) = (Fourcc::Xrgb8888, Fourcc::Nv12, DmabufFlags::empty());
+        let cases: [(Planes, _, _, _, _); 8] = [
+            (&[(0, 0, linear)], (0, 64), rgb, none, Error::InvalidDimensions),
+            (&[(0, 0, linear)], (64, -1), rgb, none, Error::InvalidDimensions),
+            (&[], (64, 64), rgb, none, Error::Incomplete),
+            (&[(1, 0, linear)], (64, 64), rgb, none, Error::Incomplete),
+            (&[(0, 0, linear), (0, 0, linear)], (64, 64), rgb, none, Error::PlaneSet),
+            (&[(0, 2 << 20, linear)], (64, 64), rgb, none, Error::OutOfBounds),
+            (&[(0, 0, linear)], (64, 64), Fourcc::Abgr8888, none, Error::InvalidFormat),
+            (&[(0, 0, linear), (1, 0, linear)], (64, 64), nv12, DmabufFlags::INTERLACED, Error::InvalidWlBuffer),
+        ];
+        for (device, version) in [(None, 3), (Some(0), 5)] {
+            for (planes, (width, height), format, flags, expected) in cases {
+                let mut server = Server::with_device(device);
+                let mut client = server.connect_with_version(version);
+                for (number, offset, modifier) in planes {
+                    client.add_numbered_plane(*number, *offset, 256, *modifier);
+                }
+                client.create_with(width, height, format, flags, true);
+                let answer = error(&server.dispatch(&mut client));
+                assert_eq!(answer, Some((PARAMS, expected as u32)), "{device:?}, {planes:?}, {width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_that_is_no_dmabuf_is_refused_without_a_device() {
+        let mut server = Server::with_device(None);
+        let mut client = server.connect_with_version(3);
+        client.add_plane(0, 256);
+        client.create(64, 64, false);
+        assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])]);
+    }
+
+    #[test]
+    fn feedback_cannot_be_asked_for_without_a_device() {
+        let mut server = Server::with_device(None);
+        let mut client = server.connect_with_version(3);
+        client.send(DMABUF, 2, &[NEXT], None);
+        // `wl_display.invalid_method`, for which the implementations name different objects.
+        assert_eq!(error(&server.dispatch(&mut client)).map(|(_, code)| code), Some(1));
+        // The others are still served.
+        assert_eq!(server.bind(3).1, 3);
+    }
+
+    #[test]
+    fn global_can_change_its_version_with_the_context() {
+        for (before, after) in [(None, None), (None, Some(0)), (Some(0), None)] {
+            let version = |device: Option<_>| if device.is_some() { 5 } else { 3 };
+            let mut server = Server::with_device(before);
+            let mut early = server.connect_with_version(version(before));
+            server.state.rendering_teardown();
+            server.offer(after);
+            let (mut late, announced, _) = server.bind(version(after));
+            assert_eq!(announced, version(after));
+
+            // Who has bound the global that is gone may still use it.
+            for (client, device) in [(&mut early, before), (&mut late, after)] {
+                server.dispatch(client);
+                if device.is_some() {
+                    client.send(DMABUF, 2, &[NEXT], None);
+                    // The event `done`.
+                    assert_eq!(server.dispatch(client).last(), Some(&(NEXT, 0, vec![])), "{before:?}, {after:?}");
+                }
+                client.add_plane(0, 256);
+                client.create(64, 64, false);
+                assert_eq!(server.dispatch(client), [(PARAMS, 1, vec![])], "{before:?}, {after:?}");
+            }
+        }
+    }
+
+    #[test]
     fn feedback_is_told_every_time() {
         let mut server = Server::new();
         let mut client = server.connect();
@@ -599,5 +1010,243 @@ mod tests {
             client.send(feedback, 0, &[], None);
         }
         assert_eq!(error(&server.dispatch(&mut client)), None);
+    }
+
+    /// Adds two planes for 64x64 in NV12 with these halves of their modifier.
+    fn add_nv12_planes(client: &TestClient, chroma: u32, (high, low): (u32, u32)) {
+        for (number, offset) in [(0, 0), (1, chroma)] {
+            client.send(PARAMS, 1, &[number, offset, 64, high, low], Some(&memory()));
+        }
+    }
+
+    /// Neither of these is linear, although half of it is zero.
+    #[test]
+    fn both_halves_of_the_modifier_of_nv12_count() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        for halves in [(0, 1), (1, 0)] {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            add_nv12_planes(&client, 64 * 64, halves);
+            client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::empty(), false);
+            // The event `failed`: smithay, which would disconnect the client, is not asked.
+            assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])], "{halves:?}");
+        }
+    }
+
+    /// What is refused for NV12 is up to the GPU for the others: smithay gets to see it, and here there is
+    /// no GPU.
+    #[test]
+    fn other_formats_can_be_tiled_or_interlaced() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        for (modifier, flags) in
+            [(Modifier::Broadcom_vc4_t_tiled, DmabufFlags::empty()), (Modifier::Linear, DmabufFlags::INTERLACED)]
+        {
+            let mut server = Server::new();
+            let mut client = server.connect();
+            client.add_numbered_plane(0, 0, 256, modifier);
+            client.create_with(64, 64, Fourcc::Xrgb8888, flags, true);
+            let text = error_text(&server.dispatch(&mut client)).unwrap();
+            assert!(text.contains("create_immed failed"), "{modifier:?}, {flags:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn planes_of_refused_nv12_are_closed_at_once() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let mut server = Server::new();
+        let mut client = server.connect();
+        // Reading ends when the last writer is closed.
+        let mut readers = Vec::new();
+        for number in [0, 1] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            // SAFETY: the descriptor is open, and only gets a flag.
+            assert_eq!(unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+            client.send(PARAMS, 1, &[number, 0, 64, 0, 0], Some(&writer.into()));
+            readers.push(reader);
+        }
+        assert_eq!(server.dispatch(&mut client), []);
+        assert!(readers.iter_mut().all(|reader| reader.read(&mut [0]).is_err()), "they are held");
+        client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::INTERLACED, false);
+        assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])]);
+        // The client still has the object with the parameters.
+        assert!(readers.iter_mut().all(|reader| reader.read(&mut [0]).is_ok_and(|read| read == 0)));
+    }
+
+    /// A server that offers NV12 and draws with this context, which has to outlive it.
+    fn nv12_server(context: &crate::gpu_pass::tests::Context) -> Server {
+        nv12_server_with_device(context, Some(0))
+    }
+
+    fn nv12_server_with_device(_context: &crate::gpu_pass::tests::Context, device: Option<libc::dev_t>) -> Server {
+        use smithay::backend::egl::ffi::egl;
+        let display = Display::new().unwrap();
+        let mut state = State::new(display.handle());
+        // SAFETY: the context is current, and these are its functions.
+        unsafe { state.rendering_setup(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+        // After what the context may have offered: a client takes the last.
+        let format = Format { code: Fourcc::Nv12, modifier: Modifier::Linear };
+        state.offer_dmabufs(device, vec![format]).unwrap();
+        assert_eq!(state.events.len(), 0);
+        Server { display, state }
+    }
+
+    /// What is wrong is found before anything is imported.
+    #[test]
+    fn malformed_nv12_ends_or_refuses_only_its_client() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let Some(context) = crate::gpu_pass::tests::Context::new() else { return };
+        let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
+        // All of it is 64x64 in files of 1 MiB. The offset, the stride and the modifier of each plane, and
+        // the error for `create`, or that it is answered with the event `failed`.
+        type Planes<'a> = &'a [(u32, u32, Modifier)];
+        let (luma, chroma, end) = ((0, 64, linear), (4096, 64, linear), 1 << 20);
+        let cases: [(&str, Planes, Option<Error>); 16] = [
+            ("no plane", &[], Some(Error::Incomplete)),
+            ("one plane", &[luma], None),
+            ("three planes", &[luma, chroma, chroma], None),
+            ("four planes", &[luma, chroma, chroma, chroma], None),
+            ("rows of luma overlap", &[(0, 63, linear), chroma], None),
+            ("rows of chroma overlap", &[luma, (4096, 62, linear)], None),
+            ("no rows", &[(0, 0, linear), (4096, 0, linear)], None),
+            ("odd stride of chroma", &[luma, (4096, 65, linear)], None),
+            ("odd offset of chroma", &[luma, (4097, 64, linear)], None),
+            ("a byte of luma is missing", &[(end - 4096 + 1, 64, linear), chroma], Some(Error::OutOfBounds)),
+            ("a row of chroma is missing", &[luma, (end - 2048 + 2, 64, linear)], None),
+            ("chroma is beyond the end", &[luma, (2 * end, 64, linear)], Some(Error::OutOfBounds)),
+            ("the largest numbers", &[luma, (u32::MAX - 1, u32::MAX - 1, linear)], Some(Error::OutOfBounds)),
+            ("tiled", &[(0, 64, tiled), (4096, 64, tiled)], None),
+            ("no modifier", &[(0, 64, Modifier::Invalid), (4096, 64, Modifier::Invalid)], None),
+            ("only chroma is tiled", &[luma, (4096, 64, tiled)], None),
+        ];
+        for (device, version) in [(None, 3), (Some(0), 4)] {
+            let mut server = nv12_server_with_device(&context, device);
+            let mut other = server.connect_with_version(version);
+            for (name, planes, expected) in cases {
+                for immediately in [false, true] {
+                    let mut client = server.connect_with_version(version);
+                    for (number, (offset, stride, modifier)) in (0..).zip(planes) {
+                        client.add_numbered_plane(number, *offset, *stride, *modifier);
+                    }
+                    client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::empty(), immediately);
+                    let answer = server.dispatch(&mut client);
+                    let case = format!("{name}, {device:?}, {immediately}");
+                    match (expected, immediately) {
+                        (None, false) => assert_eq!(answer, [(PARAMS, 1, vec![])], "{case}"),
+                        // There is no event for it, so this ends the client.
+                        (None, true) => {
+                            assert_eq!(error(&answer), Some((PARAMS, Error::InvalidWlBuffer as u32)), "{case}");
+                        }
+                        (Some(expected), _) => {
+                            assert_eq!(error(&answer), Some((PARAMS, expected as u32)), "{case}");
+                        }
+                    }
+                    // `wl_display.sync`, which the others get their answer to.
+                    for client in [&mut other, &mut server.connect_with_version(version)] {
+                        client.send(1, 0, &[NEXT], None);
+                        let answer = server.dispatch(client);
+                        assert!(answer.iter().any(|(object, ..)| *object == NEXT), "{case}: {answer:?}");
+                        assert_eq!(error(&answer), None, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nothing is imported: all of this is known before.
+    #[test]
+    fn nv12_that_is_too_much_is_refused_and_told_to_the_ui() {
+        use crate::{Event, RefusalReason};
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let Some(context) = crate::gpu_pass::tests::Context::new() else { return };
+        let (too_large, limit) = (Some(RefusalReason::TooLarge), Some(RefusalReason::MemoryLimit));
+        let side = crate::buffer::MAX_DIMENSION as i32;
+        for (width, height, limit_in_pixels, chroma, expected) in [
+            (side + 2, 2, 1 << 20, 0, too_large),
+            // This one also lacks a row of chroma: its size comes first.
+            (side + 2, 4, 1 << 20, (1 << 20) - side as u32 - 2, too_large),
+            (64, 64, 64 * 64 - 1, 0, limit),
+            // A byte less than chroma takes, which is no news for the UI.
+            (64, 64, 64 * 64, (1 << 20) - 64 * 32 + 1, None),
+        ] {
+            let mut server = nv12_server(&context);
+            server.state.set_gpu_memory_limit(limit_in_pixels * 4);
+            let mut client = server.connect();
+            for (number, offset) in [(0, 0), (1, chroma)] {
+                client.add_numbered_plane(number, offset, width as u32, Modifier::Linear);
+            }
+            client.create_with(width, height, Fourcc::Nv12, DmabufFlags::empty(), false);
+            assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])], "{expected:?}");
+            let told = server.state.events.iter().find_map(|queued| match &queued.event {
+                Event::BufferRefused(refusal) => Some(refusal.reason),
+                _ => None,
+            });
+            assert_eq!(told, expected);
+        }
+    }
+
+    /// EGL stands aside, whose functions are the same for all threads: this runs in a process of its own.
+    #[test]
+    fn both_planes_of_nv12_count_until_the_buffer_is_gone() {
+        use smithay::backend::egl::ffi::egl;
+        use std::ffi::c_void;
+        unsafe extern "system" fn create(
+            _: *const c_void,
+            _: *const c_void,
+            _: u32,
+            _: *mut c_void,
+            _: *const i32,
+        ) -> *const c_void {
+            std::ptr::dangling()
+        }
+        unsafe extern "system" fn destroy(_: *const c_void, _: *const c_void) -> u32 {
+            egl::TRUE
+        }
+        const CHILD: &str = "NV12_COUNT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let output = child.args([&name, "--exact", "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let Some(context) = crate::gpu_pass::tests::Context::new() else { return };
+        egl::CreateImageKHR::load_with(|_| create as *const c_void);
+        egl::DestroyImageKHR::load_with(|_| destroy as *const c_void);
+        let mut server = nv12_server(&context);
+        let mut client = server.connect();
+        for number in [0, 1] {
+            client.add_numbered_plane(number, number << 15, 256, Modifier::Linear);
+        }
+        client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::empty(), false);
+        let answer = server.dispatch(&mut client);
+        // The event `created`, with the buffer.
+        let [(PARAMS, 0, buffer)] = &answer[..] else { panic!("{answer:?}") };
+        let counted = |client: &TestClient| {
+            client.planes(|planes| {
+                planes.buffers.retain(|(buffer, _)| !buffer.is_gone());
+                (planes.waiting, planes.buffers.iter().map(|(_, planes)| *planes).collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(counted(&client), (0, vec![2]));
+        client.send(buffer[0], 0, &[], None);
+        assert_eq!(error(&server.dispatch(&mut client)), None);
+        assert_eq!(counted(&client), (0, vec![]));
+    }
+
+    /// A compositor that was dropped may have left planes behind where the parameters of another are now.
+    #[test]
+    fn planes_somebody_left_behind_are_not_of_the_next() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let params = client.client.object_from_protocol_id(&server.display.handle(), PARAMS);
+        let params: ZwpLinuxBufferParamsV1 = params.unwrap();
+        let left = Plane { fd: memory(), number: 1, offset: 0, stride: 64, modifier: 0 };
+        HELD.with_borrow_mut(|held| held.add(params.data().unwrap(), 5, left)).unwrap();
+        for number in [0, 1] {
+            client.add_numbered_plane(number, 0, 64, Modifier::Linear);
+        }
+        assert_eq!(server.dispatch(&mut client), []);
     }
 }

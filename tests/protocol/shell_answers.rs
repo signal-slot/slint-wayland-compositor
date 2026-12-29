@@ -317,6 +317,68 @@ pub fn change_waits_when_a_resize_ends() {
     expect_one_configure(Held::start_resize, maximize, meanwhile, &[]);
 }
 
+/// SDL 2 asks for full screen before it draws, waits for one round trip and then draws in the size
+/// it knows. No UI knows the window by then. The same goes for one that has hidden itself.
+pub fn change_before_the_first_content_is_answered() {
+    for (fullscreen, was_shown) in [(true, false), (false, false), (true, true), (false, true)] {
+        let fixture = Fixture::new();
+        fixture.compositor.set_output_size(800, 600);
+        let client = fixture.client();
+        let connection = client.connection.clone();
+        let (done, is_done) = channel();
+        client.run(move |state, _| {
+            // A queue of its own, so that this can wait for a round trip like SDL.
+            let mut queue = connection.new_event_queue::<State>();
+            let qh = queue.handle();
+            state.draw_when_configured = false;
+            state.show(&qh, "one", 200, 100, RED);
+            queue.roundtrip(state).unwrap();
+            if was_shown {
+                state.paint(&qh, 200, 100, RED);
+                queue.roundtrip(state).unwrap();
+                state.surface().attach(None, 0, 0);
+                state.commit();
+                state.commit();
+                queue.roundtrip(state).unwrap();
+            }
+            let count = |state: &State| state.log.lock().unwrap().configures.len();
+            let before = count(state);
+            let ask = |state: &State, on: bool| match (fullscreen, on) {
+                (true, true) => state.toplevel().set_fullscreen(None),
+                (true, false) => state.toplevel().unset_fullscreen(),
+                (false, true) => state.toplevel().set_maximized(),
+                (false, false) => state.toplevel().unset_maximized(),
+            };
+            for on in [true, false, true] {
+                ask(state, on);
+                queue.roundtrip(state).unwrap();
+            }
+            let answers = state.log.lock().unwrap().configures[before..].to_vec();
+            // Nothing is left to be told once the window is shown.
+            state.paint(&qh, 800, 600, RED);
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(20));
+                queue.roundtrip(state).unwrap();
+            }
+            let bounds = state.log.lock().unwrap().bounds.last().copied();
+            done.send((answers, count(state) - before, bounds)).unwrap();
+        });
+        let result = RefCell::new(None);
+        fixture.wait("the client", || {
+            *result.borrow_mut() = is_done.try_recv().ok();
+            result.borrow().is_some()
+        });
+        let (answers, count, bounds) = result.take().unwrap();
+        let case = format!("fullscreen: {fullscreen}, was shown: {was_shown}");
+        let filling = (800, 600, vec![if fullscreen { STATE_FULLSCREEN } else { STATE_MAXIMIZED }]);
+        assert_eq!(answers, [filling.clone(), (0, 0, vec![]), filling], "{case}");
+        assert_eq!(count, 3, "{case}");
+        assert_eq!(bounds.map(|(_, width, height)| (width, height)), Some((800, 600)), "{case}");
+        // The UI is told with the content.
+        fixture.wait_for_toplevel("one", |t| (t.maximized, t.fullscreen, t.width) == (!fullscreen, fullscreen, 800.0));
+    }
+}
+
 pub fn changes_without_an_answer_are_told() {
     let fixture = Fixture::new();
     let (client, _) = fixture.client_with_window("one", 200, 100, RED);
@@ -496,6 +558,94 @@ pub fn change_waits_along_with_the_first_content() {
     }
 }
 
+/// A request that comes before the window has content waits for the UI from the start: what else
+/// comes before the UI knows the window, like an activation or a decoration mode, must not send it
+/// ahead.
+pub fn change_waits_whatever_comes_with_the_first_content() {
+    for is_activated in [true, false] {
+        let fixture = Fixture::new();
+        // The token is of another client, which has the keyboard.
+        let token = is_activated.then(|| {
+            let (other, two) = fixture.client_with_window("two", 50, 50, BLUE);
+            fixture.compositor.activate(two.id);
+            fixture.wait("the keyboard focus", || other.log(|log| log.keyboard_focus));
+            other.run(|state, qh| state.request_activation_token(qh, Some(state.keyboard_serial)));
+            fixture.wait("a token", || other.log(|log| !log.activation_tokens.is_empty()));
+            (other.log(|log| log.activation_tokens[0].clone()), other)
+        });
+        answer_with(&fixture, |compositor, toplevel| {
+            if toplevel.maximized {
+                // As in `change_waits_for_an_answer_that_comes_after_a_timer()`.
+                std::thread::sleep(Duration::from_millis(40));
+                answer_later(compositor, toplevel.id, 640.0, 480.0);
+            }
+        });
+        let client = fixture.client();
+        client.run(|state, qh| {
+            state.show(qh, "one", 200, 100, RED);
+            state.withhold_content();
+        });
+        fixture.wait("the first configure", || client.log(|log| !log.configures.is_empty()));
+        fixture.settle_for_ticks();
+
+        let count = || client.log(|log| log.configures.len());
+        let before = count();
+        let activation = token.as_ref().map(|(token, _)| token.clone());
+        fixture.run_at_once(&client, |state, qh| {
+            state.toplevel().set_maximized();
+            match activation {
+                Some(token) => state.activate(token),
+                None => state.set_decoration(qh, Some(true)),
+            }
+            state.paint(qh, 200, 100, RED);
+        });
+        fixture.wait("a configure", || count() > before);
+        fixture.settle_for_ticks();
+        let (width, height, mut states) = client.log(|log| log.configures[before].clone());
+        states.sort();
+        let expected = if is_activated { vec![STATE_MAXIMIZED, STATE_ACTIVATED] } else { vec![STATE_MAXIMIZED] };
+        assert_eq!((width, height, states), (640, 480, expected), "activated: {is_activated}");
+        fixture.compositor.set_event_handler(|_| {});
+    }
+}
+
+/// A UI that is bound right after such a request has as long to save the size the window had before
+/// as the one before had, whatever the client drew meanwhile.
+pub fn size_before_filling_is_told_to_a_ui_that_is_bound_meanwhile() {
+    // The timer may have ticked twice before the second `bind()`, if the machine is slow.
+    for _ in 0..10 {
+        let fixture = Fixture::new();
+        let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+        let uis = [(); 2].map(|_| ui::DragIcon::new().unwrap());
+        fixture.compositor.bind(&uis[0]);
+        fixture.settle();
+        fixture.run_at_once(&client, |state, qh| {
+            state.toplevel().set_maximized();
+            state.paint(qh, 400, 300, BLUE);
+        });
+        let toplevels = uis[0].global::<ui::WaylandCompositor>().get_toplevels();
+        fixture.wait("the request", || toplevels.iter().any(|toplevel| toplevel.maximized));
+        run_event_loop_for(Duration::from_millis(16));
+        if toplevels.row_data(0).unwrap().width != 200.0 {
+            continue;
+        }
+        fixture.compositor.bind(&uis[1]);
+        std::thread::sleep(Duration::from_millis(40));
+        let toplevels = uis[1].global::<ui::WaylandCompositor>().get_toplevels();
+        let width = move || toplevels.row_data(0).unwrap().width;
+        let (told, is_told) = channel();
+        let read = width.clone();
+        // After the timer of the compositor, which is due by now.
+        slint::Timer::single_shot(Duration::ZERO, move || told.send(read()).unwrap());
+        run_event_loop_for(Duration::from_millis(1));
+        assert_eq!(is_told.try_recv(), Ok(200.0));
+        fixture.settle_for_ticks();
+        assert_eq!(width(), 400.0);
+        return;
+    }
+    panic!("the timer was always faster");
+}
+
 /// A UI that is bound while a change waits has as long to answer as the one before had.
 pub fn change_waits_for_a_ui_that_is_bound_meanwhile() {
     // The timer may have ticked twice before the second `bind()`, if the machine is slow.
@@ -511,6 +661,14 @@ pub fn change_waits_for_a_ui_that_is_bound_meanwhile() {
         let toplevels = uis[0].global::<ui::WaylandCompositor>().get_toplevels();
         fixture.wait("the request", || toplevels.iter().any(|toplevel| toplevel.maximized));
         run_event_loop_for(Duration::from_millis(16));
+        // A configure that was sent may not have been read yet: once the client has read what is
+        // sent now, it has read that as well. The timer cannot tick meanwhile.
+        fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while client.log(|log| log.pointer.is_empty()) {
+            assert!(Instant::now() < deadline, "timed out waiting for the pointer");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if count() > before {
             continue;
         }

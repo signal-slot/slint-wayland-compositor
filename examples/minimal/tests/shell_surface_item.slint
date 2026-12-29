@@ -10,6 +10,9 @@ export component TestWindow inherits Window {
     in property <int> stacking: -1;
     // Moves what the items are in.
     in property <length> desk-x;
+    // Shows something above the first item, over its left half, that takes the pointer and leaves the
+    // wheel to what is below.
+    in property <bool> panel;
 
     callback pressed(id: int);
     callback dragged(id: int, delta-x: length, delta-y: length);
@@ -41,6 +44,16 @@ export component TestWindow inherits Window {
             dragged(delta-x, delta-y) => {
                 root.dragged(toplevel.id, delta-x, delta-y);
             }
+        }
+    }
+
+    if root.panel: TouchArea {
+        x: 100px;
+        y: 50px;
+        width: 100px;
+        height: 100px;
+        scroll-event(_) => {
+            return reject;
         }
     }
 }

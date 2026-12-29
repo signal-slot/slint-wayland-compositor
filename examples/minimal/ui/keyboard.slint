@@ -6,7 +6,7 @@ import { WaylandCompositor } from "@wayland_compositor";
 // with the id of the second. When one of the two lifts, it presses the button again for the
 // other: that is the second finger, whose key was not told yet, or the first, which has typed
 // already and must not type once more.
-global Fingers {
+export global Fingers {
     // The touch-finger-id of the finger that is down, zero for none and for a mouse.
     property <int> down;
     // The one Slint released although it may still be down, and where it was in the window.
@@ -16,8 +16,9 @@ global Fingers {
 
     // Returns whether the finger is a new one.
     public function press(finger: int, x: length, y: length) -> bool {
-        // Nothing tells the keys that the first finger was lifted if the second is on something
-        // else. So one that comes at another place, as far away as another key, is a new one.
+        // The second finger can be on something else than the keys, and then not everything tells
+        // them that the first was lifted. So one that comes at another place, as far away as
+        // another key, is a new one.
         let known = root.held != 0 && finger == root.held && abs(x - root.held-x) < 40px && abs(y - root.held-y) < 40px;
         root.held = 0;
         root.down = finger;
@@ -28,6 +29,10 @@ global Fingers {
         root.held-x = x;
         root.held-y = y;
         root.down = 0;
+    }
+    // Something else than the keys was pressed: whichever finger was on them is lifted.
+    public function forget() {
+        root.held = 0;
     }
 }
 

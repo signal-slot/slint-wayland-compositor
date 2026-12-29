@@ -4,6 +4,10 @@
 //! has it write back what is dirty when the file is mapped, and tells it when a descriptor is
 //! closed. Any user can have such a filesystem, and one that does not answer would stop the
 //! thread that waits for it, which here is that of the event loop, for good.
+//!
+//! A client can also make a file smaller while it is mapped. Reading what is gone raises SIGBUS,
+//! and smithay's handler for that puts memory of our own in the place of the pool. If it gets none,
+//! the signal ends the compositor, so pools for which that would fail are refused.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -31,6 +35,49 @@ fn is_on_safe_mount(fdinfo: &str, mountinfo: &str) -> bool {
     let kind = mount.and_then(|line| line.split_once(" - ")).and_then(|(_, rest)| rest.split(' ').next());
     // Also `fuseblk` and those with a name of their own, like `fuse.sshfs`.
     kind.is_some_and(|kind| !kind.starts_with("fuse"))
+}
+
+/// Whether smithay could put memory in the place of a pool of this size. Only for a file that
+/// [`is_safe()`] accepts, as this asks the filesystem. The size must not be zero.
+pub fn is_replaceable(file: impl AsRawFd, size: usize) -> bool {
+    // SAFETY: a structure of plain numbers, which the call fills in. It lives for the call.
+    let kind = unsafe {
+        let mut about: libc::statfs64 = std::mem::zeroed();
+        if libc::fstatfs64(file.as_raw_fd(), &raw mut about) != 0 {
+            return false;
+        }
+        about.f_type
+    };
+    // Mappings of huge pages can only be replaced in whole pages of theirs. The type of these
+    // numbers depends on the target.
+    kind as u32 != libc::HUGETLBFS_MAGIC as u32 && is_mappable(size)
+}
+
+/// Whether the kernel grants memory of this size, as smithay needs it for a replacement.
+///
+/// That is how it is at this moment, and more cannot be known: memory can run out before it is
+/// needed, for instance where the kernel promises no more than there is (strict overcommit).
+/// Nothing is written to the memory, so this costs two system calls, whatever the size.
+pub fn is_mappable(size: usize) -> bool {
+    try_mapping(size, libc::PROT_READ | libc::PROT_WRITE)
+        // No addresses for another mapping, as can happen on 32-bit targets, say nothing about the
+        // memory, and memory without access takes nothing else. A replacement has the addresses of
+        // the pool, and smithay unmaps a pool before it maps it larger. If there are none for the
+        // pool itself, smithay refuses it.
+        || !try_mapping(size, libc::PROT_NONE)
+}
+
+/// Whether memory of this size can be mapped with this access. It is unmapped at once.
+///
+/// It is not put in the place of another mapping, as a replacement is, although the kernel then
+/// does not look at `RLIMIT_DATA`, which can have a pool refused here for nothing: if that fails,
+/// what was in the place may be gone, and another thread may have its memory there.
+fn try_mapping(size: usize, access: libc::c_int) -> bool {
+    // SAFETY: a new mapping, at a place the kernel chooses, that nothing uses is made and removed.
+    unsafe {
+        let address = libc::mmap(std::ptr::null_mut(), size, access, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+        address != libc::MAP_FAILED && libc::munmap(address, size) == 0
+    }
 }
 
 /// How many threads close files at the same time. More than one, so that a filesystem that does
@@ -79,7 +126,7 @@ fn close_files() {
 mod tests {
     use super::*;
     use std::io::Read;
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, FromRawFd};
 
     #[test]
     fn mounts_are_told_apart() {
@@ -102,6 +149,37 @@ mod tests {
     #[test]
     fn files_without_a_mount_are_not_safe() {
         assert!(!is_safe(std::io::pipe().unwrap().0.as_fd()));
+    }
+
+    /// Making such a file takes no huge pages, only mapping it does.
+    #[test]
+    fn huge_pages_are_not_replaceable() {
+        let file = |flags| {
+            // SAFETY: a plain system call, whose new descriptor is owned right away.
+            unsafe {
+                let file = libc::memfd_create(c"test-huge".as_ptr(), libc::MFD_CLOEXEC | flags);
+                (file >= 0).then(|| OwnedFd::from_raw_fd(file))
+            }
+        };
+        assert!(is_replaceable(file(0).unwrap(), 4096));
+        match file(libc::MFD_HUGETLB) {
+            Some(file) => assert!(is_safe(file.as_fd()) && !is_replaceable(file.as_fd(), 4096)),
+            None => println!("SKIPPED, nothing was tested: this kernel has no files of huge pages"),
+        }
+    }
+
+    #[test]
+    fn memory_that_is_not_granted_is_not_mappable() {
+        assert!(is_mappable(1) && is_mappable(1 << 20));
+        // There are no addresses for this, which is not what is asked.
+        assert!(is_mappable(usize::MAX / 2));
+        // Far more than any machine has, and more than the addresses of some.
+        #[cfg(target_pointer_width = "64")]
+        if try_mapping(1 << 46, libc::PROT_NONE)
+            && std::fs::read_to_string("/proc/sys/vm/overcommit_memory").is_ok_and(|mode| mode.trim() != "1")
+        {
+            assert!(!is_mappable(1 << 46));
+        }
     }
 
     #[test]

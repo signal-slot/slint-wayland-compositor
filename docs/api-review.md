@@ -17,6 +17,9 @@ where a finding has changed since, it says "since". [The documentation
 faults](#documentation-that-is-wrong-or-missing) name their commits. The findings were not
 reviewed anew, except where they say so.
 
+The names were compared once more at `49b2163`, the same way. Only
+`WaylandCompositor.pointer-is-finger` (`e260866`) was missing.
+
 Cargo treats 0.1 to 0.2 as a breaking step, so nothing here is final after 0.1.0. What a later
 change costs is a 0.2.0 and an edit in every application.
 
@@ -25,7 +28,10 @@ change costs is a 0.2.0 and an edit in every application.
 Most important first. The numbers lead to the details below.
 
 1. **Mark enums and structs `#[non_exhaustive]`** ([Q1](#q1-non_exhaustive)). Without it, every new
-   event, field or error is a breaking release. Costs the examples nothing.
+   event, field or error is a breaking release. Costs the examples nothing. If it is not done,
+   decide before publishing whether `View` gets an id ([Q23](#q23-an-identity-for-view)) and
+   `Toplevel` the parent of a dialog ([Q26](#q26-the-window-a-dialog-belongs-to)): those fields too
+   would be a break later. For the parent of a dialog, Q5 is needed as well.
 2. **Let an application use `bind()` and get events too, and let `bind()` fail**
    ([Q2](#q2-bind-and-set_event_handler)). Today it is one or the other.
 3. **A type for the id of a toplevel** ([Q3](#q3-raw-u32-ids)). Can only be introduced by breaking
@@ -37,7 +43,18 @@ Most important first. The numbers lead to the details below.
 6. **A type for the edges of a resize** ([Q6](#q6-edges-as-a-bit-mask)). `.slint` cannot take a bit
    mask apart.
 7. **One name for one thing** ([Q7](#q7-names-that-differ-between-rust-and-slint)). Renaming the
-   `.slint` callbacks costs the examples nothing, or one line if `launch-program` is included.
+   `.slint` callbacks costs the examples five lines, their tests 21, and one line of the README.
+
+Three things that trying the proposals left open are for the owner to decide:
+
+- **The name of one callback** ([Q7](#q7-names-that-differ-between-rust-and-slint),
+  [Q9](#q9-stacking-that-cannot-be-taken-back)). Q7 calls it `set-item-stacking`, the rename of Q9
+  `item-drop-order`. It is now `item-stacked`. The trial of all together took the property
+  `drop-order` with the callback `set-item-stacking`, which matches Rust.
+- **What a handler set after `bind()` is told about windows that exist**
+  ([Q2](#q2-bind-and-set_event_handler)).
+- **Whether the `Option` of [Q9](#q9-stacking-that-cannot-be-taken-back) goes in before 0.1.0.** It
+  changes the signature of `set_item_stacking()`, so adding it later is a break.
 
 The other questionable items (Q8 to Q15) are smaller. "As it is" is a defensible answer to each.
 [Q16](#q16-closing-a-menu-from-outside-of-the-toplevels) is an addition that can also come later.
@@ -53,11 +70,27 @@ before 0.1.0.
 
 [Q22](#q22-copy-on-textinput) was added at commit `e811e32`. It is to be decided before 0.1.0.
 
+[Q23](#q23-an-identity-for-view) and [Q24](#q24-frames-without-bind), and what was added to Q2 and
+Q10, come from a compositor written with `set_event_handler()` alone; they were checked against the
+sources at commit `317acd8`. Q23 is to be decided before 0.1.0, unless Q1 is done. Q24 can wait.
+
+[Q25](#q25-whether-an-item-is-shown) was added at commit `631b827`, from a change that was made and tested on commit
+`cecc425` and is not in the repository. It adds names and changes none. Its method and callback can
+wait, but its property on `ShellSurfaceItem` is safe only before 0.1.0.
+
+[Q26](#q26-the-window-a-dialog-belongs-to) and
+[Q27](#q27-a-clipboard-that-outlives-its-program) come from changes that were made and tested on
+commits `18f7b46` and `5f60806` and are not in the repository. Q26 adds fields and is to be decided
+before 0.1.0, unless Q1 is done and Q5 says that fields may be added to `ui::WaylandToplevel`. Q27
+adds a method and can wait.
+
 What Q1 to Q15 cost, each tried alone:
 
-- `examples/`: no proposal needs more than about 8 changed lines there, and most need none.
-- The library: Q3 (about 60 lines) and Q2 (about 55) are the largest changes, the others take about
-  35 or fewer.
+- `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
+  Q5, Q12, Q20 and Q22 need none. Their tests need more: Q7 21 lines, Q6 about 29 as tried, and a
+  few more in `examples/minimal/tests/windows.rs` since.
+- The library: Q2 with a handler next to the UI (about 100 lines; its `Result` alone about 37) and
+  Q3 (about 75) are the largest changes. Q7 takes 48, Q6 40, the others tried about 35 or fewer.
 - Two depend on others. The event of Q8 reaches an application that uses `bind()` only with Q2. With
   Q1 done first, Q8 needs no change in the tests.
 - Q2 needs a decision on what happens to windows that already exist.
@@ -72,9 +105,11 @@ What Q1 to Q15 cost, each tried alone:
 |---|---|
 | `View` | Q1 |
 | `View::x`, `y`, `width`, `height`, `image`, `popup` | keep |
+| `View`, an identity (missing) | Q23 |
 | `Toplevel` | Q1 |
 | `Toplevel::id` | Q3 |
 | `Toplevel::pid` | Q12 |
+| `Toplevel::parent`, `modal` (missing) | Q26 |
 | `Toplevel::title`, `app_id`, `width`, `height` | keep |
 | `Toplevel::activated`, `input_method`, `server_decorated`, `moving`, `minimized`, `resizing` | keep |
 | `Toplevel::maximized`, `fullscreen` | Q17 |
@@ -133,7 +168,7 @@ an `Image`, and not `Compositor`, can go to another thread.
 | `new()` | keep; options can come as another constructor. Without a keyboard: Q19 |
 | `socket_name()` | keep |
 | `bind()` | Q2 |
-| `set_event_handler()` | Q2 |
+| `set_event_handler()` | Q2, Q24 |
 | `spawn_program()`, `spawn_shell_command()`, `spawn_input_method()` | Q12 |
 | `add_input_method()` | keep; `UnixStream` is from the standard library |
 | `gpu_buffers_unavailable_reason()` | Q8 |
@@ -142,10 +177,12 @@ an `Image`, and not `Compositor`, can go to another thread.
 | `set_output_size()` | Q10 |
 | `set_output_scale()` | keep |
 | `set_shm_memory_limit()`, `set_gpu_memory_limit()` | keep; getters can be added |
+| `set_clipboard_kept()` (missing) | Q27 |
 | `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13 |
 | `resize_drag()` | Q3, Q7 |
 | `set_item_position()` | Q3, Q7, Q13 |
 | `set_item_stacking()` | Q3, Q7, Q9 |
+| `set_item_shown()` (missing) | Q25 |
 | `set_stacking_order()` | Q3 |
 | `pointer_motion()` | Q3, Q7 |
 | `pointer_leave()`, `pointer_axis()`, `release_keys()` | Q7 |
@@ -171,10 +208,11 @@ component uses it.
 
 | Item | Verdict |
 |---|---|
-| `WaylandView` with `x`, `y`, `width`, `height`, `image`, `popup` | keep |
+| `WaylandView` with `x`, `y`, `width`, `height`, `image`, `popup` | keep; an identity can be added later, Q23 |
 | `WaylandToplevel` | keep; new fields break no `.slint` code |
 | `WaylandToplevel.id` | keep as `int`, see Q3 |
 | `WaylandToplevel.pid` | keep |
+| `WaylandToplevel.parent`, `modal` (missing) | Q26 |
 | `WaylandToplevel.title`, `app-id`, `width`, `height` | keep |
 | `WaylandToplevel.activated`, `input-method`, `server-decorated`, `moving`, `minimized`, `resizing` | keep |
 | `WaylandToplevel.maximized`, `fullscreen` | Q17 |
@@ -192,10 +230,12 @@ component uses it.
 | `text-input-active`, `text-input-toplevel`, `text-input-x`, `text-input-y`, `text-input-width`, `text-input-height`, `text-input-sensitive` | keep |
 | `text-input-purpose` | Q15 |
 | `drag-active`, `drag-icon`, `drag-icon-width`, `drag-icon-height`, `drag-icon-offset-x`, `drag-icon-offset-y`, `drag-x`, `drag-y` | keep |
+| `pointer-is-finger` (added since `e5a787f`) | keep; `in-out`, as `ShellSurfaceItem` sets it, like the callbacks of Q14 that only an item calls |
 
-All of them are `in`, so `.slint` code of an application can overwrite them (tried). `out` would
-prevent that, but makes the setters in Rust private, and `bind()` no longer compiles (tried).
-Keep `in`; the comment in the file already says that applications only read them.
+All of them but `pointer-is-finger` are `in`, so `.slint` code of an application can overwrite
+those too (tried). `out` would prevent that, but makes the setters in Rust private, and `bind()` no
+longer compiles (tried). Keep `in`; the comment in the file already says that applications only
+read them.
 
 | Callback | Verdict |
 |---|---|
@@ -204,6 +244,7 @@ Keep `in`; the comment in the file already says that applications only read them
 | `pointer-moved`, `pointer-left`, `pointer-scrolled` | Q7; being in this global: Q14 |
 | `pointer-button`, `key` | Q14 |
 | `item-moved`, `item-stacked`, `keys-released`, `resize-dragged` | Q7; being in this global: Q14 |
+| `item-shown` (missing) | Q25 |
 | `commit-text`, `set-preedit-text`, `delete-surrounding-text` | keep |
 
 ### `.slint`: components
@@ -214,6 +255,7 @@ Keep `in`; the comment in the file already says that applications only read them
 | `ShellSurfaceItem.toplevel`, `move-enabled`, `has-focus` | keep |
 | `ShellSurfaceItem.focus-on-create` | keep; note that by default every new window takes the focus, while xdg-activation makes other windows earn it with a token |
 | `ShellSurfaceItem.stacking` | Q9 |
+| `ShellSurfaceItem.shown` (missing) | Q25 |
 | `ShellSurfaceItem.pressed()` | Q15 |
 | `ShellSurfaceItem.dragged()` | keep |
 | `ShellSurfaceItem.activate()` | keep |
@@ -243,9 +285,9 @@ So `.slint` structs and the global can grow freely. `ShellSurfaceItem` and the R
 ### Q1: `#[non_exhaustive]`
 
 **Problem.** All structs have public fields only, and all enums can be matched without a wildcard.
-Each addition is therefore breaking. Additions are likely: the parent of a dialog, minimum and
+Each addition is therefore breaking. Additions are likely: the parent of a dialog (Q26), minimum and
 maximum size, the request for a window menu, whether buffers on the GPU can be used (Q8), a reason
-of its own for a buffer that cannot be read (now part of `TooLarge`).
+of its own for a buffer that cannot be read (now part of `TooLarge`), an identity for a view (Q23).
 
 **Proposal.** `#[non_exhaustive]` on `Event`, `Error`, `RefusalReason`, `Cursor`,
 `TextInputPurpose`, `Toplevel`, `View`, `BufferRefusal`, `DragIcon`, `TextInput` and
@@ -258,9 +300,11 @@ still have `Default`. A `.slint` struct cannot have the attribute: with
 
 **Breaks.**
 - `examples/`: nothing (tried).
-- Tests: the `match` at 59 needs a wildcard, the literals at 518, 529, 545, 751 and 2393 have to
-  become comparisons of fields (tried). With `TextCursor` marked as well, also 531, 537 and 583
-  (tried). With the variants marked, the patterns at 66, 70 and 1501 need `..` (tried).
+- Tests: the `match`es in `Fixture::new` and in `names` of `late_handler.rs` need a wildcard.
+  Literals have to become comparisons of fields in `main.rs`, `refusals.rs`, `gaps_windows.rs`,
+  `minimized_pictures.rs` and `text_input_old.rs` (tried at `d999c35`, about 50 lines). With
+  `TextCursor` marked as well, also 531, 537 and 583 of `main.rs` (tried). With the variants marked, patterns in
+  `main.rs`, `late_handler.rs`, `random_requests.rs` and `viewport_children.rs` need `..` (tried).
 
 ### Q2: `bind()` and `set_event_handler()`
 
@@ -281,27 +325,36 @@ still have `Default`. A `.slint` struct cannot have the attribute: with
 **Proposal.**
 
 ```rust
-/// Err if the compositor is bound already, or the window has a rendering notifier.
+/// Err if the window has a rendering notifier that is not that of this compositor.
 /// A renderer without notifier is no error: clients use shared memory then.
 pub fn bind<C>(&self, component: &C) -> Result<(), BindError>;
 
 #[non_exhaustive]
-pub enum BindError { AlreadyBound, RenderingNotifierTaken }
+pub enum BindError { RenderingNotifierTaken }
 
 /// Told in addition to the UI that bind() keeps up to date. Of what happened before, see below.
 pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static);
 ```
 
+**What an application without `bind()` has to do itself.** With events only, it has to rebuild what
+`bind()` does for the cursor, which Slint applies one pointer event late (`CursorNudge`), for the
+pointer that rests while windows change (`src/resting_pointer.rs`) and for the size and scale of the
+output, which follow the window. In a trial program that was about 60 lines. A handler next to
+`bind()` would spare most applications that.
+
 **To decide: windows that exist already.** As sketched, the handler is told "in addition" only of
 what happens from then on. Events are delivered once: a handler set after `bind()` was not told of
 the window that the UI had (tried). Either what exists is repeated to a later handler too, or the
-order is documented.
+order is documented: a handler set before `bind()` is told everything that is current. With a
+repeat, a first handler set after `bind()` was told of both windows that existed, and the UI went on
+(tried at `d999c35`).
 
-**What the error cannot do.** `bind()` can return both errors (tried). With FemtoVG, finding out that
-the window has a notifier replaces it: after the failed `bind()`, that of the application was not
-called once (tried). `Err` reports the damage and does not prevent it. A notifier that is set after
-`bind()` cannot be reported by `bind()` at all, and with FemtoVG it replaces that of the compositor
-(read in the sources of the renderer).
+**What the error cannot do.** `bind()` can return the error (tried). It has to remember which
+windows have its own notifier: binding to such a window again also gets `AlreadySet`. With FemtoVG,
+finding out that the window has a notifier replaces it: after the failed `bind()`, that of the
+application was not called once (tried). `Err` reports the damage and does not prevent it. A
+notifier that is set after `bind()` cannot be reported by `bind()` at all, and with FemtoVG it
+replaces that of the compositor (read in the sources of the renderer).
 
 Taking the notifier is acceptable: Slint has only one, and buffers on the GPU need it. A way to
 pass it on to the application can be added without breaking. So can `toplevels() -> Vec<Toplevel>`.
@@ -316,9 +369,12 @@ is told next to the UI. A missing command in a shell command line is no such fai
 and complains itself. For telling `.slint` code, see Q12.
 
 **If a handler can be set next to `bind()`** (lines of `6cbb55c`):
-- Its events must not be delivered during `BeforeRendering`, as they are now for any handler
-  (`src/lib.rs:1168`). With FemtoVG, a handler set after `bind()` that hides the window then makes
-  Slint panic (run). Today only an application that has given up the updates of the UI gets there.
+- Its events must not be delivered while Slint renders, as they are now for any handler. Leaving out
+  `BeforeRendering` is not enough: Slint makes the item of a new window while it draws, and that
+  item calls `activate()`, which delivers events. Delivering from a timer of length zero whenever a
+  UI is bound works (tried). With FemtoVG, a handler set after `bind()` that hides the window then
+  makes Slint panic (run). Today only an application that has given up the updates of the UI gets
+  there.
 - Since `aac0606`, `bind()` can be called again: the new component shows all toplevels and the old
   one none. `AlreadyBound`, sketched above, is not needed for that, and would refuse what the
   documentation of `bind()` now allows.
@@ -334,7 +390,10 @@ failed launches, no: it can come later as a new method that takes a handler next
 - `examples/minimal/src/main.rs:11` and `examples/launcher/src/main.rs:139` need a `?`. Without it
   they still compile, with a warning that CI turns into an error. The examples in `README.md` and at
   `src/lib.rs:40` need it too.
-- Tests: nothing. They use no `bind()`, and the handler at 57 stays as it is.
+- Tests: the calls of `bind()` in `tests/protocol` and in `examples/minimal/tests/client_cursor.rs`
+  need an `.unwrap()`, or CI fails on the warning: 12 at `d999c35`, 14 at `3667c2a`. If
+  `set_event_handler()` itself is told in addition to the UI, `event_handler_binds_while_it_runs`
+  has to expect five calls instead of one.
 
 ### Q3: raw `u32` ids
 
@@ -360,12 +419,10 @@ all methods that take an id; `set_stacking_order(&self, ids: &[ToplevelId])`. As
 message about a refused buffer (`bind()`) has to print the number inside.
 
 **Breaks.**
-- `examples/launcher/src/main.rs:167`: `toplevel.id as u32` becomes `toplevel.id.into()` (tried, the
+- `examples/launcher/src/main.rs`, `Windows::activate`: `id as u32` becomes `id.into()` (tried, the
   only place).
-- Tests: 1715, 1716, 1724 and 1917, which make up ids (tried). Also one signature in each of three
-  files that are newer than the review and name `u32`, where the compiler reports the error at the
-  uses: `activation_order.rs:14`, `hostile_popups.rs:145` and `hostile_selection.rs:53`, all in
-  `tests/protocol/` (lines of `a3c5167`, tried).
+- Tests: about 75 lines in 23 files of `tests/protocol/` that name `u32` for an id, make ids up or
+  cast them (tried at `d999c35`). `event_handler.rs` sorts ids, for which `ToplevelId` has no `Ord`.
 
 ### Q4: `From` for protocol types
 
@@ -399,8 +456,9 @@ anyway.
 **Proposal.** Document at `pub mod ui`:
 
 > Covered by semantic versioning are `WaylandCompositor` with its `get_`, `on_` and `invoke_`
-> methods, and reading `WaylandToplevel` and `WaylandView`. Fields may be added to these two: build
-> them with `..Default::default()`. Everything else is there for generated code only.
+> methods and `set_pointer_is_finger()`, and reading `WaylandToplevel` and `WaylandView`. Fields may
+> be added to these two: build them with `..Default::default()`. Everything else is there for
+> generated code only.
 
 With Q6, `WaylandResizeEdges` belongs into that paragraph as well, and with Q15,
 `WaylandTextInputPurpose`.
@@ -428,8 +486,14 @@ pub struct ResizeEdges { pub top: bool, pub bottom: bool, pub left: bool, pub ri
 export struct WaylandResizeEdges { top: bool, bottom: bool, left: bool, right: bool }
 ```
 
-**Breaks.** Nothing in `examples/`, which leave this to `ShellSurfaceItem`. Tests: 1423, 1433, 1443,
-1447 and 1448, and `tests/protocol/hostile_moves.rs:23` (line of `a3c5167`, newer than the review).
+**Breaks.** `examples/minimal/ui/main.slint:51` and `examples/launcher/ui/launcher.slint:877`, which
+compare with zero. Tests: `main.rs`, `border_subsurfaces.rs`, `bound_ui.rs`, `busy_client.rs`,
+`drag_goes_on.rs`, `gaps.rs`, `hostile_moves.rs`, `input_region.rs`, `resize_drift.rs`,
+`shell_answers.rs` and `unmap.rs` in `tests/protocol/`, and in `examples/`
+`launcher/tests/windows.rs`, `launcher/tests/keyboard.rs`, `minimal/tests/windows.rs`,
+`minimal/tests/shell_surface_item.rs` and `minimal/tests/resize_frames/mod.rs` (lines of `3667c2a`;
+tried at `d999c35`, where the comparison of `examples/minimal/ui/main.slint` and the lines of
+`minimal/tests/windows.rs` did not exist yet).
 
 ### Q7: names that differ between Rust and `.slint`
 
@@ -454,9 +518,11 @@ The past tense reads like something the global tells the UI. It is the UI that c
 `pointer-leave`, `pointer-axis`, `release-keys`, `resize-drag`, `set-item-position`,
 `set-item-stacking`, `spawn-program`, `spawn-shell-command`.
 
-**Breaks.** The first seven break nothing in `examples/` or the tests: only `ShellSurfaceItem` calls
-them. `spawn-program` breaks `examples/minimal/ui/main.slint:223`. The other way round, renaming the
-Rust methods would change some 70 lines of the tests.
+**Breaks.** `examples/launcher/ui/launcher.slint` calls `pointer-left` (79, 142, 168) and
+`item-moved` (1083), `examples/minimal/ui/main.slint:380` calls `launch-program`, and
+`README.md:333` names `pointer-left()`. Tests: 21 lines in `examples/` and four in
+`tests/protocol/bound_ui.rs` (lines of `3667c2a`; tried at `d999c35`). The other way round, renaming
+the Rust methods would change more than 450 lines of the tests.
 
 ### Q8: `gpu_buffers_unavailable_reason()`
 
@@ -486,7 +552,8 @@ have been drawn.
 
 **Breaks.** If the old method is removed: `examples/minimal/src/main.rs:21` and
 `examples/launcher/src/main.rs:143`. `examples/launcher/README.md` mentions it. Tests: the new event
-needs an arm in the `match` at 59 (tried), unless Q1 has put a wildcard there.
+needs an arm in the `match`es in `Fixture::new` (`main.rs`) and in `names` (`late_handler.rs`),
+unless Q1 has put wildcards there.
 
 ### Q9: stacking that cannot be taken back
 
@@ -499,8 +566,10 @@ tells, and `bind()` turns a negative value into `None`. In `.slint` only the beh
 that of `item-stacked` for whoever calls it: its comment says that a negative `z` counts as told,
 which would no longer be true.
 
-**Breaks.** Nothing in `examples/`: their values are never negative. Tests: 1674, 1676, 1678, 1681,
-1683, 1705, 1716, 1725 and 1729.
+**Breaks.** Nothing in `examples/`: their values are never negative. Tests: nine calls in `main.rs`,
+one in `random_requests.rs`, and `position_and_stacking` in
+`examples/minimal/tests/shell_surface_item.rs`, which expects that a negative value tells nothing
+(tried).
 
 **The name suggests raising.** `stacking` only tells the compositor where something that is dragged
 arrives. It raises nothing: the UI has to give the item, or what it is part of, a `z` and tell the
@@ -511,9 +580,11 @@ keep the name or rename the property and its callback to say that they report, f
 `drop-order` and `item-drop-order`. A default `z` on the item from `stacking` is not proposed: it
 would change what is drawn above what in a UI that sets only `stacking`.
 
-**Before 0.1.0?** The rename, yes: it breaks `examples/minimal/ui/main.slint:170` and
-`examples/launcher/ui/launcher.slint:338`, and every UI like them. Keeping the name needs
-no change.
+**Before 0.1.0?** The rename, yes: it breaks `examples/minimal/ui/main.slint:299` and
+`examples/launcher/ui/launcher.slint:1237`, three lines of the tests of `examples/minimal` and one of
+`examples/launcher/tests/windows.rs` (lines of `3667c2a`; tried at `d999c35`), and every UI like
+them. Keeping the name needs no change. With Q7, the callback needs one name for both. The `Option`
+changes the signature of a method, so it is a break later, too.
 
 ### Q10: `MAX_SIZE` and `set_output_size()`
 
@@ -524,11 +595,18 @@ but nobody needs it, as both methods clamp.
 **Proposal.** `pub fn set_output_size(&self, width: f32, height: f32)`, and `pub(crate)` for
 `MAX_SIZE` with the number in the documentation.
 
-**Breaks.** Nothing in `examples/`. Since `883f064` the documentation of `pointer_axis()` links to
-`MAX_SIZE` as well, and needs the number too. `tests/protocol/hostile_xdg.rs`, newer than the
-review, imports `MAX_SIZE` in line 4 and uses it in line 164 (lines of `a3c5167`, tried). The documentation of
-`set_output_size()` and `resize()` links to `MAX_SIZE`: rustdoc as CI runs it fails until the number
-stands there instead (tried).
+The `u32` also leaves the rounding to the caller, who gets a `f32` from Slint. In a trial program at
+a scale of 1.5, a length of 666.67 that was cut off to 666 had clients told 999 pixels, where
+`bind()` rounds to 667 (`src/lib.rs:1761`, line of `317acd8`) and they are told 1001. That speaks for
+`f32`, with the crate rounding as `bind()` does.
+
+**Breaks.** `examples/minimal/src/main.rs:55` and `examples/launcher/src/main.rs:401`, which cast to
+`u32`, and the calls of `set_output_size()` in eight files of `tests/protocol/` (lines of `3667c2a`,
+read). Since `883f064` the documentation of `pointer_axis()` links to `MAX_SIZE` as well, and needs
+the number too. `gaps_more.rs`, `hostile_sizes.rs`, `hostile_xdg.rs`, `popup_edges.rs` and
+`scrolling.rs` in `tests/protocol/` import `MAX_SIZE`. The documentation of `set_output_size()` and
+`resize()` links to `MAX_SIZE`: rustdoc as CI runs it fails until the number stands there instead
+(tried).
 
 ### Q11: what `Error` tells
 
@@ -544,7 +622,7 @@ later. `source()` can be added at any time.
 **Two cases.** The split that is most likely wanted is of `Socket`: the runtime directory is unset
 or unusable, or all names are taken. `EventLoop` cannot carry why a backend failed: the crate only
 gets `slint::EventLoopError`, which does not say. Creating the window before the compositor gets the
-reason from Slint, which is worth a sentence of documentation and no change of the type.
+reason from Slint, which the documentation of `Error::EventLoop` now says; the type needs no change.
 
 **Before 0.1.0?** Only `#[non_exhaustive]`. With it, variants can be added later; code that matches
 `Socket` for a case that moves to a new variant still compiles, and no longer sees that case.
@@ -607,9 +685,10 @@ for an unknown id. The bug described above is gone, the rest stands.
 ### Q14: raw input in the global
 
 **Problem.**
-- Of the input callbacks, applications need only `key`, for an on-screen keyboard
-  (`examples/minimal/ui/keyboard.slint:42` and `43`). The others are for `ShellSurfaceItem`, and look
-  as if applications should call them.
+- Applications need `key`, for an on-screen keyboard. `examples/launcher` also calls `pointer-left`
+  and `pointer-button` to close menus (Q16) and to keep drags off its own controls, and `item-moved`
+  when a window opens. The others are for `ShellSurfaceItem`, and look as if applications should
+  call them.
 - `pointer-button` casts an `int` to `u32` without a check. A button of -1 reaches the client as
   4294967295 (tried).
 - `key` takes the text of a Slint key event, including Slint's private characters for special keys.
@@ -636,20 +715,24 @@ export enum WaylandTextInputPurpose { normal, alpha, digits, number, phone, url,
 in property <WaylandTextInputPurpose> text-input-purpose;
 ```
 
-Breaks `examples/minimal/ui/keyboard.slint:23` and `24`, and the import in line 1 has to name the
-enum too, in the same statement (tried). Tests: nothing.
+Breaks `examples/minimal/ui/keyboard.slint:83` and `84` and
+`examples/launcher/ui/keyboard.slint:313`, `333`, `343` and `363`; the import of each has to name
+the enum too, in the same statement. Tests: `examples/launcher/tests/keyboard.rs:197` and `207`,
+which set it as a string (lines of `3667c2a`, read).
 
 **`ShellSurfaceItem.pressed()` is a callback.** In `TouchArea`, `pressed` is a property that says
 whether a button is down. The item cannot get such a property later, and users cannot declare one
-(tried). Proposal: `callback pointer-pressed();`. Breaks `examples/minimal/ui/main.slint:168` and
-`examples/launcher/ui/launcher.slint:274`. Tests: nothing.
+(tried). Proposal: `callback pointer-pressed();`. Breaks `examples/minimal/ui/main.slint:311` and
+`examples/launcher/ui/launcher.slint:1253`. Tests:
+`examples/minimal/tests/shell_surface_item.slint:38` (lines of `3667c2a`, read).
 
 ### Q16: closing a menu from outside of the toplevels
 
-**Problem.** A menu of a client closes when a window of another client is pressed. The compositor
-does not learn of a press on the desktop, a task bar or a title bar that the UI draws, so the menu
-stays open and keeps the keyboard. Since `eed9382`, `activate()` of another toplevel closes it, and
-so does `set_minimized()` of its own; `activate()` of its own toplevel leaves it open. The only way
+**Problem.** A menu of a client closes when a window of another client, other than an input method,
+is pressed. The compositor does not learn of a press on the desktop, a task bar or a title bar that
+the UI draws, so the menu stays open and keeps the keyboard. Since `eed9382`, `activate()` of another
+toplevel closes it (not a menu of an input method), and so does `set_minimized()` of its own;
+`activate()` of its own toplevel leaves it open. The only way
 found to close it and leave the windows as they are is to fake a press that hits nothing:
 `pointer-left()`, `pointer-button(272, true)`, `pointer-button(272, false)` (tried).
 
@@ -687,8 +770,8 @@ maximized or fullscreen, where no zero is sent), and a UI may ask for just that.
 **Before 0.1.0?** No. Fields of the `.slint` struct, a method and a callback of the global break
 nothing later, and fields of `Toplevel` neither once Q1 is done.
 
-**Breaks.** Nothing in `examples/`. They could drop the lines that remember the size, about four
-in `examples/minimal/ui/main.slint`.
+**Breaks.** Nothing in `examples/`. They could drop the lines that remember the size, and perhaps
+those that tell a size drawn while filling from a floating one (`filled`, `is-filled()`).
 
 ### Q18: the client's cursor picture is part of the item
 
@@ -745,8 +828,10 @@ position, and nothing takes the focus when the window is back.
 **Before 0.1.0?** Keeping it in the model, yes: it changes what `ToplevelRemoved` and `toplevels`
 promise. The field breaks nothing in `.slint` later, and in Rust neither once Q1 is done.
 
-**Breaks.** Nothing in `examples/` would fail to compile. Their frames would stay, with nothing in
-them, until they show something for `refused`. Not tried.
+**Breaks.** Nothing in `examples/` fails to compile, and their tests pass. Their frames stay, with
+nothing in them, until they show something for `refused` (not looked at). Tests: 25 protocol tests
+wait for a refused window to go; four changed lines fix them. The row keeps its place, and the
+window does not take the focus when it is back (tried at `d999c35`).
 
 ### Q21: the area menus have to stay in
 
@@ -777,21 +862,347 @@ such text a method of its own.
 
 **Before 0.1.0?** Yes: `Copy` cannot be taken away later without a break.
 
-**Breaks.** Nothing in `examples/`. The library needs three `.clone()` in `src/text_input.rs`, and
-the tests nine, where they copy the value out of a `RefCell`, in `tests/protocol/main.rs`,
+**Breaks.** Nothing in `examples/`. The library needs two `.clone()` in `src/text_input.rs`, and the
+tests nine, where they copy the value out of a `RefCell`, in `tests/protocol/main.rs`,
 `gaps_text.rs` and `text_input_old.rs` (tried at `e811e32`: `cargo check --workspace --all-targets
---all-features`, not run).
+--all-features`; built and run at `d999c35`).
+
+### Q23: an identity for `View`
+
+**Problem.** A `View` has a place, a size, an image and `popup`, and nothing that says which surface
+it is. An application that fills its own model from `Toplevel::views` can only match rows by index.
+When a view is added or removed below another, the row of the latter then shows another surface, and
+its element, with whatever state it has, goes along with the wrong one. `bind()` does not have the
+problem: it gets the surface of each view besides the event (`QueuedEvent::surfaces`) and inserts
+and removes rows at their place (`src/view_rows.rs`). An application cannot do the same.
+
+**Proposal.** `pub id: u32` in `View`: the same for as long as the surface exists, and no other view
+of the toplevel has it. A view that is left out for a while, like one whose buffer is refused, comes
+back with the same id.
+
+The library has no such number yet (lines of `317acd8`). `bind()` compares the `ObjectId`s of
+smithay, which are no part of this API. `ObjectId::protocol_id()` is a `u32`, but clients use the
+numbers of destroyed objects again, so a new surface could pass for the one that was just destroyed.
+A number of the crate's own would do: a counter in `State`, stored with each surface in
+`new_surface()` (`src/state.rs:3956`) and read in `collect_views()` (`src/state.rs:1602`). It would
+then be unique over all toplevels, which the documentation need not promise. A `u32` comes round
+after about four billion surfaces, which clients can make and destroy as they like; `u64` rules that
+out. With Q3 it could have a type of its own.
+
+**The `.slint` struct** has the same question: `WaylandView` has no id either. `.slint` code gets the
+rows of `bind()`, which mostly keep their surface. A row is set to another one when surfaces change
+their order, or one takes the place of another, and code that keeps state per view cannot tell. A
+field `id: int` can be added after 0.1.0: it breaks no `.slint` code, and in Rust only literals of
+`ui::WaylandView` without `..Default::default()` (Q5).
+
+**Before 0.1.0?** Yes, unless Q1 is done: a new public field breaks callers that build a `View` or
+match all its fields. With `#[non_exhaustive]` on `View` there are none, and the id can come later.
+
+**Breaks.** Nothing in `examples/` or the tests, which neither build nor take apart a `View` (read).
+The library builds it in one place, `collect_views()`. Not tried.
+
+### Q24: frames without `bind()`
+
+**Problem.** Only the rendering notifier that `bind()` sets tells the compositor what Slint renders:
+`begin_frame()` and `note_shown_commits()` before a frame, `send_frames(Occasion::Rendered)` after
+it. None of this can be reached without `bind()`, also not by an application that has a notifier of
+its own and only takes events. Then:
+
+- No commit is ever told as presented. Its presentation feedback is discarded, when the next commit
+  replaces it or after a second.
+- A client that asks for frame callbacks and draws nothing gets about 60 a second instead of 10, as
+  every tick of the timer is taken for a frame (`FrameWait::due_in()`, `src/frames.rs`; a trial
+  program counted 60 to 62, and 10 with `bind()`). Callbacks do not follow what Slint renders.
+
+**Proposal.** Two methods that the application calls from its own rendering notifier:
+
+```rust
+/// Slint begins to render a frame that shows what the events have told so far.
+pub fn frame_begins(&self);
+/// That frame has been rendered.
+pub fn frame_rendered(&self);
+```
+
+`frame_rendered()` would do what `bind()` does at `AfterRendering`, `frame_begins()` the part of
+`BeforeRendering` that notes what the frame shows. Two things need thought first:
+
+- What counts as shown is what the events have told: every toplevel announced by then that is not
+  minimized, and of its views all but those whose row would only be inserted now (Q23). An
+  application that replaces its models instead of changing the rows in place would be told of more
+  than it shows.
+- Events that either method causes reach the handler before it returns, while Slint renders, where
+  the handler must not show or hide a window (see `set_event_handler()`). `frame_begins()` would
+  have to hold them back, or say so.
+
+This does not give buffers on the GPU, which need the OpenGL context that `bind()` takes from the
+notifier. A renderer that never calls a notifier gains nothing.
+
+**Before 0.1.0?** No: new methods can be added at any time.
+
+**Breaks.** Nothing in `examples/` or the tests; both examples use `bind()`. Not tried.
+
+### Q25: whether an item is shown
+
+Names and behaviour in this section are those of commit `631b827`.
+
+**Problem.** A UI cannot say that it does not show a window, unless the window is minimized.
+`begin_frame()` (`src/state.rs`) counts every announced toplevel that is not minimized as part of
+the frame, so its client is asked to draw with every frame. That holds for a window behind a tab,
+like those of the launcher's full screen mode that are not in front, for one that is completely
+covered and for one outside of the output. A demo in a background tab commits as often as the one in
+front. Such a client also keeps the screen on if it inhibits idling, and is told that its commits
+were presented.
+
+**Proposal.** `ShellSurfaceItem` gets a property, `true` by default:
+
+```slint
+in property <bool> shown: true;
+```
+
+with `callback item-shown(id: int, shown: bool);` in `WaylandCompositor` and
+`pub fn set_item_shown(&self, id: u32, shown: bool);` on `Compositor`. Clients of toplevels that are
+not shown draw about once per second, as those of minimized ones do. An id that is not that of a
+toplevel is ignored.
+
+**The change**, which no file of the repository has:
+
+- `src/state.rs`: `ToplevelEntry` gets a flag `hidden`, false for a new toplevel, and a method that
+  says whether it is minimized or hidden, called `out_of_sight()` here. `State::set_item_shown()`
+  sets the flag and, if that changed it, marks the toplevel dirty, so that `refresh()` converts what
+  was held back and tells the UI. `refresh()` clears the flag of a toplevel that it takes out of the
+  UI (`Event::ToplevelRemoved`), which is new to the UI if it comes back.
+- What treats a hidden toplevel like a minimized one, its popups and subsurfaces included:
+  - frame callbacks: `begin_frame()` leaves it out of the frame, and `send_frames()` and
+    `frames_waiting()` serve it from the timer after `WHILE_MINIMIZED` (a second),
+  - fifo-v1 barriers: `frame_of()`, which `clear_barriers()` and `frames_waiting()` ask,
+  - presentation feedback: `note_shown_commits()` leaves it out, so its commits are discarded,
+  - shared memory: `hold_back_minimized()` converts its pictures once per `WHILE_MINIMIZED`,
+  - idle inhibition: `is_visible()` is false for its surfaces.
+- What does not, and goes on looking at `minimized` only: `set_minimized()` and what it calls,
+  `activate_toplevel()` and `activate_next()` (focus and the order of activation), the refusal of a
+  popup grab in `grab()` (menus), and `toplevel_at()`, `pointer_motion()` and `follow_pointer()`
+  (pointer and drags). The client gets no configure.
+- `src/lib.rs`: `Compositor::set_item_shown()`, and `bind()` connects `item-shown` to it.
+- `ui/wayland-compositor.slint`: the property and the callback. The item calls
+  `item-shown(id, true)` in `init`. A private property `settled` becomes true by a `Timer` of 100 ms,
+  and `changed` of a private property `hidden: root.settled && !root.shown` calls
+  `item-shown(id, !root.hidden)`. The reason is that Slint does not run `changed` for a value that
+  changes before it was first looked at: an item that said "not shown" at once and was made to be
+  shown right after could leave its window slow for good.
+- `examples/launcher/ui/launcher.slint`: one line, `shown: root.visible;` on the item in
+  `ClientWindow`.
+
+**Tried** at `cecc425`, with the tests the change adds (frame callbacks, focus, the last picture, idle
+inhibition and barriers in `tests/protocol`, the item in `examples/minimal`, the launcher's tabs):
+they passed, as did the others. On a task machine with a software rasterizer, on a private Xvfb, with
+`energy-monitor` made to redraw all the time and the launcher in full screen mode, a client in a
+background tab went from 62 commits per second and 62 to 68 % of a core to 1 commit per second and
+1 %. The window in front made as many commits as before, and the launcher's CPU time changed by less
+than it varied from run to run. A client that came to the front committed again 7 to 18 ms after the
+configure that activated it, against 8 to 18 ms without the change. These are figures of that
+machine, not of a board.
+
+**What it is worth on boards** (2026-12-29, commit `8467f71`, Slint 1.19.0, launcher on Skia, full
+screen mode, `energy-monitor` in front, redrawing all the time like the demos behind it unless said
+otherwise). Minimized windows stand for what the property would give, as it takes over their pace;
+the property itself was not tried on a board.
+
+| STM32MP257F-DK (demos on Skia, 1280x720, ten entries) | Frames per second in front |
+|---|---|
+| Alone | 49 |
+| One demo in a background tab | 31 |
+| Two demos in background tabs | 30 |
+| The same two minimized | 47 |
+| The gallery behind, left on its start page, which draws by itself | 43.5 |
+
+On the reTerminal (demos on Skia with wgpu, nine entries), two demos in background tabs took the one
+in front from 60 to 56 frames per second at scale 1. No frames were lost with one demo, or at scale
+1.5. Against the same two minimized, two in background tabs cost 26 to 31 points of GPU load and
+about 0.9 of a CPU core, at both scales.
+
+Also for it: Qt 6.4 to 6.6 takes a window for hidden and stops drawing when a frame callback takes
+more than 100 ms (6.4.2 was tried, under `examples/minimal` on a virtual machine, with minimized
+windows), which is what one wants for a window that is not shown.
+
+Three other ways were tried or read. A launcher that minimizes its background tabs (tried) has an
+empty area when the front window closes, as `activate_next()` passes over minimized windows, can no
+longer tell them from those the user minimized, and closes their menus. The `xdg_toplevel` state
+`suspended` is ignored by winit 0.30 (read), and somebody would still have to know which window is
+hidden. The library cannot find out by itself what the UI shows: it knows where items are, but not
+`visible`, `opacity`, clipping or what is drawn over them (read).
+
+**What it costs.** Three public names to keep, a flag per toplevel, a timer per item, and "or not
+shown" wherever the documentation says what a minimized window gets. A window that comes back shows
+its last picture at once, which can be about a second old.
+
+**What speaks against it.**
+
+- It goes by toplevel, not by item: with two items for one toplevel, such as a window and a
+  thumbnail, the one that told last counts.
+- An item that starts as not shown says so only after 100 ms, because of Slint's `changed`
+  callbacks. Until then its client draws at the full rate.
+- A UI that forgets to set it back leaves a window slow, and nothing reports that. So does an item
+  that is removed while not shown, until another is made for the toplevel or the UI says otherwise
+  (read: the item is not told that it goes).
+- A client that does not wait for frame callbacks draws as often as before, like a minimized one.
+- It does nothing for covered windows unless the UI works out what covers what. The launcher's one
+  line does not do that in windows mode.
+
+A window that is not shown keeps the keyboard and its menus, which is meant: the property is about
+how often the client draws.
+
+**Before 0.1.0?** Not for the method and the callback: like those of Q16, they can be added at any
+time. The property is another matter. It is on `ShellSurfaceItem`, where an addition breaks a UI that
+declared the same name on the item or in a component that inherits it, so adding it after 0.1.0 can
+break such a UI, as Q18 says of a new property there. No field or variant of a Rust type is added, so
+Q1 changes nothing here.
+
+**Breaks.** Nothing in `examples/`, none of which declares `shown` on the item (read at `631b827`).
+By default every window counts as shown, as now.
+
+### Q26: the window a dialog belongs to
+
+Names and behaviour in this section are those of a change to commit `18f7b46`.
+
+**Problem.** A client says which window a dialog belongs to (`xdg_toplevel.set_parent`), and the UI
+is not told. The main window can therefore cover its dialog, and text typed into a main window that
+the dialog blocks is lost.
+
+**Proposal.** Two fields, and the global `xdg_wm_dialog_v1` for clients, with which they say that a
+dialog is modal:
+
+```rust
+pub parent: Option<u32>,  // in Toplevel
+pub modal: bool,
+```
+
+```slint
+parent: int,  // in WaylandToplevel, 0 for none
+modal: bool,
+```
+
+`parent` is what a UI needs to keep a dialog above its window, `modal` to lead a tap on the main
+window to the dialog. Without `modal`, a dialog that blocks cannot be told from one that leaves its
+main window usable. Only newer clients say it: GTK 4.14 and Qt 6.12 do, GTK 3.24, Qt 5.15 and Qt 6.4
+do not. `false` therefore means "not known to block".
+
+One deliberate deviation from xdg_shell, which takes a parent that has not drawn yet for none: such
+a parent is kept, and told once it appears. GTK and Qt name it once, also before it has drawn when
+both windows open together.
+
+The other choices: `parent` alone (`modal` can follow, without a break only with Q1 and Q5, see
+below); the `.slint` fields alone (a compositor written in Rust only gets nothing); nothing.
+
+**The change**, which no file of the repository has:
+
+- `src/lib.rs`: the two fields of `Toplevel`, which `bind()` puts into the model.
+- `ui/wayland-compositor.slint`: the two fields of `WaylandToplevel`.
+- `src/state.rs`: the state of `xdg_wm_dialog_v1`, and changes of parent and modality mark the
+  toplevel dirty. `parent` is told only while the UI knows that window, and `refresh()` tells the
+  children again when that changes. The children of a window that is hidden or destroyed go to its
+  parent.
+- `examples/`: both place a dialog above its window and turn to a modal one (a new `family.rs` in
+  each, and changes to their `.slint` and `main.rs`). The library part stands without this.
+
+**Tried** at `18f7b46`, with 16 new protocol tests, which passed with and without
+`bind-wayland-display`; so did all the other protocol tests but three, which did not run. Real
+programs and test programs ran under Xvfb with shared memory, not on a board:
+
+- With the examples changed, dialogs stayed above their window in `examples/minimal` and in the
+  launcher's windows mode, with every toolkit tried (Qt 6.4 was not run in the latter).
+- Text typed after a tap on the main window reached a blocking dialog with GTK 4.14 and Qt 6.12.
+  With GTK 3.24 it did so before too, but into a dialog that could be hidden.
+- With Qt 5.15 and 6.4 that text is still lost, until the dialog itself is tapped.
+- In the launcher's full screen mode, the dialogs of programs that do not say `modal` behave as
+  before.
+
+**What it costs.** Two fields and one global to keep, and handing children on: destroying a chain of
+4000 windows took 350 ms in a release build, against 79 to 89 ms without it.
+
+**What speaks against it.** `modal` is only as good as the clients. In the example code tried, among
+other limits, minimizing a main window leaves its dialog on the screen, and in full screen mode a
+main window with a modal dialog cannot be looked at until the dialog is answered. From reading
+smithay 0.7.0: a dialog object that a client leaves behind can set `modal` on a new toplevel of the
+same surface.
+
+**Before 0.1.0?** Yes, unless Q1 is done and Q5 says that fields may be added to
+`ui::WaylandToplevel`. Q1 lets fields of `Toplevel` come later, but does not reach the `.slint`
+struct, which Slint generates: a field added there breaks literals without `..Default::default()`,
+and Q5 puts that outside of what semantic versioning covers.
+
+**Breaks.** `.slint` code: nothing, literals without the new fields compile (tried). Rust code with
+a `Toplevel` literal or a pattern of it without `..`, and literals of `ui::WaylandToplevel` without
+`..Default::default()`. Nothing in `examples/` or the tests (tried at `18f7b46`;
+`random_requests.rs` needs the new global in its list, and its seeds then mean something else).
+
+### Q27: a clipboard that outlives its program
+
+Names and behaviour in this section are those of a change to commit `5f60806`.
+
+**Problem.** Text copied in a program is gone when that program is closed (seen with mousepad,
+gnome-text-editor, weston-terminal and Slint's widgets gallery). None of them offers it at its end,
+so a compositor has to have asked before.
+
+**Proposal.** `pub fn set_clipboard_kept(&self, kept: bool)` on `Compositor`, off by default. With
+it the library asks for the text soon after it was copied, keeps it, and offers it once the program
+is gone. The launcher would turn it on.
+
+Limits of the prototype:
+
+- Text up to 1 MiB, of the clipboard only: no images, formatting, files or primary selection.
+- What is marked as a password with `x-kde-passwordManagerHint` is neither asked for nor kept.
+  **Passwords from programs that do not mark them are kept.**
+- A program that takes its text back and goes on running takes it back for good.
+- The 16 threads that write selections into files that could block the compositor also write kept
+  text, so a client that asks 16 times and never reads stops others from pasting it.
+
+The other choices:
+
+- Always on: every application gets it unasked, kiosks and shared devices included.
+- Asking only when the program ends: loses most of what is closed by a program's own button. Asked
+  when the window was destroyed, mousepad and weston-terminal lost the text every time.
+- A program beside the compositor, such as `wl-clip-persist`: keeps images too, but needs a
+  data-control protocol, a rule for who may use it, and one more process.
+- Nothing.
+
+**The change**, which no file of the repository has:
+
+- `src/kept_clipboard.rs` (new, about 300 lines): asks the source and reads the pipe without
+  waiting, from the frame timer.
+- `src/state.rs`: tells it what the clipboard is, has `frames_waiting()` wake the timer for it, and
+  offers the text in place of a source that went with its client.
+- `src/receive.rs`: the offers of kept text.
+- `src/lib.rs`: `Compositor::set_clipboard_kept()`.
+- `examples/launcher/src/main.rs`: one line that turns it on.
+
+**Tried** at `5f60806`, with 17 new protocol tests, which passed with the others, with and without
+`bind-wayland-display`. In the launcher under Xvfb, the text of the four programs above could be
+pasted after closing each in both ways (by its own button, the gallery by its title bar, and by the
+launcher's tab). Not tried: a board, web browsers, and how long reading 1 MiB holds the event loop.
+
+**What it costs.** A public method, about 1 MiB of memory at the most, and another user of the frame
+timer.
+
+**What speaks against it.** The library reads everything a user copies, which suits only a device
+with one user. Programs notice being asked: `wl-copy --paste-once` ends after the first question.
+
+**Before 0.1.0?** No: a method can be added at any time.
+
+**Breaks.** Nothing, neither now nor later.
 
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
   connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
   `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2),
-  the area for popups (Q21).
+  the area for popups (Q21), `frame_begins()` and `frame_rendered()` (Q24), `set_item_shown()`
+  (Q25), `set_clipboard_kept()` (Q27).
 - A component for the client's cursor, if a UI has to put it in to change anything (Q18).
 - Derived traits: `PartialEq` and `Hash`, see the table of trait implementations.
 - Another constructor with options: the name of the socket, the keyboard layout.
-- `.slint`: fields of the structs, properties and callbacks of the global, return values.
+- `.slint`: fields of the structs, properties and callbacks of the global, return values, among
+  them `item-shown` (Q25). The property `shown` of Q25 is not in this list: it is on
+  `ShellSurfaceItem`.
 - Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
 
 ## Documentation that is wrong or missing
@@ -817,8 +1228,8 @@ numbers are still those of `e5a787f`.
   `WaylandCompositor` in `ui/wayland-compositor.slint` said that `item-moved` "keeps the position
   for a toplevel that gets the id later". It does not anymore (Q13): like the other callbacks, it
   does nothing for an unknown id.
-- **Open** (at `e811e32`). The documentation of `Toplevel::width`, `height` and of
-  `WaylandToplevel.width`, `height` does not say that they stay the size from before for a moment
+- **Corrected** (`7b5ccac`; found at `e811e32`). The documentation of `Toplevel::width`, `height`
+  and of `WaylandToplevel.width`, `height` did not say that they stay the size from before for a moment
   after a client asks to be maximized or fullscreen (Q17).
 
 ## What was tried
@@ -836,13 +1247,21 @@ In copies outside of the repository, with Slint 1.19.0:
 Later, each of Q1 to Q15 was tried alone at `674011a`, with the library changed as little as
 possible: `cargo check --workspace --all-targets --all-features`, the protocol tests for Q1, Q2, Q3,
 Q6, Q8, Q9 and Q12 (153 passed, none failed, each), and Q2 under Xvfb. Each could be done as
-described. Not tried: all of them together (Q3 and Q9 both change `set_item_stacking()`, Q1 and Q8
-the same `match` in the tests), and `set_item_stacking()` with `None` at run time.
+described. At `d999c35`, Q1 to Q7, the rename of Q9, the `pid` of Q12, Q20 and Q22 were built alone
+and all together, with the `Result` of Q2 only; clippy, all tests and the smoke test pass on the
+whole. `set_item_stacking()` with `None` works at run time. Not tried: Q8, Q10 and Q15 there, and
+the `Option` of Q9 together with Q3.
 
 At `a3c5167`, compiled again: what Q1, Q3, Q8, Q10 and the enum of Q15 break. Run against a real
 client there: the calls of Q16 that do and do not close a menu.
 
 Of what was added at `6cbb55c`, what is marked "run" was run by other checks of the crate, at
 commits `31e13dd` to `fc4b244`, and not repeated. The rest of it is read from the sources.
+
+Nothing of Q23 or Q24 was tried. The callback rates of Q24, the line count of Q2 and the pixels of
+Q10 are those of a trial program at `3667c2a`, and were not measured again.
+
+Q25 was tried at `cecc425`, Q26 at `18f7b46` and Q27 at `5f60806`, each by another check of the
+crate, which its section reports; none was built or run again for this text.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.

@@ -6,6 +6,7 @@
 mod accept;
 mod activated_state;
 mod activation_order;
+mod activation_timing;
 mod address_space;
 mod border_subsurfaces;
 mod bound_ui;
@@ -20,6 +21,7 @@ mod drag_feedback;
 mod drag_goes_on;
 mod drag_leave;
 mod drag_rest;
+mod drag_serial;
 mod dropping;
 mod fill_size;
 mod fixed_size;
@@ -60,6 +62,7 @@ mod scale;
 mod shm_formats;
 mod submenu;
 mod subsurface_moves;
+mod text_input_again;
 mod text_input_old;
 mod transforms;
 mod uncommitted;
@@ -87,6 +90,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+mod calls_back;
 mod drag_target_gone;
 mod dropped_seat;
 mod event_handler;
@@ -117,6 +121,7 @@ mod several_windows;
 mod shell_answers;
 mod stale_keys;
 mod view_rows;
+mod window_measure;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -858,6 +863,22 @@ fn keys_reach_the_active_window() {
     compositor.key("a", true);
     compositor.key("a", false);
     fixture.wait("the key", || client.log(|log| log.keys.len() == 2));
+    assert_eq!(client.log(|log| log.keys.clone()), [(KEY_A, true), (KEY_A, false)]);
+}
+
+fn nul_types_nothing() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    let compositor = &fixture.compositor;
+    compositor.activate(toplevel.id);
+    fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
+
+    // What Slint reports for a key it has no name for. The "a" after it shows that keys arrive.
+    compositor.key("\0", true);
+    compositor.key("\0", false);
+    compositor.key("a", true);
+    compositor.key("a", false);
+    fixture.wait("the keys", || client.log(|log| log.keys.len() == 2));
     assert_eq!(client.log(|log| log.keys.clone()), [(KEY_A, true), (KEY_A, false)]);
 }
 
@@ -3464,6 +3485,10 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("uncommitted_regions_wait_for_their_commit", uncommitted::regions_wait_for_their_commit),
     ("uncommitted_position_goes_with_the_parent", uncommitted::position_goes_with_the_parent),
+    (
+        "uncommitted_position_in_a_subsurface_waits_for_the_commit_of_that",
+        uncommitted::position_in_a_subsurface_waits_for_the_commit_of_that,
+    ),
     ("uncommitted_frame_callback_waits_for_its_commit", uncommitted::frame_callback_waits_for_its_commit),
     ("uncommitted_feedback_waits_for_its_commit", uncommitted::feedback_waits_for_its_commit),
     (
@@ -3676,6 +3701,7 @@ const TESTS: &[(&str, fn())] = &[
     ("keypad_release_leaves_a_key_held_with_another", keypad_release::keypad_release_leaves_a_key_held_with_another),
     ("keypad_release_with_alt_gr_that_is_not_told", keypad_release::keypad_release_with_alt_gr_that_is_not_told),
     ("keys_reach_the_active_window", keys_reach_the_active_window),
+    ("nul_types_nothing", nul_types_nothing),
     (
         "release_of_a_key_released_elsewhere_keeps_the_others",
         stale_keys::release_of_a_key_released_elsewhere_keeps_the_others,
@@ -3715,6 +3741,17 @@ const TESTS: &[(&str, fn())] = &[
         text_input_old::reset_voids_what_was_typed_in_the_same_turn,
     ),
     ("text_input_old_makes_way_for_version_3", text_input_old::makes_way_for_version_3),
+    ("text_input_is_asked_where_the_cursor_is", text_input_again::is_asked_where_the_cursor_is),
+    ("text_input_is_asked_with_the_old_protocol", text_input_again::is_asked_with_the_old_protocol),
+    ("text_input_is_asked_while_an_input_method_types", text_input_again::is_asked_while_an_input_method_types),
+    (
+        "text_input_is_asked_while_an_input_method_types_into_an_old_one",
+        text_input_again::is_asked_while_an_input_method_types_into_an_old_one,
+    ),
+    ("text_input_is_asked_while_the_ui_types", text_input_again::is_asked_while_the_ui_types),
+    ("text_input_preedit_text_is_not_left_behind", text_input_again::preedit_text_is_not_left_behind),
+    ("text_input_question_without_an_answer", text_input_again::question_without_an_answer),
+    ("text_input_is_not_asked_forever", text_input_again::is_not_asked_forever),
     ("text_input_old_follows_a_menu", text_input_old::follows_a_menu),
     ("text_input_old_surface_is_destroyed", text_input_old::surface_is_destroyed),
     ("text_input_old_hostile_values", text_input_old::hostile_values),
@@ -3765,8 +3802,35 @@ const TESTS: &[(&str, fn())] = &[
     ("resize_drift_release_right_after_the_last_size", resize_drift::release_right_after_the_last_size),
     ("resize_drift_bottom_right_corner_moves_nothing", resize_drift::bottom_right_corner_moves_nothing),
     ("resize_drift_own_size_right_after_moves_nothing", resize_drift::own_size_right_after_moves_nothing),
+    (
+        "resize_drift_own_size_before_the_release_is_read",
+        resize_drift::own_size_before_the_release_is_read_moves_nothing,
+    ),
+    ("resize_drift_own_size_before_anything_is_read", resize_drift::own_size_before_anything_is_read_moves_nothing),
     ("resize_drift_own_size_after_the_item_moved", resize_drift::own_size_after_the_item_moved_moves_nothing),
+    (
+        "resize_drift_own_size_after_the_item_moved_before_the_release_is_read",
+        resize_drift::own_size_after_the_item_moved_before_the_release_is_read,
+    ),
     ("resize_drift_size_that_never_comes_moves_nothing", resize_drift::size_that_never_comes_moves_nothing),
+    ("resize_drift_subsurfaces_that_swap_sizes_move_nothing", resize_drift::subsurfaces_that_swap_sizes_move_nothing),
+    ("resize_drift_refused_subsurface_is_not_the_last_size", resize_drift::refused_subsurface_is_not_the_last_size),
+    ("late_client_ends_its_resize_with_the_last_size_twice", resize_drift::late_client_with_the_last_size_twice),
+    ("late_client_ends_its_resize_with_a_new_last_size", resize_drift::late_client_with_a_new_last_size),
+    ("late_client_ends_its_resize_within_the_limit", resize_drift::late_client_that_never_gets_there),
+    ("late_client_ends_its_resize_without_an_answer", resize_drift::late_client_that_answers_nothing),
+    ("late_client_ends_its_resize_with_an_acknowledgement", resize_drift::late_client_that_only_acknowledges_the_last),
+    ("late_client_ends_its_resize_before_another_size", resize_drift::late_client_that_is_asked_for_another_size),
+    ("late_client_ends_its_resize_by_another_size", resize_drift::late_client_that_skips_to_another_size),
+    ("late_client_ends_its_resize_by_its_own_size", resize_drift::late_client_that_may_choose_its_size),
+    ("late_client_ends_its_resize_while_maximized", resize_drift::late_client_that_is_maximized),
+    (
+        "late_client_ends_its_resize_while_maximized_before_the_release",
+        resize_drift::late_client_that_is_maximized_before_the_release,
+    ),
+    ("late_client_ends_its_resize_by_hiding", resize_drift::late_client_that_hides),
+    ("late_client_ends_its_resize_and_begins_another", resize_drift::late_client_that_is_resized_again),
+    ("late_client_ends_its_resize_with_commits_that_wait", resize_drift::late_client_whose_commits_wait),
     ("client_size_of_a_grown_client_stays", client_size::of_a_grown_client_stays),
     ("client_size_is_that_of_the_window_geometry", client_size::is_that_of_the_window_geometry),
     (
@@ -3938,6 +4002,7 @@ const TESTS: &[(&str, fn())] = &[
     ("shell_change_waits_when_the_ui_sets_the_state", shell_answers::change_waits_when_the_ui_sets_the_state),
     ("shell_change_waits_while_the_window_is_resized", shell_answers::change_waits_while_the_window_is_resized),
     ("shell_change_waits_when_a_resize_ends", shell_answers::change_waits_when_a_resize_ends),
+    ("shell_change_before_the_first_content_is_answered", shell_answers::change_before_the_first_content_is_answered),
     ("shell_changes_without_an_answer_are_told", shell_answers::changes_without_an_answer_are_told),
     ("shell_change_of_a_window_that_goes_leaves_nothing", shell_answers::change_of_a_window_that_goes_leaves_nothing),
     ("shell_change_the_ui_takes_back_is_answered", shell_answers::change_the_ui_takes_back_is_answered),
@@ -3945,6 +4010,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "shell_change_waits_for_a_ui_that_is_bound_meanwhile",
         shell_answers::change_waits_for_a_ui_that_is_bound_meanwhile,
+    ),
+    (
+        "shell_change_waits_whatever_comes_with_the_first_content",
+        shell_answers::change_waits_whatever_comes_with_the_first_content,
+    ),
+    (
+        "shell_size_before_filling_is_told_to_a_ui_that_is_bound_meanwhile",
+        shell_answers::size_before_filling_is_told_to_a_ui_that_is_bound_meanwhile,
     ),
     ("shell_edges_go_before_the_size_of_the_answer", shell_answers::edges_go_before_the_size_of_the_answer),
     (
@@ -4104,6 +4177,16 @@ const TESTS: &[(&str, fn())] = &[
         "old_drags_pointer_that_left_does_not_come_back_after_a_drag",
         old_drags::pointer_that_left_does_not_come_back_after_a_drag,
     ),
+    ("drag_serial_begins_with_a_key_since_the_press", drag_serial::begins_with_a_key_since_the_press),
+    (
+        "drag_serial_begins_with_a_key_since_the_press_in_a_menu",
+        drag_serial::begins_with_a_key_since_the_press_in_a_menu,
+    ),
+    ("drag_serial_older_than_the_press", drag_serial::older_than_the_press),
+    ("drag_serial_from_the_future", drag_serial::from_the_future),
+    ("drag_serial_after_the_release", drag_serial::after_the_release),
+    ("drag_serial_of_a_client_without_the_press", drag_serial::of_a_client_without_the_press),
+    ("drag_serial_of_a_press_that_became_a_move", drag_serial::of_a_press_that_became_a_move),
     ("drag_goes_by_the_stacking_of_items", drag_goes_by_the_stacking_of_items),
     ("stacking_order_replaces_what_was_told", stacking_order_replaces_what_was_told),
     ("stacking_of_unknown_toplevels_does_no_harm", stacking_of_unknown_toplevels_does_no_harm),
@@ -4135,6 +4218,27 @@ const TESTS: &[(&str, fn())] = &[
     (
         "activation_order_activates_nothing_after_a_window_put_aside_closes_without_answering",
         activation_order::activates_nothing_after_a_window_put_aside_closes_without_answering,
+    ),
+    ("activation_timing_menu_opens_after_a_drop", activation_timing::menu_opens_after_a_drop),
+    ("activation_timing_next_menu_opens_after_a_press", activation_timing::next_menu_opens_after_a_press),
+    ("activation_timing_menu_opens_after_a_press_elsewhere", activation_timing::menu_opens_after_a_press_elsewhere),
+    (
+        "activation_timing_use_of_the_client_that_asked_keeps_its_request",
+        activation_timing::use_of_the_client_that_asked_keeps_its_request,
+    ),
+    (
+        "activation_timing_menu_that_activates_itself_brings_its_window",
+        activation_timing::menu_that_activates_itself_brings_its_window,
+    ),
+    ("activation_timing_started_program_outlasts_a_drop", activation_timing::started_program_outlasts_a_drop),
+    (
+        "activation_timing_press_on_an_input_method_keeps_the_request",
+        activation_timing::press_on_an_input_method_keeps_the_request,
+    ),
+    ("activation_timing_drop_on_nothing_keeps_the_request", activation_timing::drop_on_nothing_keeps_the_request),
+    (
+        "activation_timing_asked_for_after_the_press_is_followed",
+        activation_timing::asked_for_after_the_press_is_followed,
     ),
     ("activation_token_hands_over_the_focus", activation_token_hands_over_the_focus),
     ("activation_token_brings_back_a_minimized_toplevel", activation_token_brings_back_a_minimized_toplevel),
@@ -4192,6 +4296,18 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("menu_focus_follows_while_a_submenu_is_on_its_way", menu_focus::follows_while_a_submenu_is_on_its_way),
     ("menu_focus_is_with_a_menu_opened_again_right_away", menu_focus::is_with_a_menu_opened_again_right_away),
+    (
+        "menu_focus_is_not_taken_by_a_client_used_before_the_other_window",
+        menu_focus::is_not_taken_by_a_client_used_before_the_other_window,
+    ),
+    (
+        "menu_focus_is_with_a_menu_for_a_press_in_a_window_that_was_not_active",
+        menu_focus::is_with_a_menu_for_a_press_in_a_window_that_was_not_active,
+    ),
+    (
+        "menu_focus_is_with_a_menu_after_activating_a_window_of_no_other_program",
+        menu_focus::is_with_a_menu_after_activating_a_window_of_no_other_program,
+    ),
     ("menu_focus_leaves_the_submenu_of_an_input_method_open", menu_focus::leaves_the_submenu_of_an_input_method_open),
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
@@ -4388,6 +4504,17 @@ const TESTS: &[(&str, fn())] = &[
     #[cfg(target_pointer_width = "32")]
     ("hostile_files_with_the_number_of_a_pool_do_no_harm", hostile_files::with_the_number_of_a_pool_do_no_harm),
     ("hostile_files_checks_let_files_on_a_disk_be_shown", hostile_files::checks_let_files_on_a_disk_be_shown),
+    ("hostile_files_checks_let_files_in_a_tmpfs_be_shown", hostile_files::checks_let_files_in_a_tmpfs_be_shown),
+    ("hostile_files_of_huge_pages_end_only_the_client", hostile_files::of_huge_pages_end_only_the_client),
+    (
+        "hostile_files_that_cannot_be_replaced_end_only_the_client",
+        hostile_files::that_cannot_be_replaced_end_only_the_client,
+    ),
+    (
+        "hostile_files_that_grow_until_they_cannot_be_replaced_end_only_the_client",
+        hostile_files::that_grow_until_they_cannot_be_replaced_end_only_the_client,
+    ),
+    ("hostile_files_checks_let_pools_grow_with_few_addresses", hostile_files::checks_let_pools_grow_with_few_addresses),
     (
         "hostile_files_that_are_not_closed_can_get_the_clipboard",
         hostile_files::that_are_not_closed_can_get_the_clipboard,
@@ -4420,7 +4547,14 @@ const TESTS: &[(&str, fn())] = &[
         "subsurface_moves_nested_in_a_synchronized_one_only_with_the_window",
         subsurface_moves::nested_in_a_synchronized_one_only_with_the_window,
     ),
+    ("subsurface_moves_window_follows_a_desynchronized_one", subsurface_moves::window_follows_a_desynchronized_one),
     ("subsurface_moves_destroyed_leaves_at_once", subsurface_moves::destroyed_leaves_at_once),
+    ("subsurface_moves_window_shrinks_without_a_role", subsurface_moves::window_shrinks_without_a_role),
+    ("subsurface_moves_window_shrinks_without_a_surface", subsurface_moves::window_shrinks_without_a_surface),
+    ("subsurface_moves_window_shrinks_without_nested_ones", subsurface_moves::window_shrinks_without_nested_ones),
+    ("subsurface_moves_popup_moves_back_without_one", subsurface_moves::popup_moves_back_without_one),
+    ("subsurface_moves_smaller_window_is_asked_for", subsurface_moves::smaller_window_is_asked_for),
+    ("subsurface_moves_pointer_follows_the_smaller_window", subsurface_moves::pointer_follows_the_smaller_window),
     ("pointer_order_subsurface_below_its_parent", pointer_order::subsurface_below_its_parent),
     ("pointer_order_subsurface_above_its_parent", pointer_order::subsurface_above_its_parent),
     ("look_under_pointer_when_the_role_is_destroyed", look_under::when_the_role_is_destroyed),
@@ -4842,6 +4976,31 @@ const TESTS: &[(&str, fn())] = &[
         hostile_sizes::submenu_of_a_menu_that_is_not_shown_counts,
     ),
     ("hostile_sizes_popups_in_popups_end_at_the_limit", hostile_sizes::popups_in_popups_end_at_the_limit),
+    (
+        "hostile_sizes_popup_is_not_moved_by_a_subsurface_that_is_not_shown",
+        hostile_sizes::popup_is_not_moved_by_a_subsurface_that_is_not_shown,
+    ),
+    (
+        "hostile_sizes_subsurface_that_is_not_shown_takes_no_input",
+        hostile_sizes::subsurface_that_is_not_shown_takes_no_input,
+    ),
+    (
+        "hostile_sizes_subsurface_that_is_not_shown_makes_no_window_larger",
+        hostile_sizes::subsurface_that_is_not_shown_makes_no_window_larger,
+    ),
+    ("hostile_sizes_window_geometry_ends_with_what_is_shown", hostile_sizes::window_geometry_ends_with_what_is_shown),
+    (
+        "hostile_sizes_window_follows_the_limit_that_hides_its_subsurface",
+        hostile_sizes::window_follows_the_limit_that_hides_its_subsurface,
+    ),
+    (
+        "hostile_sizes_subsurface_in_one_that_is_not_shown_counts",
+        hostile_sizes::subsurface_in_one_that_is_not_shown_counts,
+    ),
+    (
+        "hostile_sizes_subsurface_that_is_not_shown_changes_no_size_that_is_asked_for",
+        hostile_sizes::subsurface_that_is_not_shown_changes_no_size_that_is_asked_for,
+    ),
     ("hostile_objects_as_many_as_allowed_and_one_more", hostile_objects::as_many_as_allowed_and_one_more),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
@@ -4921,6 +5080,30 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_receive_of_a_drop", hostile_receive::drop_of_a_drag),
     ("hostile_receive_every_type_of_a_busy_client", hostile_receive::every_type_of_a_busy_client),
     ("hostile_receive_again_and_again", hostile_receive::again_and_again),
+    (
+        "calls_back_the_same_memory_limit_in_every_event_comes_to_rest",
+        calls_back::the_same_memory_limit_in_every_event_comes_to_rest,
+    ),
+    ("calls_back_a_drag_is_told_before_its_position", calls_back::a_drag_is_told_before_its_position),
+    ("calls_back_the_same_position_of_a_drag_is_told_once", calls_back::the_same_position_of_a_drag_is_told_once),
+    ("calls_back_getters_can_be_ahead_of_events", calls_back::getters_can_be_ahead_of_events),
+    (
+        "calls_back_a_second_drag_where_the_first_ended_is_told_its_position",
+        calls_back::a_second_drag_where_the_first_ended_is_told_its_position,
+    ),
+    ("window_measure_subsurfaces_swap_sizes", window_measure::subsurfaces_swap_sizes),
+    ("window_measure_swapped_size_is_asked_for", window_measure::swapped_size_is_asked_for),
+    ("window_measure_size_with_new_content_is_asked_for", window_measure::size_with_new_content_is_asked_for),
+    ("window_measure_refused_subsurface_changes_nothing", window_measure::refused_subsurface_changes_nothing),
+    ("window_measure_first_refusal_keeps_the_asked_size", window_measure::first_refusal_keeps_the_asked_size),
+    ("window_measure_refusal_of_a_shown_subsurface", window_measure::refusal_of_a_shown_subsurface),
+    ("window_measure_refusal_after_a_configure", window_measure::refusal_after_a_configure),
+    ("window_measure_refusal_that_never_came", window_measure::refusal_that_never_came),
+    ("window_measure_refusal_after_being_minimized", window_measure::refusal_after_being_minimized),
+    ("window_measure_refused_subsurface_gets_room", window_measure::refused_subsurface_gets_room),
+    ("window_measure_refusal_with_a_request_to_be_maximized", window_measure::refusal_with_a_request_to_be_maximized),
+    ("window_measure_refusal_as_a_resize_begins", window_measure::refusal_as_a_resize_begins),
+    ("window_measure_press_nobody_was_given_ends", window_measure::press_nobody_was_given_ends),
     ("dropped_compositor_frees_its_socket", dropped_compositor_frees_its_socket),
 ];
 

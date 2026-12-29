@@ -6,6 +6,10 @@ A Wayland server lives in the Slint event loop and hands the windows of its clie
 interface as a model. `.slint` code shows them with `ShellSurfaceItem`, wherever and however it
 likes: floating with a title bar, filling the screen, on a tab.
 
+A compositor needs these four files, and the system libraries under [Requirements](#requirements).
+`cargo run` in an X11 or Wayland session shows it as a window of that session, with a terminal inside.
+`weston-terminal` may print `could not load cursor 'dnd-move'` and the like, which is harmless.
+
 ```toml
 # Cargo.toml
 [dependencies]
@@ -17,6 +21,7 @@ slint-build = { version = "1.19", features = ["experimental-module-builds"] }
 ```
 
 ```slint
+// ui/main.slint
 import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
 export { WaylandCompositor }
 
@@ -48,8 +53,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The example starts `weston-terminal` (package `weston`, on Alpine `weston-terminal`), and if that is
-not installed, `spawn_program()` returns an error and the program ends.
+The example starts `weston-terminal` (package `weston`; on Alpine install both `weston-terminal` and
+`weston`, which has the images of the window frame: without them `weston-terminal` crashes as it
+opens). If it is not installed, `spawn_program()` returns an error and the program ends with
+`Error: Os { code: 2, kind: NotFound, message: "No such file or directory" }`, which does not name
+the program.
 
 The crate and the build script of its user need the `experimental-module-builds` feature of
 `slint-build`, which is what makes `@wayland_compositor` importable. It is experimental in Slint,
@@ -72,6 +80,11 @@ on `slint-wayland-compositor` itself, under that name:
 - A dependency through another crate of yours is not enough for the import. A package that only
   uses what that crate compiled needs no dependency of its own: the crate can
   `pub use slint_wayland_compositor;` for it.
+- If that crate is itself a Slint library (it has a `links` key and is compiled with `as_library()`)
+  whose `.slint` file imports `@wayland_compositor`, depend on both it and
+  `slint-wayland-compositor`, and import `WaylandCompositor` from `@wayland_compositor` in your own
+  `.slint` file, not through the library. With Slint 1.19 a global that a library passes on does not
+  compile (`unresolved import` of `InnerWaylandCompositor`).
 - Do not rename the dependency. The code Slint generates refers to `slint_wayland_compositor`, so it
   does not compile. If you have to rename it, say to `compositor`, add
   `extern crate compositor as slint_wayland_compositor;` to your crate root.
@@ -91,8 +104,8 @@ names: `libfontconfig1-dev` and `libxkbcommon-dev`.
 
 Optional features need more. Slint's linuxkms backend, which runs a compositor without a windowing
 system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`, `libgbm-dev` and
-`libseat-dev`, the last one not in the `noseat` variant. For `bind-wayland-display` install
-`libwayland-dev`.
+`libseat-dev`, the last one not in the `noseat` variant. `bind-wayland-display` needs nothing more
+to build, only a library at run time (see below).
 
 With Skia (`renderer-skia`) and an existing lock file, the build may stop in `bindgen` because
 `syn::file::File` does not implement `syn::parse_quote::ParseQuote`.
@@ -131,15 +144,19 @@ The names on other distributions:
 | Run, on X11 | `fontconfig libxkbcommon libX11 libX11-xcb libXcursor libXi libxkbcommon-x11 libglvnd-glx mesa-libGL` | `fontconfig libxkbcommon libx11 libxcursor libxi libxkbcommon-x11 libglvnd mesa` | `fontconfig libxkbcommon libgcc libx11 libxcursor libxi libxkbcommon-x11 mesa-gl` |
 | libEGL | `libglvnd-egl mesa-libEGL` | `libglvnd mesa` | `mesa-egl` |
 | Wayland session | `libwayland-client libwayland-egl` | `wayland` | `wayland-libs-client wayland-libs-egl` |
-| `bind-wayland-display`, build and run | `wayland-devel libwayland-server` | `wayland` | `wayland-dev wayland-libs-server` |
+| `bind-wayland-display`, run | `libwayland-server` | `wayland` | `wayland-libs-server` |
 | linuxkms, build | `libinput-devel systemd-devel mesa-libgbm-devel libseat-devel` | `libinput systemd-libs mesa seatd` | `libinput-dev eudev-dev mesa-dev libseat-dev` |
 
 Arch Linux and Alpine install no font by themselves: add `ttf-dejavu` on Arch Linux and `font-dejavu`
 on Alpine.
 
-With these, the packaged crate was built and started on Xvfb on Fedora 45, Arch Linux (20261220) and
-Alpine 3.25.1, x86_64, on 2026-12-24. No Wayland client was connected to it. It was not run in a
-Wayland session. The linuxkms backend and `bind-wayland-display` were only built there.
+With these, and the Debian packages named above, the packaged crate was built on Debian 13,
+Fedora 45, Arch Linux (20261220) and Alpine 3.25.1, x86_64, on 2026-12-28 (commit 6f09a93, Rust
+1.101.0), and a program made of the example above ran in a Wayland session of each distribution's
+Weston (14.0.2, 15.0.2, 16.0.93 and 16.0.0, headless), with FemtoVG on Mesa's software rasterizer:
+`weston-terminal` and `weston-simple-shm` were shown in it. On 2026-12-24 it was also started on
+Xvfb on the four. The linuxkms backend was not run there, and it and `bind-wayland-display` were only
+built, on 2026-12-24.
 
 On Alpine, and other systems with musl, turn off the static linking that Rust does by default there,
 in `.cargo/config.toml` of your project:
@@ -149,8 +166,16 @@ in `.cargo/config.toml` of your project:
 rustflags = ["-C", "target-feature=-crt-static"]
 ```
 
-Without it the build does not find `-lxkbcommon` and `-lfontconfig`. A statically linked compositor
+Without it the build does not find `-lxkbcommon`, `-lfontconfig` and `-lfreetype`. A statically linked compositor
 is no option, as it cannot load the libraries of the window system.
+
+On 32-bit targets, where a process has few addresses, the shared memory pools of one connection may
+take 512 MiB and those of all connections 1 GiB, and one that asks for more is disconnected (so two
+can take all of it, and others that then ask are disconnected while the compositor goes on); the
+default of `Compositor::set_shm_memory_limit()` is 512 MiB instead of 1 GiB, and an application
+that raises it can still run out of addresses. Of these targets only i686 was run, on a 64-bit
+kernel, with the unit and protocol tests of the library, without a Slint renderer, a GPU driver or
+`bind-wayland-display`; armv7 was only type-checked, and nothing was run on 32-bit hardware.
 
 ## Slint versions
 
@@ -164,12 +189,16 @@ makes `@wayland_compositor` importable, is experimental: **it may break with any
 release**. If it does, stay on the last version that worked: keep your `Cargo.lock`, or require
 that version exactly in your own `Cargo.toml` (`slint = "=1.19.1"` and `slint-build = "=1.19.1"`).
 
-A [weekly job](.github/workflows/slint-latest.yml) builds the workspace and runs the protocol tests
-with the newest published Slint to notice such a break. It runs
-[`scripts/test-latest-slint.sh`](scripts/test-latest-slint.sh), which you can run yourself; it
-leaves `Cargo.lock` as it was.
+A [weekly job](https://github.com/signal-slot/slint-wayland-compositor/blob/main/.github/workflows/slint-latest.yml)
+builds the workspace and runs the protocol tests with the newest published Slint to notice such a
+break. It runs
+[`scripts/test-latest-slint.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/test-latest-slint.sh),
+which you can run yourself; it leaves `Cargo.lock` as it was.
 
 ## Try it
+
+Run these in a clone of the repository, as the published package does not have the examples or the
+scripts:
 
 ```sh
 cargo run -p minimal -- weston-terminal     # a small desktop with floating windows
@@ -178,10 +207,11 @@ scripts/slint-demos.sh                      # fetches Slint and builds its demos
 PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 ```
 
-[`examples/minimal`](examples/minimal) shows a small on-screen keyboard while a text field of a client
-has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all there is to it. It stays
-away while an input method client is connected, which is expected to bring a keyboard of its own:
-`--input-method <command>` starts one.
+[`examples/minimal`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/minimal)
+shows a small on-screen keyboard while a text field of a client has the focus:
+[`keyboard.slint`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/examples/minimal/ui/keyboard.slint)
+is all there is to it. It stays away while an input method client is connected, which is expected to
+bring a keyboard of its own: `--input-method <command>` starts one.
 
 It is a small example. The windows it decorates cannot be resized by their borders, its task bar
 covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too. The
@@ -189,11 +219,11 @@ keyboard can also appear over SDL programs, which turn text input on. A window w
 of the example, such as one that draws its own decoration, cannot be closed or minimized by the
 example.
 
-[`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
-the demos it starts are Wayland clients that show up inside it. Its on-screen keyboard can be put
-away, types into programs without text fields of their own when its button calls it up, and repeats
-Backspace and the arrows while they are held. The launcher also runs without a windowing system on
-Slint's linuxkms backend, see its README.
+[`examples/launcher`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/launcher)
+is the demo launcher of Slint turned into a compositor: the demos it starts are Wayland clients that
+show up inside it. Its on-screen keyboard can be put away, types into programs without text fields
+of their own when its button calls it up, and repeats Backspace and the arrows while they are held.
+The launcher also runs without a windowing system on Slint's linuxkms backend, see its README.
 
 ## What works
 
@@ -225,6 +255,8 @@ Slint's linuxkms backend, see its README.
 - Clipboard, primary selection and drag and drop between clients. What is dragged follows the
   pointer: put a `DragIcon` on top of everything in the window. There it also covers a cursor that
   is an image of the client's.
+  During a drag that other programs can take, the pointer shows whether a drop would be accepted,
+  and Escape gives a drag up.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and, where Slint renders with OpenGL ES on EGL, on the GPU
@@ -316,8 +348,10 @@ connected.
 - While a popup of a client grabs the pointer, a menu of another client that asks for a grab as well
   is closed right away. This concerns on-screen keyboards that open menus while typing into a popup.
 - A menu of a client stays open, and keeps the keyboard, when the user interface is clicked outside
-  of the windows of clients, like on an empty desktop or a task bar; a click on a window of another
-  client closes it. Until there is a call for this, a user interface can do it on such a press with
+  of the windows of clients, like on an empty desktop, or on a title bar or a task bar where that
+  click activates no other window; a click on a window of another client closes it, unless that
+  client is an input method. Until there is a call for this, a user interface can do it on such a
+  press with
   `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
   a click of the left button (272) on nothing.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
@@ -325,8 +359,10 @@ connected.
   windows of a client with an older version as if they were not there. Of the programs tried on
   Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind version 1, and their clipboard works.
   Dragging to an EFL 1.27 test program did not work either; its clipboard does.
-- The user interface is not told the minimum or maximum size of a window, so maximizing a window of
-  a fixed size moves it without resizing it. See [docs/api-review.md](docs/api-review.md).
+- The user interface is not told the minimum or maximum size of a window. A request of its to
+  maximize a window that allows one size only is ignored. It can still maximize one whose maximum
+  size is smaller than the room there is, and the client may keep to that size. See
+  [docs/api-review.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/api-review.md).
 - Popups, like menus, are kept within the window of the user interface when they open or their client
   places them again, if the client allows it and the user interface tells where the windows are, as
   `ShellSurfaceItem` does. They do not follow a window that moves, and they are not kept within what
@@ -338,7 +374,9 @@ connected.
 - Which window a dialog belongs to (`xdg_toplevel.set_parent`) is not told to the user interface, so
   the dialog is neither placed over that window nor kept above it.
   The examples place it like any new window, and one that was opened before its main window ends up
-  behind it (seen with VLC). See [docs/api-review.md](docs/api-review.md).
+  behind it (seen with VLC). See [docs/api-review.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/api-review.md).
+- There is no window menu: `xdg_toplevel.show_window_menu` does nothing, and clients are told that
+  there is none (`wm_capabilities`).
 - There is no pointer-constraints or relative-pointer: the pointer cannot be locked, and browsers
   tell the page that it is. Mouse look in games does not work: Slint can neither lock the pointer
   nor tell how far the mouse moved.
@@ -346,7 +384,10 @@ connected.
 - Shared memory has to be in memory, as with `memfd_create()` or a tmpfs, or in a file on a mount
   that the compositor sees and that is not FUSE. A client that makes a pool of a file on a FUSE
   filesystem, or of another mount namespace, is disconnected: such a filesystem could stop the
-  compositor for good.
+  compositor for good. So is a client whose pool is in huge pages (`memfd_create()` with
+  `MFD_HUGETLB`, or a file on hugetlbfs), or that makes or resizes one to more memory than the kernel
+  would grant the compositor at that moment (`RLIMIT_DATA` counts, too): if the client then made the
+  file smaller, smithay could not put other memory in its place, which would end the compositor.
 - A cursor that a client draws itself is part of its `ShellSurfaceItem`, so what the user interface
   puts above that window covers it.
 - With Slint's linuxkms backend, every cursor a client asks for by name, like that of a text field,
@@ -369,6 +410,8 @@ connected.
   either, so it does not reach clients (a capital typed with it arrives with Shift), and Num Lock
   never does. Keys of the keypad arrive as the main keys: a digit as that of the top row, Enter as
   Return.
+- A tab dragged out of Chrome gets a window of its own only when the button is released: no window
+  follows the pointer before that, as the compositor offers no `xdg_toplevel_drag_v1`.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
   property of `ShellSurfaceItem`, `Compositor::set_item_stacking()` or
   `Compositor::set_stacking_order()`. A UI that says nothing leaves it to a guess: the window that
@@ -389,6 +432,9 @@ connected.
   shows no window. Their usual video outputs can fail there for reasons outside this crate (libva before
   2.21 crashes, `mpv --vo=gpu` refuses a software renderer), and VLC 3.0.20 can crash at random, which
   the command above avoided in 12 of 12 runs but cannot rule out.
+- Firefox (seen with 162) that starts maximized, as after it was closed that way, is 52 pixels wider
+  and higher than it was once it is unmaximized. This is not particular to this compositor: it does
+  the same under Weston.
 - No layer-shell, no XWayland, one output.
   X11 programs can be used today through an X server that is a Wayland client:
   xwayland-satellite (tried with 0.8.3) shows each X11 window as a window of its own, with menus,
@@ -401,6 +447,8 @@ connected.
 
 ## Tests
 
+The scripts below are only in the repository, not in the published package.
+
 ```sh
 cargo test --test protocol
 cargo test --lib
@@ -410,10 +458,11 @@ scripts/smoke-test.sh
 
 The first runs the compositor against a real Wayland client, without a screen, GPU or Wayland
 session, the second the unit tests of the library.
-[`scripts/check-package.sh`](scripts/check-package.sh) packages the library and builds and starts a
-crate outside of the workspace that uses it, and
-[`scripts/smoke-test.sh`](scripts/smoke-test.sh) checks that `examples/minimal` shows the window of
-a client. Both use an Xvfb of their own; each names what it needs at its top.
+[`scripts/check-package.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/check-package.sh)
+packages the library and builds and starts a crate outside of the workspace that uses it, and
+[`scripts/smoke-test.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/smoke-test.sh)
+checks that `examples/minimal` shows the window of a client. Both use an Xvfb of their own; each
+names what it needs at its top.
 
 ## License
 

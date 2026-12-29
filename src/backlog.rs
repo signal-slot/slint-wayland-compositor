@@ -74,7 +74,8 @@ impl Backlog {
     fn has_unread(&self, part: impl Fn(libc::c_int) -> libc::c_int) -> bool {
         let Some((connection, size)) = *self.0.lock().unwrap() else { return false };
         let mut unread: libc::c_int = 0;
-        // SAFETY: SIOCOUTQ, which is the same number as TIOCOUTQ, writes an int.
+        // SAFETY: SIOCOUTQ, which is the same number as TIOCOUTQ, writes an int, and this one lives
+        // for the call. The descriptor is that of the client, as `disconnected()` has not run.
         let result = unsafe { libc::ioctl(connection, libc::TIOCOUTQ, &mut unread) };
         result == 0 && unread > part(size)
     }

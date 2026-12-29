@@ -19,8 +19,9 @@ use crate::state::State;
 /// and again, and takes its time for many of them.
 const MAX_LEVELS: usize = 32;
 
-/// The client that has the pointer and was used with it since it came: something was pressed or
-/// dropped there. One the pointer only passes over has no reason to open a menu.
+/// The client that has the pointer and was used with it since it came, and since a window of another
+/// client was activated: something was pressed or dropped there. One the pointer only passes over,
+/// or still rests on after the user has turned to another window, has no reason to open a menu.
 #[derive(Default)]
 pub struct UsedWithPointer(Option<ClientId>);
 
@@ -40,6 +41,15 @@ impl UsedWithPointer {
         }
         let menu = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>()?.open_menu()).flatten();
         if menu.and_then(|menu| menu.current_grab()).and_then(client) != self.0 {
+            self.0 = None;
+        }
+    }
+
+    /// The toplevel of this surface was activated. What another client was used for before does not
+    /// count anymore: a menu of it that is open is closed for the same reason. Not to be called for
+    /// a toplevel of an input method, which is not what the user turns to.
+    pub fn activated(&mut self, surface: &WlSurface) {
+        if !self.is_client_of(surface) {
             self.0 = None;
         }
     }

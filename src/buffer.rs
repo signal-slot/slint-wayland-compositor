@@ -18,6 +18,10 @@ use smithay::wayland::compositor::{
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
+/// Buffers in NV12, which get here as ones in a format that stands in for it.
+#[path = "nv12_shm.rs"]
+pub mod nv12_shm;
+
 /// The shm formats that [`image_from_buffer`] understands.
 ///
 /// Do not add others without knowing what clients do with them. With Rgb565 or one of the
@@ -217,8 +221,9 @@ fn is_turned(transform: Transform) -> bool {
     matches!(transform, Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270)
 }
 
-/// What a surface shows of a buffer on the GPU, if that is not all of it the way it is: Slint can
-/// only show such a buffer whole, so this is drawn into a texture of our own (`crate::gpu_pass`).
+/// What a surface shows of a buffer on the GPU, if that has to be drawn into a texture of our own
+/// (`crate::gpu_pass`). Slint can show such a buffer only whole and the way it is, and one in NV12
+/// not at all.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuPart {
     /// The width and height of the buffer.
@@ -231,17 +236,33 @@ pub struct GpuPart {
 impl GpuPart {
     /// `size` is that of the buffer. `None` if the buffer is to be shown whole and the way it is.
     pub fn of(surface: &RendererSurfaceState, size: (u32, u32)) -> Option<Self> {
-        let in_buffer = |size| source_in_buffer(surface, size);
-        let source = in_buffer((i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?));
-        Self::new(source, surface.buffer_transform(), size)
+        Self::new(Self::source_of(surface, size)?, surface.buffer_transform(), size)
+    }
+
+    /// Like [`Self::of`], but also for a buffer that is shown whole and the way it is. `None` only if
+    /// there is nothing to be seen.
+    pub fn or_whole(surface: &RendererSurfaceState, size: (u32, u32)) -> Option<Self> {
+        Self::new_or_whole(Self::source_of(surface, size)?, surface.buffer_transform(), size)
+    }
+
+    /// [`source_in_buffer`], or `None` for a size that no buffer has.
+    fn source_of(surface: &RendererSurfaceState, size: (u32, u32)) -> Option<Option<Rectangle<f64, BufferCoord>>> {
+        Some(source_in_buffer(surface, (i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?)))
     }
 
     fn new(source: Option<Rectangle<f64, BufferCoord>>, transform: Transform, size: (u32, u32)) -> Option<Self> {
-        let (width, height) = (i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?);
-        let part = shown_part(width, height, source);
-        let is_whole = part == shown_part(width, height, None);
+        let whole = Self::new_or_whole(None, Transform::Normal, size);
+        Self::new_or_whole(source, transform, size).filter(|part| Some(*part) != whole)
+    }
+
+    fn new_or_whole(
+        source: Option<Rectangle<f64, BufferCoord>>,
+        transform: Transform,
+        size: (u32, u32),
+    ) -> Option<Self> {
+        let part = shown_part(i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?, source);
         let is_empty = part.width() == 0 || part.height() == 0;
-        (!is_empty && (!is_whole || transform != Transform::Normal)).then_some(Self { buffer: size, part, transform })
+        (!is_empty).then_some(Self { buffer: size, part, transform })
     }
 
     /// The width and height of what is shown, upright, in pixels of the buffer.
@@ -408,6 +429,15 @@ fn extent(len: usize, data: &BufferData) -> Option<Extent> {
     (end <= len).then_some(Extent { width, height, offset, stride, row, end, opaque, red_first })
 }
 
+/// The end of the bytes that are read of a wl_shm buffer in a pool of `len` bytes, or `None` if
+/// such a buffer is not shown.
+fn end_of_shown(len: usize, data: &BufferData) -> Option<usize> {
+    if data.format == nv12_shm::STAND_IN {
+        return nv12_shm::end(len, data);
+    }
+    extent(len, data).map(|extent| extent.end)
+}
+
 /// Whether a wl_shm buffer would be shown if there was room for its copy: it is not too large,
 /// and it can be read.
 ///
@@ -415,14 +445,20 @@ fn extent(len: usize, data: &BufferData) -> Option<Extent> {
 /// its end. smithay ends the client then, as it does when it finds out while converting.
 pub fn is_showable(buffer: &WlBuffer) -> bool {
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
-        let Some(extent) = extent(len, &data) else { return false };
+        let Some(end) = end_of_shown(len, &data) else { return false };
         // SAFETY: smithay keeps the pool mapped for the duration of the callback and `end`,
         // which is not zero, was checked against `len`. The client can change the byte at any
         // time, so it is read as volatile and not looked at.
-        unsafe { ptr.add(extent.end - 1).read_volatile() };
+        unsafe { ptr.add(end - 1).read_volatile() };
         true
     })
     .unwrap_or(false)
+}
+
+/// Whether a wl_shm buffer is small enough to be shown, from what the client said about it. Unlike
+/// [`is_showable`] this does not touch its memory, so that no client is ended for it.
+pub fn is_small_enough(buffer: &WlBuffer) -> bool {
+    with_buffer_contents(buffer, |_, len, data: BufferData| end_of_shown(len, &data).is_some()).unwrap_or(false)
 }
 
 /// Copies the part of a wl_shm buffer that its layout names into an image, upright. Returns
@@ -440,13 +476,27 @@ pub fn is_showable(buffer: &WlBuffer) -> bool {
 pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option<Previous>) -> Option<Image> {
     let part = layout.part;
     with_buffer_contents(buffer, |ptr, len, data: BufferData| {
+        if data.format == nv12_shm::STAND_IN {
+            // After a `wl_shm_pool.resize` that failed, smithay 0.7.0 has no memory of the pool
+            // and passes a null pointer with a length of zero, of which no slice may be made. No
+            // buffer fits into that, so this has to come first.
+            nv12_shm::end(len, &data)?;
+            // SAFETY: smithay keeps the pool mapped for the duration of the callback. The buffer
+            // was just found to end within `len`, and it has at least one byte, so the pool has
+            // memory: the pointer is not null and `len` bytes can be read from it. The client can
+            // write to them meanwhile, see below.
+            let src = unsafe { std::slice::from_raw_parts(ptr, len) };
+            return nv12_shm::image(src, &data, part, layout.transform);
+        }
         let mut extent = extent(len, &data)?;
         extent.opaque |= layout.opaque;
         if part.right > extent.width || part.bottom > extent.height {
             return None;
         }
         // SAFETY: smithay keeps the pool mapped for the duration of the callback and the
-        // range was checked against `len` by `extent()`.
+        // range was checked against `len` by `extent()`. The client can write to the memory at any
+        // time, which a slice does not allow for. Nothing goes by the values that are read, no
+        // index, length or branch, so a pixel can only have a wrong color.
         let src = unsafe { std::slice::from_raw_parts(ptr, len) };
         Some(Image::from_rgba8_premultiplied(converted(src, &extent, part, layout.transform, previous)))
     })

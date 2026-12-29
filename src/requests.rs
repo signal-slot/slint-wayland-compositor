@@ -27,7 +27,8 @@ use smithay::reexports::wayland_server::protocol::{
     wl_surface::{self, WlSurface},
 };
 use smithay::reexports::wayland_server::{
-    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, Resource,
+    delegate_dispatch, delegate_global_dispatch, Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New,
+    Resource, WEnum,
 };
 use smithay::wayland::compositor::{
     is_sync_subsurface, with_states, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes,
@@ -35,6 +36,7 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
+use crate::buffer::{nv12_shm, SHM_FORMATS};
 use crate::limits::{self, end_client, identify};
 use crate::objects;
 use crate::pool_files;
@@ -159,7 +161,8 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
         objects::forget(surface, client.clone());
         destroy_callbacks(surface);
-        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, surface, data);
+        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client.clone(), surface, data);
+        state.surface_removed(client);
     }
 }
 
@@ -271,11 +274,12 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, subsurface: &WlSubsurface, data: &SubsurfaceUserData) {
-        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, subsurface, data);
+        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client.clone(), subsurface, data);
         // The surface is gone from its parent at once, without a commit, and cannot be traced back
         // to its toplevel anymore.
         state.mark_all_dirty();
         state.subsurface_removed();
+        state.surface_removed(client);
     }
 }
 
@@ -300,6 +304,13 @@ impl Dispatch<WlShm, ()> for State {
                 let sums = &client.get_data::<ClientState>().expect("clients are created with ClientState").shm_pools;
                 if let Err(message) = state.shm_pools.add_pool(sums, pool, fd.as_fd(), size) {
                     return end_client(display, shm, message);
+                }
+                // After the above, which waits for pools that are about to be unmapped. smithay
+                // refuses a size that is not positive.
+                if size > 0 && !pool_files::is_replaceable(fd.as_fd(), size as usize) {
+                    pool_files::close(fd);
+                    return shm
+                        .post_error(wl_shm::Error::InvalidFd, "wl_shm cannot use this many bytes, or huge pages");
                 }
                 Request::CreatePool { id, fd, size }
             }
@@ -333,10 +344,30 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for State {
                 if let Err(message) = state.shm_pools.resize_pool(&pool.id(), size) {
                     return end_client(display, pool, message);
                 }
+                if !pool_files::is_mappable(size as usize) {
+                    return pool.post_error(wl_shm::Error::InvalidFd, "wl_shm_pool cannot have this many bytes");
+                }
                 Request::Resize { size }
             }
             Request::CreateBuffer { id, offset, width, height, stride, format } => {
                 let (id, buffer) = identify(id, data_init);
+                let format = match format {
+                    // smithay refuses every buffer in NV12, so it is checked here and gets there as
+                    // one of another format with the same numbers.
+                    WEnum::Value(wl_shm::Format::Nv12) if state.nv12_in_shm => {
+                        let size = state.shm_pools.pool_size(&pool.id()).unwrap_or(0);
+                        if let Err(message) = nv12_shm::check(offset, width, height, stride, size) {
+                            return pool.post_error(wl_shm::Error::InvalidStride, message);
+                        }
+                        WEnum::Value(nv12_shm::STAND_IN)
+                    }
+                    // smithay knows this format only for the above.
+                    WEnum::Value(nv12_shm::STAND_IN) => {
+                        let message = format!("format {:?} not supported", nv12_shm::STAND_IN);
+                        return pool.post_error(wl_shm::Error::InvalidFormat, message);
+                    }
+                    other => other,
+                };
                 state.shm_pools.add_buffer(buffer, &pool.id());
                 Request::CreateBuffer { id, offset, width, height, stride, format }
             }
@@ -376,5 +407,13 @@ delegate_global_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
 delegate_dispatch!(State: [WlCompositor: ()] => CompositorState);
 delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
 
-// The rest of `delegate_shm!`.
-delegate_global_dispatch!(State: [WlShm: ()] => ShmState);
+/// What `delegate_shm!` leaves to smithay, which would list every format it takes: one of them
+/// only stands in for another, see `crate::buffer::nv12_shm`.
+impl GlobalDispatch<WlShm, ()> for State {
+    fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, shm: New<WlShm>, _: &(), data_init: &mut DataInit<'_, Self>) {
+        let shm = data_init.init(shm, ());
+        for format in SHM_FORMATS {
+            shm.format(format);
+        }
+    }
+}

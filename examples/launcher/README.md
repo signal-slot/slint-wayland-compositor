@@ -29,14 +29,37 @@ mode by its tab. Choosing a demo that runs brings all its windows to the front, 
 too, and gives the keyboard to the one used last. A tab gives its window the keyboard, also when
 that window is the active one already.
 
-A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's
-menu. The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen
-with its window, which moves up or down for the keyboard. A menu may reach out of a window that
-fills the area, over the tabs, the list and the title bar. A popup that leaves the text field in use,
-like a list of completions, is cut off at such a window while its content is moved up for that field.
-Something a client drags that rests for 0.7 seconds on the entry of a minimized window, or on the
-tab of a window that is not the active one, opens that window. Only one window opens from the entries
-until the drag has left them.
+A window that would float larger than the launcher's own, when it opens or when full screen mode
+ends, is asked to be no larger, title bar included: what is below the screen cannot be dragged into
+it. A window can still be partly off the screen to a side, and is dragged by its title bar to see
+that. A client with a minimum size may draw larger all the same, or, like Slint programs, cut off its
+own content. A floating window that is typed into moves to the side by itself where its text cursor
+would be off the screen, and goes back when the keyboard goes.
+
+In full screen mode a client may not get as small as the space it is to fill. On a narrow screen it
+is not asked to either: it is asked to be 340 pixels wide at least, or as wide as the screen if that
+is less. While that is so for the active window, its tab shows ↔, and each tap on that tab moves on
+by one part of the window: to the right, then to the rows below, and after the last part back to the
+beginning. A text field that comes into use, or is typed into, is brought into sight again; without
+the launcher's keyboard, typing is not followed to a line in another row. In a part other than the
+first, a menu is cut off where it would reach over the list or the tabs. What is dragged there does
+not reach the hidden parts of the window. Slint programs cut off their own content instead of drawing
+larger: they get no mark, and nothing leads to the rest.
+
+A tap on the launcher itself, but not on its keyboard or the Keyboard button, closes a client's menu.
+The Keyboard button and the keyboard's Hide key do so only if the menu would leave the screen with
+its window, which can move up, down or to a side for the keyboard. A menu may reach out of a window
+that fills the area, over the tabs, the list and the title bar. A popup that leaves the text field in
+use, like a list of completions, is cut off at such a window while its content is moved up for that
+field. Something a client drags that rests for 0.7 seconds on the entry of a minimized window, or on
+the tab of a window that is not the active one, opens that window. Only one window opens from the
+entries until the drag has left them.
+
+A menu that is opened in the window, and would be behind the keyboard that sends keys, makes that go
+until it is closed. A popup that is opened with a key, or that the keyboard is called up over, is moved
+above the keyboard with its window instead, as far as there is room, and so is one with a text field in
+it that a press opened. The window goes back when the popup is closed. If an input method client connects
+while a popup is open beside a text field in use, the window comes down again.
 
 An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has a text field
 that takes text, for devices with only a touch screen. Windows make room for it, and it stays
@@ -47,7 +70,13 @@ line as such a client, which learns what is typed into text fields, passwords in
 Its Hide key puts it away and gives the windows their space back, to reach what it covers. The
 text field stays in use. The Keyboard button at the bottom left brings the keyboard back, and it
 comes back by itself with the next text field, be it because the client says so or because a
-tap moves the text cursor.
+tap moves the text cursor. Opening a popup, like the list of a combo box, does not bring it back,
+although Qt then tells of a text field in the popup, and neither does closing the list.
+
+The list of a Qt combo box is not taken for a text field: the keyboard goes while it is open, or does
+not come, so as not to cover it, and is back after it unless it was put away. The Keyboard button calls
+up the keyboard that sends keys over such a list. The list is told by the text cursor Qt reports, which
+is as wide as an entry.
 
 It comes by itself for clients with the protocol text-input-v3 or text-input-v1. Slint has the
 former, and so were GTK 3, GTK 4 and Qt 6.12 seen to have; Qt 6.4 has the latter, Qt 5.15 and
@@ -60,6 +89,21 @@ like a terminal to have its prompt above the keyboard. Hide brings the tabs back
 
 Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the
 other keys, and an arrow or Backspace after Ctrl, type once.
+
+To its clients a finger is the left button of a mouse, with which most programs neither scroll nor open
+a context menu. Two keys at the bottom left change that. While Scroll is on, a drag over a window
+scrolls what is below the finger, and a tap is still a click. Right click makes the next tap a click
+with the right button; a drag before that does nothing. A second tap on either key turns it off, and both
+go off with the last window. They leave an open menu and the text field in use alone. While Scroll is on,
+a drag does nothing else: no text is selected, sliders and scroll bars do not follow the finger, nothing
+is dragged from one program to another, and windows are not moved or resized by a title bar or border
+that the client draws. The title bars of the launcher work as ever. A client is told about a tap only when
+the finger is lifted, so holding a button of it does not repeat. The windows of input methods take fingers
+as before, for their keys to be typed on, and are above the two keys, which cannot be reached while
+such a window covers them. The keys are right of the Keyboard button. Where the keyboard
+leaves too little room beside it, they move while it is there: to the place of that button, or, on a
+screen like 480x800, above the keyboard, and floating windows then end above them. On screens less than
+about 300 pixels wide, after the scale factor, they are too narrow for a finger.
 
 A window of an input method client floats above the others, also in full screen mode. It
 appears at the bottom, beside the list if it fits there, and gets no keys. It is moved by its

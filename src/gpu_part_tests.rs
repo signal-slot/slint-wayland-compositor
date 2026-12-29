@@ -25,6 +25,22 @@ use super::tests::{serve, show, Picture};
 use super::*;
 use crate::gpu_pass::tests::Context;
 
+/// The same for buffers in NV12.
+#[path = "nv12_tests.rs"]
+mod nv12_tests;
+
+/// What a video player does with them.
+#[path = "nv12_player_tests.rs"]
+mod nv12_player_tests;
+
+/// Windows whose buffers cannot be shown, and minimized ones.
+#[path = "nv12_unshown_tests.rs"]
+mod nv12_unshown_tests;
+
+/// What stays when Slint's rendering ends.
+#[path = "teardown_tests.rs"]
+mod teardown_tests;
+
 const WIDTH: u32 = 8;
 const HEIGHT: u32 = 6;
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;
@@ -76,8 +92,12 @@ impl Fixture {
         let mut dmabuf =
             Dmabuf::builder((WIDTH as i32, HEIGHT as i32), Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
         dmabuf.add_plane(File::open("/dev/null").unwrap().into(), 0, 0, WIDTH * 4);
+        self.wl_buffer(dmabuf.build().unwrap())
+    }
+
+    fn wl_buffer(&self, dmabuf: Dmabuf) -> WlBuffer {
         let (client, handle) = (self.surface.client().unwrap(), self.display.handle());
-        let buffer = client.create_resource::<WlBuffer, Dmabuf, State>(&handle, 1, dmabuf.build().unwrap()).unwrap();
+        let buffer = client.create_resource::<WlBuffer, Dmabuf, State>(&handle, 1, dmabuf).unwrap();
         // Or the client, which knows nothing of it, would be told that it is released.
         handle.backend_handle().destroy_object::<State>(&buffer.id()).unwrap();
         buffer
@@ -772,6 +792,76 @@ fn the_row_goes_when_the_import_fails() {
     assert_eq!(surfaces(&w.told()), [w.main.server.id()]);
 }
 
+/// Without a window geometry, the window is as large as its surfaces. That is the case from the commit
+/// on, and not once with the commit and again with the frame. Only what is there takes the pointer.
+#[test]
+fn a_window_has_its_size_before_the_texture_of_a_subsurface() {
+    let Some(mut w) = Window::new() else { return };
+    let (width, height) = (WIDTH as i32, HEIGHT as i32);
+    let measure = |w: &Window| {
+        let entry = &w.f.state.toplevels[0];
+        let (geometry, input) = (entry.window.geometry(), w.f.state.input_area(entry));
+        ((geometry.loc.x, geometry.size.w, geometry.size.h), (input.loc.x, input.size.w, input.size.h))
+    };
+    let id = w.f.state.toplevels[0].id;
+    let under_pointer = |w: &mut Window| {
+        w.f.state.pointer_motion(id, 1.0, 1.0);
+        w.f.state.seat.get_pointer().unwrap().current_focus()
+    };
+    let new = w.subsurface(&w.main.client.clone(), -3, 0);
+    let large = (-3, width + 3, height);
+    assert_eq!(measure(&w).0, (0, width, height));
+
+    let buffer = w.f.buffer_without_texture();
+    w.put(&new.server, &buffer);
+    w.commit();
+    assert_waits(&w.told()[1], &new.server);
+    assert_eq!(measure(&w), (large, (0, width + 3, height)));
+    assert_eq!(under_pointer(&mut w), None, "of what is not there yet");
+    w.f.make_texture(&buffer, 1, false);
+    w.frame();
+    assert_eq!(measure(&w), (large, (0, width + 3, height)));
+    assert_eq!(under_pointer(&mut w), Some(new.server.clone()));
+
+    // The next buffer waits with the image of the first still there.
+    let without_texture = w.f.buffer_without_texture();
+    w.put(&new.server, &without_texture);
+    w.commit();
+    w.told();
+    assert_eq!(measure(&w).0, large);
+    // It cannot be imported, and so there is nothing left.
+    w.frame();
+    assert_eq!(measure(&w).0, (0, width, height));
+    assert_eq!(under_pointer(&mut w), Some(w.main.server.clone()));
+}
+
+/// With a window geometry a subsurface outside of it adds to the input area once it is shown.
+#[test]
+fn a_border_takes_input_with_its_texture() {
+    let Some(mut w) = Window::new() else { return };
+    let (width, height) = (WIDTH as i32, HEIGHT as i32);
+    let main = w.main.server.clone();
+    with_states(&main, |states| {
+        // Applied with the commits below.
+        states.cached_state.get::<SurfaceCachedState>().pending().geometry =
+            Some(Rectangle::from_size((width, height).into()));
+    });
+    let measure = |w: &Window| {
+        let entry = &w.f.state.toplevels[0];
+        (entry.window.geometry(), w.f.state.input_area(entry))
+    };
+    let window = Rectangle::from_size((width, height).into());
+    let border = w.subsurface(&w.main.client.clone(), -3, 0);
+    let buffer = w.f.buffer_without_texture();
+    w.put(&border.server, &buffer);
+    w.commit();
+    w.told();
+    assert_eq!(measure(&w), (window, window));
+    w.f.make_texture(&buffer, 1, false);
+    w.frame();
+    assert_eq!(measure(&w), (window, Rectangle::new((-3, 0).into(), (width + 3, height).into())));
+}
+
 /// It does not wait for a texture anymore then, and must not keep an empty row until a frame.
 #[test]
 fn the_row_goes_when_shared_memory_is_refused_instead() {
@@ -807,4 +897,28 @@ fn a_window_is_announced_with_its_first_image() {
     w.f.make_texture(&buffer, 1, false);
     let views = w.frame();
     w.assert_shows(&views[0], &main, &buffer);
+}
+
+/// Mesa before 26.2.4 forgets the device of a display that is asked for again, as by every window
+/// Slint creates. The display is the same for all tests and they ask for it at any time, so this runs
+/// in a process of its own.
+#[test]
+fn the_device_is_known_after_somebody_asked_for_the_display_again() {
+    const ALONE: &str = "TEST_DEVICE_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let name = std::thread::current().name().expect("the name of the test").to_string();
+        let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+        assert!(test.args([&name, "--exact", "--nocapture"]).env(ALONE, "1").status().unwrap().success());
+        return;
+    }
+    let Some(f) = Fixture::new() else { return };
+    let device = || f.importer().device().map(|device| device.get_device_handle());
+    let before = device();
+    assert!(before.is_some(), "EGL does not name the device");
+    // SAFETY: this asks for the display the context was made with.
+    let display =
+        unsafe { egl::GetPlatformDisplayEXT(egl::PLATFORM_SURFACELESS_MESA, std::ptr::null_mut(), std::ptr::null()) };
+    // SAFETY: this only asks.
+    assert_eq!(display, unsafe { egl::GetCurrentDisplay() });
+    assert_eq!(device(), before);
 }

@@ -1,6 +1,9 @@
 # Publishing 0.1.0
 
-The owner's list, checked against commit `7a0ade5` on 2026-12-27 with Rust 1.100.1.
+The owner's list. On 2026-12-29 `cargo package` was run at commit `c334b16` and the lock file
+commands at `5695d84`, both with Rust 1.100.1. The known faults of section 3 were compared with the
+code of `6f09a93` on 2026-12-28, as far as reading it can tell (none was reproduced). A statement
+with an older commit or date was not checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
 Run the commands of section 1 only when section 2 is done: its decisions can change the code.
@@ -39,11 +42,10 @@ Then look:
 
 ## 2. Before publishing
 
-### Do: update the lock file
+### Decide: update the lock file
 
-`Cargo.lock` ships in the package, and `cargo package` warns about five yanked versions in it.
-These are all the warnings it prints (`scripts/check-package.sh` prints the same five). The
-lock file is as it was:
+`Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
+are all the warnings it prints (`c334b16`, clean checkout, in no fixed order):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -51,16 +53,27 @@ warning: package `serde v1.0.229` in Cargo.lock is yanked in registry `crates-io
 warning: package `serde_derive v1.0.229` in Cargo.lock is yanked in registry `crates-io`
 warning: package `owned_ttf_parser v0.25.1` in Cargo.lock is yanked in registry `crates-io`
 warning: package `pin-project-lite v0.2.17` in Cargo.lock is yanked in registry `crates-io`
+warning: package `field-offset v0.3.6` in Cargo.lock is yanked in registry `crates-io`
 ```
 
-Users of the library resolve their own versions, so this is about whoever builds this repository.
-With the commands below, run in a scratch clone at `7a0ade5`, `cargo package` printed no warning and
-the checks below passed. Run in this order:
+The choice is yours, and no agent updates the lock file:
+
+- **Publish as it is.** These are warnings, and users of the library resolve their own versions.
+  Whoever builds this repository keeps the yanked versions, and those of `serde_json` and `url`
+  with advisories.
+- **Update first** (recommended), with the commands below. The first removes the warning about
+  `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
+  each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
+
+Run in a scratch clone at `5695d84`, the commands left `cargo package` without a warning. The
+checks below passed after them at `20f27f8`, and were not repeated for this list. Run them in this
+order:
 
 ```sh
 git switch main && git pull --ff-only
 cargo update -p ab_glyph@0.2.32 --precise 0.2.33          # also moves owned_ttf_parser
 cargo update -p pin-project-lite@0.2.17 --precise 0.2.19
+cargo update -p field-offset@0.3.6 --precise 0.3.8
 cargo update -p serde@1.0.229 --precise 1.0.230
 cargo update -p serde_json@1.0.154 --precise 1.0.157      # RUSTSEC-2026-0649, -0650, -0659
 cargo update -p url@2.5.8 --precise 2.5.9                 # RUSTSEC-2026-0592
@@ -81,25 +94,32 @@ Rust 1.96 or newer. Debian packages: those of the "System libraries" step in
 at their top. `cargo package` refuses uncommitted changes.
 
 ```sh
-ulimit -n 8192                                 # cargo test --lib fails with 1024
 cargo build --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --lib
-cargo test --test protocol                     # takes about ten minutes
+cargo test --lib --features bind-wayland-display
+cargo test --test protocol                     # takes five to eight minutes
+cargo test --test protocol --features bind-wayland-display   # as CI does
 cargo test -p minimal
+cargo test -p minimal --example nv12-window
 cargo test -p launcher
+cargo test --test second_window
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
-cargo package -p slint-wayland-compositor      # no "warning:" lines after the lock file update
+cargo package -p slint-wayland-compositor      # no "warning:" lines if you updated the lock file
 scripts/check-package.sh
 scripts/smoke-test.sh
 ```
 
 ### Do: push and see GitHub pass
 
-"CI" passed on GitHub for `e811e32`, the last commit that changes code, and for `1364d57` after it.
-The runs for `2d21bd4` and `7a0ade5`, which change documents only, were still queued. It has to pass
-for what you publish. "Newest Slint" has never run there.
+The last runs of "CI" on GitHub recorded here were seen on 2026-12-27: it passed for `e811e32` and
+`1364d57`. Code, tests and `ci.yml` have changed since, and GitHub was not looked at again. It has
+to pass for what you publish. On 2026-12-27 "Newest Slint" had never run there.
+
+The steps of `ci.yml` were also rehearsed locally, in a clean `ubuntu:24.04` container at `df16449`
+(2026-12-25): every command passed, `Swatinem/rust-cache` was not run. `ci.yml` has gained steps and
+a variable since, which that rehearsal did not cover.
 
 ```sh
 git push origin main
@@ -142,7 +162,7 @@ Nothing was run on a board or a GPU for this list. The latest board checks `CLAU
 of new views: at `4483e77` on the STM32MP257F-DK (there in the frame of their commit, on Skia and
 FemtoVG), at `567ad3a` on the Raspberry Pi 5 (new subsurfaces and popups, presentation feedback,
 replaced subsurfaces). It records no board check of other late fixes, or of anything after these
-commits, such as the damage limit (`e811e32`). "Newest Slint" has not run on GitHub.
+commits, such as the damage limit (`e811e32`) and the later fixes to drags and menus.
 
 ### Decide: Slint's default features
 
@@ -174,10 +194,11 @@ that with `default-features = false` one chooses a backend and a renderer onesel
   have to decide what a later handler learns about existing windows: `bind()` shows them all and the
   first handler gets what is current, but a handler that replaces one is not told.
 - The work that prepared this release (plan #745) began after `2b969d2`. Its packaging,
-  documentation and test commits leave behaviour alone. Its later fixes change behaviour but not the
-  public API. Its only API addition is `impl Debug for Compositor`, from a documentation commit.
-  Other work landed meanwhile and is in the list below, such as `input_method_connected`
-  (`8a9bada`).
+  documentation and test commits leave behaviour alone. Its later fixes change behaviour. It adds to
+  the public API `impl Debug for Compositor`, from a documentation commit, and the in-out property
+  `WaylandCompositor.pointer-is-finger`, from a fix (`e260866`): a UI that calls `pointer-moved` by
+  itself is to set it. Other work landed meanwhile and is in the list below, such as
+  `input_method_connected` (`8a9bada`).
 - Look once at what gets frozen. Since `9cd222cf8ac9` (the move to Slint 1.19) other work added:
   - `Compositor`: `idle_inhibited`, `set_item_stacking`, `set_stacking_order`, `commit_text`,
     `set_preedit_text`, `delete_surrounding_text`, `add_input_method`, `spawn_input_method`,
@@ -190,13 +211,17 @@ that with `default-features = false` one chooses a backend and a renderer onesel
     ([Q4](api-review.md#q4-from-for-protocol-types)).
   - `.slint`: the component `DragIcon`, `ShellSurfaceItem.stacking`,
     `WaylandToplevel.input-method`, and in `WaylandCompositor` the properties `idle-inhibited`,
-    `input-method-connected`, `text-input-*` and `drag-*` and the callbacks `item-stacked`,
-    `commit-text`, `set-preedit-text` and `delete-surrounding-text`.
+    `input-method-connected`, `text-input-*`, `drag-*` and `pointer-is-finger`, and the callbacks
+    `item-stacked`, `commit-text`, `set-preedit-text` and `delete-surrounding-text`.
 - **Removed:** the Rust type `ui::ShellSurfaceItem`, with its getters, setters, `on_` and
   `invoke_` methods and `impl slint::Global<ui::ShellSurfaceItem> for ui::WaylandCompositor`.
   `ui::DragIcon` is there instead, as Slint generates such a type only for the last exported
   component. Exporting another one after `DragIcon` would change that again
   ([Q5](api-review.md#q5-the-module-ui)).
+- **Changed under the same names:** `ShellSurfaceItem` sends the back and forward buttons of a
+  mouse as `BTN_SIDE` and `BTN_EXTRA` (275 and 276), no longer as `BTN_BACK` and `BTN_FORWARD`
+  (278 and 277), and `ShellSurfaceItem.activate()` leaves the keyboard where it is for the window
+  of an input method.
 
 ### Decide: the Slint requirement
 
@@ -228,33 +253,73 @@ commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository
 
 Nothing here has to be decided or done before publishing.
 
+### Questions for you
+
+- Should shared memory pools in regular files be refused? Reading them can wait for the disk.
+- Is 8192x8192 pixels a good limit for shared memory buffers?
+
 ### Known faults that stay
 
 `README.md` ("What does not") has these: touchpad scrolling moves a quarter as far as it should;
 dialogs are not tied to their windows (`set_parent` needs new API); a menu stays open after a click
-on the desktop (`dismiss_popups()`,
+on the desktop, and after one on a title bar or a task bar only if the UI activates no other window
+on that click (`dismiss_popups()`,
 [Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)); a drag passes over clients
 with less than version 3 of `wl_data_device_manager`; there is no pointer lock although browsers
-claim it; characters without a key in the clients' keymap are lost.
+claim it; characters without a key in the clients' keymap are lost; a tab dragged out of Chrome
+gets its window only when the button is released, as smithay 0.7.0 does not implement
+`xdg_toplevel_drag_v1`; dragging to an EFL 1.27 test program did not work (not tried again).
 
 It does not have these:
 
-- Tabs cannot be pulled out of Chrome into a new window (no `xdg_toplevel_drag_v1`).
 - A client that does not read is still ended by many keys, buttons or focus changes. Only a larger
   socket buffer would help, which takes a dependency on `wayland-server`.
-- A client that has the pointer and was clicked into since it came can take the keys with a new
-  menu although another window is active.
+- A client that was clicked into while another window is active, and that the UI does not activate
+  for that, can take the keys with a new menu.
 - Drags: programs with version 1 or 2 of `wl_data_device_manager` cannot drag to other programs
-  either; a drag whose window unmaps, released where no window is, stays on until the next click;
-  smithay sends a `leave` or `drop` to some clients the drag never entered; the dragged icon is
-  drawn over the cursor; non-ASCII text from Qt 6.4 arrives garbled in GTK (Qt's fault).
-- A client that sends requests without a break keeps others from being served.
+  either; a drag whose window unmaps, released where no window is, stays on until the next click,
+  which ends it without a drop; the dragged icon is drawn over the cursor; non-ASCII text from
+  Qt 6.4 arrives garbled in GTK (Qt's fault).
+- Ctrl held during a drag does not make it a copy: with Thunar, a file dragged onto a folder with
+  Ctrl held was still moved.
+- After a drag that ends where no window is, the pointer can keep the shape it had until it moves.
+- A compositor once stopped answering as a drag started. An agent's handoff note puts it down to
+  waiting for pages of memory (`filemap_fault` in `/proc/<pid>/stack`) on a machine short of memory
+  or with a slow disk, not to the drag. It was not reproduced.
+- Firefox was reported to open 200 pixels high. Six starts of Firefox 162 did not show it
+  (2026-12-28), and no cause is known.
+- A client that sends requests without a break keeps the compositor from serving anybody else while
+  it does: the read loop of wayland-backend 0.3.17 has no limit.
+- 32-bit targets: one connection may have 512 MiB of shared memory pools and all together 1 GiB, so
+  two can take all of it and others that then ask are disconnected, while the compositor goes on. An
+  application that raises `set_shm_memory_limit()` (512 MiB by default there) can still have Slint
+  panic for want of addresses. Only the unit and protocol tests of the library were run, on i686 on
+  a 64-bit kernel, without a Slint renderer or a GPU driver's buffers; armv7 was only type-checked,
+  and `bind-wayland-display` and 32-bit hardware were not tried.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
+- A key that is held can go up early: if Shift or AltGr changes after it was pressed, and then the
+  release comes of a press that left nothing down (a character the clients' keymap lacks, or a key
+  that was released for them already). Looking for such a release earlier could leave a renamed key
+  down, which the client would repeat.
+- The popups of one client cost the square of their number in steps: an agent measured about 0.3 s
+  for 2000 in a release build. The limit of 4096 surfaces and other listed objects per client
+  bounds them.
+- After Escape gave up a drag whose window is gone, hovering and scrolling reach no client until a
+  button is pressed.
+- From reading only, not tried for lack of a GPU: when rendering is torn down, an active window with
+  a buffer on the GPU leaves the UI but seems to keep the keyboard focus.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
 - Several clients that are pasted from while they do not read can together reach the system's
   limit of file descriptors in flight; `mpv --vo=wlshm` may hit the limit of 512 pools after a
   stall of about 11 seconds (extrapolated).
+
+### Not tried
+
+- `ci.yml` as it is now has not been seen to run on GitHub, with its cache or without (section 2,
+  "push and see GitHub pass").
+- Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate without a font on Slint's
+  linuxkms backend.
 
 ### `Cargo.toml`
 
@@ -267,18 +332,22 @@ It does not have these:
 
 - `ci.yml` could have `permissions: contents: read` and `persist-credentials: false`, as
   `slint-latest.yml` has.
-- CI compiles the unit tests of `src/gpu.rs` with clippy but does not run them, which would take
-  `cargo test --lib --features bind-wayland-display`. It does not run the protocol tests with that
-  feature either.
-- Some stand-in tests in `src/waiting_buffers.rs` fail with the usual limit of 1024 open files
-  (three to five, from run to run), hence the `ulimit` in the checks of section 2. The tests should
-  raise the limit themselves or take fewer.
+- CI runs the protocol tests with `bind-wayland-display`, but not in a release build. By hand at
+  `18f8187` (2026-12-25, rustc 1.100.1): `cargo test --release --test protocol`, three runs, 756
+  passed each; `cargo test --lib --features bind-wayland-display`, 148 passed;
+  `cargo test --test protocol --features bind-wayland-display`, three runs, each with one or two of
+  756 failed, in two tests that have been fixed since.
 - `target/smoke-test` could be uploaded after a failure.
+- When the window is not drawn, `scripts/smoke-test.sh` takes about 90 s after the build to fail: it
+  waits that long for the window.
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.
-- A protocol test can fail on a loaded machine (`text_input_old_tells_about_the_text_field` did
-  once): run it again.
+- A protocol test can fail now and then, more likely on a loaded machine: run it again.
+- The end of `cursor_follows_the_client` (`examples/minimal/tests/client_cursor.rs`) waits only
+  100 ms before it checks that the cursor did not change. *Holds up: no* (on a stalled machine it
+  can pass wrongly, but it does not fail wrongly).
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
+- CI builds with stable Rust only, so nothing checks `rust-version` (1.96).
 - Mutation runs found changes to the library that no test notices.
 
 ### Rare faults and later work
@@ -293,16 +362,31 @@ It does not have these:
 - The cost of an event grows with the number of windows, at most about 35 microseconds with twenty.
 - With Slint's software renderers, `gpu_buffers_unavailable_reason()` says "Slint has not started
   to render" also while it renders (the text is in `src/state.rs`).
-- A second window got no dmabufs on Mesa's software renderer; nobody looked why.
+- With Mesa older than 26.2.4, a bound window gets no dmabufs if another window was created before
+  it had rendered. *Holds up: no* (the fault is Mesa's, and clients use shared memory). Tried with
+  the software renderer only, which offers no dmabufs anyway.
 - `WaylandCompositor.pointer-button` passes a negative button on as a large number, as documented
   ([Q14](api-review.md#q14-raw-input-in-the-global)).
 - The examples in the crate's documentation are marked `ignore`, so doc tests check nothing.
-- An application that installs a `SIGBUS` handler after a client's first buffer removes smithay's
-  protection against shrunk pools.
+- An application that installs a `SIGBUS` handler after a client's first shared memory buffer
+  removes smithay's protection against shrunk pools. So does a handler that was installed before and
+  repairs a fault of the application's own (measured): at such a fault after that first buffer,
+  smithay 0.7.0 puts the handler back for good, and the next client that shrinks its pool ends the
+  compositor.
 
 ### Upstream
 
-Drafts for smithay and Slint are in the report of `upstream-texts`. smithay asks people not to use
-generative AI for the text of issues (its `AI.md`): take the smithay drafts as facts to check and
-rewrite in your own words, not to paste. smithay's main branch fixes much of what this crate works
-around, unreleased, so keep the workarounds for 0.7.x.
+[upstream-reports.md](upstream-reports.md) has faults of other projects with programs that show
+them. It was written later than what follows and does not repeat it.
+
+Drafts of issue texts for smithay and Slint were written by an agent. They are in the report of
+that agent's task, not in this repository. smithay asks people not to use generative AI for the
+text of issues (its `AI.md`): take the smithay drafts as facts to check and rewrite in your own
+words, not to paste. smithay's main branch fixes much of what this crate works around, unreleased,
+so keep the workarounds for 0.7.x.
+
+A point for wayland-rs that no draft covers, for you to check and post: wayland-backend 0.3.17's own
+server (`src/rs/server_impl/client.rs`, `next_request()`) takes a message whose stated length has
+arrived, but whose arguments are missing from it, as incomplete and waits for more. Such a client
+gets no more answers instead of being disconnected, and so does one whose request lacks its file
+descriptor. Other clients are served, so this crate needs no change.

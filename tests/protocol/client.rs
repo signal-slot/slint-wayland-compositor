@@ -16,7 +16,9 @@ use wayland_client::protocol::{
     wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface, wl_touch,
 };
-use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{
+    delegate_noop, event_created_child, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle, WEnum,
+};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::primary_selection::zv1::client::{
@@ -158,6 +160,8 @@ pub struct State {
     cursor: Option<wl_surface::WlSurface>,
     /// Serial of the last time the keyboard came to the window.
     pub keyboard_serial: u32,
+    /// Serial of the last key that went down or up.
+    pub key_serial: u32,
     activation: Option<xdg_activation_v1::XdgActivationV1>,
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -199,6 +203,8 @@ pub struct State {
     pub follow_size: bool,
     /// Do not answer when the compositor configures a window or a popup, nor draw for it.
     pub ignore_configures: bool,
+    /// The serials and sizes of what was ignored for the window, for [`State::answer_next`].
+    pub ignored: std::collections::VecDeque<(u32, i32, i32)>,
     /// Ask for the next frame callback in each one, without drawing anything new.
     pub keep_asking: bool,
     /// A popup and the size and color it draws once it is configured.
@@ -288,6 +294,19 @@ impl State {
     pub fn paint(&mut self, qh: &QueueHandle<Self>, width: i32, height: i32, color: u32) {
         self.content = Some((width, height, color));
         self.draw(qh);
+    }
+
+    /// Acknowledges the oldest configure that was ignored, and tells the size in it.
+    pub fn acknowledge_next(&mut self) -> (i32, i32) {
+        let (serial, width, height) = self.ignored.pop_front().expect("a configure that was ignored");
+        self.xdg_surface.as_ref().expect("a window").ack_configure(serial);
+        (width, height)
+    }
+
+    /// The same, and draws in that size.
+    pub fn answer_next(&mut self, qh: &QueueHandle<Self>) {
+        let (width, height) = self.acknowledge_next();
+        self.paint(qh, width, height, 0xff0000ff);
     }
 
     pub fn set_title(&mut self, title: &str) {
@@ -982,6 +1001,7 @@ impl State {
             assert!(fd >= 0, "memfd_create failed");
             OwnedFd::from_raw_fd(fd)
         };
+        // SAFETY: `size` is the length of `pixels`, which lives for the call.
         let written = unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&fd), pixels.as_ptr().cast(), size) };
         assert_eq!(written, size as isize, "writing the buffer failed");
 
@@ -1295,6 +1315,7 @@ impl Client {
             pointer_serial: 0,
             cursor: None,
             keyboard_serial: 0,
+            key_serial: 0,
             activation: None,
             data_device_manager: None,
             data_device: None,
@@ -1322,6 +1343,7 @@ impl Client {
             decoration: None,
             follow_size: true,
             ignore_configures: false,
+            ignored: Default::default(),
             keep_asking: false,
             popup: None,
             idle_manager: None,
@@ -1342,13 +1364,13 @@ impl Client {
             // Ends when the compositor is gone or the test dropped its handle.
             loop {
                 // First of all this is what makes the globals known.
-                if queue.roundtrip(&mut state).is_err() {
+                if roundtrip(&mut queue, &mut state).is_err() {
                     return;
                 }
                 state.in_flight.clear();
                 if !state.catching_up.is_empty() {
                     // Once more, for what was sent in answer to what the client just said.
-                    if queue.roundtrip(&mut state).is_err() {
+                    if roundtrip(&mut queue, &mut state).is_err() {
                         return;
                     }
                     for answer in state.catching_up.drain(..) {
@@ -1491,12 +1513,13 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            let asked = state.log.lock().unwrap().configures.last().map(|(w, h, _)| (*w, *h));
             if state.ignore_configures {
+                state.ignored.extend(asked.map(|(width, height)| (serial, width, height)));
                 return;
             }
             xdg_surface.ack_configure(serial);
             // Like a real client, follow the size the compositor asks for.
-            let asked = state.log.lock().unwrap().configures.last().map(|(w, h, _)| (*w, *h));
             if let (Some((width, height)), Some(content)) = (asked, &mut state.content) {
                 if width > 0 && height > 0 && state.follow_size {
                     (content.0, content.1) = (width, height);
@@ -1621,7 +1644,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 log.selections_and_keyboard.push("keyboard");
             }
             wl_keyboard::Event::Leave { .. } => log.keyboard_focus = false,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(key_state), .. } => {
+                state.key_serial = serial;
                 log.keys.push((key, key_state == wl_keyboard::KeyState::Pressed));
                 let before = log.pointer.len();
                 log.pointer_before_keys.push(before);
@@ -2018,6 +2042,24 @@ fn ask_often(offer: &impl Proxy, times: usize, receive: impl Fn(BorrowedFd)) {
         // Neither the connection nor the system takes all of the file descriptors at once.
         if asked % 100 == 0 {
             connection.roundtrip().expect("the compositor to read the requests");
+        }
+    }
+}
+
+/// Like that of the queue, which fails if the connection has no room for its request. That is so
+/// when a command has just sent more than the compositor has read, and then this waits for it.
+fn roundtrip(queue: &mut EventQueue<State>, state: &mut State) -> Result<(), DispatchError> {
+    let is_full = |error: &WaylandError| match error {
+        WaylandError::Io(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+        _ => false,
+    };
+    loop {
+        match queue.roundtrip(state) {
+            Err(DispatchError::Backend(error)) if is_full(&error) => {}
+            result => return result.map(|_| ()),
+        }
+        while queue.flush().is_err_and(|error| is_full(&error)) {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }

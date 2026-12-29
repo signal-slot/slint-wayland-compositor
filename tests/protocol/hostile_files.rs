@@ -1,5 +1,6 @@
 //! Files that belong to a filesystem in user space, which any user can have and which need not
-//! answer: as shared memory, and to have a selection or a drag written into.
+//! answer: as shared memory, and to have a selection or a drag written into. Also files that get
+//! smaller while they are shared memory, which smithay then replaces.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -12,10 +13,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
 use wayland_client::protocol::wl_shm;
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::Connection;
 
 use super::client::Client;
 use super::hostile_receive::{drag, finish, two_clients};
 use super::hostile_requests::Scene;
+use super::program_start::run_starter;
 use super::*;
 
 /// The argument that has the test program be the filesystem.
@@ -193,16 +197,191 @@ pub fn with_the_number_of_a_pool_do_no_harm() {
 
 /// Programs without `memfd_create()` put their buffers into a file, wherever they may.
 pub fn checks_let_files_on_a_disk_be_shown() {
+    // Next to the program, as the directory for temporary files may be in memory.
+    show_file(std::env::current_exe().unwrap().with_extension(format!("pool-{}", std::process::id())));
+}
+
+pub fn checks_let_files_in_a_tmpfs_be_shown() {
+    let directory = std::path::Path::new("/dev/shm");
+    if !directory.is_dir() {
+        return println!("SKIPPED, nothing was tested: the next one needs /dev/shm");
+    }
+    show_file(directory.join(format!("swc-pool-{}", std::process::id())));
+}
+
+/// Creates this file, and has a client draw its window from it.
+fn show_file(path: PathBuf) {
     let fixture = Fixture::new();
     let (client, _) = fixture.client_with_window("one", 200, 100, RED);
-    // Next to the program, as the directory for temporary files may be in memory.
-    let path = std::env::current_exe().unwrap().with_extension(format!("pool-{}", std::process::id()));
     let mut file = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     file.write_all(&BLUE.to_le_bytes().repeat(SIZE as usize / 4)).unwrap();
     client.run(move |state, qh| paint_from(&file, state, qh));
     let toplevel = fixture.wait_for_toplevel("one", |t| t.width == 100.0);
     assert_eq!(color_of(&toplevel), BLUE);
+}
+
+/// A file in memory of this size.
+fn memory_file(flags: libc::c_uint, size: u64) -> std::io::Result<File> {
+    // SAFETY: a plain system call, whose new descriptor is owned right away.
+    let file = unsafe {
+        let file = libc::memfd_create(c"test-replaced".as_ptr(), libc::MFD_CLOEXEC | flags);
+        if file < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        File::from_raw_fd(file)
+    };
+    file.set_len(size)?;
+    Ok(file)
+}
+
+/// Makes the file of a pool empty and draws the window from it, once the compositor has mapped it.
+/// Does nothing if the pool was refused.
+fn paint_from_what_is_gone(
+    file: &File,
+    pool: &WlShmPool,
+    state: &client::State,
+    qh: &QueueHandle<client::State>,
+    connection: &Connection,
+) {
+    hostile_limits::wait_until_handled(connection);
+    if connection.backend().last_error().is_some() {
+        return;
+    }
+    file.set_len(0).unwrap();
+    let buffer = pool.create_buffer(0, 100, 100, 400, Format::Argb8888, qh, ());
+    state.surface().attach(Some(&buffer), 0, 0);
+    state.surface().damage_buffer(0, 0, 100, 100);
+    state.surface().commit();
+}
+
+/// Without the check, smithay fails to replace the pool and SIGBUS ends the compositor.
+pub fn of_huge_pages_end_only_the_client() {
+    const HUGE_PAGE: usize = 2 << 20;
+    let file = memory_file(libc::MFD_HUGETLB | libc::MFD_HUGE_2MB, HUGE_PAGE as u64);
+    let has_page = file.as_ref().is_ok_and(|file| {
+        // SAFETY: a new mapping that nothing uses is made and removed.
+        unsafe {
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let address = libc::mmap(std::ptr::null_mut(), HUGE_PAGE, access, libc::MAP_SHARED, file.as_raw_fd(), 0);
+            address != libc::MAP_FAILED && libc::munmap(address, HUGE_PAGE) == 0
+        }
+    });
+    if !has_page {
+        return println!("SKIPPED, nothing was tested: the next one needs vm.nr_hugepages above 0");
+    }
+    let file = file.unwrap();
+    let scene = Scene::new();
+    scene.send(move |state, qh, connection| {
+        // Half a page of the file.
+        let pool = state.shm().create_pool(file.as_fd(), HUGE_PAGE as i32 / 2, qh, ());
+        paint_from_what_is_gone(&file, &pool, state, qh, connection);
+    });
+    scene.expect_error("wl_shm", wl_shm::Error::InvalidFd as u32);
+}
+
+/// How the arguments for `program_start::starter()` begin that end up in [`run_replaced()`].
+pub const REPLACED: &str = "replaced-";
+
+const MIB: u64 = 1 << 20;
+
+/// Has the kernel refuse this thread memory of exactly this size, as if there was not enough. Files
+/// can still be mapped, and addresses without access.
+fn refuse_memory(size: u64) {
+    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD, BPF_RET, BPF_W};
+    #[cfg(target_pointer_width = "32")]
+    const MMAP: libc::c_long = libc::SYS_mmap2;
+    #[cfg(target_pointer_width = "64")]
+    const MMAP: libc::c_long = libc::SYS_mmap;
+    let statement = |code: u32, k: u32| libc::sock_filter { code: code as u16, jt: 0, jf: 0, k };
+    let load = |offset: usize| statement(BPF_LD | BPF_W | BPF_ABS, offset as u32);
+    // The lower half of an argument.
+    let argument = |number: usize| {
+        let half = if cfg!(target_endian = "big") { 4 } else { 0 };
+        load(std::mem::offset_of!(libc::seccomp_data, args) + 8 * number + half)
+    };
+    // Goes on if it holds, and else to the last line but one, which is `left` lines away.
+    let check = |test: u32, k: u32, left: u8| libc::sock_filter { jf: left, ..statement(BPF_JMP | test | BPF_K, k) };
+    let mut filter = [
+        load(std::mem::offset_of!(libc::seccomp_data, nr)),
+        check(BPF_JEQ, MMAP as u32, 7),
+        argument(1),
+        check(BPF_JEQ, size as u32, 5),
+        argument(2),
+        check(BPF_JSET, libc::PROT_WRITE as u32, 3),
+        argument(3),
+        check(BPF_JSET, libc::MAP_ANONYMOUS as u32, 1),
+        statement(BPF_RET | BPF_K, libc::SECCOMP_RET_ERRNO | libc::ENOMEM as u32),
+        statement(BPF_RET | BPF_K, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+    // SAFETY: the program and its filter live for the calls.
+    unsafe {
+        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+        assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &raw const program), 0);
+    }
+}
+
+/// Leaves this process as many more bytes of addresses.
+fn leave_addresses(bytes: u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let used = status.lines().find_map(|line| line.strip_prefix("VmSize:")).unwrap();
+    let kib: u64 = used.trim().trim_end_matches(" kB").parse().unwrap();
+    let limit = libc::rlimit { rlim_cur: (kib * 1024 + bytes) as libc::rlim_t, rlim_max: libc::RLIM_INFINITY };
+    // SAFETY: the limit is a valid one.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+}
+
+/// The cases that change what the process gets from the kernel.
+pub fn run_replaced(case: &str) {
+    let scene = Scene::new();
+    let file = memory_file(0, 192 * MIB).unwrap();
+    match case.strip_prefix(REPLACED).unwrap() {
+        "created" => {
+            refuse_memory(192 * MIB);
+            scene.send(move |state, qh, connection| {
+                let pool = state.shm().create_pool(file.as_fd(), 192 * MIB as i32, qh, ());
+                paint_from_what_is_gone(&file, &pool, state, qh, connection);
+            });
+            scene.expect_error("wl_shm", wl_shm::Error::InvalidFd as u32);
+        }
+        "resized" => {
+            refuse_memory(192 * MIB);
+            scene.send(move |state, qh, connection| {
+                let pool = state.shm().create_pool(file.as_fd(), MIB as i32, qh, ());
+                pool.resize(192 * MIB as i32);
+                paint_from_what_is_gone(&file, &pool, state, qh, connection);
+            });
+            scene.expect_error("wl_shm_pool", wl_shm::Error::InvalidFd as u32);
+        }
+        // There are addresses for the larger pool only once those of the smaller one are free.
+        "few-addresses" => {
+            let (keep, kept) = std::sync::mpsc::channel();
+            let shared = file.try_clone().unwrap();
+            scene.send(move |state, qh, _| {
+                let pool = state.shm().create_pool(shared.as_fd(), 128 * MIB as i32, qh, ());
+                keep.send(pool).unwrap();
+            });
+            let pool = kept.recv().unwrap();
+            leave_addresses(100 * MIB);
+            scene.send(move |_, _, _| pool.resize(192 * MIB as i32));
+            scene.expect_not_disturbed();
+        }
+        _ => panic!("no such case"),
+    }
+}
+
+/// Without the check, SIGBUS ends the process of this case, and of the next.
+pub fn that_cannot_be_replaced_end_only_the_client() {
+    run_starter("replaced-created", |_| {});
+}
+
+pub fn that_grow_until_they_cannot_be_replaced_end_only_the_client() {
+    run_starter("replaced-resized", |_| {});
+}
+
+pub fn checks_let_pools_grow_with_few_addresses() {
+    run_starter("replaced-few-addresses", |_| {});
 }
 
 /// The type the test client always offers.

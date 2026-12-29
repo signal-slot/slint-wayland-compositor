@@ -1,12 +1,18 @@
 #!/bin/sh
-# Builds the workspace and runs the protocol tests against the newest published Slint.
+# Builds the workspace and runs, against the newest published Slint, the protocol tests, the unit
+# tests of the library and the tests of examples/minimal and examples/launcher. None of them needs a
+# screen. Not run: the smoke test, and the tests with --features bind-wayland-display.
 #
 # Only slint, slint-build and i-slint-backend-testing are updated. Slint's internal crates require
 # each other with exact versions, so cargo moves them along; everything else stays as locked unless
 # the new Slint needs otherwise. Cargo.lock is put back on the way out.
 #
+# The build and each group of tests run whether or not one before them failed, and the end of the
+# output names those that did.
+#
 # Fails when the build or a test fails, when the newest published Slint is not what would be tested
 # (a new major version, or cargo holding the update back) and when the lock file lost prettyplease 0.3.
+# In the last two cases nothing is built or tested.
 # Needs curl and jq to ask crates.io for the newest versions.
 set -eu
 
@@ -92,6 +98,24 @@ case " $prettyplease" in
     *) fail "Cargo.lock should have prettyplease 0.3 and has '$prettyplease'; see CLAUDE.md" ;;
 esac
 
+failed=
+
+# Runs one group, and notes its name if it fails instead of ending the script.
+group() {
+    name=$1
+    shift
+    printf '\n== %s: %s\n' "$name" "$*"
+    "$@" || failed="$failed${failed:+, }$name"
+}
+
 # The examples import @wayland_compositor, so this covers experimental-module-builds as well.
-cargo build --workspace --locked
-cargo test --locked --test protocol
+group "build of the workspace" cargo build --workspace --locked
+group "protocol tests" cargo test --locked --test protocol
+group "unit tests of the library" cargo test --locked --lib
+# Each of the examples has several test programs: run all of them, also after one failed.
+group "tests of minimal" cargo test --locked --no-fail-fast -p minimal
+group "tests of launcher" cargo test --locked --no-fail-fast -p launcher
+
+echo
+[ -z "$failed" ] || fail "failed with the newest Slint: $failed"
+echo "All passed with the newest Slint."

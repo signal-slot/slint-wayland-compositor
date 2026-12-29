@@ -2,7 +2,8 @@
 //! the pointer: a compositor bound to a window on Slint's testing backend, which tells what
 //! cursor Slint gave it, and a real Wayland client that names its cursor in answer to motions.
 //! `resting_pointer/` has tests of what such a client hears of the pointer when windows change
-//! under it, and `resize_frames/` of what the frames show while it is resized, which take the same.
+//! under it, and `resize_frames/` of what the frames show while it is resized or has commits that
+//! take turns, which take the same.
 //!
 //! `cargo test -p minimal --test client_cursor` runs all of them, with `-- <part of a name>`
 //! only those whose name contains the argument.
@@ -38,6 +39,7 @@ use wayland_client::protocol::{
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fifo::v1::client::{wp_fifo_manager_v1::WpFifoManagerV1, wp_fifo_v1::WpFifoV1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 // Written by the build script, apart from the UI of the example.
@@ -90,6 +92,8 @@ struct Shared {
     heard: Mutex<Vec<Heard>>,
     /// Draw in this size now.
     size: Mutex<Option<(i32, i32)>>,
+    /// Draw in these sizes now, each to be applied once the one before had its frame.
+    queue: Mutex<Vec<(i32, i32)>>,
     /// The size of the last commit that answered a configure and was sent.
     committed: Mutex<(i32, i32)>,
     grab: Mutex<Option<Grab>>,
@@ -109,6 +113,7 @@ struct Client {
     xdg_surface: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     drags: Option<wl_data_device_manager::WlDataDeviceManager>,
+    fifos: Option<WpFifoManagerV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     serial: u32,
     size: (i32, i32),
@@ -132,6 +137,7 @@ impl Client {
             xdg_surface: None,
             toplevel: None,
             drags: None,
+            fifos: None,
             data_device: None,
             serial: 0,
             size: (WIDTH, HEIGHT),
@@ -154,7 +160,15 @@ impl Client {
             client.data_device = Some(drags.get_data_device(seat, &qh, ()));
             let pointer = client.seat.as_ref().expect("wl_seat").get_pointer(&qh, ());
             client.device = Some(client.shapes.as_ref().expect("cursor shapes").get_pointer(&pointer, &qh, ()));
+            let fifo = client.fifos.as_ref().expect("fifo").get_fifo(client.surface.as_ref().unwrap(), &qh, ());
             while queue.roundtrip(&mut client).is_ok() {
+                let sizes = std::mem::take(&mut *client.shared.queue.lock().unwrap());
+                for size in sizes {
+                    client.size = size;
+                    fifo.wait_barrier();
+                    fifo.set_barrier();
+                    client.draw(&qh);
+                }
                 if let Some(shape) = client.shared.now.lock().unwrap().take() {
                     client.name(shape);
                 }
@@ -224,6 +238,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
             "xdg_wm_base" => client.wm_base = Some(registry.bind(name, 1, qh, ())),
             "wl_seat" => client.seat = Some(registry.bind(name, 5, qh, ())),
             "wl_data_device_manager" => client.drags = Some(registry.bind(name, 3, qh, ())),
+            "wp_fifo_manager_v1" => client.fifos = Some(registry.bind(name, 1, qh, ())),
             "wp_cursor_shape_manager_v1" => client.shapes = Some(registry.bind(name, 1, qh, ())),
             _ => {}
         }
@@ -350,6 +365,8 @@ delegate_noop!(Client: wl_compositor::WlCompositor);
 delegate_noop!(Client: wl_shm_pool::WlShmPool);
 delegate_noop!(Client: WpCursorShapeManagerV1);
 delegate_noop!(Client: WpCursorShapeDeviceV1);
+delegate_noop!(Client: WpFifoManagerV1);
+delegate_noop!(Client: WpFifoV1);
 delegate_noop!(Client: ignore wl_shm::WlShm);
 delegate_noop!(Client: ignore wl_seat::WlSeat);
 delegate_noop!(Client: ignore wl_surface::WlSurface);
@@ -581,6 +598,10 @@ const TESTS: &[(&str, fn())] = &[
     ("another_window_comes_after_too_many_changes", resting_pointer::another_window_comes_after_too_many_changes),
     ("resize_opposite_corner_stays_in_every_frame", resize_frames::opposite_corner_stays_in_every_frame),
     ("resize_other_edges_show_the_size_at_once", resize_frames::other_edges_show_the_size_at_once),
+    ("resize_motion_before_the_request_counts", resize_frames::motion_before_the_request_counts),
+    ("resize_ends_during_slow_frames", resize_frames::resize_ends_during_slow_frames),
+    ("queued_commits_survive_slow_frames", resize_frames::queued_commits_survive_slow_frames),
+    ("queued_commits_go_on_without_frames", resize_frames::queued_commits_go_on_without_frames),
 ];
 
 fn main() {

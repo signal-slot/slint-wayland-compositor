@@ -512,13 +512,13 @@ pub fn is_with_a_submenu_while_the_button_is_down() {
     assert_eq!(submenus.keys_go_to(), "window");
 }
 
-/// Menus that open after the other window was activated, which the client can do as long as it has
-/// the pointer. The keys of a menu must not end up in a window of somebody else.
+/// Menus that open after the other window was activated, which the client can do once it is
+/// pressed again. The keys of a menu must not end up in a window of somebody else.
 pub fn is_with_menus_opened_while_another_window_is_active() {
     let mut submenus = Submenus::new(&[]);
     submenus.close(&[0]);
     submenus.menu.activate_second();
-    submenus.open(Some(SameAs(0)));
+    submenus.open(Some(NewPress));
     assert_eq!(submenus.keys_go_to(), "submenu");
     submenus.open(Some(SameAs(0)));
     assert_eq!(submenus.keys_go_to(), "third menu");
@@ -645,6 +645,159 @@ pub fn is_with_a_menu_opened_again_right_away() {
         submenus.close(&[2, 1]);
         assert_eq!(submenus.keys_go_to(), "window", "{case}");
     }
+}
+
+/// The user has turned to the other window since the press, by whatever way, and the pointer still
+/// rests on the first one. Its client opens a menu that nobody asked for.
+pub fn is_not_taken_by_a_client_used_before_the_other_window() {
+    type Way = fn(&Submenus);
+    let ways: [(&str, Way); 4] = [
+        ("activated by the UI", |submenus| submenus.menu.activate_second()),
+        ("activated with a token", |submenus| {
+            let first = &submenus.menu.first;
+            first.run(|state, qh| state.request_activation_token(qh, Some(state.keyboard_serial)));
+            submenus.menu.fixture.wait("a token", || first.log(|log| !log.activation_tokens.is_empty()));
+            let token = first.log(|log| log.activation_tokens[0].clone());
+            submenus.menu.second.run(move |state, _| state.activate(token));
+            submenus.menu.fixture.wait_for_toplevel("two", |t| t.activated);
+        }),
+        // The first window was pressed while that of a third program was the active one.
+        ("next after one that closed", |submenus| {
+            let fixture = &submenus.menu.fixture;
+            submenus.menu.activate_second();
+            let (third, three) = fixture.client_with_window("three", 200, 100, BLUE);
+            fixture.compositor.activate(three.id);
+            submenus.press_first();
+            third.run(|state, _| state.close());
+            fixture.wait_for_toplevel("two", |t| t.activated);
+        }),
+        ("activated while the button is down", |submenus| {
+            let compositor = &submenus.menu.fixture.compositor;
+            compositor.pointer_button(BTN_LEFT, true);
+            submenus.menu.activate_second();
+            compositor.pointer_button(BTN_LEFT, false);
+        }),
+    ];
+    for (name, turn_to_second) in ways {
+        println!("{name}");
+        let mut submenus = Submenus::new(&[]);
+        submenus.close(&[0]);
+        turn_to_second(&submenus);
+        assert_eq!(submenus.keys_go_to(), "second window", "{name}");
+        for popups_done in 1..=2 {
+            // In the window, and in the menu that was refused, which is still there.
+            submenus.open(Some(SameAs(0)));
+            assert_eq!(submenus.keys_go_to(), "second window", "{name}");
+            assert_eq!(submenus.popups_done(), popups_done, "{name}");
+        }
+        submenus.close(&[2, 1]);
+        // Moving the pointer is no reason either, but the next press is.
+        submenus.menu.fixture.compositor.pointer_motion(submenus.menu.one.id, 20.0, 20.0);
+        submenus.open(Some(LastEnter));
+        assert_eq!(submenus.keys_go_to(), "second window", "{name}");
+        submenus.close(&[3]);
+        submenus.press_first();
+        submenus.open(None);
+        assert_eq!(submenus.popups_done(), 3, "{name}");
+        let last = submenus.surfaces.last().copied();
+        assert_eq!(submenus.menu.type_a(), (TYPED.to_vec(), vec![]), "{name}");
+        assert_eq!(submenus.menu.first.log(|log| log.keyboard_entered.last().copied()), last, "{name}");
+    }
+}
+
+/// When the UI activates a window for a press in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Activated {
+    BeforePress,
+    AfterPress,
+    AfterRelease,
+    Never,
+}
+
+/// A right click or a tap on the first window, which was used before the second one.
+pub fn is_with_a_menu_for_a_press_in_a_window_that_was_not_active() {
+    use Activated::*;
+    for activated in [BeforePress, AfterPress, AfterRelease, Never] {
+        for (on_release, by_touch) in [(false, false), (true, false), (true, true)] {
+            // The pointer leaves with the finger. What is left of a tap is the active window.
+            if by_touch && activated == Never {
+                continue;
+            }
+            // The menu opens before the button goes up.
+            if !on_release && activated == AfterRelease {
+                continue;
+            }
+            let case = format!("activated: {activated:?}, on release: {on_release}, by touch: {by_touch}");
+            println!("{case}");
+            let mut submenus = Submenus::new(&[]);
+            submenus.close(&[0]);
+            submenus.menu.activate_second();
+            assert_eq!(submenus.keys_go_to(), "second window", "{case}");
+            let compositor = submenus.menu.fixture.compositor.clone();
+            let one = submenus.menu.one.id;
+            let button = if by_touch { BTN_LEFT } else { BTN_RIGHT };
+            let activate = |now: Activated| {
+                if now == activated {
+                    compositor.activate(one);
+                }
+            };
+            compositor.pointer_leave();
+            compositor.pointer_motion(one, 10.0, 10.0);
+            activate(BeforePress);
+            compositor.pointer_button(button, true);
+            activate(AfterPress);
+            if on_release {
+                compositor.pointer_button(button, false);
+                if by_touch {
+                    compositor.pointer_leave();
+                }
+                activate(AfterRelease);
+            }
+            submenus.menu.fixture.settle();
+            submenus.open(None);
+            assert_eq!(submenus.keys_go_to(), "submenu", "{case}");
+            compositor.pointer_button(button, false);
+            // By hovering, for the press that opened the menu.
+            submenus.open(Some(SameAs(1)));
+            assert_eq!(submenus.keys_go_to(), "third menu", "{case}");
+            assert_eq!(submenus.popups_done(), 0, "{case}");
+            submenus.close(&[2, 1]);
+            let active = if activated == Never { "second window" } else { "window" };
+            assert_eq!(submenus.keys_go_to(), active, "{case}");
+            // Opened again without another press.
+            submenus.open(Some(SameAs(1)));
+            assert_eq!(submenus.popups_done(), 0, "{case}");
+            assert_eq!(submenus.menu.type_a(), (TYPED.to_vec(), vec![]), "{case}");
+        }
+    }
+}
+
+/// The window that is activated after the press is of the same client, or is that of an on-screen
+/// keyboard, which never gets the keys.
+pub fn is_with_a_menu_after_activating_a_window_of_no_other_program() {
+    let mut submenus = Submenus::new(&[]);
+    submenus.close(&[0]);
+    submenus.menu.first.run(|state, qh| state.show(qh, "three", 100, 100, BLUE));
+    let three = submenus.menu.fixture.wait_for_toplevel("three", |t| !t.views.is_empty());
+    let typist = input_method_client(&submenus.menu.fixture);
+    typist.run(|state, qh| state.show(qh, "keys", 300, 80, BLUE));
+    let keys = submenus.menu.fixture.wait_for_toplevel("keys", |t| !t.views.is_empty());
+    let compositor = submenus.menu.fixture.compositor.clone();
+
+    submenus.menu.activate_second();
+    submenus.press_first();
+    compositor.activate(keys.id);
+    submenus.open(Some(SameAs(0)));
+    assert_eq!(submenus.keys_go_to(), "submenu");
+    submenus.close(&[1]);
+    assert_eq!(submenus.keys_go_to(), "second window");
+
+    compositor.activate(three.id);
+    submenus.open(Some(SameAs(0)));
+    assert_eq!(submenus.popups_done(), 0);
+    assert_eq!(submenus.menu.type_a(), (TYPED.to_vec(), vec![]));
+    let menu = submenus.surfaces.last().copied();
+    assert_eq!(submenus.menu.first.log(|log| log.keyboard_entered.last().copied()), menu);
 }
 
 pub fn leaves_the_submenu_of_an_input_method_open() {

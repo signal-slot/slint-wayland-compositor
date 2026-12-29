@@ -50,12 +50,29 @@ pub struct FrameWait {
     pub in_frame: bool,
     /// Since when a client has been waiting for a callback, if it is.
     since: Option<Duration>,
+    /// Until when a frame is still waited for, beyond the usual, see [`Self::put_off`].
+    put_off: Option<Duration>,
 }
 
 impl FrameWait {
     /// Notes whether callbacks are waiting at a time.
     pub fn note(&mut self, waiting: bool, now: Duration) {
         self.since = waiting.then(|| self.since.unwrap_or(now));
+    }
+
+    /// Waits for a frame a little longer, once, if it has been waited for as long as usual.
+    ///
+    /// Slint runs its timers before it renders. After a frame that took long to present, that much
+    /// time has passed although the next frame, which is what is waited for, is about to come. As
+    /// there is no telling whether one is, this is done only once.
+    ///
+    /// `waited` is for how long it has been. Neither a minimized toplevel nor one without frames to
+    /// wait for is put off.
+    pub fn put_off(&mut self, waited: Duration) {
+        // A little early, as `waited` may be measured a little later than what is due.
+        if self.put_off.is_none() && waited + Duration::from_millis(1) >= WITHOUT_FRAME {
+            self.put_off = self.since.map(|since| since + waited + TICK);
+        }
     }
 
     /// The one place that decides whether the callbacks are to be sent.
@@ -90,7 +107,8 @@ impl FrameWait {
         } else {
             Duration::ZERO
         };
-        self.since.map(|since| patience.saturating_sub(now.saturating_sub(since)))
+        let put_off = self.put_off.filter(|_| follows_rendering && !minimized).unwrap_or_default();
+        self.since.map(|since| (since + patience).max(put_off).saturating_sub(now))
     }
 }
 
@@ -209,6 +227,37 @@ mod tests {
             assert_eq!(due_in(ASKED + patience), Some(Duration::ZERO));
             assert_eq!(due_in(ASKED + patience + elapsed), Some(Duration::ZERO));
         }
+    }
+
+    #[test]
+    fn late_wait_is_put_off_once() {
+        let mut wait = waiting(true);
+        // It is not time yet.
+        wait.put_off(WITHOUT_FRAME / 2);
+        assert_eq!(wait.due_in(ASKED, true, false), Some(WITHOUT_FRAME));
+
+        let late = Duration::from_millis(120);
+        wait.put_off(late);
+        assert_eq!(wait.due_in(ASKED + late, true, false), Some(TICK));
+        assert!(wait.is_due(ASKED + late, Occasion::Rendered, true, false));
+        assert!(!wait.is_due(ASKED + late + TICK - STEP, Occasion::Timer, true, false));
+        // However late the next look is, Slint had its time to render.
+        for late in [late + TICK, late * 2] {
+            wait.put_off(late);
+            assert!(wait.is_due(ASKED + late, Occasion::Timer, true, false));
+        }
+    }
+
+    #[test]
+    fn nobody_is_put_off_who_waits_for_no_frame() {
+        let mut wait = waiting(false);
+        wait.put_off(WITHOUT_FRAME);
+        assert!(wait.is_due(ASKED + WITHOUT_FRAME, Occasion::Timer, false, false));
+        assert_eq!(wait.due_in(ASKED + WITHOUT_FRAME, true, true), Some(WHILE_MINIMIZED - WITHOUT_FRAME));
+        let late = WHILE_MINIMIZED * 2;
+        let mut wait = waiting(false);
+        wait.put_off(late);
+        assert!(wait.is_due(ASKED + late, Occasion::Timer, true, true));
     }
 
     #[test]

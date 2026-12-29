@@ -16,7 +16,7 @@ use smithay::backend::renderer::utils::{
 use smithay::backend::renderer::{buffer_type, BufferType};
 use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager,
-    PopupUngrabStrategy, Window,
+    PopupUngrabStrategy,
 };
 use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
 use smithay::input::pointer::{
@@ -36,8 +36,9 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward, CompositorClientState,
-    CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes, SurfaceData, TraversalAction,
+    add_pre_commit_hook, get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward,
+    Cacheable, CompositorClientState, CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes,
+    SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
@@ -56,7 +57,7 @@ use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTa
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ShellClient, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState,
-    XdgToplevelSurfaceData,
+    XdgToplevelSurfaceData, XdgToplevelSurfaceRoleAttributes,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
@@ -66,8 +67,8 @@ use smithay::wayland::viewporter::ViewporterState;
 use crate::activation::Activation;
 use crate::backlog::{is_behind, Backlog, HeldPointer, MAX_SCROLLED};
 use crate::buffer::{
-    attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, note_transforms,
-    shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
+    attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, is_small_enough,
+    note_transforms, shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
 use crate::dmabuf_requests::DmabufPlanes;
 use crate::drag_press::DragPress;
@@ -81,6 +82,7 @@ use crate::limits::{
     bound_applied_damage, forget_queued_commit, newly_applied_commits, PoolSums, QueuedCommits, Regions,
     SelectionDevices, ShmPools,
 };
+use crate::measured::MeasuredWindow;
 use crate::objects::{self, Objects};
 use crate::popup_grab::PointerGrabOfPopup;
 use crate::presentation::{track_surface, Presentation};
@@ -149,8 +151,8 @@ struct Source {
     shm: Option<ShmLayout>,
     /// The buffer if that was one on the GPU, whose texture the image borrows, unless it is a copy.
     gpu: Option<ObjectId>,
-    /// If the image is a copy of a part of that buffer, or upright unlike the buffer: what was
-    /// drawn, and what [`attached_buffers`] told then.
+    /// If the image is a copy of a part of that buffer, or upright unlike the buffer, or if that is
+    /// in NV12: what was drawn, and what [`attached_buffers`] told then.
     drawn: Option<(GpuPart, usize)>,
 }
 
@@ -166,7 +168,7 @@ struct ToplevelEntry {
     id: u32,
     /// The process on the other end of the connection the toplevel came through.
     pid: u32,
-    window: Window,
+    window: MeasuredWindow,
     /// The client may be an input method. Its toplevels are used while typing into others,
     /// so they never get the keyboard focus and never are the active one.
     input_method: bool,
@@ -216,6 +218,8 @@ struct ToplevelEntry {
     /// see `keep_size()`.
     drawn: Size<i32, Logical>,
     answered: Option<Size<i32, Logical>>,
+    /// What `keep_size()` has made of commits whose buffers may still be refused.
+    taken: Option<TakenSize>,
     frame: FrameWait,
     /// The surfaces of the views the UI knows, one for each row of its model.
     told_views: Vec<ObjectId>,
@@ -247,16 +251,85 @@ struct ResizeGrab {
 
 /// The button that a toplevel was resized with is up, but `ToplevelEntry::resize_edges` still count.
 struct ResizeSettling {
-    /// The last size the client was asked for, and until when it may draw in it.
+    /// The last size the client was asked for.
     size: Size<i32, Logical>,
+    /// The first configure with that size after which none of the resize has another, once it is
+    /// sent. An answer to it is one to the last size: the configure after the release often only
+    /// says that the resize is over, and the client may not have read it yet.
+    since: Option<Serial>,
+    /// The configure before that. A client that has answered it, or a later one, has none left with
+    /// another size, so the last size is not one it passes on its way when it draws in it.
+    preceding: Option<Serial>,
+    /// The last configure of the resize, once it is sent.
+    serial: Option<Serial>,
+    /// Until when the client may answer. Every answer to an older configure of the resize puts
+    /// this off, up to the limit.
     deadline: Duration,
-    /// It did. The UI is told this size until the edges go, whatever the client makes of it: a
-    /// size of its own must neither move the item nor hide the last step from it.
-    reached: bool,
-    /// The timer has seen that it did, or that the time is up. The edges go with the next tick:
+    limit: Duration,
+    /// The configures the client had acknowledged, and committed with, when it was last looked at.
+    seen: (Option<Serial>, Option<Serial>),
+    /// The size the resize came to, once the client has answered the last size. The UI is told
+    /// this one until the edges go, whatever the client makes of it: a size of its own must neither
+    /// move the item nor hide the last step from it.
+    reached: Option<Size<i32, Logical>>,
+    /// The timer has seen that it is, or that the time is up. The edges go with the next tick:
     /// the item moves by a change of the size in a `changed` callback, which Slint runs after its
     /// timers, and it has to find the edges then.
     over: bool,
+}
+
+/// A size `ToplevelEntry::keep_size()` has put in the place of the one that was asked for. It rests on
+/// an estimate of which surfaces will be shown (`State::counts()`), so this has what is needed to
+/// make up for it, see `ToplevelEntry::settle_size()`.
+#[derive(Clone, Copy)]
+struct TakenSize {
+    size: Size<i32, Logical>,
+    /// The size asked for, and that of the window, before the first of the commits.
+    asked: Size<i32, Logical>,
+    drawn: Size<i32, Logical>,
+}
+
+/// The size in the last configure of a toplevel, and the first of those in a row that have it.
+/// [`send_configure`] keeps it in the data of the surface.
+struct AskedSize {
+    size: Option<Size<i32, Logical>>,
+    since: Serial,
+    /// The configure before `since`.
+    preceding: Option<Serial>,
+    last: Serial,
+}
+
+/// The configure of a toplevel that a commit answers, and the size in that. smithay notes what is
+/// acknowledged when the commit is applied, which can be later (fifo-v1), so this goes through its
+/// queue with the commit.
+#[derive(Clone, Copy, Default)]
+struct AnsweredConfigure {
+    serial: Option<Serial>,
+    size: Option<Size<i32, Logical>>,
+}
+
+impl Cacheable for AnsweredConfigure {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        *self
+    }
+
+    fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+impl AnsweredConfigure {
+    /// Has to be called for every new surface.
+    fn track_surface(surface: &WlSurface) {
+        add_pre_commit_hook::<State, _>(surface, |_, _, surface| {
+            with_states(surface, |states| {
+                let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return };
+                let data = data.lock().unwrap();
+                let size = data.last_acked.as_ref().and_then(|state| state.size);
+                *states.cached_state.get::<Self>().pending() = Self { serial: data.configure_serial, size };
+            });
+        });
+    }
 }
 
 /// What Slint calls the Escape key.
@@ -266,10 +339,17 @@ const EDGE_TOP: u32 = 1;
 const EDGE_BOTTOM: u32 = 2;
 const EDGE_LEFT: u32 = 4;
 const EDGE_RIGHT: u32 = 8;
-/// How long a client has to draw in the size a resize ended with.
+/// How long a client has to draw in the size a resize ended with, from the release of the button
+/// and from each configure of the resize it answers after that.
 const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
+/// How long it has from the release at the most, however many it answers.
+const RESIZE_SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// How many [`Event::BufferRefused`] are kept while there is no handler.
 const MAX_KEPT_REFUSALS: usize = 64;
+/// How long a global stays at least that was withdrawn, for the clients that have not read that yet.
+const KEEP_WITHDRAWN_GLOBALS: Duration = Duration::from_secs(5);
+/// How many of them there are at the most, for a UI that goes from window to window faster than that.
+const MAX_WITHDRAWN_GLOBALS: usize = 8;
 /// How many names of presses are kept whose releases are still to come.
 const MAX_GONE_PRESSES: usize = 64;
 
@@ -316,11 +396,49 @@ impl ToplevelEntry {
         }
     }
 
-    /// Notes with a commit whether the client has drawn in the last size of a resize.
-    fn follow_settling(&mut self) {
-        let size = self.window.geometry().size;
-        if let Some(last) = &mut self.resize_settling {
-            last.reached |= size == last.size;
+    /// Notes how far the client is with the configures of a resize that has ended. Called with each
+    /// commit, before `keep_size()`, and by the timer, as a client that has the last size already
+    /// may acknowledge the last configure and draw nothing.
+    fn follow_settling(&mut self, now: Duration) {
+        let (size, before) = (self.window.geometry().size, self.drawn);
+        let toplevel = self.window.toplevel().expect("only xdg toplevels are tracked");
+        let Some(last) = self.resize_settling.as_mut().filter(|last| last.reached.is_none()) else { return };
+        let is_sent = !toplevel.has_pending_changes();
+        let (sent, run, acknowledged, answered, waits) = with_states(toplevel.wl_surface(), |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>().map(|data| data.lock().unwrap());
+            let acknowledged = data.as_ref().and_then(|data| data.configure_serial);
+            let sent = data.and_then(|data| data.pending_configures().last().map(|configure| configure.serial));
+            let mut commits = states.cached_state.get::<AnsweredConfigure>();
+            let answered = *commits.current();
+            let asked = states.data_map.get::<Mutex<AskedSize>>().map(|asked| asked.lock().unwrap());
+            let run = asked.filter(|asked| asked.size == Some(last.size)).map(|asked| (asked.since, asked.preceding));
+            (sent.or(acknowledged), run, acknowledged, answered, commits.pending().serial != answered.serial)
+        });
+        if let (None, Some((since, preceding))) = (last.since, run) {
+            (last.since, last.preceding) = (Some(since), preceding);
+        }
+        // It can wait for an answer of the UI to something else.
+        if last.serial.is_none() && is_sent {
+            last.serial = sent;
+        }
+        let is_from = |serial: Option<Serial>, first: Option<Serial>| {
+            serial.zip(first).is_some_and(|(serial, first)| serial.is_no_older_than(&first))
+        };
+        let is_last = |serial| is_from(serial, last.serial);
+        let has_last_size = |serial| is_from(serial, last.since.or(last.serial));
+        let has_no_other_left = |serial| has_last_size(serial) || is_from(serial, last.preceding);
+        if is_last(answered.serial) && answered.size != Some(last.size) {
+            // The UI has asked for another size since, or for none, and that is not to move the item.
+            last.reached = Some(before);
+        } else if size == last.size && (has_no_other_left(answered.serial) || has_last_size(acknowledged) && !waits) {
+            last.reached = Some(size);
+        }
+        // An answer in another size is not the end: some acknowledge first and draw later. But
+        // after the last configure there is none left whose answer could give more time.
+        let seen = std::mem::replace(&mut last.seen, (acknowledged, answered.serial));
+        let goes_on = |seen, now| seen != now && !is_last(seen);
+        if goes_on(seen.0, acknowledged) || goes_on(seen.1, answered.serial) {
+            last.deadline = (now + RESIZE_SETTLE_TIME).min(last.limit);
         }
     }
 
@@ -330,7 +448,7 @@ impl ToplevelEntry {
             return size;
         }
         match &self.resize_settling {
-            Some(last) if last.reached => last.size,
+            Some(ResizeSettling { reached: Some(size), .. }) => *size,
             _ => self.window.geometry().size,
         }
     }
@@ -353,7 +471,7 @@ impl ToplevelEntry {
         // Noted with every commit, whatever is made of it: a client that is asked for the size it
         // has already may acknowledge that and draw nothing.
         let before = std::mem::replace(&mut self.drawn, size);
-        let answered = &mut self.answered;
+        let (answered, taken) = (&mut self.answered, &mut self.taken);
         with_states(self.window.toplevel().expect("only xdg toplevels are tracked").wl_surface(), |states| {
             let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return };
             let mut data = data.lock().unwrap();
@@ -376,6 +494,8 @@ impl ToplevelEntry {
             let is_answer = *answered != Some(asked) && before != asked;
             *answered = Some(asked);
             if !is_answer && size != before {
+                let first = taken.filter(|taken| taken.size == asked);
+                *taken = Some(TakenSize { size, ..first.unwrap_or(TakenSize { size, asked, drawn: before }) });
                 *answered = Some(size);
                 told.size = Some(size);
                 if let Some(next) = data.server_pending.as_mut().filter(|next| next.size == Some(asked)) {
@@ -383,6 +503,51 @@ impl ToplevelEntry {
                 }
             }
         });
+    }
+
+    /// Called once it is known which surfaces of the window are shown. If the size `keep_size()` took
+    /// over is not what came of it, as a buffer was refused, the size the window really has takes its
+    /// place, or what was asked for before if the window is as large as it was.
+    fn settle_size(&mut self) {
+        let Some(taken) = self.taken.take() else { return };
+        let size = self.window.geometry().size;
+        let right = if size == taken.drawn { taken.asked } else { size };
+        if right == taken.size || size.w <= 0 || size.h <= 0 {
+            return;
+        }
+        if self.answered == Some(taken.size) {
+            self.answered = Some(right);
+        }
+        with_states(self.surface(), |states| {
+            let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return };
+            let mut data = data.lock().unwrap();
+            // A configure that has gone out with that size already is followed by another one, which
+            // `send_frames()` sends.
+            let is_sent = data.pending_configures().last().is_some_and(|sent| sent.state.size == Some(taken.size));
+            if is_sent && data.server_pending.is_none() {
+                data.server_pending = Some(data.current_server_state().clone());
+            }
+            let XdgToplevelSurfaceRoleAttributes { last_acked, server_pending, .. } = &mut *data;
+            for state in [last_acked, server_pending].into_iter().flatten() {
+                if state.size == Some(taken.size) {
+                    state.size = Some(right);
+                }
+            }
+        });
+    }
+
+    /// The window turned out to have another size than was estimated with the last commit, before the
+    /// UI was told of either. What was noted meanwhile goes by the real one from now on; for the size
+    /// that is asked for see `settle_size()`. One that was filled in waits for the UI, and is filled in
+    /// anew by the timer if that gives no answer.
+    fn correct_size(&mut self, estimated: Size<i32, Logical>, size: Size<i32, Logical>) {
+        if let Some((before, _)) = self.size_before_filling.as_mut().filter(|(before, _)| *before == estimated) {
+            *before = size;
+        }
+        // It did not get to the last size of a resize after all, or not to that of its own.
+        if let Some(last) = self.resize_settling.as_mut().filter(|last| last.reached == Some(estimated)) {
+            last.reached = None;
+        }
     }
 }
 
@@ -410,6 +575,9 @@ pub struct State {
     pub idle: IdleInhibit,
     primary_selection_state: PrimarySelectionState,
     shm_state: ShmState,
+    /// Whether clients may make buffers in NV12 in shared memory, see `crate::buffer::nv12_shm`.
+    /// Nothing sets it yet, as the format is not listed for them.
+    pub nv12_in_shm: bool,
     /// The pools of shared memory of the clients, see `crate::limits`.
     pub shm_pools: ShmPools,
     seat_state: SeatState<State>,
@@ -438,9 +606,18 @@ pub struct State {
 
     dmabuf_state: DmabufState,
     dmabuf_global: Option<DmabufGlobal>,
+    /// Those from before, the oldest first, and when they were withdrawn. A client may bind one that it
+    /// has not read the end of, and would be disconnected if it did not exist anymore.
+    withdrawn_globals: Vec<(DmabufGlobal, Duration)>,
     /// What clients are told about the dmabufs that are taken. It outlives the global, as those
-    /// who have bound that may still ask.
+    /// who have bound that may still ask. Nobody can ask where the device is unknown.
     pub dmabuf_feedback: Option<DmabufFeedback>,
+    /// It was printed why there are no dmabufs.
+    dmabufs_reported: bool,
+    /// Whether clients are offered dmabufs in NV12, or why not.
+    pub nv12_in_dmabufs: Result<(), String>,
+    /// It was printed why only NV12 is missing.
+    nv12_reported: bool,
     /// Present while Slint renders in a way that can show buffers on the GPU.
     importer: Option<GpuImporter>,
     /// Why clients cannot hand over buffers on the GPU.
@@ -501,6 +678,10 @@ pub struct State {
     pub fifo: Fifo,
     /// The UI has to be told about the drag or its icon.
     drag_changed: bool,
+    /// A drag began, so where it is has to be told once the UI knows that.
+    drag_started: bool,
+    /// The position of the drag the UI was told last.
+    told_drag_position: Option<(f32, f32)>,
     /// Where the pointer was last reported in the window of the UI, if the UI told where
     /// the item is that it was reported for.
     pointer_position: Option<(f32, f32)>,
@@ -536,6 +717,8 @@ pub struct State {
     /// then has no grab of its own: see `detach_press()`. Until the button is up, or the press
     /// becomes a move or resize.
     menu_press: Option<(Serial, u32)>,
+    /// The serial of that press, in a menu or not, for as long: see `press_named_by()`.
+    press_serial: Option<Serial>,
     /// Who may open a menu because of the pointer.
     used_with_pointer: crate::popups::UsedWithPointer,
     /// The toplevel the pointer was taken from for a move or resize, until the pointer is
@@ -577,6 +760,15 @@ pub struct State {
     /// Surfaces whose buffer is not shown, and why. Those that did not fit into the limit
     /// are tried again when there is room.
     refused: HashMap<ObjectId, (WlSurface, RefusalReason)>,
+    /// Surfaces with a buffer on the GPU that is not shown for another reason: it got no texture, or
+    /// is in NV12 and could not be converted. The UI is told no reason, and only another commit helps.
+    unshown: HashSet<ObjectId>,
+    /// The toplevels with surfaces that may count differently now for the size of their window, see
+    /// [`State::measure_again`].
+    to_measure: HashSet<u32>,
+    /// The clients that have destroyed a surface or taken one out of its window, see
+    /// [`State::measure_after_removal`].
+    removed_from: HashSet<ClientId>,
     /// There is more room for shm buffers than there was.
     shm_freed: bool,
     /// How much memory the buffers on the GPU may take, at four bytes per pixel.
@@ -652,7 +844,9 @@ impl State {
             single_pixel_buffer_state: SinglePixelBufferState::new::<State>(dh),
             idle: IdleInhibit::new(dh),
             primary_selection_state,
-            shm_state: ShmState::new::<State>(dh, SHM_FORMATS),
+            // With the format NV12 gets to smithay as, which `crate::requests` does not list.
+            shm_state: ShmState::new::<State>(dh, SHM_FORMATS.into_iter().chain([crate::buffer::nv12_shm::STAND_IN])),
+            nv12_in_shm: false,
             shm_pools: ShmPools::default(),
             data_device_state,
             selection_sources: Default::default(),
@@ -672,7 +866,11 @@ impl State {
             resize: None,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
+            withdrawn_globals: Vec::new(),
             dmabuf_feedback: None,
+            dmabufs_reported: false,
+            nv12_in_dmabufs: Err("Slint has not started to render".into()),
+            nv12_reported: false,
             importer: None,
             gpu_unavailable: Some("Slint has not started to render".into()),
             rendering: false,
@@ -699,6 +897,8 @@ impl State {
             presentation: Presentation::new(dh),
             fifo: Fifo::new(dh),
             drag_changed: false,
+            drag_started: false,
+            told_drag_position: None,
             pointer_position: None,
             pointer_over: None,
             pointer_origins: [None, None],
@@ -711,6 +911,7 @@ impl State {
             buttons_down: HashSet::new(),
             pressed_toplevel: None,
             menu_press: None,
+            press_serial: None,
             used_with_pointer: Default::default(),
             pointer_taken_from: None,
             held_pointer: None,
@@ -729,6 +930,9 @@ impl State {
             shm_memory: ShmMemory::default(),
             shm_memory_limit: DEFAULT_SHM_MEMORY_LIMIT,
             refused: HashMap::new(),
+            unshown: HashSet::new(),
+            to_measure: HashSet::new(),
+            removed_from: HashSet::new(),
             shm_freed: false,
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
             gpu_freed: false,
@@ -769,6 +973,121 @@ impl State {
             root = find_popup_root_surface(&popup).ok()?;
         }
         self.toplevels.iter().find(|t| *t.surface() == root).map(|t| t.id)
+    }
+
+    /// Measures the window a surface is in anew, if that is a toplevel. Without a window geometry it
+    /// is as large as all of its surfaces, and desynchronized ones move and change without a commit of
+    /// the window. Those that are not shown are left out, see [`State::counts`].
+    pub fn update_bounds(&mut self, surface: &WlSurface) {
+        let root = root_surface(surface);
+        let Some(index) = self.toplevels.iter().position(|t| *t.surface() == root) else { return };
+        let bounds = crate::popup_order::counted_bounds(&root, |surface, states| self.counts(surface, states));
+        self.toplevels[index].window.set_bounds(bounds);
+    }
+
+    /// Whether a subsurface counts for the size of its window or popup, and for where that begins:
+    /// if it is shown, or is about to be. Of a buffer that was just committed that is an estimate, as
+    /// it is converted only later, but the size is needed with the commit (`keep_size()`). One that
+    /// waits for its texture counts from the start, or the window would change its size again with
+    /// the next frame, but not if the buffer before was not shown: this one may well not be, either.
+    fn counts(&self, surface: &WlSurface, states: &SurfaceData) -> bool {
+        let id = surface.id();
+        if !self.committed.1.contains(&id) {
+            return self.waits_for_texture(surface) || self.images.contains_key(&id);
+        }
+        let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return false };
+        let data = data.lock().unwrap();
+        let Some(buffer) = data.buffer() else { return false };
+        match buffer_type(buffer) {
+            Some(BufferType::Shm) => {
+                let size = shm_layout(&data).and_then(|layout| layout.bytes()).filter(|_| is_small_enough(buffer));
+                // Others may be about to need less, as with the same commit, so what they take now says
+                // little. One that is refused after all is taken out by `measure_again()`, and
+                // `settle_size()` puts the size that is asked for right. If it was refused before, it may
+                // well be again.
+                let others = if self.refused.contains_key(&id) { self.shm_memory.of_others(surface) } else { 0 };
+                size.is_some_and(|size| others.saturating_add(size) <= self.shm_memory_limit)
+            }
+            Some(BufferType::SinglePixel) => true,
+            _ => self.importer.is_some() && !self.cannot_be_seen(surface),
+        }
+    }
+
+    /// Measures the windows anew in which a surface is shown now that was not, or the other way
+    /// round. No client has changed its size by that, so `keep_size()` must not take it for one that
+    /// did with the next commit.
+    ///
+    /// `after_commit` says that this is about what was just committed: the size from before is then
+    /// an estimate that was wrong.
+    fn measure_again(&mut self, after_commit: bool) {
+        for id in std::mem::take(&mut self.to_measure) {
+            let Some(entry) = self.entry(id) else { continue };
+            let (surface, before) = (entry.surface().clone(), entry.window.geometry());
+            self.update_bounds(&surface);
+            let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { continue };
+            let now = entry.window.geometry();
+            if now == before {
+                continue;
+            }
+            if entry.drawn == before.size {
+                entry.drawn = now.size;
+            }
+            if after_commit {
+                entry.correct_size(before.size, now.size);
+                if let Some(grab) = self.resize.as_mut().filter(|grab| grab.id == id) {
+                    if grab.initial_size == before.size {
+                        grab.initial_size = now.size;
+                    }
+                }
+            }
+            self.dirty.insert(id);
+            // The pointer is told relative to where the window begins.
+            self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
+        }
+    }
+
+    /// Notes that a client has destroyed a surface or the role of a subsurface, which may have made
+    /// one of its windows smaller without a commit.
+    pub fn surface_removed(&mut self, client: ClientId) {
+        self.removed_from.insert(client);
+    }
+
+    /// Measures the windows of the clients that have destroyed a surface or a subsurface. Which
+    /// window that was in cannot be told anymore. The client has changed the size itself, so unlike
+    /// in `measure_again()` it is left to `keep_size()` to see that with the next commit.
+    #[allow(clippy::mutable_key_type)] // neither the hash nor `==` of an id read what can change
+    fn measure_after_removal(&mut self) {
+        let clients = std::mem::take(&mut self.removed_from);
+        if clients.is_empty() {
+            return;
+        }
+        let is_of_them = |surface: &WlSurface| surface.client().is_some_and(|client| clients.contains(&client.id()));
+        let windows = self.toplevels.iter().filter(|entry| is_of_them(entry.surface()));
+        let windows: Vec<_> = windows.map(|t| (t.id, t.surface().clone(), t.window.geometry())).collect();
+        for (id, surface, before) in windows {
+            self.update_bounds(&surface);
+            if self.entry(id).is_some_and(|entry| entry.window.geometry() != before) {
+                self.dirty.insert(id);
+                // The pointer is told relative to where the window begins.
+                self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
+            }
+        }
+    }
+
+    /// Measures again what was just converted or got its texture, and has the sizes that clients are
+    /// asked for follow, except for windows with surfaces that still wait for either.
+    fn settle_sizes(&mut self) {
+        self.measure_again(true);
+        let settled = |entry: &&ToplevelEntry| entry.taken.is_some() && !entry.holds_pictures;
+        let mut settled: Vec<u32> = self.toplevels.iter().filter(settled).map(|entry| entry.id).collect();
+        if settled.is_empty() {
+            return;
+        }
+        let waiting: HashSet<u32> = self.pending_imports.iter().filter_map(|s| self.toplevel_of(s)).collect();
+        settled.retain(|id| !waiting.contains(id));
+        for entry in self.toplevels.iter_mut().filter(|entry| settled.contains(&entry.id)) {
+            entry.settle_size();
+        }
     }
 
     /// Where a popup is to be, relative to the window geometry of its parent. If the UI told where
@@ -880,9 +1199,10 @@ impl State {
         self.mark_all_dirty();
         self.cursor_changed = true;
         self.drag_changed = true;
-        // It gets as long to answer as the one before had.
+        // It gets as long to answer, and to save the size from before, as the one before had.
         for entry in &mut self.toplevels {
             entry.unanswered = entry.unanswered.map(|_| false);
+            entry.size_before_filling = entry.size_before_filling.map(|(size, _)| (size, false));
         }
         self.refresh();
         if self.dragging {
@@ -1022,8 +1342,8 @@ impl State {
             CursorImageStatus::Surface(surface) => {
                 let Some(shown @ (_, image)) = self.images.get(&surface.id()) else {
                     // A picture that is not shown must not take the pointer away.
-                    let refused = self.refused.contains_key(&surface.id());
-                    return if refused { Cursor::Named("default") } else { Cursor::Hidden };
+                    let unseen = self.cannot_be_seen(surface);
+                    return if unseen { Cursor::Named("default") } else { Cursor::Hidden };
                 };
                 with_states(surface, |states| {
                     let hotspot = states
@@ -1118,6 +1438,10 @@ impl State {
         if std::mem::take(&mut self.drag_changed) {
             self.queue(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
         }
+        if std::mem::take(&mut self.drag_started) && self.dragging {
+            // The pointer may not move for a while.
+            self.tell_drag_position();
+        }
         if std::mem::take(&mut self.all_dirty) {
             self.dirty.extend(self.toplevels.iter().map(|t| t.id));
         }
@@ -1169,11 +1493,26 @@ impl State {
             self.queue(Event::InputMethodConnectedChanged(connected));
         }
         self.note_gone_driver_buffers();
+        self.answer_without_content();
+    }
+
+    /// Tells toplevels that still have no content at the end of the turn what they asked to be. The
+    /// UI does not know them, so nobody else answers, and a client may take the size it has been
+    /// told by the end of its next round trip for that of its first content, as SDL 2 does. What is
+    /// asked for along with the first content waits for the UI: it has content by now.
+    fn answer_without_content(&mut self) {
+        for entry in self.toplevels.iter_mut().filter(|entry| !entry.mapped) {
+            entry.unanswered = None;
+            // For a client that is behind, `send_frames()` does it.
+            if entry.toplevel().is_initial_configure_sent() && !is_behind(entry.surface()) {
+                entry.send_pending_configure(self.output_size);
+            }
+        }
     }
 
     /// Keys and the pointer must not go on into what cannot be seen, because its buffer is
-    /// refused: a window hands the focus on, like one that is minimized, and a menu is closed. A
-    /// press, move or resize ends with the item that got it.
+    /// refused or cannot be shown: a window hands the focus on, like one that is minimized, and a
+    /// menu is closed. A press, move or resize ends with the item that got it.
     ///
     /// Handing on the focus configures windows, and a client can have that again and again. It
     /// cannot be ended here, see [`State::limit_configures_of_client`]: its next commit is.
@@ -1181,7 +1520,7 @@ impl State {
         let gone: Vec<u32> = self
             .toplevels
             .iter()
-            .filter(|entry| entry.announced && self.refused.contains_key(&entry.surface().id()))
+            .filter(|entry| entry.announced && self.cannot_be_seen(entry.surface()))
             .map(|entry| entry.id)
             .collect();
         for entry in self.toplevels.iter_mut().filter(|entry| gone.contains(&entry.id)) {
@@ -1196,15 +1535,20 @@ impl State {
         }
     }
 
+    /// Whether the last buffer of a surface that was looked at is not shown, be it refused or not.
+    fn cannot_be_seen(&self, surface: &WlSurface) -> bool {
+        self.refused.contains_key(&surface.id()) || self.unshown.contains(&surface.id())
+    }
+
     /// Closes the menu that has a grab if it cannot be seen, or what it is a menu of.
     fn close_refused_menu(&mut self) {
-        if self.refused.is_empty() {
+        if self.refused.is_empty() && self.unshown.is_empty() {
             return;
         }
         let Some(popup) = self.open_menu() else { return };
-        // From the menu that has the keyboard down to the window, until something is refused.
+        // From the menu that has the keyboard down to the window, until something cannot be seen.
         let Some(mut part) = popup.current_grab() else { return };
-        while !self.refused.contains_key(&part.id()) {
+        while !self.cannot_be_seen(&part) {
             let parent = match self.popups.find_popup(&part) {
                 Some(PopupKind::Xdg(menu)) => menu.get_parent_surface(),
                 _ => None,
@@ -1277,7 +1621,7 @@ impl State {
         let (popup, location) =
             PopupManager::popups_for_surface(entry.surface()).find(|(popup, _)| popup.wl_surface() == surface)?;
         // The same as in describe(), which places what the popup shows.
-        Some((entry.id, location - crate::popup_order::popup_geometry(&popup).loc))
+        Some((entry.id, location - crate::popup_order::popup_geometry(&popup, |s, states| self.counts(s, states)).loc))
     }
 
     /// What the UI is told about a toplevel, and the surface of each of its views.
@@ -1296,7 +1640,7 @@ impl State {
         };
         self.collect_views(surface, Point::default() - geometry.loc, false, &mut add);
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
-            let origin = location - crate::popup_order::popup_geometry(&popup).loc;
+            let origin = location - crate::popup_order::popup_geometry(&popup, |s, states| self.counts(s, states)).loc;
             self.collect_views(popup.wl_surface(), origin, true, &mut add);
         }
         let input = self.input_area(entry);
@@ -1364,14 +1708,14 @@ impl State {
                 }
             }
         });
-        add_subsurface_input(surface, Point::default() - geometry.loc, &mut input);
+        let is_shown = |s: &WlSurface| self.images.contains_key(&s.id());
+        add_subsurface_input(surface, Point::default() - geometry.loc, is_shown, &mut input);
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
-            let popup_geometry = crate::popup_order::popup_geometry(&popup);
+            let popup_geometry = crate::popup_order::popup_geometry(&popup, |s, states| self.counts(s, states));
             let origin = location - popup_geometry.loc;
             // Only as far as there is something to see of it, and that within the limits, as
             // popups in popups can get ever further away.
-            let shown =
-                crate::popup_order::shown_bounds(popup.wl_surface(), origin, |s| self.images.contains_key(&s.id()));
+            let shown = crate::popup_order::shown_bounds(popup.wl_surface(), origin, is_shown);
             let area = Rectangle::new(location, popup_geometry.size);
             if let Some(area) = shown.and_then(|shown| area.intersection(shown)).and_then(within_limits) {
                 input = input.merge(area);
@@ -1414,9 +1758,12 @@ impl State {
 
     /// Whether a surface shows a buffer on the GPU that gets its texture when Slint renders. One that
     /// waited and then got a buffer in shared memory is still in `pending_imports`, but not in
-    /// `gpu_buffers`.
+    /// `gpu_buffers`. One whose buffer before was not shown does not count as waiting: this one may well
+    /// not be shown, either, and a row that comes and goes with every commit helps nobody.
     fn waits_for_texture(&self, surface: &WlSurface) -> bool {
-        self.gpu_buffers.contains_key(&surface.id()) && self.pending_imports.contains(surface)
+        self.gpu_buffers.contains_key(&surface.id())
+            && self.pending_imports.contains(surface)
+            && !self.cannot_be_seen(surface)
     }
 
     /// Hands out the surfaces of a surface tree, bottom most first.
@@ -1465,6 +1812,10 @@ impl State {
     /// Sets how much the copies of all shm buffers may take. With less room than is in
     /// use, the largest buffers go first; they come back when there is room again.
     pub fn set_shm_memory_limit(&mut self, bytes: usize) {
+        // Nothing changes, and a UI that sets this in every event has to come to rest.
+        if bytes == self.shm_memory_limit {
+            return;
+        }
         let more = bytes > self.shm_memory_limit;
         self.shm_memory_limit = bytes;
         let used = self.shm_memory.total();
@@ -1479,6 +1830,8 @@ impl State {
             self.cursor_changed |= self.is_cursor(&surface);
         }
         self.mark_all_dirty();
+        self.to_measure.extend(self.toplevels.iter().map(|t| t.id));
+        self.measure_again(false);
         // What is not shown anymore does not keep the pointer.
         self.look_under_pointer = true;
         // Dropping a large buffer can make room for a smaller one that was refused before.
@@ -1543,6 +1896,7 @@ impl State {
                 self.cursor_changed |= self.is_cursor(&surface);
             }
         }
+        self.measure_again(false);
     }
 
     /// Remembers the surfaces of a tree that was committed for [`State::convert_committed`].
@@ -1583,6 +1937,8 @@ impl State {
     /// Converts the buffers of the surfaces that were committed into images. smithay releases
     /// a buffer when a commit replaces it, so those that are converted are still held.
     fn convert_committed(&mut self) {
+        // As with a commit, before it is known what comes of the buffers.
+        self.measure_after_removal();
         let (surfaces, known) = &mut self.committed;
         let mut surfaces = std::mem::take(surfaces);
         surfaces.retain(|surface| known.remove(&surface.id()));
@@ -1599,6 +1955,7 @@ impl State {
         for surface in surfaces {
             self.update_image(&surface);
         }
+        self.settle_sizes();
     }
 
     /// Returns those of the surfaces that are to be converted now. The others stay in `committed`:
@@ -1628,6 +1985,7 @@ impl State {
                 due.push(surface);
             } else {
                 entry.holds_pictures = true;
+                self.keep_held_buffer(&surface);
                 self.committed.1.insert(surface.id());
                 self.committed.0.push(surface);
             }
@@ -1640,15 +1998,50 @@ impl State {
         due
     }
 
-    /// The picture in shared memory that is to take the place of one a surface shows, if there is
-    /// one. A surface that shows nothing yet, or something else, has none to hold on to.
+    /// Has a buffer on the GPU whose picture is held back stay until that is drawn, also if its client
+    /// destroys it before.
+    fn keep_held_buffer(&mut self, surface: &WlSurface) {
+        let Some(importer) = &self.importer else { return };
+        let content = with_renderer_surface_state(surface, |data| {
+            let buffer = data.buffer()?;
+            let on_gpu = !matches!(buffer_type(buffer), Some(BufferType::Shm | BufferType::SinglePixel));
+            on_gpu.then(|| importer.content_of(buffer.id()))
+        });
+        let content = content.flatten();
+        let before = match &content {
+            Some(content) => self.gpu_buffers.insert(surface.id(), content.clone()),
+            None => self.gpu_buffers.remove(&surface.id()),
+        };
+        // Only a frame frees one that was held back before and is not needed anymore. This is called in
+        // every `refresh()` while the picture waits, so for the same buffer again each frame would ask
+        // for the next.
+        let replaced = before.filter(|before| content.as_ref() != Some(before));
+        self.needs_redraw |= replaced.is_some_and(|replaced| self.dead_buffers.contains(&replaced));
+    }
+
+    /// The picture that is to take the place of one a surface shows, if there is one and it takes
+    /// work: if what is shown was converted from shared memory, or drawn from a buffer on the GPU. A
+    /// surface that shows nothing yet, or something else, has none to hold on to.
     fn newer_picture(&self, surface: &WlSurface) -> Option<NewerPicture> {
         let (seen, _) = self.images.get(&surface.id())?;
-        let before = seen.shm?;
         with_states(surface, |states| {
             let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
+            let is_new = seen.commit != Some(data.current_commit());
+            if seen.drawn.is_some() {
+                let buffer = data.buffer()?;
+                if matches!(buffer_type(buffer), Some(BufferType::SinglePixel)) {
+                    return None;
+                }
+                // Of a buffer that has no texture yet it is not known what is to be drawn, but it is
+                // another one then. Nor is it known whether that takes less memory.
+                let importer = self.importer.as_ref()?;
+                let part = importer.part_to_draw(&importer.content_of(buffer.id()), &data);
+                let is_new = is_new || part.map(|part| (part, attached_buffers(states))) != seen.drawn;
+                return is_new.then_some(NewerPicture::AsLarge);
+            }
+            let before = seen.shm?;
             let layout = shm_layout(&data)?;
-            let is_newer = layout != before || seen.commit != Some(data.current_commit());
+            let is_newer = layout != before || is_new;
             let is_smaller = layout.bytes() < before.bytes();
             is_newer.then_some(if is_smaller { NewerPicture::Smaller } else { NewerPicture::AsLarge })
         })
@@ -1711,11 +2104,10 @@ impl State {
                 // though, so it has to be told.
                 let mut image = match importer {
                     Some(importer) if *rendering => {
-                        let image = importer.import(buffer);
-                        if image.is_some() {
+                        if importer.import(buffer) {
                             gpu_buffers.insert(id.clone(), content.clone());
                         }
-                        image
+                        importer.image(&content)
                     }
                     Some(importer) => {
                         *needs_redraw = true;
@@ -1725,7 +2117,7 @@ impl State {
                     None => None,
                 };
                 if let Some(importer) = importer {
-                    // Only of a surface that does not show all of its buffer the way it is.
+                    // Only of a surface that does not show all of its buffer the way it is, or NV12.
                     let part = importer.part_to_draw(&content, &data);
                     source.drawn = part.map(|part| (part, attached_buffers(states)));
                     if source.drawn.is_some() && images.get(&id).is_some_and(|(seen, _)| *seen == source) {
@@ -1755,7 +2147,11 @@ impl State {
                                 return Some(Err(reason));
                             }
                             // Shown whole and the way it is, which is better than nothing.
-                            Err(None) => source.drawn = None,
+                            Err(None) if image.is_some() => source.drawn = None,
+                            // Nothing else can be shown of NV12: as if the import had failed.
+                            Err(None) => {
+                                gpu_buffers.remove(&id);
+                            }
                         }
                     }
                 }
@@ -1796,20 +2192,31 @@ impl State {
                 None
             }
         });
-        match shown {
-            Some(Err(reason)) => self.refuse(surface, reason),
-            Some(Ok(())) => {
-                self.refused.remove(&surface.id());
+        if let Some(shown) = shown {
+            self.unshown.remove(&surface.id());
+            match shown {
+                Err(reason) => self.refuse(surface, reason),
+                Ok(()) => {
+                    self.refused.remove(&surface.id());
+                    if self.importer.is_some() && !self.images.contains_key(&surface.id()) && has_content(surface) {
+                        self.unshown.insert(surface.id());
+                    }
+                }
             }
-            None => {}
         }
         self.forget_unused_copies(&surface.id());
-        // A popup takes the pointer only while it is shown, and this can change without a
+        // A popup or subsurface takes the pointer only while it is shown, and this can change without a
         // commit: its texture was made, or there is room for it again. Only for the toplevel the
         // pointer is on: the first image of the icon of a drag, say, would otherwise have the drag
         // told of its target before the pointer moved.
-        if was_shown != self.images.contains_key(&surface.id()) {
-            let toplevel = self.toplevel_of(surface);
+        let is_shown = self.images.contains_key(&surface.id());
+        if was_shown && is_shown {
+            return;
+        }
+        // Also if it was not shown before either: it may have counted until now.
+        let toplevel = self.toplevel_of(surface);
+        self.to_measure.extend(toplevel);
+        if was_shown != is_shown {
             self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| toplevel == Some(over));
         }
     }
@@ -1839,18 +2246,55 @@ impl State {
             }
         };
 
-        let dmabuf = importer.dmabuf_support().and_then(|(device, formats)| self.offer_dmabufs(device, formats));
+        let dmabuf = importer.dmabuf_support().and_then(|support| {
+            self.offer_dmabufs(support.device, support.formats)?;
+            Ok(support.nv12)
+        });
+        self.nv12_in_dmabufs = dmabuf.clone().flatten();
+        let dmabuf = dmabuf.map(|_| ());
         let driver = importer.bind_wayland_display(&self.display_handle);
-        self.gpu_unavailable = match (dmabuf, driver) {
-            (Err(dmabuf), Err(driver)) => Some(format!("no dmabufs ({dmabuf}), no protocol of the driver ({driver})")),
-            _ => None,
-        };
+        if let Some(message) = self.note_gpu_support(dmabuf, driver) {
+            eprintln!("slint-wayland-compositor: {message}");
+        }
         importer.set_memory_limit(self.gpu_memory_limit);
         self.importer = Some(importer);
     }
 
-    /// Creates the global of linux-dmabuf.
-    pub fn offer_dmabufs(&mut self, device: libc::dev_t, formats: Vec<Format>) -> Result<(), String> {
+    /// Notes whether clients can hand over buffers on the GPU in one of the two ways. Returns what is
+    /// to be printed, once: `gpu_unavailable` tells only if they can in neither, and nothing else tells
+    /// of what is missing beside something that works. [`Self::nv12_in_dmabufs`] has to be known before.
+    ///
+    /// Where NV12 is all that is offered and the driver has no protocol, this counts as buffers on the
+    /// GPU, as clients can use them for video then. Those that draw in RGB use shared memory all the same.
+    pub fn note_gpu_support(&mut self, dmabuf: Result<(), String>, driver: Result<(), String>) -> Option<String> {
+        let (unavailable, message) = match (dmabuf, driver) {
+            (Err(dmabuf), Err(driver)) => {
+                (Some(format!("no dmabufs ({dmabuf}), no protocol of the driver ({driver})")), None)
+            }
+            (Err(dmabuf), Ok(())) if !self.dmabufs_reported => {
+                self.dmabufs_reported = true;
+                (None, Some(format!("clients cannot use linux-dmabuf, only the protocol of the driver: {dmabuf}")))
+            }
+            (Ok(()), _) => {
+                let missing = self.nv12_in_dmabufs.as_ref().err().filter(|_| !self.nv12_reported);
+                let message =
+                    missing.map(|reason| format!("clients cannot use linux-dmabuf for video (NV12): {reason}"));
+                self.nv12_reported |= message.is_some();
+                (None, message)
+            }
+            (Err(_), Ok(())) => (None, None),
+        };
+        self.gpu_unavailable = unavailable;
+        message
+    }
+
+    /// Creates the global of linux-dmabuf. Without a device that is version 3, the last that does not
+    /// have to name one.
+    pub fn offer_dmabufs(&mut self, device: Option<libc::dev_t>, formats: Vec<Format>) -> Result<(), String> {
+        let Some(device) = device else {
+            self.dmabuf_global = Some(self.dmabuf_state.create_global::<State>(&self.display_handle, formats));
+            return Ok(());
+        };
         let feedback = DmabufFeedbackBuilder::new(device, formats).build().map_err(|e| e.to_string())?;
         let global = self.dmabuf_state.create_global_with_default_feedback::<State>(&self.display_handle, &feedback);
         self.dmabuf_global = Some(global);
@@ -1880,6 +2324,7 @@ impl State {
             }
         }
         self.rendering = false;
+        self.settle_sizes();
     }
 
     /// Frees the destroyed buffers and the copies that no surface shows anymore. This is for when
@@ -1921,12 +2366,14 @@ impl State {
     pub fn rendering_teardown(&mut self) {
         // Until the next frame, if there is one.
         self.follows_rendering = false;
+        self.nv12_in_dmabufs = Err("Slint has stopped to render".into());
         if let Some(global) = self.dmabuf_global.take() {
-            self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
+            self.withdraw_global(global);
         }
         if self.importer.is_some() {
             // The textures go, and with them what the images refer to.
             self.drop_importer();
+            self.drop_outdated_images();
             self.mark_all_dirty();
             self.look_under_pointer = true;
             self.cursor_changed = true;
@@ -1937,6 +2384,35 @@ impl State {
         self.gpu_buffers.clear();
         self.dead_buffers.clear();
         self.waiting_buffers.clear();
+        // Also for those that waited.
+        self.to_measure.extend(self.toplevels.iter().map(|t| t.id));
+        self.measure_again(false);
+    }
+
+    /// Drops the images from before of the surfaces whose buffer was to get its texture with the next
+    /// frame. Like others whose buffer is not shown, they come back with another commit.
+    fn drop_outdated_images(&mut self) {
+        // One that got another buffer since may still be in `pending_imports`.
+        for surface in self.pending_imports.iter().filter(|surface| self.gpu_buffers.contains_key(&surface.id())) {
+            if self.images.remove(&surface.id()).is_some() {
+                self.shm_freed |= self.shm_memory.remove(surface);
+                self.unshown.insert(surface.id());
+            }
+        }
+    }
+
+    /// Takes a global of linux-dmabuf back. It is destroyed when another one is withdrawn later: until
+    /// then it costs next to nothing, and no timer has to run for it.
+    fn withdraw_global(&mut self, global: DmabufGlobal) {
+        self.dmabuf_state.disable_global::<State>(&self.display_handle, &global);
+        let now = self.start.elapsed();
+        self.withdrawn_globals.push((global, now));
+        let is_old = |(_, since): &(_, Duration)| now.saturating_sub(*since) >= KEEP_WITHDRAWN_GLOBALS;
+        let old = self.withdrawn_globals.iter().take_while(|withdrawn| is_old(withdrawn)).count();
+        let too_many = self.withdrawn_globals.len().saturating_sub(MAX_WITHDRAWN_GLOBALS);
+        for (global, _) in self.withdrawn_globals.drain(..old.max(too_many)) {
+            self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
+        }
     }
 
     /// Slint begins to render a frame, which shows the toplevels the UI knows by now. One
@@ -2104,13 +2580,16 @@ impl State {
             }
             // Not after rendering: the size may have been told just before it, and no callback of
             // the item has run since.
+            if occasion == Occasion::Timer {
+                entry.follow_settling(time);
+            }
             if let (Occasion::Timer, Some(last)) = (occasion, &mut entry.resize_settling) {
                 if last.over {
                     entry.resize_settling = None;
                     entry.resize_edges = 0;
                     self.dirty.insert(entry.id);
                 } else {
-                    last.over = last.reached || time >= last.deadline;
+                    last.over = last.reached.is_some() || time >= last.deadline;
                 }
             }
             if let (Occasion::Timer, Some((_, seen))) = (occasion, &mut entry.size_before_filling) {
@@ -2181,7 +2660,7 @@ impl State {
             .iter()
             // One that is being hidden still has the size it had, see `follow_mapping()`.
             .filter(|entry| entry.announced && entry.mapped && !entry.minimized)
-            .filter(|entry| !self.refused.contains_key(&entry.surface().id()))
+            .filter(|entry| !self.cannot_be_seen(entry.surface()))
             .filter_map(|entry| {
                 let (left, top) = *self.item_positions.get(&entry.id)?;
                 let geometry = entry.window.geometry();
@@ -2191,7 +2670,10 @@ impl State {
                     let position = Point::<f64, Logical>::from((x as f64, y as f64));
                     let is_shown = |surface: &WlSurface| self.images.contains_key(&surface.id());
                     let in_surface = position + geometry.loc.to_f64();
-                    crate::popup_order::surface_under(&entry.window, in_surface, is_shown).is_some()
+                    crate::popup_order::surface_under(&entry.window, in_surface, is_shown, |s, states| {
+                        self.counts(s, states)
+                    })
+                    .is_some()
                         && self.input_area(entry).to_f64().contains(position)
                 };
                 (inside || reaches_out()).then_some((entry.id, x, y))
@@ -2204,7 +2686,8 @@ impl State {
         self.kept_from_drag = None;
         self.pointer_position = self.item_positions.get(&id).map(|(left, top)| (left + x, top + y));
         // What is dragged stays where it is when only what is below it is looked up again.
-        if self.dragging && !self.following {
+        // Nor is the same position told again, or a UI that reports it in answer never comes to rest.
+        if self.dragging && !self.following && self.pointer_position != self.told_drag_position {
             self.tell_drag_position();
         }
         // While a button is down, the UI reports the pointer to the toplevel the button
@@ -2229,7 +2712,7 @@ impl State {
             return;
         }
         // An application may go on reporting the pointer for a window that is gone from the UI.
-        if !entry.mapped || entry.minimized || self.refused.contains_key(&entry.surface().id()) {
+        if !entry.mapped || entry.minimized || self.cannot_be_seen(entry.surface()) {
             return self.pointer_leave();
         }
         // Popups and subsurfaces are of the same client.
@@ -2241,9 +2724,13 @@ impl State {
         // The UI works relative to the window geometry, smithay relative to the surface.
         let offset = entry.window.geometry().loc.to_f64();
         let location = Point::<f64, Logical>::from((x as f64, y as f64));
-        let focus =
-            crate::popup_order::surface_under(&entry.window, location + offset, |s| self.images.contains_key(&s.id()))
-                .map(|(surface, origin)| (surface, origin.to_f64() - offset));
+        let focus = crate::popup_order::surface_under(
+            &entry.window,
+            location + offset,
+            |s| self.images.contains_key(&s.id()),
+            |s, states| self.counts(s, states),
+        )
+        .map(|(surface, origin)| (surface, origin.to_f64() - offset));
         self.pointer_over = Some((id, x, y));
         self.move_pointer(focus, location);
     }
@@ -2374,6 +2861,7 @@ impl State {
 
     /// Tells the UI where in its window to draw what is dragged.
     fn tell_drag_position(&mut self) {
+        self.told_drag_position = self.pointer_position;
         if let Some((x, y)) = self.pointer_position {
             self.queue(Event::DragMoved { x, y });
         }
@@ -2715,6 +3203,7 @@ impl State {
     fn take_pointer_from(&mut self, surface: &WlSurface) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         self.menu_press = None;
+        self.press_serial = None;
         self.release_pointer();
         // The popup with the text field stays when it is the on-screen keyboard that is moved.
         if !self.popup_of_another_client_grabs(surface) {
@@ -2778,7 +3267,7 @@ impl State {
         pointer.frame(self);
 
         if pressed {
-            self.used_with_pointer.used(pointer.current_focus().as_ref());
+            self.turned_to(pointer.current_focus().as_ref());
         }
         if pressed && self.buttons_down.len() == 1 {
             // Asked for after the press, which may have ended the grab of a popup and so have
@@ -2788,11 +3277,13 @@ impl State {
             let in_menu = self.open_menu().is_some()
                 && focus.as_ref().is_some_and(|surface| !self.popup_of_another_client_grabs(surface));
             self.menu_press = in_menu.then_some((event.serial, button));
+            self.press_serial = Some(event.serial);
             self.pressed_toplevel = focus.map_or(self.pointer_taken_from, |surface| self.toplevel_of(&surface));
         }
         if self.buttons_down.is_empty() {
             self.pressed_toplevel = None;
             self.menu_press = None;
+            self.press_serial = None;
             self.drag_given_up = false;
             for entry in self.toplevels.iter_mut().filter(|t| t.moving) {
                 entry.moving = false;
@@ -2816,7 +3307,7 @@ impl State {
         let (edges, initial) = (grab.edges, grab.initial_size);
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         // From here on the size is the user's.
-        entry.filled_in = false;
+        (entry.filled_in, entry.taken) = (false, None);
 
         let mut size = initial;
         if edges & EDGE_LEFT != 0 {
@@ -2877,8 +3368,19 @@ impl State {
         // client has the size already.
         let drawn = entry.window.geometry().size;
         let size = size.unwrap_or(drawn);
-        let deadline = self.start.elapsed() + RESIZE_SETTLE_TIME;
-        entry.resize_settling = Some(ResizeSettling { size, deadline, reached: drawn == size, over: false });
+        let now = self.start.elapsed();
+        entry.resize_settling = Some(ResizeSettling {
+            size,
+            since: None,
+            preceding: None,
+            serial: None,
+            deadline: now + RESIZE_SETTLE_TIME,
+            limit: now + RESIZE_SETTLE_LIMIT,
+            seen: (None, None),
+            reached: None,
+            over: false,
+        });
+        entry.follow_settling(now);
         self.dirty.insert(grab.id);
     }
 
@@ -3123,8 +3625,11 @@ impl State {
     fn activate_toplevel(&mut self, id: u32) {
         // An id of a toplevel that is gone, hidden or refused must not take the focus from the one
         // that has it.
-        let can_be_seen = |t: &ToplevelEntry| t.mapped && !self.refused.contains_key(&t.surface().id());
-        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id && can_be_seen(t)) else { return };
+        let Some(index) = self.toplevels.iter().position(|t| t.id == id) else { return };
+        if !self.toplevels[index].mapped || self.cannot_be_seen(self.toplevels[index].surface()) {
+            return;
+        }
+        let entry = &mut self.toplevels[index];
         let for_typing = entry.input_method;
         if for_typing && std::mem::take(&mut entry.minimized) {
             self.dirty.insert(id);
@@ -3158,6 +3663,9 @@ impl State {
             }
         }
         self.close_menu_if(|toplevel| Some(toplevel) != focus.as_ref());
+        if let Some(focus) = &focus {
+            self.used_with_pointer.activated(focus);
+        }
         if let (Some(keyboard), Some(focus)) = (self.seat.get_keyboard(), focus) {
             // What still has a grab is a menu of this toplevel, which keeps the keyboard, or one
             // that is gone, which end_grab_without_popup() makes up for.
@@ -3167,6 +3675,25 @@ impl State {
                 self.tell_selections(focus.client());
                 keyboard.set_focus(self, Some(focus), SERIAL_COUNTER.next_serial());
             }
+        }
+    }
+
+    /// Something was pressed or dropped on this surface. If the window of another client waits to be
+    /// activated, that is not followed anymore: it would take the focus from what the user has just
+    /// turned to, and with it the menu that this client may be about to open. As in `activate()`, one
+    /// that has shown nothing yet goes on waiting. Input methods are not what the user turns to, and
+    /// their own windows take the focus from nobody.
+    fn turned_to(&mut self, surface: Option<&WlSurface>) {
+        self.used_with_pointer.used(surface);
+        let Some(client) = surface.and_then(|surface| surface.client()) else { return };
+        let waiting = self.activation.requested().and_then(|id| self.entry(id));
+        let gives_way = waiting.is_some_and(|entry| {
+            !entry.input_method
+                && self.images.contains_key(&entry.surface().id())
+                && entry.surface().client().as_ref() != Some(&client)
+        });
+        if gives_way && !ClientState::is_input_method(&client) {
+            self.activation.done();
         }
     }
 
@@ -3206,11 +3733,12 @@ impl State {
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         let size = (width > 0 && height > 0).then(|| (width, height).into());
         entry.toplevel().with_pending_state(|state| state.size = size);
-        entry.filled_in = false;
+        (entry.filled_in, entry.taken) = (false, None);
         // The last size of a resize that ended while the change waited was never sent. The client
-        // draws in this one instead, and the item must not move by what that changes.
+        // draws in this one instead, and the item must not move by what that changes. If it was
+        // sent, `follow_settling()` tells the answer to it from that to this one.
         let answered = entry.unanswered.take().is_some();
-        if answered && entry.resize_settling.as_ref().is_some_and(|last| !last.reached) {
+        if answered && entry.resize_settling.as_ref().is_some_and(|last| last.since.or(last.serial).is_none()) {
             (entry.resize_edges, entry.resize_settling) = (0, None);
             self.dirty.insert(id);
         }
@@ -3271,8 +3799,8 @@ impl State {
     /// Activates the toplevel that was used before the one with this id, if there is one.
     fn activate_next(&mut self, id: u32) {
         let can_be_active = |t: &&ToplevelEntry| {
-            let refused = self.refused.contains_key(&t.surface().id());
-            t.id != id && t.announced && t.mapped && !t.minimized && !t.input_method && !refused
+            let unseen = self.cannot_be_seen(t.surface());
+            t.id != id && t.announced && t.mapped && !t.minimized && !t.input_method && !unseen
         };
         // `None`, one that was never activated, orders below every `Some`, and of those the
         // newest is taken.
@@ -3331,7 +3859,7 @@ impl State {
         (entry.resize_edges, entry.resize_settling) = (0, None);
         (entry.size_before_filling, entry.unanswered) = (None, None);
         // No size is asked for anymore, so none was answered or filled in either.
-        (entry.answered, entry.filled_in) = (None, false);
+        (entry.answered, entry.taken, entry.filled_in) = (None, None, false);
         // It is configured again when the client asks for that with its next commit, and not
         // before. smithay notices only then that the content is gone.
         entry.toplevel().reset_initial_configure_sent();
@@ -3372,13 +3900,20 @@ impl State {
         }
     }
 
-    /// Takes the pointer from a toplevel that is minimized, hidden, refused or gone, and ends the press that was
-    /// given to it: the item that got it is gone as well, so the UI may never tell that the button is
-    /// up, and the next press would be taken for this one. If it does tell, that changes nothing.
+    /// Takes the pointer from a toplevel that is minimized, hidden, refused or gone, and ends the
+    /// press that was given to it, or to nobody where it takes no input: the item that got it is gone
+    /// as well, so the UI may never tell that the button is up, and the next press would be taken for
+    /// this one. If it does tell, that changes nothing.
     ///
     /// A drag that began with the press goes on, and needs its release.
     fn end_pointer_use(&mut self, id: u32) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        // A press where the toplevel takes no input was given to nobody, but its item got it all the same.
+        let is_untold = self.pressed_toplevel.is_none()
+            && self.pointer_over.is_some_and(|(over, ..)| over == id)
+            && !self.buttons_down.is_empty()
+            && !self.has_drag_grab()
+            && !self.drag_given_up;
         // First, so that the grab of the press does not give the pointer back when it ends.
         // One that is left out of a drag would get the pointer when the drag is over.
         if [self.pointer_over, self.kept_from_drag].iter().flatten().any(|(over, ..)| *over == id) {
@@ -3393,7 +3928,7 @@ impl State {
         if self.pointer_taken_from == Some(id) {
             self.pointer_taken_from = None;
         }
-        if self.pressed_toplevel != Some(id) {
+        if self.pressed_toplevel != Some(id) && !is_untold {
             return;
         }
         self.pressed_toplevel = None;
@@ -3450,7 +3985,8 @@ impl State {
 
     /// Sets what a toplevel is to be. Without `send` the client learns about it together
     /// with the size the UI answers with, or with the second tick of the timer from then on if there
-    /// is no answer. With `send`, it is told right away unless such a request still waits.
+    /// is no answer. With `send`, it is told right away unless such a request still waits. A toplevel
+    /// without content is told at the end of the turn, see [`State::answer_without_content`].
     ///
     /// Clients are promised a configure for each of these requests. If nothing is left that it
     /// could go out with, it is sent here: the client asked for what is the case already, or it
@@ -3483,8 +4019,10 @@ impl State {
         let is_changed = (before.0, before.1) != (entry.maximized, entry.fullscreen);
         if !is_pending {
             entry.unanswered = None;
-        } else if !send && is_changed && entry.announced && toplevel.is_initial_configure_sent() {
+        } else if !send && is_changed && toplevel.is_initial_configure_sent() {
             // The UI is told, so it can answer. Asking for the same again does not put it off.
+            // A window it does not know yet is held, too: an activation or a decoration mode that
+            // comes with the first content would send the change ahead of the announcement.
             entry.unanswered = Some(false);
         }
         let toplevel = entry.toplevel();
@@ -3528,6 +4066,15 @@ impl State {
         own && !self.drag_given_up && !self.has_drag_grab()
     }
 
+    /// The serial of the press that is going on, for a request that names one from since then: GTK
+    /// names that of the last event it got, which can be a key. Not for one from before the press, nor
+    /// for one that nobody was told yet. Which client got that event is not known, so this is only for
+    /// requests of the client with the press.
+    fn press_named_by(&self, serial: Serial) -> Option<Serial> {
+        let is_since = |press: &Serial| serial.is_no_older_than(press) && serial < SERIAL_COUNTER.next_serial();
+        self.press_serial.filter(is_since)
+    }
+
     /// Has the press that is going on forget its surface, which a client is about to start a drag
     /// with, see `crate::drag_press`. With the wrong serial it is left alone, as smithay does not
     /// start the drag then.
@@ -3536,16 +4083,20 @@ impl State {
     /// serial the menu was opened with. The client names that of the press, as the protocol has it.
     /// The grab of the menu ends, which closes it: it promises the client the pointer, which it does
     /// not get during a drag.
+    ///
+    /// A serial from since the press will do as well (`press_named_by()`): the grab made here has the serial
+    /// of the request, which is what smithay compares.
     pub fn detach_press(&mut self, origin: &WlSurface, serial: Serial) {
         let Some(pointer) = self.seat.get_pointer() else { return };
         // Nothing if its client has closed the menu since, and the pointer has moved.
         let of_menu = pointer.with_grab(|_, grab| grab.downcast_ref::<PointerGrabOfPopup>().is_some());
-        let press = if pointer.has_grab(serial) {
+        let named = if pointer.has_grab(serial) { serial } else { self.press_named_by(serial).unwrap_or(serial) };
+        let press = if pointer.has_grab(named) {
             pointer.grab_start_data()
         } else {
             // An input method can have opened a menu of its own since, which is left alone.
             let is_free = of_menu != Some(false) && !self.popup_of_another_client_grabs(origin);
-            let press = self.menu_press.filter(|(pressed, _)| *pressed == serial && is_free);
+            let press = self.menu_press.filter(|(pressed, _)| *pressed == named && is_free);
             press.map(|(_, button)| GrabStartData { focus: None, button, location: pointer.current_location() })
         };
         let Some(press) = press else { return };
@@ -3592,15 +4143,20 @@ fn within_limits(area: Rectangle<i32, Logical>) -> Option<Rectangle<i32, Logical
 }
 
 /// Makes the area in which a toplevel takes the pointer large enough for its subsurfaces: what
-/// each takes input in, which is all of it without an input region and nothing with an empty one.
-/// `origin` is where the main surface is in the area's coordinates.
+/// each takes input in, which is all of it without an input region and nothing with an empty one, or
+/// if it is not shown. `origin` is where the main surface is in the area's coordinates.
 ///
 /// Positions and rectangles are whatever clients like. The sums of smithay's points saturate,
 /// and nothing gets beyond [`crate::MAX_SIZE`] in either direction. The tree and each region are
 /// limited by `crate::limits`, so the worst is some four million rectangles for one toplevel: a
 /// thousand subsurfaces that are not within the area, with a full region each. That took 10 ms
 /// in a release build in a virtual machine.
-fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input: &mut Rectangle<i32, Logical>) {
+fn add_subsurface_input(
+    surface: &WlSurface,
+    origin: Point<i32, Logical>,
+    is_shown: impl Fn(&WlSurface) -> bool,
+    input: &mut Rectangle<i32, Logical>,
+) {
     let view_of = |states: &SurfaceData| {
         states.data_map.get::<RendererSurfaceStateUserData>().and_then(|data| data.lock().unwrap().view())
     };
@@ -3613,7 +4169,8 @@ fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input:
         },
         |child, states, location| {
             // The main surface is done by the caller, which keeps to the window without a region.
-            if child == surface {
+            // What is not shown takes nothing, but what is in it may.
+            if child == surface || !is_shown(child) {
                 return;
             }
             let Some(view) = view_of(states) else { return };
@@ -3652,7 +4209,23 @@ fn add_subsurface_input(surface: &WlSurface, origin: Point<i32, Logical>, input:
 fn send_configure(toplevel: &ToplevelSurface, output_size: (i32, i32)) {
     // `set_output_size()` keeps both above zero, which would mean that the bounds are unknown.
     toplevel.with_pending_state(|state| state.bounds = Some(output_size.into()));
-    toplevel.send_configure();
+    // What was asked for before is not always what was sent, see `ToplevelEntry::keep_size()`.
+    let before = with_states(toplevel.wl_surface(), |states| {
+        let data = states.data_map.get::<XdgToplevelSurfaceData>()?;
+        let size = data.lock().unwrap().current_server_state().size;
+        size
+    });
+    let size = toplevel.with_pending_state(|state| state.size);
+    let serial = toplevel.send_configure();
+    with_states(toplevel.wl_surface(), |states| {
+        let new = || Mutex::new(AskedSize { size, since: serial, preceding: None, last: serial });
+        states.data_map.insert_if_missing_threadsafe(new);
+        let mut asked = states.data_map.get::<Mutex<AskedSize>>().expect("just added").lock().unwrap();
+        if size != before || size != asked.size {
+            *asked = AskedSize { size, since: serial, preceding: Some(asked.last), last: serial };
+        }
+        asked.last = serial;
+    });
 }
 
 fn root_surface(surface: &WlSurface) -> WlSurface {
@@ -3675,6 +4248,7 @@ impl CompositorHandler for State {
     fn new_surface(&mut self, surface: &WlSurface) {
         track_surface(surface);
         fifo::track_surface(surface);
+        AnsweredConfigure::track_surface(surface);
         uncommitted::track_surface(surface);
         // Before the next hook, which is about buffers that something is kept for.
         crate::gpu::hold_committed_buffers(surface, |state: &mut Self, buffer| {
@@ -3706,6 +4280,7 @@ impl CompositorHandler for State {
         // The state of a synchronized subsurface is applied when its parent commits.
         if !is_sync_subsurface(surface) {
             self.note_commit(surface);
+            self.update_bounds(surface);
         }
         self.popups.commit(surface);
         if had_content && !has_content(surface) {
@@ -3717,14 +4292,13 @@ impl CompositorHandler for State {
         self.commit_drag_icon(surface);
 
         if let Some(entry) = self.toplevels.iter_mut().find(|t| t.surface() == surface) {
-            entry.window.on_commit();
             // The commit that hides a toplevel is not the one that asks to be configured again.
             if !unmapped && !entry.toplevel().is_initial_configure_sent() {
                 send_configure(entry.toplevel(), self.output_size);
                 // A client can have this again and again by taking the content away.
                 limit_configures(&self.display_handle, surface);
             } else {
-                entry.follow_settling();
+                entry.follow_settling(self.start.elapsed());
                 entry.keep_size();
             }
         } else if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
@@ -3752,6 +4326,7 @@ impl CompositorHandler for State {
         self.committed.1.remove(&surface.id());
         self.shm_freed |= self.shm_memory.remove(surface);
         self.refused.remove(&surface.id());
+        self.unshown.remove(&surface.id());
         self.idle.forget(surface);
         self.presentation.forget(surface);
         self.waiting_buffers.forget(surface);
@@ -3785,7 +4360,11 @@ impl DmabufHandler for State {
         &mut self.dmabuf_state
     }
 
-    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+    fn dmabuf_imported(&mut self, global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        // What a global that was withdrawn has offered says nothing about the importer there is now.
+        if self.dmabuf_global.as_ref() != Some(global) {
+            return notifier.failed();
+        }
         let Some(importer) = &mut self.importer else { return notifier.failed() };
         let image = match importer.check_dmabuf(&dmabuf) {
             Ok(image) => image,
@@ -3843,7 +4422,7 @@ impl XdgShellHandler for State {
         self.toplevels.push(ToplevelEntry {
             id,
             pid,
-            window: Window::new_wayland_window(surface),
+            window: MeasuredWindow::new(surface),
             input_method,
             mapped: false,
             announced: false,
@@ -3862,6 +4441,7 @@ impl XdgShellHandler for State {
             resize_settling: None,
             drawn: Size::default(),
             answered: None,
+            taken: None,
             frame: FrameWait::default(),
             told_views: Vec::new(),
             told_area: None,
@@ -4168,9 +4748,9 @@ impl ClientDndGrabHandler for State {
             self.send_scale(icon);
         }
         self.drag_changed = true;
+        // Where it is follows in `refresh()`, after what tells that there is a drag.
+        self.drag_started = true;
         self.offers.drag_started(source.as_ref());
-        // The pointer may not move for a while.
-        self.tell_drag_position();
     }
 
     fn dropped(&mut self, target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
@@ -4181,7 +4761,7 @@ impl ClientDndGrabHandler for State {
         self.offers.drag_ended();
         // File managers ask with a menu what to do with it. The pointer comes back after this.
         if validated {
-            self.used_with_pointer.used(target.as_ref());
+            self.turned_to(target.as_ref());
         }
         if let Some((icon, _)) = self.drag_icon.take() {
             self.leave_output(&icon);
@@ -4203,6 +4783,11 @@ smithay::delegate_single_pixel_buffer!(State);
 #[cfg(test)]
 #[path = "gpu_part_tests.rs"]
 mod gpu_part_tests;
+
+/// Buffers in NV12 in shared memory, from the request to the pixels.
+#[cfg(test)]
+#[path = "nv12_shm_tests.rs"]
+mod nv12_shm_tests;
 
 /// What only shows in here: no client and no UI can tell that the image of a surface that is gone
 /// is kept, as it does not count towards the memory limit anymore.

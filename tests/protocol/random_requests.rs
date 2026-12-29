@@ -294,7 +294,7 @@ const UI: &[(&str, usize, UiFunction)] = &[
     ("set_output_scale", 1, |compositor, _, input| compositor.set_output_scale(input.x / 100.0)),
     // Enough for some of the windows, or none.
     ("set_shm_memory_limit", 1, |compositor, _, input| {
-        compositor.set_shm_memory_limit(input.number as u32 as usize * 999)
+        compositor.set_shm_memory_limit((input.number as u32 as usize).saturating_mul(999))
     }),
     ("commit_text", 1, |compositor, _, input| compositor.commit_text(&input.text)),
     ("set_preedit_text", 1, |compositor, _, input| {
@@ -1340,6 +1340,7 @@ struct World {
 impl World {
     fn new() -> Self {
         // SAFETY: the name ends with a NUL byte, and the new descriptor belongs to nobody else.
+        #[allow(clippy::useless_conversion)] // `off_t` is wider than `i32` on 64-bit targets only.
         let memory = unsafe {
             let fd = libc::memfd_create(c"random".as_ptr(), libc::MFD_CLOEXEC);
             assert!(fd >= 0 && libc::ftruncate(fd, MEMORY.into()) == 0, "{}", std::io::Error::last_os_error());

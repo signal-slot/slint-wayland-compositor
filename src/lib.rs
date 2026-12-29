@@ -54,6 +54,7 @@ mod buffer;
 mod dmabuf_requests;
 mod drag_press;
 mod drag_targets;
+mod egl_planes;
 mod fifo;
 mod frames;
 mod gpu;
@@ -62,6 +63,8 @@ mod idle;
 mod input_method;
 mod keymap;
 mod limits;
+mod measured;
+mod nv12;
 mod opaque;
 mod popup_grab;
 mod popup_order;
@@ -199,7 +202,8 @@ pub struct Toplevel {
     /// 4 left, 8 right, and their sums), otherwise zero. When the size changes, the edge
     /// opposite to a dragged one is what should stay in place: the bottom for top, the
     /// right for left. This stays set after [`Toplevel::resizing`] ended, until the client
-    /// has drawn in the last size it was asked for, or for half a second.
+    /// has drawn in the last size it was asked for, or has not answered for half a second. One
+    /// that goes on answering gets five seconds at the most.
     pub resize_edges: u32,
     /// Left edge of the area in which pointer events are of interest, relative to the
     /// toplevel, in logical pixels. It is one rectangle around the window, its popups, what
@@ -226,9 +230,10 @@ pub enum Event {
     /// appears once it has something to show.
     ToplevelChanged(Toplevel),
     /// A toplevel with this id is gone: it was closed, or it has nothing to show anymore,
-    /// because the client took its content away or its buffer is refused. In the latter
-    /// cases it can appear again, with the same id. One whose buffer is refused is not the
-    /// active one anymore: the one used before it is, if there is one.
+    /// because the client took its content away, its buffer is refused, or Slint stopped
+    /// rendering and what its window showed was on the GPU. In the latter cases it can appear
+    /// again, with the same id. One whose content was taken away or refused is not the active one
+    /// anymore: the one used before it is, if there is one.
     ToplevelRemoved(u32),
     /// The pointer is to look different while it is over a toplevel. While a client drags
     /// something with a data source, this tells whether it can be dropped where it is: the
@@ -239,7 +244,9 @@ pub enum Event {
     IdleInhibitedChanged(bool),
     /// A text field of the client with the keyboard focus takes text from now on, does not
     /// anymore, is a different one, or something about it changed, like where its cursor
-    /// is. [`Compositor::commit_text`] types into it.
+    /// is. There is no event if the [`TextInput`] stays the same, as when the client goes at
+    /// once from one text field to another that looks like it. [`Compositor::commit_text`]
+    /// types into it.
     TextInputChanged(TextInput),
     /// An input method that is a client is now there to type, or is gone, see
     /// [`Compositor::input_method_connected`].
@@ -263,7 +270,8 @@ pub enum Event {
         y: f32,
     },
     /// A buffer of a client is not shown. The client is not told: to it, its commit went
-    /// through. This is for the log of whoever wonders where a window went.
+    /// through. Only a dmabuf that is refused when it is created is refused to the client as
+    /// well. This is for the log of whoever wonders where a window went.
     ///
     /// For a surface this is told once, and again when the reason changes or after the
     /// surface showed a buffer, or was left without one, in between. Buffers on the GPU that are refused when they
@@ -300,7 +308,8 @@ pub enum RefusalReason {
     /// [`Compositor::set_shm_memory_limit`] and [`Compositor::set_gpu_memory_limit`]. A
     /// buffer in shared memory is shown as soon as there is room for it. A buffer on the
     /// GPU is also refused like this when there are 4096 of them already. One that exists is not
-    /// shown when there is no room for the copy it takes to crop, rotate or flip it, until there is.
+    /// shown when there is no room for the copy it takes to crop, rotate or flip it, or to show it
+    /// at all if it is in NV12, until there is.
     MemoryLimit,
 }
 
@@ -469,6 +478,8 @@ struct Inner {
     /// The window the compositor is bound to, only to tell it from those it was bound to
     /// before, which go on to render. Never dereferenced.
     bound_window: std::cell::Cell<*const slint::Window>,
+    /// What the bound window renders with has not been looked at since it was bound.
+    needs_setup: std::cell::Cell<bool>,
     /// The toplevels in the UI the compositor is bound to.
     bound_toplevels: RefCell<Weak<VecModel<ui::WaylandToplevel>>>,
     /// Keeps the output in sync with the window the compositor is bound to, until that is known
@@ -552,7 +563,11 @@ impl Inner {
 
     /// The frame timer ticks.
     fn tick(&self) {
-        let waiting = self.core.borrow_mut().state.frames_waiting().is_some();
+        let waiting = {
+            let state = &mut self.core.borrow_mut().state;
+            state.fifo.put_off_late();
+            state.frames_waiting().is_some()
+        };
         if !waiting {
             self.frame_timer.stop();
             return;
@@ -685,11 +700,14 @@ fn add_client(state: &mut State, stream: UnixStream, data: ClientState) -> std::
     let connection = stream.as_raw_fd();
     state.add_client(stream, data).inspect_err(|error| {
         // SAFETY: this takes any number. The descriptor is still open: libwayland-server does
-        // not close it, and the Rust backend keeps the stream.
+        // not close it, and the Rust backend keeps the stream until it dispatches again.
         unsafe { libc::shutdown(connection, libc::SHUT_RDWR) };
-        // Only libwayland-server fails for want of descriptors, so nothing else closes this one.
-        if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
-            // SAFETY: as above, it is open and nothing owns it.
+        // Another crate can have the backend use libwayland-server without our feature. Only
+        // that fails for want of descriptors, so such an error tells as well.
+        if cfg!(feature = "bind-wayland-display") || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+            // SAFETY: this is libwayland-server, see above, for which wayland-backend 0.3.17 gave
+            // up the stream. `wl_client_create()` closes only its own duplicate, whatever it
+            // fails for, so the descriptor is open and nothing owns it.
             unsafe { libc::close(connection) };
         }
     })
@@ -771,9 +789,10 @@ impl Compositor {
     pub fn new() -> Result<Self, Error> {
         let io_error = |e: std::io::Error| Error::Display(e.to_string());
         // With `bind-wayland-display`, creating the display loads libwayland-server and lets it
-        // open descriptors. Without enough of them wayland-sys remembers for good that the
-        // library cannot be loaded, and wayland-backend panics. Fail here instead: these two
-        // pairs are four descriptors.
+        // open descriptors. Either can fail for lack of them: wayland-sys remembers a failed
+        // attempt to load the library for good, so no later compositor could be made, and
+        // wayland-backend panics when the loaded library cannot create a display. Fail here
+        // instead: these two pairs are four descriptors.
         let spare = (UnixStream::pair().map_err(io_error)?, UnixStream::pair().map_err(io_error)?);
         drop(spare);
         let mut display = Display::<State>::new().map_err(|e| Error::Display(e.to_string()))?;
@@ -809,6 +828,7 @@ impl Compositor {
             frame_timer: slint::Timer::default(),
             next_tick: std::cell::Cell::new(None),
             bound_window: std::cell::Cell::new(std::ptr::null()),
+            needs_setup: std::cell::Cell::new(false),
             bound_toplevels: RefCell::new(Weak::new()),
             window_timer: slint::Timer::default(),
             tasks: RefCell::new(Vec::new()),
@@ -1023,7 +1043,9 @@ impl Compositor {
         command.args(arguments).env("WAYLAND_SOCKET", fd.to_string());
         // The descriptor is closed when a program is started, like all others. Changing that
         // in the new process keeps it from programs that are started at the same time.
-        // SAFETY: fcntl() is among what may be called between fork and exec.
+        // SAFETY: fcntl() is among what may be called between fork and exec, and the closure
+        // allocates nothing. The descriptor is that of `theirs`, which is open until this
+        // function returns, and the command runs before that.
         unsafe {
             command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
                 -1 => Err(std::io::Error::last_os_error()),
@@ -1156,9 +1178,9 @@ impl Compositor {
     ///
     /// The memory is the clients' own, the limit keeps them from asking for all of it. Of a
     /// buffer that a client has cropped, rotated or flipped (with a viewport or a buffer
-    /// transform), up to two copies are made on the GPU for each surface that shows it, of the
-    /// size of what is shown. They count as well, and without room for them the surface is not
-    /// shown until there is, which [`Event::BufferRefused`] tells.
+    /// transform), and of every buffer in NV12, up to two copies are made on the GPU for each
+    /// surface that shows it, of the size of what is shown. They count as well, and without room
+    /// for them the surface is not shown until there is, which [`Event::BufferRefused`] tells.
     ///
     /// A client is refused the dmabuf that does not fit when it creates it. A buffer of a
     /// driver's own protocol (the `bind-wayland-display` feature) that does not fit is not
@@ -1198,8 +1220,8 @@ impl Compositor {
         self.inner.with(|_, state| state.set_minimized(id, minimized));
     }
 
-    /// Moves the pointer while [`Toplevel::resizing`]: the size the client is asked for
-    /// follows it. The distance is how far the pointer is from where the button went
+    /// Tells how far the pointer has moved while [`Toplevel::resizing`]: the size the client is
+    /// asked for follows it. The distance is how far the pointer is from where the button went
     /// down, in logical pixels, measured in something that does not move with the toplevel.
     /// The size stays within the minimum and maximum the client set.
     pub fn resize_drag(&self, id: u32, delta_x: f32, delta_y: f32) {
@@ -1215,14 +1237,15 @@ impl Compositor {
     /// Makes a toplevel the active one, which is where key events go. One that is minimized
     /// is not anymore after that.
     ///
-    /// When the client destroys the active toplevel, or that is minimized, the compositor
-    /// activates the one that was in use before, if there is one.
+    /// When the client destroys the active toplevel or takes its content away, when the buffer
+    /// of its window is refused, or when it is minimized, the compositor activates the one that
+    /// was in use before, if there is one.
     ///
-    /// Activating a toplevel, here or in those two cases, closes an open menu (a popup with a
+    /// Activating a toplevel, here or in those cases, closes an open menu (a popup with a
     /// grab), so that keys do not go on to it, unless it is a menu of the toplevel that is
     /// activated. It is closed, too, if there is none to activate in those cases. Menus of
-    /// input methods are left open, except for one of a toplevel that is itself destroyed or
-    /// minimized.
+    /// input methods are left open, except for one of a toplevel that is itself destroyed,
+    /// hidden, refused or minimized.
     ///
     /// The toplevels of an input method are an exception ([`Toplevel::input_method`]): they
     /// stop being minimized, and the one that is active and has the keyboard stays that.
@@ -1269,6 +1292,10 @@ impl Compositor {
     /// told with [`Compositor::set_item_stacking`] or [`Compositor::set_stacking_order`],
     /// and without that the one that was activated last. `ShellSurfaceItem` tells its
     /// position by itself.
+    ///
+    /// The positions also keep popups within the output. When a popup of a toplevel whose
+    /// position was told opens, or its client has it repositioned, its place is adjusted for
+    /// that in the ways the client allows.
     pub fn set_item_position(&self, id: u32, x: f32, y: f32) {
         if x.is_finite() && y.is_finite() {
             self.inner.with(|_, state| state.set_item_position(id, x, y));
@@ -1350,10 +1377,15 @@ impl Compositor {
     ///
     /// The client gets the character of the text: Shift and AltGr are pressed or released around
     /// the key if what is held does not lead there. Letters of shortcuts with Control, Alt or
-    /// Super are the exception, they arrive with the Shift and AltGr that are held.
+    /// Super are the exception: no Shift is added for them and nothing that is held is released,
+    /// but AltGr is still pressed around a letter that the keymap has only with it.
     ///
     /// The release of a key may have another text than its press, if Shift or AltGr changed in
     /// between. Clients repeat keys on their own, so repeated presses are not to be passed on.
+    ///
+    /// Escape gives up a drag that a client has going on (see [`Event::DragChanged`]). Such an
+    /// Escape reaches no client, neither its press nor its repetitions nor its release. One that a
+    /// client has as down since before the drag gives up nothing.
     pub fn key(&self, text: &str, pressed: bool) {
         self.inner.with(|_, state| {
             state.told_at_rest = 0;
@@ -1698,10 +1730,10 @@ impl Compositor {
     /// all toplevels there are. The component bound before shows none from then on, and the
     /// other properties of its global stay what they were.
     ///
-    /// Buffers on the GPU belong to one window. Slint tells what it renders with only with the
-    /// first frame of a window that is shown. If the window has rendered before it is bound,
-    /// also because it was bound earlier, clients have to use shared memory until it is hidden
-    /// and shown again. (That is from reading the code of Slint 1.19, not tried.)
+    /// Buffers on the GPU belong to one window: after a call for another one, clients can hand
+    /// them over again once Slint has rendered that. With Mesa before 26.2.4 they may have to
+    /// use shared memory if another window of the application was created before the first one
+    /// that is bound has rendered, as Mesa then does not tell which GPU it is.
     ///
     /// The callbacks hold a [`Compositor`], so the compositor lives as long as the component,
     /// and as long as those that were bound before.
@@ -1716,9 +1748,12 @@ impl Compositor {
         global.set_socket_name(self.socket_name().into());
         let window: *const slint::Window = component.window();
         let before = self.inner.bound_window.replace(window);
-        if !before.is_null() && before != window {
-            // It has another OpenGL context, in which the textures there mean nothing.
-            self.inner.with(|_, state| state.rendering_teardown());
+        if before != window {
+            self.inner.needs_setup.set(true);
+            if !before.is_null() {
+                // It has another OpenGL context, in which the textures there mean nothing.
+                self.inner.with(|_, state| state.rendering_teardown());
+            }
         }
 
         let weak = component.as_weak();
@@ -1764,13 +1799,22 @@ impl Compositor {
             if !bound && !matches!(rendering, slint::RenderingState::RenderingTeardown) {
                 return;
             }
-            match rendering {
-                slint::RenderingState::RenderingSetup => {
-                    if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
-                        // SAFETY: Slint invokes the notifier with its context being current.
-                        inner.with_deferred(|state| unsafe { state.rendering_setup(get_proc_address) });
-                    }
+            // Slint tells about the setup only with the first frame of a window that is shown. One
+            // that had rendered before it was bound is set up with its next frame.
+            let is_setup = match rendering {
+                slint::RenderingState::RenderingSetup => true,
+                slint::RenderingState::BeforeRendering => inner.needs_setup.get(),
+                _ => false,
+            };
+            if is_setup {
+                inner.needs_setup.set(false);
+                if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
+                    // SAFETY: Slint's context is current here and in `BeforeRendering`, and the
+                    // function it passes resolves the functions of that context.
+                    inner.with_deferred(|state| unsafe { state.rendering_setup(get_proc_address) });
                 }
+            }
+            match rendering {
                 slint::RenderingState::BeforeRendering => {
                     inner.window_timer.stop();
                     inner.delivered.set(false);
@@ -1985,7 +2029,62 @@ impl Compositor {
 
 #[cfg(test)]
 mod tests {
-    use super::CursorNudge;
+    #[cfg(feature = "bind-wayland-display")]
+    use std::fs::File;
+    #[cfg(feature = "bind-wayland-display")]
+    use std::io::Read as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    use smithay::reexports::wayland_server::Display;
+
+    use super::{add_client, ClientState, CursorNudge, State};
+
+    /// How many descriptors of this process are for the memfd of a name.
+    fn open_descriptors(name: &str) -> usize {
+        let files = std::fs::read_dir("/proc/self/fd").unwrap();
+        let links = files.filter_map(|file| std::fs::read_link(file.ok()?.path()).ok());
+        links.filter(|link| link.to_string_lossy().contains(name)).count()
+    }
+
+    /// epoll takes no memfd, and fails the same way for a socket when the user may not watch any
+    /// more. The error is another one, but none that is about a lack of descriptors either.
+    #[test]
+    fn refused_connection_is_closed_once() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        // SAFETY: the name is a C string, and the descriptor is owned right away.
+        let file = unsafe {
+            let file = libc::memfd_create(c"refused-connection".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(file >= 0, "memfd_create failed");
+            OwnedFd::from_raw_fd(file)
+        };
+        let error = add_client(&mut state, UnixStream::from(file), ClientState::default()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        // The Rust backend still owns the stream, and it is not ours to close.
+        let owned = if cfg!(feature = "bind-wayland-display") { 0 } else { 1 };
+        assert_eq!(open_descriptors("refused-connection"), owned);
+        drop((state, display));
+        assert_eq!(open_descriptors("refused-connection"), 0);
+    }
+
+    /// libwayland-server watches a pipe, and fails when it asks who is at the other end.
+    #[cfg(feature = "bind-wayland-display")]
+    #[test]
+    fn connection_refused_after_it_was_watched_is_closed() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let mut ends = [0; 2];
+        // SAFETY: the pointer is to two ints that live for the call.
+        assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }, 0);
+        // SAFETY: both were just made, and nothing else owns them.
+        let [mut read, write] = ends.map(|end| File::from(unsafe { OwnedFd::from_raw_fd(end) }));
+        let stream = UnixStream::from(OwnedFd::from(write));
+        let error = add_client(&mut state, stream, ClientState::default()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTSOCK));
+        // The end of the file, which comes once nobody has the other end. Before, it would block.
+        assert_eq!(read.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn motion_that_panics_is_over() {
