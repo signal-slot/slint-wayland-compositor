@@ -1669,6 +1669,28 @@ fn keyboard_gives_way_to_a_menu() {
     }
 }
 
+/// A popup without a grab, as a tooltip, is not closed with the focus, and a client that hangs never takes it
+/// away. That of another window does not keep the keyboard away after a menu.
+fn popup_of_another_window_does_not_keep_the_keyboard_away() {
+    for fill in [false, true] {
+        let case = format!("full screen mode: {fill}");
+        let fixture = called_up(fill);
+        let place = fixture.place(1);
+        let y = top_of_keys(&fixture) - place.1 - 50.0;
+        fixture.open_popup(2);
+        fixture.wait(A_WHILE);
+
+        fixture.tap_window(1);
+        open_popup_at(&fixture, y, 100.0);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "the keyboard covers the menu, {case}");
+        fixture.close_popup(1);
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "the keyboard stays away, {case}");
+        fixture.assert_sends_keys();
+    }
+}
+
 /// What opens while the user types is no reason for the keyboard to go, and neither is a menu it was called up
 /// for: the window moves up as far as it takes to see that.
 fn popup_opened_by_keys_moves_above_the_keyboard() {
@@ -3540,6 +3562,10 @@ const TESTS: &[(&str, fn())] = &[
     ("window_is_asked_for_a_size_that_can_be_seen", window_is_asked_for_a_size_that_can_be_seen),
     ("window_shows_its_cursor_after_a_change_of_size", window_shows_its_cursor_after_a_change_of_size),
     ("window_moved_sideways_goes_back_for_keys", window_moved_sideways_goes_back_for_keys),
+    (
+        "popup_of_another_window_does_not_keep_the_keyboard_away",
+        popup_of_another_window_does_not_keep_the_keyboard_away,
+    ),
 ];
 
 fn main() {
