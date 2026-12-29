@@ -707,7 +707,12 @@ component ClientWindow inherits Rectangle {
     property <int> columns: root.fill-mode ? Parts.count(surface.width, root.area-width) : 1;
     property <int> rows: root.fill-mode ? Parts.count(surface.height, root.full-height) : 1;
     property <length> pan-x: root.columns > 1 ? min(surface.width - root.area-width, root.part-column * root.area-width) : 0px;
-    property <length> pan-y: root.rows > 1 ? min(surface.height - root.full-height, root.part-row * root.full-height) : 0px;
+    property <length> row-top: root.rows > 1 ? min(surface.height - root.full-height, root.part-row * root.full-height) : 0px;
+    // A line of text that the edge between two rows goes through is shown whole while it is typed into:
+    // what the row then lacks at its lower end is behind the keyboard.
+    property <length> pan-y: root.liftable && root.has-text-field
+        && root.cursor-y < root.row-top && root.cursor-y + root.cursor-height > root.row-top
+        ? max(0px, root.cursor-y - 12px) : root.row-top;
     property <length> content-lift: max(root.fill-lift, root.pan-y);
     property <int> pans: Launcher.pans;
     changed pans => {
