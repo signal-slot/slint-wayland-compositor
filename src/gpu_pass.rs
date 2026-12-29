@@ -1941,7 +1941,7 @@ pub mod tests {
             for pass in &passes {
                 let copy = context.copy_nv12(pass, &source, &corners, (4, 4));
                 for color in copy.pixels {
-                    assert_close(color, expected, 2.0, &format!("{ycbcr:?}, {matrix:?}, OpenGL ES 3: {}", pass.es3));
+                    assert_close(color, expected, 1.0, &format!("{ycbcr:?}, {matrix:?}, OpenGL ES 3: {}", pass.es3));
                 }
             }
             for texture in [source.luma, source.chroma] {
@@ -2355,6 +2355,198 @@ pub mod tests {
                 assert_eq!(pass.prepare_nv12(), Err(error));
             }
             assert_eq!(state(&context), before);
+        }
+    }
+
+    /// As the standards give them, with four or more digits. What is drawn does not tell small mistakes
+    /// from rounding.
+    #[test]
+    fn nv12_coefficients_are_those_of_the_standards() {
+        for (matrix, expected, columns) in [
+            (
+                Matrix::Bt601,
+                [1.402, 0.344_136, 0.714_136, 1.772],
+                // In limited range, as the program takes them.
+                [[1.164_384; 3], [0.0, -0.391_762, 2.017_232], [1.596_027, -0.812_968, 0.0]],
+            ),
+            (
+                Matrix::Bt709,
+                [1.5748, 0.187_324, 0.468_124, 1.8556],
+                [[1.164_384; 3], [0.0, -0.213_249, 2.112_402], [1.792_741, -0.532_909, 0.0]],
+            ),
+        ] {
+            let close = |coefficient: f32, expected: f32| {
+                assert!((coefficient - expected).abs() < 1e-5, "{matrix:?}: {coefficient} is not {expected}");
+            };
+            for (coefficient, expected) in matrix.coefficients().into_iter().zip(expected) {
+                close(coefficient, expected);
+            }
+            for (coefficient, expected) in matrix.conversion().into_iter().flatten().zip(columns.into_iter().flatten())
+            {
+                close(coefficient, expected);
+            }
+        }
+    }
+
+    /// What is drawn here says little about this: how precise each of these is, and whether a sample
+    /// that is a little off shows, is up to the GPU.
+    #[test]
+    fn nv12_asks_for_what_a_gpu_needs() {
+        let shader = NV12_FRAGMENT_SHADER.to_str().unwrap();
+        // The points have the precision of those for RGB. That of the colours is medium on purpose.
+        assert!(FRAGMENT_SHADER.to_str().unwrap().contains("precision highp float;"));
+        assert!(shader.contains("#ifdef GL_FRAGMENT_PRECISION_HIGH\n#define POINT highp\n#else\n"));
+        for declaration in [
+            "varying POINT vec2 point;",
+            "varying POINT vec2 chroma_point;",
+            "uniform POINT vec4 bounds;",
+            "uniform POINT vec4 chroma_bounds;",
+        ] {
+            assert!(shader.contains(declaration), "{declaration}");
+        }
+
+        let Some(context) = Context::new() else { return };
+        // SAFETY: the context is current.
+        let pass = unsafe { Pass::new(context.gl.clone()) }.unwrap();
+        // SAFETY: as above.
+        let programs = unsafe { pass.nv12_programs(NV12_FRAGMENT_SHADER) }.unwrap();
+        let source = context.nv12_source(&Nv12Picture::pattern((8, 6)));
+        let (luma, chroma) = (source.luma, source.chroma);
+        for (size, filter) in [((8, 6), gl::NEAREST), ((16, 12), gl::LINEAR)] {
+            let sampling = Sampling::new((8, 6), &Part::whole((8, 6)).corners(|u, v| (u, v), (8, 6)), size).unwrap();
+            let textures: Vec<_> = Input::Nv12(&source, programs).textures(&sampling).collect();
+            assert_eq!(textures, [(0, luma, filter), (1, chroma, gl::LINEAR)]);
+        }
+    }
+
+    /// What is left attached is not freed when it is deleted.
+    #[test]
+    fn nothing_stays_attached_to_the_framebuffer() {
+        let Some(context) = Context::new() else { return };
+        let gl = &context.gl;
+        let source = context.nv12_source(&Nv12Picture::pattern((8, 6)));
+        let corners = Part::whole((8, 6)).corners(|u, v| (u, v), (8, 6));
+        for pass in context.passes() {
+            let assert_nothing_attached = |when: &str| {
+                let mut kind = 0;
+                // SAFETY: the context is current.
+                unsafe {
+                    gl.BindFramebuffer(gl::FRAMEBUFFER, pass.framebuffer);
+                    let (to, name) = (gl::COLOR_ATTACHMENT0, gl::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+                    gl.GetFramebufferAttachmentParameteriv(gl::FRAMEBUFFER, to, name, &mut kind);
+                    gl.BindFramebuffer(gl::FRAMEBUFFER, 0);
+                }
+                assert_eq!(kind as u32, gl::NONE, "{when}");
+            };
+            let mut targets = Targets::default();
+            // SAFETY: the context is current, and the textures are of this test.
+            unsafe {
+                pass.draw_nv12(&source, &corners, &mut targets, (8, 6)).unwrap();
+                assert_nothing_attached("after drawing");
+                let mut names = [0; 2];
+                gl.GenTextures(2, names.as_mut_ptr());
+                gl.BindTexture(gl::TEXTURE_CUBE_MAP, names[0]);
+                gl.BindTexture(gl::TEXTURE_CUBE_MAP, 0);
+                let [cube, empty] = names.map(|name| NonZeroU32::new(name).unwrap());
+                let wrong = Nv12Source { chroma: cube, ..source };
+                pass.draw_nv12(&wrong, &corners, &mut targets, (8, 6)).unwrap_err();
+                assert_nothing_attached("after a texture that cannot be used");
+                gl.BindTexture(gl::TEXTURE_2D, empty.get());
+                let programs = pass.nv12_programs(NV12_FRAGMENT_SHADER).unwrap();
+                let sampling = Sampling::new((8, 6), &corners, (1, 1)).unwrap();
+                let target = Target { id: empty, size: (1, 1) };
+                pass.render(Input::Nv12(&source, programs), &sampling, target).unwrap_err();
+                assert_nothing_attached("after a target that cannot be drawn into");
+                targets.delete(&pass);
+            }
+        }
+    }
+
+    #[test]
+    fn errors_from_before_are_not_about_nv12() {
+        let Some(context) = Context::new() else { return };
+        let source = context.nv12_source(&Nv12Picture::pattern((8, 6)));
+        let corners = Part::whole((8, 6)).corners(|u, v| (u, v), (8, 6));
+        for pass in context.passes() {
+            let mut targets = Targets::default();
+            // SAFETY: the context is current, and the source is made of textures of this test. This is no
+            // capability.
+            unsafe {
+                context.gl.Enable(0xffff);
+                assert_eq!(pass.prepare_nv12(), Ok(()));
+                // The size stays, so that no texture is made, which would forget errors as well.
+                for _ in 0..3 {
+                    context.gl.Enable(0xffff);
+                    assert!(pass.draw_nv12(&source, &corners, &mut targets, (8, 6)).is_ok());
+                }
+                targets.delete(&pass);
+            }
+        }
+    }
+
+    /// Shaders that are fine to the driver, but do not have what they are told about.
+    #[test]
+    fn nv12_program_that_cannot_be_prepared_is_freed() {
+        let Some(context) = Context::new() else { return };
+        let programs = || {
+            // SAFETY: the context is current. Names are given out from 1 on.
+            (1..200).filter(|name| unsafe { context.gl.IsProgram(*name) } == gl::TRUE).count()
+        };
+        let neither = c"precision mediump float; uniform float luma; void main() { gl_FragColor = vec4(luma); }";
+        // Only the one for a part of a picture, which is made second.
+        let cropped = c"
+            precision mediump float;
+            #ifdef CROPPED
+            uniform float luma;
+            #else
+            const float luma = 1.0;
+            #endif
+            void main() { gl_FragColor = vec4(luma); }
+        ";
+        for shader in [neither, cropped] {
+            for pass in context.passes() {
+                let before = programs();
+                // SAFETY: the context is current.
+                let error = unsafe { pass.nv12_programs(shader) }.err().unwrap();
+                assert!(error.contains("preparing"), "{error}");
+                assert_eq!(programs(), before);
+            }
+        }
+    }
+
+    /// The order of the two ends counts, as GLSL does not say what clamping to a range does whose end is
+    /// before its start.
+    #[test]
+    fn bounds_of_nothing_are_one_pixel() {
+        for (at, pixel) in [(0.0, 0.5), (4.0, 4.5), (4.25, 4.5), (9.0, 8.5)] {
+            let bounds = Sampling::bounds(&[[at, at]; 4], [9.0, 9.0]);
+            assert_eq!(bounds, [(pixel / 9.0) as f32; 4], "{at}");
+        }
+    }
+
+    /// A program that is none stands in for whatever a driver does not like while drawing.
+    #[test]
+    fn errors_of_drawing_nv12_are_told() {
+        let Some(context) = Context::new() else { return };
+        let source = context.nv12_source(&Nv12Picture::pattern((8, 6)));
+        let corners = Part::whole((8, 6)).corners(|u, v| (u, v), (8, 6));
+        let none = || Nv12Program {
+            program: 0xffff,
+            bounds: -1,
+            chroma_bounds: -1,
+            chroma_scale: -1,
+            conversion: -1,
+            offset: -1,
+        };
+        let none = Nv12Programs { whole: none(), cropped: none() };
+        for pass in context.passes() {
+            let sampling = Sampling::new((8, 6), &corners, (8, 6)).unwrap();
+            // SAFETY: the context is current, and the textures are of this test.
+            unsafe {
+                let target = pass.create_target((8, 6)).unwrap();
+                let error = pass.render(Input::Nv12(&source, &none), &sampling, target).unwrap_err();
+                assert!(error.contains("drawing"), "{error}");
+            }
         }
     }
 }
