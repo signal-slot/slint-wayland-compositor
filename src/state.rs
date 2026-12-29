@@ -585,6 +585,16 @@ impl ToplevelEntry {
     }
 }
 
+/// Shift and AltGr as a character needs them, where the user holds them otherwise.
+struct Borrowed {
+    /// The key that types the character.
+    keycode: Keycode,
+    /// Those that are down only for it.
+    faked: Vec<Keycode>,
+    /// Those that are up only for it.
+    lifted: Vec<Keycode>,
+}
+
 pub struct State {
     /// The clients that were added, for [`Self::disconnect_clients`]. Those that are gone
     /// are taken out when the next one comes.
@@ -680,6 +690,9 @@ pub struct State {
     /// Whether the user held Shift and AltGr when these keys went down, by the same text. May
     /// have keys that are up again.
     pressed_with: HashMap<String, (bool, bool)>,
+    /// What was done to Shift and AltGr for the key that went down last, until
+    /// `give_back_modifiers()`.
+    borrowed: Option<Borrowed>,
     /// The names of presses whose release is still to come and must not let go of another key:
     /// of those the keymap has no key for, and of the keys released without the user.
     gone_presses: HashSet<String>,
@@ -917,6 +930,7 @@ impl State {
             keymap,
             pressed_keys: HashMap::new(),
             pressed_with: HashMap::new(),
+            borrowed: None,
             gone_presses: HashSet::new(),
             text_inputs,
             item_positions: HashMap::new(),
@@ -3182,6 +3196,7 @@ impl State {
             // Keys that are down belong to the window they were pressed in, menus included.
             self.send_key_releases();
         }
+        self.give_back_modifiers();
         self.tell_selections(active.client());
         keyboard.set_focus(self, Some(active), SERIAL_COUNTER.next_serial());
     }
@@ -3287,6 +3302,8 @@ impl State {
             return;
         }
         self.release_pointer();
+        // A click with Shift means something else.
+        self.give_back_modifiers();
         if pressed {
             // smithay would close it as well, but the press would then get no grab, unlike any other.
             let focus = pointer.current_focus();
@@ -3439,6 +3456,9 @@ impl State {
         }
         // Without a surface that has the pointer, as during a drag, nobody is told.
         let Some(surface) = self.seat.get_pointer().and_then(|pointer| pointer.current_focus()) else { return };
+        // Zooming, for instance, goes by the modifiers. Also before scrolling that is held back,
+        // which keys are not: the client may read again before the next key.
+        self.give_back_modifiers();
         if is_behind(&surface) {
             let scrolled = &mut self.hold_pointer(surface).scrolled;
             let add = |sum: f32, delta: f32| (sum + delta).clamp(-MAX_SCROLLED, MAX_SCROLLED);
@@ -3556,7 +3576,14 @@ impl State {
             for name in released {
                 if let Some(keycode) = self.pressed_keys.remove(&name) {
                     self.release_pointer_before_key();
+                    // What the user does with Shift and AltGr goes by how they really are.
+                    if self.keymap.as_ref().is_some_and(|it| it.is_shift(keycode) || it.level3() == Some(keycode)) {
+                        self.give_back_modifiers();
+                    }
                     self.send_key(keycode, false);
+                    if self.borrowed.as_ref().is_some_and(|borrowed| borrowed.keycode == keycode) {
+                        self.give_back_modifiers();
+                    }
                 }
             }
             return;
@@ -3571,11 +3598,13 @@ impl State {
             return;
         }
         self.release_pointer_before_key();
+        self.give_back_modifiers();
         let Some(keymap) = &self.keymap else { return };
 
         // The window showing the compositor may use another keyboard layout than the keymap
         // the clients got. Then the character needs a different state of Shift or AltGr than
-        // the user is holding, which gets faked around the key press.
+        // the user is holding, which is faked until something else is done or the key is up:
+        // clients repeat a key with the modifiers of the moment.
         let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
         let caps_lock = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().caps_lock);
         let wants_shift = keymap.wants_shift(resolved.location, caps_lock);
@@ -3606,11 +3635,21 @@ impl State {
         self.pressed_keys.insert(text.to_lowercase(), keycode);
         self.gone_presses.remove(&text.to_lowercase());
         self.send_key(keycode, true);
-        for key in &faked {
-            self.send_key(*key, false);
+        if !faked.is_empty() || !lifted.is_empty() {
+            self.borrowed = Some(Borrowed { keycode, faked, lifted });
         }
-        for key in &lifted {
-            self.send_key(*key, true);
+    }
+
+    /// Puts Shift and AltGr back to how the user holds them, for what comes next. A key that is
+    /// still down for its character then repeats what it types with those. Asks the pointer for
+    /// nothing, as a grab of it can lead here.
+    fn give_back_modifiers(&mut self) {
+        let Some(Borrowed { faked, lifted, .. }) = self.borrowed.take() else { return };
+        for key in faked {
+            self.send_key(key, false);
+        }
+        for key in lifted {
+            self.send_key(key, true);
         }
     }
 
@@ -3627,6 +3666,7 @@ impl State {
     fn send_key_releases(&mut self) {
         // The release of Escape may come to another item of the UI, or never.
         self.escape_kept = false;
+        self.give_back_modifiers();
         let keys: Vec<(String, Keycode)> = self.pressed_keys.drain().collect();
         for (name, keycode) in keys {
             self.note_gone_press(name);
@@ -4619,6 +4659,7 @@ impl XdgShellHandler for State {
         }
         if let Some(keyboard) = keyboard {
             let focus = grab.current_grab();
+            self.give_back_modifiers();
             self.tell_selections(focus.as_ref().and_then(Resource::client));
             keyboard.set_focus(self, focus, serial);
             keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);

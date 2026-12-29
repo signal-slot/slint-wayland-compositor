@@ -901,7 +901,7 @@ fn shift_is_added_for_text_that_needs_it() {
     fixture.wait("the keys", || client.log(|log| log.keys.len() == 4));
     assert_eq!(
         client.log(|log| log.keys.clone()),
-        [(KEY_LEFTSHIFT, true), (KEY_A, true), (KEY_LEFTSHIFT, false), (KEY_A, false)]
+        [(KEY_LEFTSHIFT, true), (KEY_A, true), (KEY_A, false), (KEY_LEFTSHIFT, false)]
     );
 
     // With Shift held by the user, nothing is added.
@@ -3718,6 +3718,16 @@ const TESTS: &[(&str, fn())] = &[
     ("key_levels_repeated_presses_and_released_keys", key_levels::repeated_presses_and_released_keys),
     ("key_levels_modifiers_stay_with_keys_and_shortcuts", key_levels::modifiers_stay_with_keys_and_shortcuts),
     ("key_levels_caps_lock_and_letters_with_alt_gr", key_levels::caps_lock_and_letters_with_alt_gr),
+    ("key_levels_a_held_key_repeats_what_it_typed", key_levels::a_held_key_repeats_what_it_typed),
+    (
+        "key_levels_clicks_and_the_wheel_have_the_modifiers_of_the_user",
+        key_levels::clicks_and_the_wheel_have_the_modifiers_of_the_user,
+    ),
+    (
+        "key_levels_a_menu_and_another_window_get_the_modifiers_of_the_user",
+        key_levels::a_menu_and_another_window_get_the_modifiers_of_the_user,
+    ),
+    ("key_levels_escape_in_a_drag_leaves_a_held_key_alone", key_levels::escape_in_a_drag_leaves_a_held_key_alone),
     ("keypad_release_after_num_lock_went_off", keypad_release::keypad_release_after_num_lock_went_off),
     ("keypad_release_after_num_lock_went_on", keypad_release::keypad_release_after_num_lock_went_on),
     ("keypad_release_of_5", keypad_release::keypad_release_of_5),

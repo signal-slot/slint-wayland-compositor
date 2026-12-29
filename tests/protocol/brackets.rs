@@ -70,9 +70,9 @@ pub fn add_alt_gr_for_text_that_needs_it() {
         (KEY_LEFTSHIFT, true),
         (KEY_LEVEL3, true),
         (KEY_102ND, true),
+        (KEY_102ND, false),
         (KEY_LEFTSHIFT, false),
         (KEY_LEVEL3, false),
-        (KEY_102ND, false),
     ];
     assert_eq!(keys, expected);
 }
