@@ -51,6 +51,7 @@ pub fn starter(case: &str) {
     match case {
         NO_THREADS => return run_no_threads(),
         NO_THREADS_LATER => return run_no_threads_later(),
+        super::broken_stderr::CASE => return super::broken_stderr::run(),
         _ => {}
     }
     let compositor = Compositor::new().expect("a compositor");
