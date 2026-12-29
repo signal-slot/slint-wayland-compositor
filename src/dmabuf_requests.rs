@@ -247,6 +247,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, DmabufParamsData> for State {
         data_init: &mut DataInit<'_, Self>,
     ) {
         use zwp_linux_buffer_params_v1::Request;
+        state.dmabuf_is_immediate = matches!(request, Request::CreateImmed { .. });
         let request = match request {
             Request::Add { fd, plane_idx, offset, stride, modifier_hi, modifier_lo } => {
                 let known = with_planes(params, client.id(), |planes| {
@@ -1053,6 +1054,104 @@ pub mod tests {
                 assert_eq!(server.dispatch(client), [(PARAMS, 1, vec![])], "{before:?}, {after:?}");
             }
         }
+    }
+
+    /// How many buffers smithay has of the client, and how many planes have none.
+    fn counted(client: &TestClient) -> (usize, usize) {
+        client.planes(|planes| {
+            planes.buffers.retain(|(buffer, _)| !buffer.is_gone());
+            (planes.buffers.len(), planes.waiting)
+        })
+    }
+
+    /// Mesa makes its buffers this way, and there is no answer to it but the end of the client. Nor does
+    /// it bind another global when Slint renders again.
+    #[test]
+    fn client_that_makes_a_buffer_while_nothing_renders_stays() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        for device in [None, Some(0)] {
+            // How often rendering has ended, and whether something is offered again.
+            for (times, is_offered_again) in [(1, false), (1, true), (2, false), (2, true)] {
+                let mut server = Server::with_device(device);
+                let mut client = server.connect_with_version(if device.is_some() { 5 } else { 3 });
+                for time in 0..times {
+                    if time > 0 {
+                        server.offer(device);
+                    }
+                    server.state.rendering_teardown();
+                }
+                if is_offered_again {
+                    server.offer(device);
+                }
+                client.add_plane(0, 256);
+                client.create(64, 64, true);
+                let case = format!("{device:?}, {times}, {is_offered_again}");
+                assert_eq!(error(&server.dispatch(&mut client)), None, "{case}");
+                assert_eq!(counted(&client), (1, 0), "{case}");
+                client.send(NEXT, 0, &[], None);
+                assert_eq!(error(&server.dispatch(&mut client)), None, "{case}");
+                assert_eq!(counted(&client), (0, 0), "{case}");
+            }
+        }
+    }
+
+    /// `create` has an answer for it, upon which clients can use shared memory.
+    #[test]
+    fn client_that_can_be_told_gets_no_buffer_while_nothing_renders() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let mut server = Server::new();
+        let mut client = server.connect();
+        server.state.rendering_teardown();
+        client.add_plane(0, 256);
+        client.create(64, 64, false);
+        // After the end of the global.
+        assert_eq!(server.dispatch(&mut client).last(), Some(&(PARAMS, 1, vec![])));
+        assert_eq!(counted(&client), (0, 0));
+    }
+
+    /// What no GPU would be asked to import is refused as ever.
+    #[test]
+    fn buffer_that_could_never_be_shown_is_refused_while_nothing_renders() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let side = crate::buffer::MAX_DIMENSION as i32;
+        // The files have 1 MiB. smithay does not compare the width with the stride.
+        for (size, stride, limit, is_taken) in [
+            ((64, 64), 256, 64 * 64, true),
+            ((64, 64), 256, 64 * 64 - 1, false),
+            // Less memory than its pixels take.
+            ((1024, 512), 256, usize::MAX / 4, false),
+            ((side + 1, 1), (side as u32 + 1) * 4, usize::MAX / 4, false),
+            ((i32::MAX, 1), 4, usize::MAX / 4, false),
+        ] {
+            let mut server = Server::new();
+            server.state.set_gpu_memory_limit(limit * 4);
+            let mut client = server.connect();
+            server.state.rendering_teardown();
+            client.add_plane(0, stride);
+            client.create(size.0, size.1, true);
+            let expected = (!is_taken).then_some((PARAMS, Error::InvalidWlBuffer as u32));
+            assert_eq!(error(&server.dispatch(&mut client)), expected, "{size:?}, {stride}, {limit}");
+        }
+    }
+
+    /// Their descriptors are what they cost.
+    #[test]
+    fn buffers_made_while_nothing_renders_are_limited() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let mut server = Server::new();
+        let mut client = server.connect();
+        server.state.rendering_teardown();
+        let others = ObjectId::null();
+        client.planes(|planes| (1..MAX_PLANES as u32).for_each(|plane| planes.add(others.clone(), plane).unwrap()));
+        client.add_plane(0, 256);
+        client.create(64, 64, true);
+        assert_eq!(error(&server.dispatch(&mut client)), None);
+        assert_eq!(counted(&client), (1, MAX_PLANES - 1));
+        // Another object with parameters.
+        client.send(DMABUF, 1, &[NEXT + 1], None);
+        client.send(NEXT + 1, 1, &[0, 0, 256, 0, 0], Some(&memory()));
+        // `wl_display.no_memory`.
+        assert_eq!(error(&server.dispatch(&mut client)).map(|(_, code)| code), Some(2));
     }
 
     #[test]

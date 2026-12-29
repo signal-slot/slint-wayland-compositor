@@ -317,6 +317,13 @@ struct BufferCount {
     pixel_limit: usize,
 }
 
+/// Whether an importer with this memory limit could take a dmabuf if it had nothing else, as far as that
+/// can be said without the GPU.
+pub fn could_be_imported(dmabuf: &Dmabuf, memory_limit: usize) -> bool {
+    let empty = BufferCount { pixels: HashMap::new(), copied: 0, pixel_limit: memory_limit / 4 };
+    empty.admit_dmabuf(dmabuf).is_ok()
+}
+
 impl BufferCount {
     /// Whether there is room for another buffer of this size.
     fn admit(&self, width: usize, height: usize) -> Result<(), RefusalReason> {
