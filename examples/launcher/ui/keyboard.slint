@@ -64,7 +64,12 @@ export component KeyCap inherits Rectangle {
     // The finger is not on the key anymore, or not known to be. Can come more than once, and
     // not at all: when a touch gets lost, and when the key goes away.
     callback let-go;
+    // The finger that pressed the key has moved, maybe off it: how far to the right of where it began.
+    callback dragged(distance: length);
+    // The press has ended, wherever the finger is. Comes after let-go.
+    callback ended(cancelled: bool);
 
+    property <length> pressed-x;
     // The press that is going on began on this key.
     property <bool> armed;
 
@@ -94,6 +99,11 @@ export component KeyCap inherits Rectangle {
             if event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.up || self.mouse-x < 0 || self.mouse-x >= self.width || self.mouse-y < 0 || self.mouse-y >= self.height {
                 root.let-go();
             }
+            if event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.up {
+                root.ended(event.kind == PointerEventKind.cancel);
+            } else if event.kind == PointerEventKind.move && self.pressed {
+                root.dragged(self.mouse-x - root.pressed-x);
+            }
             if event.button != PointerEventButton.left {
                 return;
             }
@@ -102,6 +112,7 @@ export component KeyCap inherits Rectangle {
             if event.kind == PointerEventKind.down {
                 if Fingers.press(event.touch-finger-id, x, y) {
                     root.armed = true;
+                    root.pressed-x = self.mouse-x;
                     if !root.on-release {
                         root.tapped();
                     }
@@ -118,11 +129,53 @@ export component KeyCap inherits Rectangle {
     }
 }
 
+// A character and what else its key types when a finger holds it, as they are shown: the character
+// itself is at the place `at`, right above its key.
+struct Variants {
+    characters: [string],
+    at: int,
+}
+
+// What German, French, Spanish, Polish, Czech, Turkish and the Nordic languages need.
+global Accents {
+    // The strip must not reach beyond the keyboard, which the place of the key in its row decides.
+    public pure function of(character: string) -> Variants {
+        let letter = character.to-lowercase();
+        return letter == "a" ? { characters: ["a", "ä", "á", "à", "å", "â", "ą", "æ"], at: 0 }
+            : letter == "c" ? { characters: ["c", "ç", "ć", "č"], at: 0 }
+            : letter == "d" ? { characters: ["ď", "d", "ð"], at: 1 }
+            : letter == "e" ? { characters: ["ę", "è", "e", "é", "ê", "ë", "ě"], at: 2 }
+            : letter == "g" ? { characters: ["g", "ğ"], at: 0 }
+            : letter == "i" ? { characters: ["ï", "î", "i", "í", "ı"], at: 2 }
+            : letter == "l" ? { characters: ["ł", "l"], at: 1 }
+            : letter == "n" ? { characters: ["ń", "n", "ñ", "ň"], at: 1 }
+            : letter == "o" ? { characters: ["œ", "ø", "ô", "ó", "o", "ö"], at: 4 }
+            : letter == "r" ? { characters: ["r", "ř"], at: 0 }
+            : letter == "s" ? { characters: ["s", "ß", "ś", "š", "ş"], at: 0 }
+            : letter == "t" ? { characters: ["þ", "t", "ť"], at: 1 }
+            : letter == "u" ? { characters: ["ů", "ù", "u", "ü", "ú", "û"], at: 2 }
+            : letter == "y" ? { characters: ["y", "ý", "ÿ"], at: 0 }
+            : letter == "z" ? { characters: ["z", "ż", "ź", "ž"], at: 0 }
+            : letter == "?" ? { characters: ["¿", "?"], at: 1 }
+            : letter == "!" ? { characters: ["¡", "!"], at: 1 }
+            : { characters: [], at: 0 };
+    }
+    public pure function upper(letter: string) -> string {
+        // These would become SS and the I that is there already.
+        return letter == "ß" ? "ẞ" : letter == "ı" ? "İ" : letter.to-uppercase();
+    }
+}
+
 // A row of keys that type what is written on them.
 component CharacterKeys inherits HorizontalLayout {
     in property <[string]> characters;
     in property <length> key-width;
-    callback typed(character: string);
+    // With the place of the key in the window.
+    callback typed(character: string, x: length, y: length);
+    // As those of KeyCap.
+    callback let-go;
+    callback dragged(distance: length);
+    callback ended(cancelled: bool);
 
     spacing: 6px;
 
@@ -130,7 +183,16 @@ component CharacterKeys inherits HorizontalLayout {
         width: root.key-width;
         text: character;
         tapped => {
-            root.typed(character);
+            root.typed(character, self.absolute-position.x, self.absolute-position.y);
+        }
+        let-go => {
+            root.let-go();
+        }
+        dragged(distance) => {
+            root.dragged(distance);
+        }
+        ended(cancelled) => {
+            root.ended(cancelled);
         }
     }
 }
@@ -398,6 +460,74 @@ export component Keyboard inherits Rectangle {
         }
     }
 
+    // A character with variants, from when its key is pressed in a text field until the finger is
+    // lifted or slides off the key: only then is it known which of them is meant. Slint tells that the
+    // first finger is lifted before it tells about the key of a second one, so letters stay in order.
+    //
+    // Not for what sends keys: a client gets a character only if its keymap has a key for it, which
+    // nothing here can know. The usual one has none for any of these.
+    property <string> waiting;
+    property <Variants> variants;
+    // The finger was held, and what it chooses from is shown above the key.
+    property <bool> choosing;
+    property <int> chosen;
+    // Where the key is on the keyboard.
+    property <length> waiting-x;
+    property <length> waiting-y;
+    Timer {
+        interval: 500ms;
+        running: root.waiting != "" && !root.choosing;
+        triggered => {
+            root.chosen = root.variants.at;
+            root.choosing = true;
+        }
+    }
+    function type-character(character: string, x: length, y: length) {
+        root.type-waiting();
+        let variants = Accents.of(character);
+        if root.text-field && variants.characters.length > 1 {
+            root.window-pressed-last = false;
+            root.variants = variants;
+            root.waiting-x = x - root.absolute-position.x;
+            root.waiting-y = y - root.absolute-position.y;
+            root.waiting = character;
+        } else {
+            root.type(character);
+        }
+    }
+    function type-waiting() {
+        if root.waiting != "" {
+            let chosen = root.choosing ? root.variants.characters[root.chosen] : root.waiting;
+            let text = root.choosing && root.shift ? Accents.upper(chosen) : chosen;
+            root.forget-waiting();
+            root.type(text);
+        }
+    }
+    function forget-waiting() {
+        root.waiting = "";
+        root.choosing = false;
+    }
+    function finger-slid-off() {
+        if !root.choosing {
+            root.type-waiting();
+        }
+    }
+    // The finger need not go up to the variants, which it would hide: only how far it has moved to a
+    // side counts, and nothing below half a key.
+    function choose(distance: length) {
+        if root.choosing {
+            let steps = round(distance / (root.key-width + root.gap));
+            root.chosen = clamp(root.variants.at + steps, 0, root.variants.characters.length - 1);
+        }
+    }
+    function finger-ended(cancelled: bool) {
+        if cancelled {
+            root.forget-waiting();
+        } else {
+            root.type-waiting();
+        }
+    }
+
     function type(text: string) {
         root.window-pressed-last = false;
         if root.text-field {
@@ -455,7 +585,9 @@ export component Keyboard inherits Rectangle {
             held-too-long.restart();
         }
     }
+    // Also of a character that waits: what it was meant for is gone.
     function let-go() {
+        root.forget-waiting();
         if root.held != "" {
             WaylandCompositor.key(root.held, false);
             root.held = "";
@@ -579,8 +711,17 @@ export component Keyboard inherits Rectangle {
             CharacterKeys {
                 characters: root.characters[0];
                 key-width: root.key-width;
-                typed(character) => {
-                    root.type(character);
+                typed(character, x, y) => {
+                    root.type-character(character, x, y);
+                }
+                let-go => {
+                    root.finger-slid-off();
+                }
+                dragged(distance) => {
+                    root.choose(distance);
+                }
+                ended(cancelled) => {
+                    root.finger-ended(cancelled);
                 }
             }
         }
@@ -591,8 +732,17 @@ export component Keyboard inherits Rectangle {
             CharacterKeys {
                 characters: root.characters[1];
                 key-width: root.key-width;
-                typed(character) => {
-                    root.type(character);
+                typed(character, x, y) => {
+                    root.type-character(character, x, y);
+                }
+                let-go => {
+                    root.finger-slid-off();
+                }
+                dragged(distance) => {
+                    root.choose(distance);
+                }
+                ended(cancelled) => {
+                    root.finger-ended(cancelled);
                 }
             }
         }
@@ -612,8 +762,17 @@ export component Keyboard inherits Rectangle {
             CharacterKeys {
                 characters: root.characters[2];
                 key-width: root.key-width;
-                typed(character) => {
-                    root.type(character);
+                typed(character, x, y) => {
+                    root.type-character(character, x, y);
+                }
+                let-go => {
+                    root.finger-slid-off();
+                }
+                dragged(distance) => {
+                    root.choose(distance);
+                }
+                ended(cancelled) => {
+                    root.finger-ended(cancelled);
                 }
             }
 
@@ -798,8 +957,17 @@ export component Keyboard inherits Rectangle {
             ]: CharacterKeys {
                 characters: row;
                 key-width: root.pad-key-width;
-                typed(character) => {
-                    root.type(character);
+                typed(character, x, y) => {
+                    root.type-character(character, x, y);
+                }
+                let-go => {
+                    root.finger-slid-off();
+                }
+                dragged(distance) => {
+                    root.choose(distance);
+                }
+                ended(cancelled) => {
+                    root.finger-ended(cancelled);
                 }
             }
         }
@@ -852,6 +1020,33 @@ export component Keyboard inherits Rectangle {
                 tapped => {
                     root.press(Key.Return);
                 }
+            }
+        }
+    }
+
+    // Not a full layer, and no animation: it is drawn into that of the keyboard, which is drawn anew
+    // when this appears, goes, or another variant is chosen. For the topmost row it reaches out of the
+    // keyboard, over the window: it must not take the height the windows make room for. Nothing in it
+    // reads what a client's commit sets anew.
+    if root.choosing: Rectangle {
+        x: root.waiting-x - root.variants.at * (root.key-width + root.gap) - root.gap;
+        y: root.waiting-y - 48px - 2 * root.gap;
+        width: root.variants.characters.length * (root.key-width + root.gap) + root.gap;
+        height: 48px + 2 * root.gap;
+        background: Palette.background.mix(Palette.foreground, 0.6);
+
+        for character[index] in root.variants.characters: Rectangle {
+            x: root.gap + index * (root.key-width + root.gap);
+            y: root.gap;
+            width: root.key-width;
+            height: 48px;
+            border-radius: 6px;
+            background: index == root.chosen ? Palette.accent-background : Palette.background.mix(Palette.foreground, 0.92);
+
+            Text {
+                text: root.shift ? Accents.upper(character) : character;
+                color: index == root.chosen ? Palette.accent-foreground : Palette.foreground;
+                font-size: 20px;
             }
         }
     }

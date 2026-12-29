@@ -2722,6 +2722,233 @@ fn keyboard_called_up_tells_large_ids_apart() {
     }
 }
 
+/// What the keys of the letters type when they are held, in the order it is shown, without Shift and
+/// with it. The letter of the key itself is among them.
+const VARIANTS: &[(&str, &str, &str)] = &[
+    ("a", "aäáàåâąæ", "AÄÁÀÅÂĄÆ"),
+    ("c", "cçćč", "CÇĆČ"),
+    ("d", "ďdð", "ĎDÐ"),
+    ("e", "ęèeéêëě", "ĘÈEÉÊËĚ"),
+    ("g", "gğ", "GĞ"),
+    ("i", "ïîiíı", "ÏÎIÍİ"),
+    ("l", "łl", "ŁL"),
+    ("n", "ńnñň", "ŃNÑŇ"),
+    ("o", "œøôóoö", "ŒØÔÓOÖ"),
+    ("r", "rř", "RŘ"),
+    ("s", "sßśšş", "SẞŚŠŞ"),
+    ("t", "þtť", "ÞTŤ"),
+    ("u", "ůùuüúû", "ŮÙUÜÚÛ"),
+    ("y", "yýÿ", "YÝŸ"),
+    ("z", "zżźž", "ZŻŹŽ"),
+];
+
+/// Longer than a finger has to stay on a letter to see its variants.
+const HOLD: Duration = Duration::from_millis(520);
+
+/// How far it is from one key to the next.
+fn key_step(fixture: &Fixture) -> f32 {
+    fixture.position_of("w").x - fixture.position_of("q").x
+}
+
+/// Whether this is shown to choose from. No key has such a label.
+fn offered(fixture: &Fixture, variant: &str) -> bool {
+    fixture.find_as(AccessibleRole::Text, variant).is_some()
+}
+
+/// Hold the letter, slide to the variant, lift: one touch for each.
+fn held_letters_have_variants() {
+    for screen in [SCREEN, (800.0, 480.0), NARROW] {
+        let fixture = Fixture::with_keyboard();
+        fixture.ui.window().set_size(LogicalSize::new(screen.0, screen.1));
+        fixture.wait(A_WHILE);
+        fixture.take();
+        let step = key_step(&fixture);
+        for (key, lower, upper) in VARIANTS {
+            for (shift, variants) in [(false, lower), (true, upper)] {
+                let key = if shift { key.to_uppercase() } else { key.to_string() };
+                let at = variants.chars().position(|variant| variant.to_string() == key).unwrap();
+                for (index, variant) in variants.chars().enumerate() {
+                    if shift {
+                        fixture.tap("Shift");
+                    }
+                    fixture.down(0, &key);
+                    fixture.wait(HOLD);
+                    for other in variants.chars() {
+                        let place = fixture.find_as(AccessibleRole::Text, &other.to_string());
+                        let x = place.unwrap_or_else(|| panic!("no {other} on {screen:?}")).x;
+                        assert!(x > step / 2.0 && x < screen.0 - step / 2.0, "{other} is at {x} on {screen:?}");
+                    }
+                    assert_eq!(fixture.take(), [], "{key} typed before the finger was lifted");
+                    fixture.slide(0, (index as f32 - at as f32) * step, 0.0);
+                    fixture.up(0);
+                    assert_eq!(fixture.typed(), variant.to_string());
+                    assert!(variant.is_ascii() || !offered(&fixture, &variant.to_string()), "{variant} is still there");
+                }
+            }
+        }
+    }
+}
+
+/// For Spanish. These are for one of them, too: the page stays.
+fn held_question_mark() {
+    let fixture = Fixture::with_keyboard();
+    let step = key_step(&fixture);
+    fixture.tap("?123");
+    for (key, variant) in [("?", "¿"), ("!", "¡")] {
+        assert_eq!(fixture.tap(key), [text(key)]);
+        fixture.down(0, key);
+        fixture.wait(HOLD);
+        fixture.slide(0, -step, 0.0);
+        fixture.up(0);
+        assert_eq!(fixture.typed(), variant);
+    }
+}
+
+/// Lifted where it was pressed, however late, a finger types the letter of the key, and so it does
+/// when it slides off without having waited for the variants. Nobody holds a finger perfectly still.
+fn held_letter_without_a_choice() {
+    let fixture = Fixture::with_keyboard();
+    let step = key_step(&fixture);
+    fixture.down(0, "e");
+    fixture.wait(4 * A_WHILE);
+    fixture.slide(0, 0.4 * step, 10.0);
+    fixture.up(0);
+    assert_eq!(fixture.typed(), "e");
+
+    // There and back.
+    fixture.down(0, "e");
+    fixture.wait(HOLD);
+    fixture.slide(0, step, 0.0);
+    fixture.slide(0, -step, 0.0);
+    fixture.up(0);
+    assert_eq!(fixture.typed(), "e");
+
+    // Further than there are variants.
+    fixture.down(0, "z");
+    fixture.wait(HOLD);
+    fixture.slide(0, 7.0 * step, 0.0);
+    fixture.up(0);
+    assert_eq!(fixture.typed(), "ž");
+
+    fixture.down(0, "e");
+    fixture.slide(0, step, 0.0);
+    fixture.wait(A_WHILE);
+    assert!(!offered(&fixture, "é"));
+    fixture.up(0);
+    assert_eq!(fixture.typed(), "e");
+}
+
+/// A second finger ends the choice of the first, and its own letter comes after it.
+fn second_finger_while_choosing() {
+    let fixture = Fixture::with_keyboard();
+    let step = key_step(&fixture);
+    fixture.down(0, "e");
+    fixture.wait(HOLD);
+    fixture.slide(0, step, 0.0);
+    fixture.down(1, "a");
+    assert_eq!(fixture.typed(), "é");
+    assert!(!offered(&fixture, "ê"));
+    fixture.up(0);
+    fixture.up(1);
+    assert_eq!(fixture.typed(), "a");
+    assert_eq!(fixture.tap("Backspace"), key(Key::Backspace));
+}
+
+/// Letters that wait for the finger to be lifted stay in order with those that do not.
+fn overlapping_letters_with_variants_and_without() {
+    let fixture = Fixture::with_keyboard();
+    let word = "aebcxsmzok";
+    for (index, letter) in word.chars().enumerate() {
+        let finger = index as i32 % 2;
+        fixture.down(finger, &letter.to_string());
+        if index > 0 {
+            fixture.up(1 - finger);
+        }
+    }
+    fixture.up((word.len() as i32 - 1) % 2);
+    assert_eq!(fixture.typed(), word);
+}
+
+/// A letter that is chosen must not end up in what comes after its text field.
+fn choice_ends_with_its_text_field() {
+    type Change = fn(&Fixture);
+    let changes: [(&str, Change); 5] = [
+        ("no text field", |fixture| fixture.leave_field()),
+        ("another window", |fixture| fixture.enter_field(2, "normal")),
+        ("digits", |fixture| fixture.enter_field(1, "number")),
+        ("an input method", |fixture| fixture.compositor().set_input_method_connected(true)),
+        // For a touch that is cancelled Slint says that the finger was lifted.
+        ("a press that is cancelled", |fixture| fixture.send(WindowEvent::PointerExited)),
+    ];
+    for (name, change) in changes {
+        let fixture = Fixture::with_keyboard();
+        fixture.down(0, "e");
+        fixture.wait(HOLD);
+        assert!(offered(&fixture, "é"));
+        change(&fixture);
+        fixture.settle();
+        assert!(!offered(&fixture, "é"), "{name}");
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        let calls = fixture.take();
+        assert!(!calls.iter().any(|call| matches!(call, CommitText(_) | Key(..))), "{name}: {calls:?}");
+    }
+}
+
+/// The keymap of the clients may have no key for them, so they are not offered where keys are sent.
+fn no_variants_where_keys_are_sent() {
+    let fixture = by_keys();
+    for (key, variants, _) in VARIANTS {
+        fixture.down(0, key);
+        assert_eq!(fixture.take(), letter(key), "it does not wait");
+        fixture.wait(HOLD);
+        for variant in variants.chars().filter(|variant| !variant.is_ascii()) {
+            assert!(!offered(&fixture, &variant.to_string()), "{variant}");
+        }
+        fixture.slide(0, key_step(&fixture), 0.0);
+        fixture.up(0);
+        assert_eq!(fixture.take(), [], "{key}");
+    }
+}
+
+/// The windows make no more room for it.
+fn choosing_changes_no_window() {
+    let fixture = Fixture::with_keyboard();
+    fixture.full_screen();
+    let place = fixture.place(1);
+    fixture.down(0, "e");
+    fixture.wait(A_WHILE);
+    assert!(offered(&fixture, "é"));
+    assert_eq!((fixture.take(), fixture.place(1)), (vec![], place));
+    fixture.up(0);
+}
+
+/// A finger of a second hand on "Edit": the letter that waits comes before the page changes, and
+/// nothing of it is left for the keys of that page.
+fn edit_page_while_choosing() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    let [down, up] = letter("c");
+    for (held, typed) in [(A_MOMENT, "e"), (HOLD, "é")] {
+        let fixture = Fixture::with_keyboard();
+        let step = key_step(&fixture);
+        fixture.down(0, "e");
+        fixture.wait(held);
+        if held == HOLD {
+            fixture.slide(0, step, 0.0);
+        }
+        fixture.down(1, "Edit");
+        assert_eq!(fixture.typed(), typed);
+        assert!(!offered(&fixture, "é"));
+        // Slint tells about the second finger when the first is lifted.
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        assert!(fixture.find("Copy").is_some());
+        fixture.up(1);
+        assert_eq!(fixture.take(), []);
+        assert_eq!(fixture.sent("Copy"), [ctrl_down.clone(), down.clone(), up.clone(), ctrl_up.clone()]);
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
@@ -2817,6 +3044,15 @@ const TESTS: &[(&str, fn())] = &[
     ("edit_page", edit_page),
     ("ctrl_and_a_capital_press_shift", ctrl_and_a_capital_press_shift),
     ("drags_do_not_go_through_the_keyboard", drags_do_not_go_through_the_keyboard),
+    ("held_letters_have_variants", held_letters_have_variants),
+    ("held_question_mark", held_question_mark),
+    ("held_letter_without_a_choice", held_letter_without_a_choice),
+    ("second_finger_while_choosing", second_finger_while_choosing),
+    ("overlapping_letters_with_variants_and_without", overlapping_letters_with_variants_and_without),
+    ("choice_ends_with_its_text_field", choice_ends_with_its_text_field),
+    ("no_variants_where_keys_are_sent", no_variants_where_keys_are_sent),
+    ("choosing_changes_no_window", choosing_changes_no_window),
+    ("edit_page_while_choosing", edit_page_while_choosing),
 ];
 
 fn main() {
