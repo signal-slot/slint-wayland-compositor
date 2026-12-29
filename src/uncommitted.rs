@@ -32,18 +32,20 @@ use smithay::wayland::fifo::FifoCachedState;
 use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
-use crate::limits::{has_waiting_commits, Sent};
+use crate::limits::{has_waiting_commits, Kept, KeptRegions, Sent};
 use crate::state::State;
 
 /// The states that requests of a client change before the commit they are for. One that only
 /// changes while its surface commits, in a hook, has nothing in it that is not committed.
-const STATES: [CachedState; 5] = [
+const STATES: [CachedState; 6] = [
     CachedState::of::<SurfaceAttributes>(),
     CachedState::of::<ViewportCachedState>(),
     CachedState::of::<PresentationFeedbackCachedState>(),
     CachedState::of::<FifoCachedState>(),
     // Counts along with the others, frame callbacks and feedback that were asked for included.
     CachedState::of::<Sent>(),
+    // Counts the regions in the attributes.
+    CachedState::of::<KeptRegions>(),
 ];
 
 /// What there is to do with a cached state, whatever its type.
@@ -144,7 +146,11 @@ fn with_position<T>(surface: &WlSurface, f: impl FnOnce(&mut SubsurfaceCachedSta
 /// Where a commit of a surface puts the subsurfaces it has. It goes through smithay's queue with
 /// the commit. The last one there is has all of them.
 #[derive(Default)]
-struct Positions(Vec<(Weak<WlSurface>, Point<i32, Logical>)>);
+struct Positions {
+    all: Vec<(Weak<WlSurface>, Point<i32, Logical>)>,
+    /// Counts them.
+    _kept: Kept,
+}
 
 impl Cacheable for Positions {
     fn commit(&mut self, _: &DisplayHandle) -> Self {
@@ -152,7 +158,7 @@ impl Cacheable for Positions {
     }
 
     fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
-        if !self.0.is_empty() {
+        if !self.all.is_empty() {
             *into = self;
         }
     }
@@ -172,8 +178,9 @@ pub fn track_surface(surface: &WlSurface) {
         let position = |child: &WlSurface| {
             with_states(child, |states| states.cached_state.get::<SubsurfaceCachedState>().pending().location)
         };
-        let positions = children.iter().map(|child| (child.downgrade(), position(child))).collect();
-        with_states(surface, |states| states.cached_state.get::<Positions>().pending().0 = positions);
+        let all = children.iter().map(|child| (child.downgrade(), position(child))).collect();
+        let positions = Positions { all, _kept: Kept::new(surface, children.len()) };
+        with_states(surface, |states| *states.cached_state.get::<Positions>().pending() = positions);
     });
 }
 
@@ -187,7 +194,7 @@ pub fn place_subsurfaces(surface: &WlSurface) {
     }
     let positions = with_states(surface, |states| {
         if states.cached_state.has::<Positions>() {
-            std::mem::take(&mut states.cached_state.get::<Positions>().current().0)
+            std::mem::take(states.cached_state.get::<Positions>().current()).all
         } else {
             Default::default()
         }

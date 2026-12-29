@@ -9,6 +9,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::hash::Hash;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -72,6 +73,12 @@ const MAX_REGION_RECTANGLES: usize = 4096;
 /// buffer taken for damaged.
 const MAX_DAMAGE_RECTANGLES: usize = 4096;
 
+/// How many copies of rectangles of regions, and of positions of subsurfaces, a client can have the
+/// compositor keep, all its surfaces together: smithay copies both regions of a surface with every
+/// commit, and `crate::uncommitted` where all of its subsurfaces are. Each takes 20 to 50 bytes.
+/// This is four times what the commits of a single surface can wait with.
+const MAX_KEPT: usize = 4 * MAX_WAITING_RECTANGLES as usize;
+
 /// How many frame callbacks of a surface can wait. Clients ask for one per frame and most wait
 /// for it before they draw the next. A minimized toplevel gets its callbacks once per second,
 /// a surface that is no part of anything never does. All of them can be sent at once without
@@ -114,6 +121,10 @@ const UNMAP_PATIENCE: Duration = Duration::from_secs(1);
 /// the others. This is four times [`MAX_TREE_SURFACES`], so several windows have room for far more
 /// subsurfaces than any is known to use. To remove as many takes about as long as a frame.
 pub const MAX_LISTED_OBJECTS: usize = 4096;
+
+/// How many toplevels and popups a client can have, whether or not their surfaces still exist, see
+/// `crate::objects`. Programs have as many as there are windows and menus on the screen.
+pub const MAX_ROLES: usize = 4096;
 
 /// How many file descriptors a client can be sent because it asked and leave unread: the keymap of
 /// every new keyboard, and the table of formats of every feedback object of linux-dmabuf. Linux
@@ -349,6 +360,70 @@ pub fn count_commit(surface: &WlSurface) -> Result<(), &'static str> {
     })
 }
 
+/// How many copies of rectangles and positions there are of one client.
+#[derive(Default)]
+pub struct KeptCopies(Arc<AtomicUsize>);
+
+/// What one copy adds to that, until this is dropped. It goes wherever the copy goes.
+#[derive(Default)]
+pub struct Kept {
+    count: usize,
+    all: Option<Arc<AtomicUsize>>,
+}
+
+impl Kept {
+    pub fn new(surface: &WlSurface, count: usize) -> Self {
+        let all = surface.client().and_then(|client| Some(client.get_data::<ClientState>()?.kept_copies.0.clone()));
+        Self::counted(count, all)
+    }
+
+    fn counted(count: usize, all: Option<Arc<AtomicUsize>>) -> Self {
+        if let Some(all) = &all {
+            all.fetch_add(count, Ordering::Relaxed);
+        }
+        Self { count, all }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(all) = &self.all {
+            all.fetch_sub(self.count, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Goes along with the regions in [`SurfaceAttributes`], which are copied by a commit and stay
+/// pending as well.
+#[derive(Default)]
+pub struct KeptRegions(Kept);
+
+impl Cacheable for KeptRegions {
+    fn commit(&mut self, _: &DisplayHandle) -> Self {
+        Self(Kept::counted(self.0.count, self.0.all.clone()))
+    }
+
+    fn merge_into(self, into: &mut Self, _: &DisplayHandle) {
+        *into = self;
+    }
+}
+
+/// Counts the regions a surface has after it was given one, or lost it.
+pub fn count_regions(surface: &WlSurface) {
+    let kept = Kept::new(surface, with_states(surface, count_rectangles));
+    with_states(surface, |states| states.cached_state.get::<KeptRegions>().pending().0 = kept);
+}
+
+/// To be asked after what makes such copies.
+pub fn check_kept(client: &Client) -> Result<(), &'static str> {
+    match client.get_data::<ClientState>() {
+        Some(data) if data.kept_copies.0.load(Ordering::Relaxed) > MAX_KEPT => {
+            Err("too many copies of regions and of positions of subsurfaces")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The commits of one client that wait for a barrier, or for another commit that does.
 #[derive(Default)]
 pub struct QueuedCommits(Arc<Queued>);
@@ -535,6 +610,16 @@ impl Regions {
     /// Forgets a region that is gone.
     pub fn forget(&mut self, region: &WlRegion) {
         self.0.remove(&region.id());
+        give_back(&mut self.0);
+    }
+}
+
+/// Gives back most of the memory of a map that once had far more in it than now. To be called when
+/// something was removed.
+pub fn give_back<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
+    // What is left takes as many again, so the cost of moving it is spread over many calls.
+    if map.capacity() > 1024 && map.len() < map.capacity() / 8 {
+        map.shrink_to(2 * map.len());
     }
 }
 
@@ -809,6 +894,7 @@ impl ShmPools {
 
     pub fn pool_destroyed(&mut self, pool: &ObjectId) {
         self.pools.remove(pool);
+        give_back(&mut self.pools);
     }
 
     pub fn add_buffer(&mut self, buffer: ObjectId, pool: &ObjectId) {
@@ -819,6 +905,7 @@ impl ShmPools {
 
     pub fn buffer_destroyed(&mut self, buffer: &impl Resource) {
         let Some(pool) = self.buffers.remove(&buffer.id()) else { return };
+        give_back(&mut self.buffers);
         let Some(data) = buffer.object_data() else { return };
         if self.destroyed.len() == self.destroyed.capacity() {
             self.drop_released();

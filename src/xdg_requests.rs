@@ -7,7 +7,8 @@
 //! protocol error, what is only extreme is cut down, and everything else is forwarded. The rest
 //! of the file is what `delegate_xdg_shell!` stands for, without these interfaces.
 //!
-//! Clients that ask for one configure after the other and answer none are ended here, too.
+//! Clients that ask for one configure after the other and answer none are ended here, too, and
+//! those with too many toplevels and popups.
 //!
 //! `delegate_xdg_decoration!` is written out as well, because smithay does nothing about the
 //! toplevel when its decoration object is destroyed.
@@ -17,7 +18,7 @@ use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::{
     zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
 };
 use smithay::reexports::wayland_protocols::xdg::shell::server::{
-    xdg_popup::XdgPopup,
+    xdg_popup::{self, XdgPopup},
     xdg_positioner::{self, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
@@ -35,6 +36,7 @@ use smithay::wayland::shell::xdg::{
 };
 
 use crate::limits::count_configures;
+use crate::objects;
 use crate::popups::post_error;
 use crate::state::State;
 use crate::MAX_SIZE;
@@ -131,7 +133,14 @@ impl Dispatch<XdgSurface, XdgSurfaceUserData> for State {
                 return;
             }
         }
+        let makes_role =
+            matches!(request, xdg_surface::Request::GetToplevel { .. } | xdg_surface::Request::GetPopup { .. });
         <XdgShellState as Dispatch<_, _, Self>>::request(state, client, surface, request, data, display, data_init);
+        // Not before, as smithay is what initializes the object. Where it makes none, it has ended the
+        // client.
+        if makes_role {
+            objects::count_role(display, client, surface.id());
+        }
     }
 
     fn destroyed(state: &mut Self, client: ClientId, surface: &XdgSurface, data: &XdgSurfaceUserData) {
@@ -173,7 +182,28 @@ impl Dispatch<XdgToplevel, XdgShellSurfaceUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, toplevel: &XdgToplevel, data: &XdgShellSurfaceUserData) {
+        objects::forget_role(toplevel, client.clone());
         <XdgShellState as Dispatch<_, _, Self>>::destroyed(state, client, toplevel, data);
+    }
+}
+
+/// Forwards everything to smithay, and notes when a popup is gone.
+impl Dispatch<XdgPopup, XdgShellSurfaceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        popup: &XdgPopup,
+        request: xdg_popup::Request,
+        data: &XdgShellSurfaceUserData,
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        <XdgShellState as Dispatch<_, _, Self>>::request(state, client, popup, request, data, display, data_init);
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, popup: &XdgPopup, data: &XdgShellSurfaceUserData) {
+        objects::forget_role(popup, client.clone());
+        <XdgShellState as Dispatch<_, _, Self>>::destroyed(state, client, popup, data);
     }
 }
 
@@ -205,7 +235,6 @@ impl Dispatch<ZxdgToplevelDecorationV1, ToplevelSurface> for State {
 // The rest of `delegate_xdg_shell!`.
 delegate_global_dispatch!(State: [XdgWmBase: ()] => XdgShellState);
 delegate_dispatch!(State: [XdgWmBase: XdgWmBaseUserData] => XdgShellState);
-delegate_dispatch!(State: [XdgPopup: XdgShellSurfaceUserData] => XdgShellState);
 
 // The rest of `delegate_xdg_decoration!`.
 delegate_global_dispatch!(State: [ZxdgDecorationManagerV1: XdgDecorationManagerGlobalData] => XdgDecorationState);

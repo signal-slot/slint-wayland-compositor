@@ -34,6 +34,7 @@ mod hostile_limits;
 mod hostile_moves;
 mod hostile_objects;
 mod hostile_opaque;
+mod hostile_piles;
 mod hostile_popups;
 mod hostile_receive;
 mod hostile_requests;
@@ -5044,6 +5045,17 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_objects_keyboards_whose_keymaps_are_read", hostile_objects::keyboards_whose_keymaps_are_read),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
+    ("hostile_piles_copies_of_regions", hostile_piles::copies_of_regions),
+    (
+        "hostile_piles_copies_of_regions_of_surfaces_that_are_gone",
+        hostile_piles::copies_of_regions_of_surfaces_that_are_gone,
+    ),
+    ("hostile_piles_copies_of_positions", hostile_piles::copies_of_positions),
+    ("hostile_piles_copies_that_are_gone_do_not_count", hostile_piles::copies_that_are_gone_do_not_count),
+    ("hostile_piles_toplevels_on_one_surface", hostile_piles::toplevels_on_one_surface),
+    ("hostile_piles_popups_without_a_surface", hostile_piles::popups_without_a_surface),
+    ("hostile_piles_roles_that_are_gone_do_not_count", hostile_piles::roles_that_are_gone_do_not_count),
+    ("hostile_piles_maps_after_a_client_that_left", hostile_piles::maps_after_a_client_that_left),
     ("views_leave_the_shadow_outside", gaps::views_leave_the_shadow_outside),
     ("frame_callbacks_of_subsurfaces_and_cursors", gaps::frame_callbacks_of_subsurfaces_and_cursors),
     ("fifo_commits_are_applied_one_per_frame", fifo::commits_are_applied_one_per_frame),

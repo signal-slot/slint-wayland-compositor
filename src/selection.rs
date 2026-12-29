@@ -48,7 +48,7 @@ use smithay::wayland::selection::primary_selection::{
     PrimaryDeviceManagerGlobalData, PrimaryDeviceUserData, PrimarySelectionState, PrimarySourceUserData,
 };
 
-use crate::limits::{end_client, identify, SelectionDevices};
+use crate::limits::{end_client, give_back, identify, SelectionDevices};
 use crate::state::{ClientState, State};
 
 /// How many MIME types a source can offer. Office programs offer some dozens.
@@ -89,6 +89,7 @@ impl SelectionSources {
     /// Forgets a source that is gone.
     fn forget(&mut self, source: &ObjectId) {
         self.0.remove(source);
+        give_back(&mut self.0);
     }
 }
 
