@@ -244,6 +244,28 @@ pub fn other_edges_show_the_size_at_once() {
     assert_eq!(resized.window.frame(), shown_with(ITEM.0, ITEM.1, 220.0, 110.0));
 }
 
+/// The client asks to be resized after the last motion: the window gets the size all the same.
+pub fn motion_before_the_request_counts() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    *client.grab.lock().unwrap() = Some(Grab::Resize(ResizeEdge::BottomRight));
+    let at = |x: f32, y: f32| LogicalPosition::new(ITEM.0 + PLACE.0 + x, ITEM.1 + PLACE.1 + y);
+    let button = PointerEventButton::Left;
+    move_to(&ui, (ITEM.0 + PLACE.0, ITEM.1 + PLACE.1));
+    // The compositor reads the request in the event loop, which has not run by the second motion.
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position: at(0.0, 0.0), button });
+    move_to(&ui, (ITEM.0 + PLACE.0 + 20.0, ITEM.1 + PLACE.1 + 10.0));
+    let toplevels = || ui.global::<WaylandCompositor>().get_toplevels();
+    let (width, height) = (WIDTH as f32 + 20.0, HEIGHT as f32 + 10.0);
+    // With the button still down: Slint follows its release with one more motion.
+    wait("the new size", || toplevels().iter().any(|toplevel| (toplevel.width, toplevel.height) == (width, height)));
+    assert!(toplevels().iter().all(|toplevel| toplevel.resizing));
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position: at(20.0, 10.0), button });
+    wait("the end of the resize", || toplevels().iter().all(|toplevel| toplevel.resize_edges == 0));
+    assert!(toplevels().iter().all(|toplevel| (toplevel.width, toplevel.height) == (width, height)));
+}
+
 /// Sizes that tell the commits of a client from each other.
 fn sizes(count: i32) -> Vec<(i32, i32)> {
     (1..=count).map(|step| (WIDTH + step, HEIGHT)).collect()

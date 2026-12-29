@@ -576,6 +576,92 @@ fn resizing_away_from_the_origin() {
     assert_eq!(fixture.take(), []);
 }
 
+/// The client asks to be resized when the pointer has gone all its way already, and does not move again.
+fn resizing_after_the_last_motion() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 150.0, 60.0, PointerEventButton::Left);
+    fixture.move_to(FIRST, 160.0, 80.0);
+    fixture.take();
+    fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+    assert_eq!(fixture.take(), [ResizeDragged(1, 10.0, 20.0)]);
+    fixture.release(FIRST, 160.0, 80.0, PointerEventButton::Left);
+    // Slint tells where the pointer is once more.
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), ResizeDragged(1, 10.0, 20.0)]);
+}
+
+/// The same for a move: the item goes where the pointer is, and counts from there afterwards.
+fn moving_after_the_last_motion() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.move_to(FIRST, 42.0, 35.0);
+    fixture.take();
+    fixture.change(0, |toplevel| toplevel.moving = true);
+    // The position is told once for either direction.
+    let moved = ItemMoved(1, FIRST.0 + 12.0, FIRST.1 - 5.0);
+    assert_eq!(fixture.take(), [Dragged(1, 12.0, -5.0), moved.clone(), moved]);
+    fixture.move_to(FIRST, 43.0, 35.0);
+    assert_eq!(fixture.take(), [Dragged(1, 1.0, 0.0), ItemMoved(1, FIRST.0 + 13.0, FIRST.1 - 5.0)]);
+    fixture.release(FIRST, 43.0, 35.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), Dragged(1, 0.0, 0.0)]);
+}
+
+/// Without `move-enabled` the UI is told, which moves what the item is in.
+fn moving_after_the_last_motion_is_up_to_the_ui() {
+    let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_move_enabled(false));
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.move_to(FIRST, 42.0, 40.0);
+    // The UI moves the window by itself, too, before the client asks.
+    fixture.ui.set_desk_x(2.0);
+    fixture.take();
+    fixture.change(0, |toplevel| toplevel.moving = true);
+    assert_eq!(fixture.take(), [Dragged(1, 10.0, 0.0)]);
+    fixture.ui.set_desk_x(12.0);
+    fixture.take();
+    fixture.move_to(FIRST, 43.0, 40.0);
+    assert_eq!(fixture.take(), [Dragged(1, 1.0, 0.0)]);
+}
+
+/// A move or resize that begins has nothing to tell where the pointer is still at the place of the press,
+/// where no button is down, and in an item that did not get the press.
+fn moves_and_resizes_that_begin_with_nothing_to_tell() {
+    let begin = |toplevel: &mut WaylandToplevel, moving: bool| {
+        (toplevel.moving, toplevel.resizing, toplevel.resize_edges) = (moving, !moving, if moving { 0 } else { 10 });
+    };
+    let far = |fixture: &Fixture| {
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.move_to(FIRST, 42.0, 35.0);
+    };
+    for moving in [true, false] {
+        let begins = |what: &str, row, before: &dyn Fn(&Fixture)| {
+            let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+            before(&fixture);
+            fixture.take();
+            fixture.change(row, |toplevel| begin(toplevel, moving));
+            assert_eq!(fixture.take(), [], "{what}, moving: {moving}");
+        };
+        begins("not moved", 0, &|fixture| fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left));
+        begins("never pressed", 0, &|fixture| fixture.move_to(FIRST, 42.0, 35.0));
+        begins("released", 0, &|fixture| {
+            far(fixture);
+            fixture.release(FIRST, 42.0, 35.0, PointerEventButton::Left);
+        });
+        begins("cancelled", 0, &|fixture| {
+            far(fixture);
+            fixture.send(WindowEvent::PointerExited);
+        });
+        begins("pressed in the other one", 1, &|fixture| {
+            // Where the pointer was in that one before does not count either.
+            fixture.move_to(SECOND, 5.0, 6.0);
+            far(fixture);
+        });
+        begins("held back for a second finger", 0, &|fixture| {
+            fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+            fixture.touch(0, TouchPhase::Moved, FIRST, 42.0, 35.0);
+            fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
+        });
+    }
+}
+
 /// Puts one finger on the first toplevel and then another one, which Slint takes for a release.
 fn two_fingers(fixture: &Fixture) {
     fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
@@ -1045,6 +1131,10 @@ const TESTS: &[(&str, fn())] = &[
     ("moving_is_up_to_the_ui", moving_is_up_to_the_ui),
     ("resizing", resizing),
     ("resizing_away_from_the_origin", resizing_away_from_the_origin),
+    ("resizing_after_the_last_motion", resizing_after_the_last_motion),
+    ("moving_after_the_last_motion", moving_after_the_last_motion),
+    ("moving_after_the_last_motion_is_up_to_the_ui", moving_after_the_last_motion_is_up_to_the_ui),
+    ("moves_and_resizes_that_begin_with_nothing_to_tell", moves_and_resizes_that_begin_with_nothing_to_tell),
     ("second_finger_does_not_click", second_finger_does_not_click),
     ("first_finger_is_lifted", first_finger_is_lifted),
     ("held_press_ends", held_press_ends),
