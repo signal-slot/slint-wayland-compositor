@@ -29,8 +29,9 @@ Most important first. The numbers lead to the details below.
 
 1. **Mark enums and structs `#[non_exhaustive]`** ([Q1](#q1-non_exhaustive)). Without it, every new
    event, field or error is a breaking release. Costs the examples nothing. If it is not done,
-   decide before publishing whether `View` gets an id ([Q23](#q23-an-identity-for-view)): that field
-   too would be a break later.
+   decide before publishing whether `View` gets an id ([Q23](#q23-an-identity-for-view)) and
+   `Toplevel` the parent of a dialog ([Q26](#q26-the-window-a-dialog-belongs-to)): those fields too
+   would be a break later.
 2. **Let an application use `bind()` and get events too, and let `bind()` fail**
    ([Q2](#q2-bind-and-set_event_handler)). Today it is one or the other.
 3. **A type for the id of a toplevel** ([Q3](#q3-raw-u32-ids)). Can only be introduced by breaking
@@ -77,6 +78,11 @@ sources at commit `317acd8`. Q23 is to be decided before 0.1.0, unless Q1 is don
 `cecc425` and is not in the repository. It adds names and changes none. Its method and callback can
 wait, but its property on `ShellSurfaceItem` is safe only before 0.1.0.
 
+[Q26](#q26-the-window-a-dialog-belongs-to) and
+[Q27](#q27-a-clipboard-that-outlives-its-program) come from changes that were made and tested on
+commits `18f7b46` and `5f60806` and are not in the repository. Q26 adds fields and is to be decided
+before 0.1.0. Q27 adds a method and can wait.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
@@ -102,6 +108,7 @@ What Q1 to Q15 cost, each tried alone:
 | `Toplevel` | Q1 |
 | `Toplevel::id` | Q3 |
 | `Toplevel::pid` | Q12 |
+| `Toplevel::parent`, `modal` (missing) | Q26 |
 | `Toplevel::title`, `app_id`, `width`, `height` | keep |
 | `Toplevel::activated`, `input_method`, `server_decorated`, `moving`, `minimized`, `resizing` | keep |
 | `Toplevel::maximized`, `fullscreen` | Q17 |
@@ -169,6 +176,7 @@ an `Image`, and not `Compositor`, can go to another thread.
 | `set_output_size()` | Q10 |
 | `set_output_scale()` | keep |
 | `set_shm_memory_limit()`, `set_gpu_memory_limit()` | keep; getters can be added |
+| `set_clipboard_kept()` (missing) | Q27 |
 | `activate()`, `close()`, `resize()`, `set_maximized()`, `set_fullscreen()`, `set_minimized()` | Q3; returning nothing: Q13 |
 | `resize_drag()` | Q3, Q7 |
 | `set_item_position()` | Q3, Q7, Q13 |
@@ -203,6 +211,7 @@ component uses it.
 | `WaylandToplevel` | keep; new fields break no `.slint` code |
 | `WaylandToplevel.id` | keep as `int`, see Q3 |
 | `WaylandToplevel.pid` | keep |
+| `WaylandToplevel.parent`, `modal` (missing) | Q26 |
 | `WaylandToplevel.title`, `app-id`, `width`, `height` | keep |
 | `WaylandToplevel.activated`, `input-method`, `server-decorated`, `moving`, `minimized`, `resizing` | keep |
 | `WaylandToplevel.maximized`, `fullscreen` | Q17 |
@@ -275,7 +284,7 @@ So `.slint` structs and the global can grow freely. `ShellSurfaceItem` and the R
 ### Q1: `#[non_exhaustive]`
 
 **Problem.** All structs have public fields only, and all enums can be matched without a wildcard.
-Each addition is therefore breaking. Additions are likely: the parent of a dialog, minimum and
+Each addition is therefore breaking. Additions are likely: the parent of a dialog (Q26), minimum and
 maximum size, the request for a window menu, whether buffers on the GPU can be used (Q8), a reason
 of its own for a buffer that cannot be read (now part of `TooLarge`), an identity for a view (Q23).
 
@@ -1050,13 +1059,141 @@ Q1 changes nothing here.
 **Breaks.** Nothing in `examples/`, none of which declares `shown` on the item (read at `631b827`).
 By default every window counts as shown, as now.
 
+### Q26: the window a dialog belongs to
+
+Names and behaviour in this section are those of a change to commit `18f7b46`.
+
+**Problem.** A client says which window a dialog belongs to (`xdg_toplevel.set_parent`), and the UI
+is not told. The main window can therefore cover its dialog, and text typed into a main window that
+the dialog blocks is lost.
+
+**Proposal.** Two fields, and the global `xdg_wm_dialog_v1` for clients, with which they say that a
+dialog is modal:
+
+```rust
+pub parent: Option<u32>,  // in Toplevel
+pub modal: bool,
+```
+
+```slint
+parent: int,  // in WaylandToplevel, 0 for none
+modal: bool,
+```
+
+`parent` is what a UI needs to keep a dialog above its window, `modal` to lead a tap on the main
+window to the dialog. Without `modal`, a dialog that blocks cannot be told from one that leaves its
+main window usable. Only newer clients say it: GTK 4.14 and Qt 6.12 do, GTK 3.24, Qt 5.15 and Qt 6.4
+do not. `false` therefore means "not known to block".
+
+One deliberate deviation from xdg_shell, which takes a parent that has not drawn yet for none: such
+a parent is kept, and told once it appears. GTK and Qt name it once, also before it has drawn when
+both windows open together.
+
+The other choices: `parent` alone (`modal` can follow, without a break in Rust only if Q1 is done);
+the `.slint` fields alone (a compositor written in Rust only gets nothing); nothing.
+
+**The change**, which no file of the repository has:
+
+- `src/lib.rs`: the two fields of `Toplevel`, which `bind()` puts into the model.
+- `ui/wayland-compositor.slint`: the two fields of `WaylandToplevel`.
+- `src/state.rs`: the state of `xdg_wm_dialog_v1`, and changes of parent and modality mark the
+  toplevel dirty. `parent` is told only while the UI knows that window, and `refresh()` tells the
+  children again when that changes. The children of a window that is hidden or destroyed go to its
+  parent.
+- `examples/`: both place a dialog above its window and turn to a modal one (a new `family.rs` in
+  each, and changes to their `.slint` and `main.rs`). The library part stands without this.
+
+**Tried** at `18f7b46`, with 16 new protocol tests, which passed with and without
+`bind-wayland-display`; so did all the other protocol tests but three, which did not run. Real
+programs and test programs ran under Xvfb with shared memory, not on a board:
+
+- With the examples changed, dialogs stayed above their window in `examples/minimal` and in the
+  launcher's windows mode, with every toolkit tried (Qt 6.4 was not run in the latter).
+- Text typed after a tap on the main window reached a blocking dialog with GTK 4.14 and Qt 6.12.
+  With GTK 3.24 it did so before too, but into a dialog that could be hidden.
+- With Qt 5.15 and 6.4 that text is still lost, until the dialog itself is tapped.
+- In the launcher's full screen mode, the dialogs of programs that do not say `modal` behave as
+  before.
+
+**What it costs.** Two fields and one global to keep, and handing children on: destroying a chain of
+4000 windows took 350 ms in a release build, against 79 to 89 ms without it.
+
+**What speaks against it.** `modal` is only as good as the clients. In the example code tried, among
+other limits, minimizing a main window leaves its dialog on the screen, and in full screen mode a
+main window with a modal dialog cannot be looked at until the dialog is answered. From reading
+smithay 0.7.0: a dialog object that a client leaves behind can set `modal` on a new toplevel of the
+same surface.
+
+**Before 0.1.0?** Yes. Q1 would let fields of `Toplevel` come later, but does not help for
+`ui::WaylandToplevel`, which Slint generates (Q5).
+
+**Breaks.** `.slint` code: nothing, literals without the new fields compile (tried). Rust code with
+a `Toplevel` literal or a pattern of it without `..`, and literals of `ui::WaylandToplevel` without
+`..Default::default()`. Nothing in `examples/` or the tests (tried at `18f7b46`;
+`random_requests.rs` needs the new global in its list, and its seeds then mean something else).
+
+### Q27: a clipboard that outlives its program
+
+Names and behaviour in this section are those of a change to commit `5f60806`.
+
+**Problem.** Text copied in a program is gone when that program is closed (seen with mousepad,
+gnome-text-editor, weston-terminal and Slint's widgets gallery). None of them offers it at its end,
+so a compositor has to have asked before.
+
+**Proposal.** `pub fn set_clipboard_kept(&self, kept: bool)` on `Compositor`, off by default. With
+it the library asks for the text soon after it was copied, keeps it, and offers it once the program
+is gone. The launcher would turn it on.
+
+Limits of the prototype:
+
+- Text up to 1 MiB, of the clipboard only: no images, formatting, files or primary selection.
+- What is marked as a password with `x-kde-passwordManagerHint` is neither asked for nor kept.
+  **Passwords from programs that do not mark them are kept.**
+- A program that takes its text back and goes on running takes it back for good.
+- The 16 threads that write selections into files that could block the compositor also write kept
+  text, so a client that asks 16 times and never reads stops others from pasting it.
+
+The other choices:
+
+- Always on: every application gets it unasked, kiosks and shared devices included.
+- Asking only when the program ends: loses most of what is closed by a program's own button. Asked
+  when the window was destroyed, mousepad and weston-terminal lost the text every time.
+- A program beside the compositor, such as `wl-clip-persist`: keeps images too, but needs a
+  data-control protocol, a rule for who may use it, and one more process.
+- Nothing.
+
+**The change**, which no file of the repository has:
+
+- `src/kept_clipboard.rs` (new, about 300 lines): asks the source and reads the pipe without
+  waiting, from the frame timer.
+- `src/state.rs`: tells it what the clipboard is, has `frames_waiting()` wake the timer for it, and
+  offers the text in place of a source that went with its client.
+- `src/receive.rs`: the offers of kept text.
+- `src/lib.rs`: `Compositor::set_clipboard_kept()`.
+- `examples/launcher/src/main.rs`: one line that turns it on.
+
+**Tried** at `5f60806`, with 17 new protocol tests, which passed with the others, with and without
+`bind-wayland-display`. In the launcher under Xvfb, the text of the four programs above could be
+pasted after closing each in both ways (by its own button, the gallery by its title bar, and by the
+launcher's tab). Not tried: a board, web browsers, and how long reading 1 MiB holds the event loop.
+
+**What it costs.** A public method, about 1 MiB of memory at the most, and another user of the frame
+timer.
+
+**What speaks against it.** The library reads everything a user copies, which suits only a device
+with one user. Programs notice being asked: `wl-copy --paste-once` ends after the first question.
+
+**Before 0.1.0?** No: a method can be added at any time.
+
+**Breaks.** Nothing, neither now nor later.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
   connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
   `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2),
   the area for popups (Q21), `frame_begins()` and `frame_rendered()` (Q24), `set_item_shown()`
-  (Q25).
+  (Q25), `set_clipboard_kept()` (Q27).
 - A component for the client's cursor, if a UI has to put it in to change anything (Q18).
 - Derived traits: `PartialEq` and `Hash`, see the table of trait implementations.
 - Another constructor with options: the name of the socket, the keyboard layout.
@@ -1121,7 +1258,7 @@ commits `31e13dd` to `fc4b244`, and not repeated. The rest of it is read from th
 Nothing of Q23 or Q24 was tried. The callback rates of Q24, the line count of Q2 and the pixels of
 Q10 are those of a trial program at `3667c2a`, and were not measured again.
 
-Q25 was tried at `cecc425` by another check of the crate, which its section reports; it was not
-built or run again for this text.
+Q25 was tried at `cecc425`, Q26 at `18f7b46` and Q27 at `5f60806`, each by another check of the
+crate, which its section reports; none was built or run again for this text.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
