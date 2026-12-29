@@ -38,3 +38,7 @@ harness = false
 [[test]]
 name = "keyboard"
 harness = false
+
+[[test]]
+name = "random"
+harness = false
