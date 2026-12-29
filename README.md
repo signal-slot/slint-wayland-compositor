@@ -104,8 +104,8 @@ names: `libfontconfig1-dev` and `libxkbcommon-dev`.
 
 Optional features need more. Slint's linuxkms backend, which runs a compositor without a windowing
 system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`, `libgbm-dev` and
-`libseat-dev`, the last one not in the `noseat` variant. For `bind-wayland-display` install
-`libwayland-dev`.
+`libseat-dev`, the last one not in the `noseat` variant. `bind-wayland-display` needs nothing more
+to build, only a library at run time (see below).
 
 With Skia (`renderer-skia`) and an existing lock file, the build may stop in `bindgen` because
 `syn::file::File` does not implement `syn::parse_quote::ParseQuote`.
@@ -144,7 +144,7 @@ The names on other distributions:
 | Run, on X11 | `fontconfig libxkbcommon libX11 libX11-xcb libXcursor libXi libxkbcommon-x11 libglvnd-glx mesa-libGL` | `fontconfig libxkbcommon libx11 libxcursor libxi libxkbcommon-x11 libglvnd mesa` | `fontconfig libxkbcommon libgcc libx11 libxcursor libxi libxkbcommon-x11 mesa-gl` |
 | libEGL | `libglvnd-egl mesa-libEGL` | `libglvnd mesa` | `mesa-egl` |
 | Wayland session | `libwayland-client libwayland-egl` | `wayland` | `wayland-libs-client wayland-libs-egl` |
-| `bind-wayland-display`, build and run | `wayland-devel libwayland-server` | `wayland` | `wayland-dev wayland-libs-server` |
+| `bind-wayland-display`, run | `libwayland-server` | `wayland` | `wayland-libs-server` |
 | linuxkms, build | `libinput-devel systemd-devel mesa-libgbm-devel libseat-devel` | `libinput systemd-libs mesa seatd` | `libinput-dev eudev-dev mesa-dev libseat-dev` |
 
 Arch Linux and Alpine install no font by themselves: add `ttf-dejavu` on Arch Linux and `font-dejavu`
