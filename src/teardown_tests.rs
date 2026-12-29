@@ -224,7 +224,12 @@ impl Fixture {
 
     /// The client binds the global and asks for a buffer that is too large, which the UI is told if an
     /// importer gets to see it. Returns what the client is told, or `None` if it is disconnected.
-    fn ask(&mut self, (globals, mut queue): Late) -> Option<Asker> {
+    fn ask(&mut self, late: Late) -> Option<Asker> {
+        self.ask_for(late, crate::buffer::MAX_DIMENSION as i32 + 1, false)
+    }
+
+    /// The same with a buffer of this width, in one of the two ways.
+    fn ask_for(&mut self, (globals, mut queue): Late, width: i32, immediately: bool) -> Option<Asker> {
         let client = std::thread::spawn(move || {
             let qh = queue.handle();
             let dmabuf: ZwpLinuxDmabufV1 = globals.bind(&qh, 3..=3, ()).unwrap();
@@ -235,9 +240,13 @@ impl Fixture {
                 assert!(fd >= 0 && libc::ftruncate(fd, 1 << 20) == 0, "no memory for the plane");
                 OwnedFd::from_raw_fd(fd)
             };
-            let width = crate::buffer::MAX_DIMENSION as i32 + 1;
             params.add(fd.as_fd(), 0, 0, width as u32 * 4, 0, 0);
-            params.create(width, 1, Fourcc::Xrgb8888 as u32, zwp_linux_buffer_params_v1::Flags::empty());
+            let (format, flags) = (Fourcc::Xrgb8888 as u32, zwp_linux_buffer_params_v1::Flags::empty());
+            if immediately {
+                params.create_immed(width, 1, format, flags, &qh, ());
+            } else {
+                params.create(width, 1, format, flags);
+            }
             let mut asker = Asker::default();
             queue.roundtrip(&mut asker).ok().map(|_| asker)
         });
@@ -279,6 +288,29 @@ fn a_client_that_binds_the_global_too_late_stays_and_gets_no_buffer() {
     }
 }
 
+/// For `create_immed` there is no answer but to disconnect the client.
+#[test]
+fn a_late_client_gets_a_buffer_at_once_where_dmabufs_may_be_shown() {
+    ANY_FILE_IS_A_DMABUF.set(true);
+    // Whether Slint renders again, and whether dmabufs are offered then: not if it does so in software.
+    for (renders, offers, stays) in [(false, false, true), (true, true, true), (true, false, false)] {
+        let Some(mut f) = Fixture::new() else { return };
+        f.offer();
+        let late = f.connect();
+        f.state.rendering_teardown();
+        if renders {
+            // SAFETY: the context is current, and these are its functions.
+            let importer = unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+            f.state.importer = Some(importer.unwrap());
+        }
+        if offers {
+            f.offer();
+        }
+        assert_eq!(f.ask_for(late, 64, true).is_some(), stays, "{renders}, {offers}");
+        assert!(f.state.importer.as_ref().is_none_or(|importer| importer.counted() == (0, 0)), "imported already");
+    }
+}
+
 #[test]
 fn withdrawn_globals_do_not_pile_up() {
     let Some(mut f) = Fixture::new() else { return };
@@ -288,15 +320,21 @@ fn withdrawn_globals_do_not_pile_up() {
         f.state.rendering_teardown();
         assert_eq!(f.state.withdrawn_globals.len(), number.min(MAX_WITHDRAWN_GLOBALS));
     }
-    // And once clients had the time to read of it, the next one takes all of them along.
+}
+
+/// Clients use the object they have for as long as they run, and smithay ends one that makes a buffer
+/// with it once its global does not exist anymore.
+#[test]
+fn a_withdrawn_global_is_there_for_long() {
+    let Some(mut f) = Fixture::new() else { return };
     f.offer();
     let late = f.connect();
+    for _ in 1..MAX_WITHDRAWN_GLOBALS {
+        f.state.rendering_teardown();
+        f.offer();
+    }
     f.state.rendering_teardown();
-    f.state.start -= KEEP_WITHDRAWN_GLOBALS;
-    f.offer();
-    f.state.rendering_teardown();
-    assert_eq!(f.state.withdrawn_globals.len(), 1);
-    assert!(f.ask(late).is_none(), "the global still exists");
+    assert!(f.ask(late).is_some(), "the global does not exist anymore");
 }
 
 const BUTTON: u32 = 0x110;
@@ -647,6 +685,99 @@ fn a_window_that_was_drawn_while_nothing_rendered_comes_back() {
     d.settle();
     assert!(d.f.state.images[&window.id()].1 == d.f.importer().image(&next.id()).unwrap());
     assert!(!d.f.state.lost.contains_key(&window.id()));
+}
+
+/// How a window of [`Desk`] comes to an end while it waits for its first texture.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    /// The texture cannot be made.
+    Import,
+    /// There is no room for the copy that is drawn of it.
+    Room,
+    /// Slint stops to render.
+    Teardown,
+}
+
+/// The UI does not know a window that waits for its first texture, but an application can activate it
+/// by the id it had before its client hid it.
+#[test]
+fn a_window_that_never_gets_its_first_texture_hands_on_the_keyboard() {
+    for end in [End::Import, End::Room, End::Teardown] {
+        let Some(mut d) = Desk::new() else { return };
+        let (id, window) = (d.active.id, d.active.server.clone());
+        d.f.commit_to(&window, |attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
+        d.settle();
+        // Configured anew, as one that was just made.
+        d.active.client.commit();
+        d.settle();
+        assert_eq!(d.keyboard(), Some(d.before.server.clone()), "{end:?}");
+
+        let buffer = if let End::Room = end { d.f.buffer(3, false) } else { d.f.buffer_without_texture() };
+        d.f.commit_to(&window, |attributes, _| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+            attributes.buffer_transform = WlTransform::_180;
+        });
+        d.settle();
+        d.f.state.activate(id);
+        // Waiting is no reason to lose the focus, however long it takes.
+        for _ in 0..3 {
+            d.settle();
+            assert!(d.f.state.is_active_toplevel(id) && d.keyboard() == Some(window.clone()), "{end:?}");
+        }
+        assert_eq!(d.f.state.pending_imports, std::slice::from_ref(&window), "{end:?}");
+
+        let left = match end {
+            End::Import => d.before.server.clone(),
+            End::Room => {
+                d.f.state.set_gpu_memory_limit(PIXELS * 4);
+                d.before.server.clone()
+            }
+            End::Teardown => d.memory.server.clone(),
+        };
+        if let End::Teardown = end {
+            d.tear_down();
+        } else {
+            d.f.frame();
+            // What is refused for want of room is tried once more.
+            d.f.frame();
+        }
+        assert!(!d.f.state.is_active_toplevel(id), "{end:?}");
+        assert_eq!(d.keyboard(), Some(left), "{end:?}");
+
+        if let End::Teardown = end {
+            continue;
+        }
+        // Nor does it go on being tried, or have Slint render for it.
+        for _ in 0..3 {
+            d.f.state.refresh();
+            assert!(!d.f.state.needs_redraw && d.f.state.pending_imports.is_empty(), "{end:?}");
+            d.f.frame();
+        }
+    }
+}
+
+/// The same for one that is shown, whose next buffer gets no texture: it is tried once.
+#[test]
+fn a_failed_import_is_not_tried_with_every_frame() {
+    let Some(mut d) = Desk::new() else { return };
+    let (window, next) = (d.active.server.clone(), d.f.buffer_without_texture());
+    d.f.put_buffer(&window, &next);
+    d.settle();
+    assert_eq!(d.keyboard(), Some(window.clone()), "until there is a frame");
+    d.f.frame();
+    assert_eq!(d.keyboard(), Some(d.before.server.clone()));
+    // It would be shown now if it was looked at again.
+    d.f.make_texture(&next, 3, false);
+    for _ in 0..3 {
+        d.f.state.refresh();
+        assert!(!d.f.state.needs_redraw && d.f.state.pending_imports.is_empty());
+        d.f.frame();
+        assert!(!d.f.state.images.contains_key(&window.id()));
+    }
+    // With the next commit it is.
+    d.f.commit_to(&window, |_, _| ());
+    d.f.frame();
+    assert!(d.f.state.images.contains_key(&window.id()));
 }
 
 /// Its row has to be there before the frame that shows it, as for a new one.

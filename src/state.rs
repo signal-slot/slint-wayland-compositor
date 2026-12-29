@@ -75,7 +75,7 @@ use crate::drag_press::DragPress;
 use crate::drag_targets::{can_take_drags, tell_own_client, DragOrigin};
 use crate::fifo::{self, Fifo};
 use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
-use crate::gpu::GpuImporter;
+use crate::gpu::{could_be_imported, GpuImporter};
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
 use crate::limits::{
@@ -380,9 +380,7 @@ const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
 const RESIZE_SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// How many [`Event::BufferRefused`] are kept while there is no handler.
 const MAX_KEPT_REFUSALS: usize = 64;
-/// How long a global stays at least that was withdrawn, for the clients that have not read that yet.
-const KEEP_WITHDRAWN_GLOBALS: Duration = Duration::from_secs(5);
-/// How many of them there are at the most, for a UI that goes from window to window faster than that.
+/// How many globals of linux-dmabuf that were withdrawn are kept. Each has a file descriptor.
 const MAX_WITHDRAWN_GLOBALS: usize = 8;
 /// How many names of presses are kept whose releases are still to come.
 const MAX_GONE_PRESSES: usize = 64;
@@ -650,9 +648,13 @@ pub struct State {
 
     dmabuf_state: DmabufState,
     dmabuf_global: Option<DmabufGlobal>,
-    /// Those from before, the oldest first, and when they were withdrawn. A client may bind one that it
-    /// has not read the end of, and would be disconnected if it did not exist anymore.
-    withdrawn_globals: Vec<(DmabufGlobal, Duration)>,
+    /// Those from before, the oldest first. A client would be disconnected if one did not exist anymore
+    /// that it binds, as it has not read of its end, or that it makes a buffer with (`create_immed`), as
+    /// it does with the object it has for as long as it runs.
+    withdrawn_globals: Vec<DmabufGlobal>,
+    /// The client that is asking for a buffer does so with `create_immed`: there is no way to tell it
+    /// that it does not get one but to disconnect it.
+    pub dmabuf_is_immediate: bool,
     /// What clients are told about the dmabufs that are taken. It outlives the global, as those
     /// who have bound that may still ask. Nobody can ask where the device is unknown.
     pub dmabuf_feedback: Option<DmabufFeedback>,
@@ -917,6 +919,7 @@ impl State {
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
             withdrawn_globals: Vec::new(),
+            dmabuf_is_immediate: false,
             dmabuf_feedback: None,
             dmabufs_reported: false,
             nv12_in_dmabufs: Err("Slint has not started to render".into()),
@@ -1576,7 +1579,8 @@ impl State {
         let gone: Vec<u32> = self
             .toplevels
             .iter()
-            .filter(|entry| entry.announced && self.is_out_of_sight(entry.surface()))
+            // One that was activated while it waited for its first texture was never announced.
+            .filter(|entry| (entry.announced || entry.is_active()) && self.is_out_of_sight(entry.surface()))
             .map(|entry| entry.id)
             .collect();
         for entry in self.toplevels.iter_mut().filter(|entry| gone.contains(&entry.id)) {
@@ -2498,16 +2502,13 @@ impl State {
         }
     }
 
-    /// Takes a global of linux-dmabuf back. It is destroyed when another one is withdrawn later: until
-    /// then it costs next to nothing, and no timer has to run for it.
+    /// Takes a global of linux-dmabuf back. It is only destroyed once there are too many: what clients
+    /// do with it still has to be answered, see `dmabuf_imported()`.
     fn withdraw_global(&mut self, global: DmabufGlobal) {
         self.dmabuf_state.disable_global::<State>(&self.display_handle, &global);
-        let now = self.start.elapsed();
-        self.withdrawn_globals.push((global, now));
-        let is_old = |(_, since): &(_, Duration)| now.saturating_sub(*since) >= KEEP_WITHDRAWN_GLOBALS;
-        let old = self.withdrawn_globals.iter().take_while(|withdrawn| is_old(withdrawn)).count();
+        self.withdrawn_globals.push(global);
         let too_many = self.withdrawn_globals.len().saturating_sub(MAX_WITHDRAWN_GLOBALS);
-        for (global, _) in self.withdrawn_globals.drain(..old.max(too_many)) {
+        for global in self.withdrawn_globals.drain(..too_many) {
             self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
         }
     }
@@ -4529,6 +4530,15 @@ impl BufferHandler for State {
     }
 }
 
+/// Counts the planes of a buffer that a client is about to get.
+fn count_planes(notifier: &ImportNotifier, dmabuf: &Dmabuf) {
+    if let Some(client) = notifier.client() {
+        if let Some(data) = client.get_data::<ClientState>() {
+            data.dmabuf_planes.lock().unwrap().add_buffer(dmabuf);
+        }
+    }
+}
+
 impl DmabufHandler for State {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
         &mut self.dmabuf_state
@@ -4537,7 +4547,18 @@ impl DmabufHandler for State {
     fn dmabuf_imported(&mut self, global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
         // What a global that was withdrawn has offered says nothing about the importer there is now.
         if self.dmabuf_global.as_ref() != Some(global) {
-            return notifier.failed();
+            // One that offers no dmabufs is not to get any, as when Slint renders in software now.
+            let may_be_shown = self.importer.is_none() || self.dmabuf_global.is_some();
+            if !self.dmabuf_is_immediate || !may_be_shown || !could_be_imported(&dmabuf, self.gpu_memory_limit) {
+                return notifier.failed();
+            }
+            // The buffer is imported when it is to be shown, like one from before a teardown, and counts
+            // towards the limits of the importer from then on (`GpuImporter::import()`). Until then it
+            // costs the descriptors of its planes, which are limited for each client.
+            count_planes(&notifier, &dmabuf);
+            // Fails only if the client is gone.
+            let _ = notifier.successful::<State>();
+            return;
         }
         let Some(importer) = &mut self.importer else { return notifier.failed() };
         let image = match importer.check_dmabuf(&dmabuf) {
@@ -4550,11 +4571,7 @@ impl DmabufHandler for State {
                 return notifier.failed();
             }
         };
-        if let Some(client) = notifier.client() {
-            if let Some(data) = client.get_data::<ClientState>() {
-                data.dmabuf_planes.lock().unwrap().add_buffer(&dmabuf);
-            }
-        }
+        count_planes(&notifier, &dmabuf);
         match notifier.successful::<State>() {
             Ok(buffer) => importer.register_dmabuf(buffer.id(), image, &dmabuf),
             Err(_) => importer.destroy_image(image),
