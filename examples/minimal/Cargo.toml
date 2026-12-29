@@ -13,7 +13,7 @@ slint-wayland-compositor = { path = "../.." }
 slint-build = { workspace = true }
 
 [dev-dependencies]
-# For tests/shell_surface_item.rs and tests/windows.rs. Touches have no public event in Slint: i-slint-core has the one
+# For the tests in tests/. Touches have no public event in Slint: i-slint-core has the one
 # its backends use. It comes with slint anyway, which requires exactly its own version of it.
 i-slint-backend-testing = "1.19"
 i-slint-core = { version = "1.19", default-features = false }
@@ -33,4 +33,8 @@ harness = false
 
 [[test]]
 name = "client_cursor"
+harness = false
+
+[[test]]
+name = "random_input"
 harness = false
