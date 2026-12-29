@@ -199,8 +199,8 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 [`examples/minimal`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/minimal)
 shows a small on-screen keyboard while a text field of a client has the focus:
 [`keyboard.slint`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/examples/minimal/ui/keyboard.slint)
-is all there is to it. It stays away while an input method client is connected, which is expected to bring a keyboard of its own:
-`--input-method <command>` starts one.
+is all there is to it. It stays away while an input method client is connected, which is expected to
+bring a keyboard of its own: `--input-method <command>` starts one.
 
 It is a small example. The windows it decorates cannot be resized by their borders, its task bar
 covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too. The
@@ -209,10 +209,10 @@ of the example, such as one that draws its own decoration, cannot be closed or m
 example.
 
 [`examples/launcher`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/launcher)
-is the demo launcher of Slint turned into a compositor: the demos it starts are Wayland clients that show up inside it. Its on-screen keyboard can be put
-away, types into programs without text fields of their own when its button calls it up, and repeats
-Backspace and the arrows while they are held. The launcher also runs without a windowing system on
-Slint's linuxkms backend, see its README.
+is the demo launcher of Slint turned into a compositor: the demos it starts are Wayland clients that
+show up inside it. Its on-screen keyboard can be put away, types into programs without text fields
+of their own when its button calls it up, and repeats Backspace and the arrows while they are held.
+The launcher also runs without a windowing system on Slint's linuxkms backend, see its README.
 
 ## What works
 
