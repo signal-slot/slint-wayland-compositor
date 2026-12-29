@@ -89,12 +89,18 @@ struct Held {
     applied: Instant,
 }
 
+/// The barriers of a surface that are not cleared, in the order they were set, also those of commits
+/// that wait. Some may be cleared already.
+struct Barriers {
+    /// libwayland-server does not tell it anymore when the surface is destroyed.
+    client: Option<Client>,
+    set: Vec<Barrier>,
+}
+
 pub struct Fifo {
     #[allow(dead_code)] // keeps the global alive
     state: FifoManagerState,
-    /// The barriers of each surface that are not cleared, in the order they were set, also those of
-    /// commits that wait. Some may be cleared already.
-    barriers: HashMap<ObjectId, Vec<Barrier>>,
+    barriers: HashMap<ObjectId, Barriers>,
     /// At most one per surface.
     held: HashMap<ObjectId, Held>,
     /// Clients that have commits which waited for a barrier that is cleared.
@@ -114,11 +120,12 @@ impl Fifo {
     /// The barrier the next commit of a surface has to wait for, if any. That is the last one: what
     /// waited for those before is applied by then.
     fn last_barrier(&self, surface: &WlSurface) -> Option<Barrier> {
-        self.barriers.get(&surface.id())?.last().filter(|barrier| !barrier.is_signaled()).cloned()
+        self.barriers.get(&surface.id())?.set.last().filter(|barrier| !barrier.is_signaled()).cloned()
     }
 
     fn new_barrier(&mut self, surface: &WlSurface) -> Barrier {
-        let barriers = self.barriers.entry(surface.id()).or_default();
+        let new = || Barriers { client: surface.client(), set: Vec::new() };
+        let barriers = &mut self.barriers.entry(surface.id()).or_insert_with(new).set;
         // There are no more than commits can wait, see `crate::limits`.
         barriers.retain(|barrier| !barrier.is_signaled());
         let barrier = Barrier::new(false);
@@ -161,7 +168,7 @@ impl Fifo {
     pub fn clear(&mut self, surface: &WlSurface) {
         if let Some(held) = self.held.remove(&surface.id()) {
             held.barrier.signal();
-            self.note_released(surface);
+            self.note_released(surface.client());
         }
     }
 
@@ -170,14 +177,14 @@ impl Fifo {
     pub fn forget(&mut self, surface: &WlSurface) {
         self.held.remove(&surface.id());
         if let Some(barriers) = self.barriers.remove(&surface.id()) {
-            barriers.iter().for_each(Barrier::signal);
-            self.note_released(surface);
+            barriers.set.iter().for_each(Barrier::signal);
+            self.note_released(barriers.client);
         }
     }
 
-    fn note_released(&mut self, surface: &WlSurface) {
+    fn note_released(&mut self, client: Option<Client>) {
         // Without a client, there is nobody left whose commits could wait.
-        if let Some(client) = surface.client() {
+        if let Some(client) = client {
             self.released.insert(client.id(), client);
         }
     }
