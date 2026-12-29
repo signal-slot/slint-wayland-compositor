@@ -555,6 +555,8 @@ struct World {
     /// The event that is being handled, and what has the pointer in Slint: what it sends events to
     /// until a release, and what it reported the pointer to last.
     event: Option<Event>,
+    /// Where the last press or motion was in the window of the UI.
+    last_at: (f32, f32),
     grab: Option<Target>,
     /// Slint has cancelled the press, but the next event goes to that item still.
     grab_cancelled: bool,
@@ -939,6 +941,7 @@ impl Fixture {
             places: HashMap::new(),
             stackings: HashMap::new(),
             event: None,
+            last_at: Default::default(),
             grab: None,
             grab_cancelled: false,
             hovered: Target::Nothing,
@@ -1018,6 +1021,9 @@ impl Fixture {
             world.is_finger = is_finger;
             // Of a release and an exit, the first is what the item tells about.
             world.event = events.iter().copied().find(|event| !matches!(event, Event::Gesture));
+            if let Some(Event::Press { at, .. } | Event::Move { at }) = world.event {
+                world.last_at = at;
+            }
             Before {
                 // The first event can change what is where, but nothing the second one goes by.
                 targets: events.iter().map(|event| world.target_of(event)).collect(),
@@ -1416,7 +1422,8 @@ impl Fixture {
             }
             Op::AskMove | Op::AskResize(_) => {
                 let Some(id) = pressed else { return };
-                let world = &mut *self.world.borrow_mut();
+                let mut guard = self.world.borrow_mut();
+                let world = &mut *guard;
                 let window = world.window_mut(id).unwrap();
                 if let Op::AskResize(edges) = *op {
                     (window.resizing, window.edges, window.asked) = (true, edges, None);
@@ -1427,6 +1434,20 @@ impl Fixture {
                 // Afterwards no client has the pointer until it moves.
                 (world.pointer, world.pointer_taken) = (None, true);
                 world.show();
+                // The way the pointer went since the press counts at once, like a motion to where it is.
+                let at = world.last_at;
+                if at != world.window(id).unwrap().pressed_at.1 {
+                    world.event = Some(Event::Move { at });
+                    world.motion(id, at);
+                }
+                let calls_before = world.calls.len();
+                drop(guard);
+                self.settle();
+                let world = &mut *self.world.borrow_mut();
+                let is_told = world.calls[calls_before..].iter().any(|call| matches!(call, Call::ResizeDragged(..)));
+                if world.event.take().is_some() && matches!(op, Op::AskResize(_)) && !is_told {
+                    world.broken("resize", format!("{id} is not told of the way to {at:?} before the request"));
+                }
             }
             Op::AskDrag if pressed.is_some() => self.world.borrow_mut().set_drag(true),
             Op::Draw => {
