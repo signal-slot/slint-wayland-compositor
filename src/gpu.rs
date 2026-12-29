@@ -69,14 +69,26 @@ fn offered_formats(names_device: bool, importable: impl Iterator<Item = Format>)
     Ok(formats)
 }
 
-/// Whether OpenGL draws on the CPU, by what it says for `GL_RENDERER`. This is for where the device is
-/// unknown, which would tell otherwise.
+/// Whether OpenGL draws on the CPU, by what it says for `GL_RENDERER`.
 fn is_software_renderer(name: &str) -> bool {
     let name = name.to_lowercase();
     // Mesa's old rasterizer calls itself "Software Rasterizer", and OpenSWR "SWR (LLVM ...)".
     ["llvmpipe", "softpipe", "lavapipe", "swrast", "swiftshader", "software", "swr ("]
         .iter()
         .any(|software| name.contains(software))
+}
+
+/// Whether Slint draws on the CPU, by what the device of its EGL display and OpenGL say.
+///
+/// A device that is not one of software says nothing: where Mesa cannot drive a GPU, as a virtual
+/// one without 3D, it draws with llvmpipe and still names that GPU, with its render node.
+fn renders_in_software(device_is_software: bool, names_node: bool, renderer: Option<&str>) -> Result<bool, String> {
+    match renderer {
+        _ if device_is_software => Ok(true),
+        Some(name) => Ok(is_software_renderer(name)),
+        None if names_node => Ok(false),
+        None => Err("OpenGL does not tell what it draws with".into()),
+    }
 }
 
 /// How many buffers on the GPU of all clients together are taken. A client needs a handful
@@ -668,11 +680,8 @@ impl GpuImporter {
     pub fn dmabuf_support(&self) -> Result<(Option<libc::dev_t>, Vec<Format>), String> {
         let device = self.device();
         let node = device.as_ref().and_then(|device| device.try_get_render_node().ok().flatten());
-        let is_software = match (&device, &node) {
-            (Some(device), _) if device.is_software() => true,
-            (_, Some(_)) => false,
-            _ => is_software_renderer(&self.renderer_name().ok_or("OpenGL does not tell what it draws with")?),
-        };
+        let device_is_software = device.as_ref().is_some_and(EGLDevice::is_software);
+        let is_software = renders_in_software(device_is_software, node.is_some(), self.renderer_name().as_deref())?;
         if is_software {
             return Err("Slint renders in software".into());
         }
@@ -2289,16 +2298,33 @@ mod offer_tests {
         assert!(reason.contains("does not name its device"), "{reason}");
     }
 
-    /// With Mesa's rasterizer, whose device says what it is.
+    /// A device that is not one of software does not overrule the name, see
+    /// [`renders_in_software`].
+    #[test]
+    fn software_rendering_is_told_by_the_device_or_the_name() {
+        let (llvmpipe, v3d) = (Some("llvmpipe (LLVM 20.1.2, 256 bits)"), Some("V3D 7.1.10.2"));
+        for names_node in [false, true] {
+            assert_eq!(renders_in_software(false, names_node, llvmpipe), Ok(true));
+            assert_eq!(renders_in_software(false, names_node, v3d), Ok(false));
+            assert_eq!(renders_in_software(true, names_node, v3d), Ok(true));
+            assert_eq!(renders_in_software(true, names_node, None), Ok(true));
+        }
+        assert_eq!(renders_in_software(false, true, None), Ok(false));
+        assert!(renders_in_software(false, false, None).is_err());
+    }
+
+    /// With the OpenGL of this machine, which is Mesa's rasterizer where there is no GPU. Whether the
+    /// device is known depends on what other tests did before, see [`GpuImporter::device`].
     #[test]
     fn name_of_the_renderer_agrees_with_the_device() {
         let Some(_context) = Context::new() else { return };
         // SAFETY: the context is current, and these are its functions.
         let importer = unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) }.unwrap();
         let name = importer.renderer_name().unwrap();
-        let Ok(device) = EGLDevice::device_for_display(&importer.egl) else { return };
-        assert_eq!(is_software_renderer(&name), device.is_software(), "{name}");
-        if device.is_software() {
+        if importer.device().is_some_and(|device| device.is_software()) {
+            assert!(is_software_renderer(&name), "{name}");
+        }
+        if is_software_renderer(&name) {
             assert_eq!(importer.dmabuf_support(), Err("Slint renders in software".into()));
         }
     }
