@@ -79,7 +79,7 @@ use crate::gpu::GpuImporter;
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, Keymap};
 use crate::limits::{
-    bound_applied_damage, forget_queued_commit, newly_applied_commits, PoolSums, QueuedCommits, Regions,
+    bound_applied_damage, forget_queued_commit, newly_applied_commits, KeptCopies, PoolSums, QueuedCommits, Regions,
     SelectionDevices, ShmPools,
 };
 use crate::measured::MeasuredWindow;
@@ -117,6 +117,8 @@ pub struct ClientState {
     pub backlog: Backlog,
     /// How many of its commits wait for a barrier, see `crate::limits`.
     pub queued_commits: QueuedCommits,
+    /// How much its commits have had copied, see `crate::limits`.
+    pub kept_copies: KeptCopies,
 }
 
 impl ClientState {

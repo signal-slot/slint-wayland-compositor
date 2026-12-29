@@ -5,6 +5,10 @@
 //! leaves with n of them, that takes n² steps, and nobody else is served meanwhile. Whoever has
 //! far more than a proper client is therefore disconnected, `crate::limits` has the number.
 //!
+//! Toplevels and popups have a number of their own. smithay lists and searches them as well, and so
+//! does `State`, but `crate::xdg_requests` counts them: any number can be made for one surface, or
+//! outlive theirs, so that the number of surfaces does not bound them.
+//!
 //! Surfaces are counted by `State::new_surface()` and `crate::requests`. The other interfaces
 //! are dispatched by hand below, which is what `delegate_seat!` and `delegate_output!` stand
 //! for, without xdg-output, for which there is no global.
@@ -24,27 +28,48 @@ use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHand
 use smithay::wayland::output::{OutputManagerState, OutputUserData, WlOutputData};
 use smithay::wayland::seat::{KeyboardUserData, PointerUserData, SeatGlobalData, SeatUserData, TouchUserData};
 
-use crate::limits::{count_sent_descriptor, end_client_of, identify, MAX_LISTED_OBJECTS};
+use crate::limits::{count_sent_descriptor, end_client_of, identify, MAX_LISTED_OBJECTS, MAX_ROLES};
 use crate::state::{ClientState, State};
 
 /// How many objects in smithay's lists a client has.
 #[derive(Default)]
-pub struct Objects(AtomicUsize);
+pub struct Objects {
+    listed: AtomicUsize,
+    /// Toplevels and popups.
+    roles: AtomicUsize,
+}
 
 /// Counts an object a client has just made, and ends the client if that is one too many. The
 /// object has to be initialized. `object` is that or any other one of the client.
 pub fn count(display: &DisplayHandle, client: &Client, object: ObjectId) {
     let Some(state) = client.get_data::<ClientState>() else { return };
-    if state.objects.0.fetch_add(1, Ordering::Relaxed) >= MAX_LISTED_OBJECTS {
+    if state.objects.listed.fetch_add(1, Ordering::Relaxed) >= MAX_LISTED_OBJECTS {
         end_client_of(display, object, "too many surfaces, outputs and objects of seats");
+    }
+}
+
+/// The same for a toplevel or a popup.
+pub fn count_role(display: &DisplayHandle, client: &Client, object: ObjectId) {
+    let Some(state) = client.get_data::<ClientState>() else { return };
+    if state.objects.roles.fetch_add(1, Ordering::Relaxed) >= MAX_ROLES {
+        end_client_of(display, object, "too many toplevels and popups");
     }
 }
 
 /// Counts an object that is gone. If its client is gone as well, so is the count.
 pub fn forget(resource: &impl Resource, client: ClientId) {
+    count_down(resource, client, |objects| &objects.listed);
+}
+
+/// The same for a toplevel or a popup.
+pub fn forget_role(resource: &impl Resource, client: ClientId) {
+    count_down(resource, client, |objects| &objects.roles);
+}
+
+fn count_down(resource: &impl Resource, client: ClientId, count: fn(&Objects) -> &AtomicUsize) {
     let data = resource.handle().upgrade().and_then(|handle| handle.get_client_data(client).ok());
     if let Some(state) = data.as_ref().and_then(|data| (**data).downcast_ref::<ClientState>()) {
-        state.objects.0.fetch_sub(1, Ordering::Relaxed);
+        count(&state.objects).fetch_sub(1, Ordering::Relaxed);
     }
 }
 

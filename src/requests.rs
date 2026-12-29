@@ -131,6 +131,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
         }
         let is_callback = matches!(request, Request::Frame { .. });
         let is_commit = matches!(request, Request::Commit);
+        let is_region = matches!(request, Request::SetOpaqueRegion { .. } | Request::SetInputRegion { .. });
         let opaque_region = match &request {
             Request::SetOpaqueRegion { region } => region.clone(),
             _ => None,
@@ -148,6 +149,14 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
         // Not before, as smithay is what copies the region.
         if let Some(region) = opaque_region {
             state.regions.bound_opaque_region(&region, surface);
+        }
+        if is_region {
+            limits::count_regions(surface);
+        }
+        if is_region || is_commit {
+            if let Err(message) = limits::check_kept(client) {
+                return end_client(display, surface, message);
+            }
         }
         // Not before, as smithay is what initializes the callback.
         if is_callback {
