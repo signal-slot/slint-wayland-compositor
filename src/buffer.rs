@@ -233,6 +233,8 @@ pub struct GpuPart {
     /// The same pixels that would be shown of a wl_shm buffer.
     part: Area,
     transform: Transform,
+    /// The width and height of the copy, upright: those of the part, or less.
+    copy: (u32, u32),
 }
 
 impl GpuPart {
@@ -264,25 +266,41 @@ impl GpuPart {
     ) -> Option<Self> {
         let part = shown_part(i32::try_from(size.0).ok()?, i32::try_from(size.1).ok()?, source);
         let is_empty = part.width() == 0 || part.height() == 0;
-        (!is_empty).then_some(Self { buffer: size, part, transform })
+        // Not more than those of the buffer.
+        let (width, height) = (part.width() as u32, part.height() as u32);
+        let copy = if is_turned(transform) { (height, width) } else { (width, height) };
+        (!is_empty).then_some(Self { buffer: size, part, transform, copy })
     }
 
-    /// The width and height of what is shown, upright, in pixels of the buffer.
+    /// The same with a copy no larger than the surface is on an output with this scale. In a
+    /// direction in which that has more pixels than the part, the copy has those of the part.
+    pub fn as_large_as_shown(self, surface: &RendererSurfaceState, scale: f64) -> Self {
+        surface.view().map_or(self, |view| self.at_most(view.dst, scale))
+    }
+
+    fn at_most(mut self, shown: Size<i32, Logical>, scale: f64) -> Self {
+        // Rounded like in `State::shown_size()`, so that the copy is shown pixel by pixel. The client
+        // chose the length: converting a float cuts it down to what a u32 can be.
+        let pixels = |length: i32| (f64::from(length) * scale + 0.001).round() as u32;
+        self.copy = (self.copy.0.min(pixels(shown.w)).max(1), self.copy.1.min(pixels(shown.h)).max(1));
+        self
+    }
+
+    /// The width and height of the copy, upright.
     pub fn size(&self) -> (u32, u32) {
-        // Not more than those of the buffer.
-        let (width, height) = (self.part.width() as u32, self.part.height() as u32);
-        if is_turned(self.transform) {
-            (height, width)
-        } else {
-            (width, height)
-        }
+        self.copy
+    }
+
+    /// How many pixels a copy can have at the most, however large the surface is shown.
+    pub fn most_pixels(&self) -> usize {
+        self.part.width().saturating_mul(self.part.height())
     }
 
     /// Which points of the buffer are the corners of what is shown: top left, top right, bottom
     /// left and bottom right, as fractions of the width and height of the buffer. They count from
     /// the first row in memory, which is the bottom of a buffer that is `y_inverted`.
     pub fn corners(&self, y_inverted: bool) -> [(f64, f64); 4] {
-        let Self { buffer, part, transform } = self;
+        let Self { buffer, part, transform, .. } = self;
         [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| {
             // In a part of one by one.
             let point = point_in_buffer(x, y, *transform, (1.0, 1.0).into());
@@ -798,6 +816,30 @@ mod tests {
         // There are no such buffers, and no textures for them.
         assert_eq!(GpuPart::new(None, Transform::_90, (0, 60)), None);
         assert_eq!(GpuPart::new(None, Transform::_90, (u32::MAX, 60)), None);
+    }
+
+    #[test]
+    fn a_copy_is_no_larger_than_it_is_shown_nor_than_the_part() {
+        let size = |transform, shown: (i32, i32), scale| {
+            let part = GpuPart::new_or_whole(None, transform, (100, 60)).unwrap();
+            let copy = part.at_most(shown.into(), scale);
+            assert_eq!(copy.corners(false), part.corners(false));
+            assert_eq!((part.most_pixels(), copy.most_pixels()), (6000, 6000));
+            copy.size()
+        };
+        assert_eq!(size(Transform::Normal, (47, 28), 1.0), (47, 28));
+        assert_eq!(size(Transform::Normal, (47, 28), 1.5), (71, 42));
+        // Each direction by itself, and as seen on the surface.
+        assert_eq!(size(Transform::Normal, (47, 200), 1.0), (47, 60));
+        assert_eq!(size(Transform::_90, (47, 200), 1.0), (47, 100));
+        assert_eq!(size(Transform::Normal, (100, 60), 2.0), (100, 60));
+        // A scale that is a little less than what the client was told, as one from an f32 can be.
+        assert_eq!(size(Transform::Normal, (45, 15), 1.1 - 1e-8), (50, 17));
+        // What no client should ask for.
+        assert_eq!(size(Transform::Normal, (1, 1), 0.25), (1, 1));
+        assert_eq!(size(Transform::Normal, (0, 0), 8.0), (1, 1));
+        assert_eq!(size(Transform::Normal, (i32::MAX, i32::MAX), 8.0), (100, 60));
+        assert_eq!(size(Transform::Normal, (47, 28), f64::NAN), (1, 1));
     }
 
     /// A source of 6.5 to 27.5 by 11 to 25.5 pixels, as above, of which 6 to 28 by 11 to 26 is

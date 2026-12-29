@@ -35,7 +35,7 @@ fn picture(number: u8) -> Nv12Picture {
     picture_of(SIZE, number)
 }
 
-fn upright() -> Orientation {
+pub(super) fn upright() -> Orientation {
     ORIENTATIONS[0].2
 }
 
@@ -84,7 +84,13 @@ impl Fixture {
     }
 
     /// The surface shows this part of a picture, in a copy of this size.
-    fn assert_shows_nv12(&self, picture: &Nv12Picture, part: Part, orientation: Orientation, size: (u32, u32)) {
+    pub(super) fn assert_shows_nv12(
+        &self,
+        picture: &Nv12Picture,
+        part: Part,
+        orientation: Orientation,
+        size: (u32, u32),
+    ) {
         let (_, image) = &self.state.images[&self.surface.id()];
         assert_eq!((image.size().width, image.size().height), size);
         let copy = self.context.read(self.copies()[0], size);
@@ -176,6 +182,12 @@ fn a_viewport_and_a_buffer_scale_leave_the_picture_whole() {
         viewport.dst = None;
     });
     f.frame();
+    f.assert_shows_nv12(&second, Part::whole(SIZE), upright(), (4, 3));
+    assert_eq!(surface_size(&f), Some((4, 3).into()));
+    // On the output its client has drawn it for.
+    f.state.set_output_scale(2.0);
+    f.state.refresh();
+    f.frame();
     f.assert_shows_all_of(&second);
     assert_eq!(surface_size(&f), Some((4, 3).into()));
 }
@@ -211,8 +223,172 @@ fn a_part_of_a_turned_and_scaled_picture_is_drawn() {
         viewport.src = source(1.0, 0.5, 2.0, 2.0);
         viewport.dst = Some((2, 2).into());
     });
+    for (scale, size) in [(1.0, (2, 2)), (2.0, (4, 4))] {
+        f.state.set_output_scale(scale);
+        f.state.refresh();
+        f.frame();
+        f.assert_shows_nv12(&picture, Part::new(1.0, 0.0, 5.0, 4.0), ORIENTATIONS[1].2, size);
+    }
+}
+
+/// 0.47 is what a video in 1920x1080 is reduced by in the full screen mode of the launcher, on an
+/// output of 1280x720. The points to sample at are between the pixels then.
+#[test]
+fn a_reduced_picture_is_drawn_as_small_as_it_is_shown() {
+    let Some(mut f) = Fixture::new() else { return };
+    let picture = picture_of((100, 60), 1);
+    let buffer = f.nv12_buffer(&picture);
+    // The whole picture, and 5 to 45 by 10 to 70 of what is upright, with the part of the buffer.
+    let whole = Part::whole((100, 60));
+    let cropped = source(5.0, 10.0, 40.0, 60.0);
+    for (transform, src, dst, part) in [
+        (0, None, (47, 28), whole),
+        (3, None, (28, 47), whole),
+        // Only in one direction.
+        (0, None, (200, 28), whole),
+        (0, source(10.0, 15.0, 60.0, 40.0), (28, 19), Part::new(10.0, 15.0, 70.0, 55.0)),
+        (1, cropped, (19, 28), Part::new(10.0, 15.0, 70.0, 55.0)),
+        (3, cropped, (19, 28), Part::new(30.0, 5.0, 90.0, 45.0)),
+    ] {
+        f.commit(|attributes, viewport| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+            attributes.buffer_transform = TRANSFORMS[transform];
+            viewport.src = src;
+            viewport.dst = Some(dst.into());
+        });
+        f.frame();
+        let size = (dst.0.min(100) as u32, dst.1 as u32);
+        f.assert_shows_nv12(&picture, part, ORIENTATIONS[transform].2, size);
+    }
+}
+
+#[test]
+fn a_paused_video_is_drawn_again_for_a_new_size() {
+    let Some(mut f) = Fixture::new() else { return };
+    let picture = picture_of((100, 60), 1);
+    let buffer = f.nv12_buffer(&picture);
+    let resize = |f: &mut Fixture, size: (i32, i32)| {
+        f.commit(|_, viewport| viewport.dst = Some(size.into()));
+    };
+    f.attach(&buffer);
+    resize(&mut f, (47, 28));
     f.frame();
-    f.assert_shows_nv12(&picture, Part::new(1.0, 0.0, 5.0, 4.0), ORIENTATIONS[1].2, (4, 4));
+    f.state.buffer_destroyed(&buffer);
+    f.frame();
+    let mut before = (47, 28);
+    for size in [(33, 20), (81, 49), (100, 60)] {
+        resize(&mut f, (size.0 as i32, size.1 as i32));
+        assert!(f.state.needs_redraw, "a frame has to come");
+        f.assert_shows_nv12(&picture, Part::whole((100, 60)), upright(), before);
+        f.frame();
+        f.assert_shows_nv12(&picture, Part::whole((100, 60)), upright(), size);
+        before = size;
+    }
+    // There is nothing to gain beyond that.
+    let copies = f.copies();
+    for size in [(101, 61), (333, 200), (i32::MAX, i32::MAX)] {
+        resize(&mut f, size);
+        assert!(f.state.pending_imports.is_empty());
+        f.frame();
+        f.assert_shows_all_of(&picture);
+        assert_eq!(f.copies(), copies, "drawn again for nothing");
+    }
+    assert_eq!(f.importer().counted(), (2 * 6000, 6000));
+}
+
+#[test]
+fn a_paused_video_is_drawn_again_for_a_new_scale() {
+    let Some(mut f) = Fixture::new() else { return };
+    let picture = picture_of((100, 60), 1);
+    let buffer = f.nv12_buffer(&picture);
+    f.commit(|attributes, viewport| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        viewport.dst = Some((45, 27).into());
+    });
+    f.frame();
+    f.assert_shows_nv12(&picture, Part::whole((100, 60)), upright(), (45, 27));
+    for (scale, size) in [(1.5, (68, 41)), (1.25, (56, 34)), (4.0, (100, 60)), (1.0, (45, 27))] {
+        // The frame may come first, as when the window that is about to be rendered has a new scale.
+        for tells_first in [true, false] {
+            f.state.set_output_scale(2.0);
+            f.frame();
+            f.assert_shows_nv12(&picture, Part::whole((100, 60)), upright(), (90, 54));
+            f.state.set_output_scale(scale);
+            if tells_first {
+                f.state.refresh();
+                assert!(f.state.needs_redraw, "a frame has to come");
+            }
+            f.frame();
+            f.assert_shows_nv12(&picture, Part::whole((100, 60)), upright(), size);
+        }
+        let shown = &f.state.images[&f.surface.id()];
+        let shown = with_states(&f.surface, |states| f.state.surface_shown_size(states, shown));
+        let (width, height) = shown.unwrap();
+        if size != (100, 60) {
+            let pixels = |length: f32| f64::from(length) * scale;
+            assert!((pixels(width) - f64::from(size.0)).abs() < 0.01, "{width} is not shown pixel by pixel");
+            assert!((pixels(height) - f64::from(size.1)).abs() < 0.01, "{height} is not shown pixel by pixel");
+        }
+    }
+}
+
+/// Only what is converted is drawn for the scale.
+#[test]
+fn a_new_scale_leaves_the_copies_of_other_buffers_alone() {
+    let Some(mut f) = Fixture::new() else { return };
+    let buffer = f.buffer(1, false);
+    f.commit(|attributes, viewport| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        attributes.buffer_transform = WlTransform::_180;
+        viewport.dst = Some((4, 3).into());
+    });
+    f.frame();
+    let copies = f.copies();
+    f.state.set_output_scale(1.5);
+    f.state.refresh();
+    assert!(f.state.pending_imports.is_empty());
+    f.frame();
+    assert_eq!(f.copies(), copies);
+    f.assert_shows(SIZE, |x, y| color(1, WIDTH - 1 - x, HEIGHT - 1 - y));
+}
+
+/// Smaller copies take less memory, but nobody else gets what is left: a video that grew would find
+/// no room and vanish.
+#[test]
+fn a_video_that_grows_has_its_room() {
+    let Some(mut w) = Window::new() else { return };
+    let (main, client) = (w.main.server.clone(), w.main.client.clone());
+    let other = w.subsurface(&client, 0, 0).server;
+    w.f.surface = main.clone();
+    let (first, second) = (picture(1), picture(2));
+    let buffers = [w.f.nv12_buffer(&first), w.f.nv12_buffer(&second)];
+
+    let show = |w: &mut Window, surface: &WlSurface, buffer: &WlBuffer, size: (i32, i32)| {
+        w.f.commit_to(surface, |attributes, viewport| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+            viewport.dst = Some(size.into());
+        });
+        w.f.commit_to(&w.main.server.clone(), |_, _| ());
+        w.f.state.refresh();
+        w.f.frame();
+    };
+    show(&mut w, &main, &buffers[0], (4, 3));
+    w.f.assert_shows_nv12(&first, Part::whole(SIZE), upright(), (4, 3));
+    // One pixel less than both need in their full size. What the window showed before is gone by now.
+    let held = w.f.importer().counted().1;
+    w.f.state.set_gpu_memory_limit((held + 4 * PIXELS - 1) * 4);
+    show(&mut w, &other, &buffers[1], (4, 3));
+    assert!(w.f.state.refused.contains_key(&other.id()), "took what the video needs to grow");
+    assert_eq!(w.f.importer().counted(), (2 * PIXELS, held));
+
+    show(&mut w, &main, &buffers[0], (WIDTH as i32, HEIGHT as i32));
+    assert!(!w.f.state.refused.contains_key(&main.id()));
+    w.f.assert_shows_all_of(&first);
+    // Nor does it vanish if there is less room than it has already.
+    show(&mut w, &main, &buffers[0], (4, 3));
+    w.f.state.set_gpu_memory_limit(4);
+    show(&mut w, &main, &buffers[0], (WIDTH as i32, HEIGHT as i32));
+    w.f.assert_shows_all_of(&first);
 }
 
 #[test]

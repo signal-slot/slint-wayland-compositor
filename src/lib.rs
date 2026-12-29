@@ -143,6 +143,11 @@ pub struct View {
     pub height: f32,
     /// What the client drew, usually larger than the logical size when the output is scaled.
     ///
+    /// Of video in a buffer on the GPU (NV12) it is a copy that has no more pixels, in either
+    /// direction, than the view takes on the output at its scale, nor more than the client drew.
+    /// An application that shows it larger than [`Self::width`] by [`Self::height`] gets a picture
+    /// that is less sharp than the video.
+    ///
     /// It is empty for a moment when a subsurface or popup is new and its client drew it into a
     /// buffer on the GPU: that can be shown only from the next frame on. Another
     /// [`Event::ToplevelChanged`] just before that frame has the image, or leaves out the view if

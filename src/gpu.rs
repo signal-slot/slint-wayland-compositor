@@ -412,13 +412,13 @@ struct Copies<T> {
 /// Two textures that are drawn into in turn.
 struct SurfaceCopies<T> {
     targets: T,
-    /// What was drawn last has this many pixels.
+    /// What was drawn last counts as this many pixels, and has no more.
     drawn: usize,
     counted: usize,
 }
 
 impl<T: Default> Copies<T> {
-    /// What to draw the next copy for a surface into, which has this many pixels. Counts it, if
+    /// What to draw the next copy for a surface into, which has at most this many pixels. Counts it, if
     /// there is room.
     ///
     /// Of the two textures, one is replaced if its size is another, and the other one stays as it
@@ -1109,15 +1109,22 @@ impl GpuImporter {
     /// What is to be drawn of a buffer that has a texture, for a surface that shows it. `None` if
     /// the image of the buffer is right for the surface, which it never is for NV12, nor for a
     /// format without alpha where OpenGL reads one nonetheless (see [`Self::gl_texture`]).
+    ///
+    /// NV12 is drawn no larger than it is shown on an output with this scale: converting costs time
+    /// for each pixel, and Slint would sample a larger copy at the same points.
     pub fn part_to_draw(
         &self,
         buffer: &ObjectId,
         surface: &smithay::backend::renderer::utils::RendererSurfaceState,
+        scale: f64,
     ) -> Option<GpuPart> {
         let texture = self.textures.get(buffer)?;
         match texture.content {
             Content::Rgb { reads_alpha: false, .. } => GpuPart::of(surface, texture.size),
-            Content::Rgb { reads_alpha: true, .. } | Content::Nv12 { .. } => GpuPart::or_whole(surface, texture.size),
+            Content::Rgb { reads_alpha: true, .. } => GpuPart::or_whole(surface, texture.size),
+            Content::Nv12 { .. } => {
+                GpuPart::or_whole(surface, texture.size).map(|part| part.as_large_as_shown(surface, scale))
+            }
         }
     }
 
@@ -1144,7 +1151,9 @@ impl GpuImporter {
         // SAFETY: the context is current, and `drop()` leaves the pass alone if it is not then.
         let drawn = match unsafe { ready_pass(pass, gl, is_nv12) } {
             Ok(pass) => {
-                let targets = copies.reserve(count, surface, width as usize * height as usize).map_err(Some)?;
+                // Counted as if it were shown in its full size: a video that grows would otherwise
+                // vanish if others had taken the room meanwhile.
+                let targets = copies.reserve(count, surface, part.most_pixels()).map_err(Some)?;
                 // SAFETY: the context is current, `gl_texture()` made the textures in it, and all
                 // targets are of this pass.
                 unsafe {

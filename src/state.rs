@@ -1344,6 +1344,19 @@ impl State {
         self.mark_all_dirty();
         self.cursor_changed = true;
         self.drag_changed |= self.drag_icon.is_some();
+        self.look_at_copies();
+    }
+
+    /// Has the surfaces looked at again whose image is a copy, as if they had been committed: one of
+    /// a video is drawn for the scale of the output, and its client may be paused.
+    fn look_at_copies(&mut self) {
+        let Self { images, committed: (surfaces, known), display_handle, .. } = self;
+        for (id, _) in images.iter().filter(|(_, (source, _))| source.drawn.is_some()) {
+            let Ok(surface) = WlSurface::from_id(display_handle, id.clone()) else { continue };
+            if known.insert(id.clone()) {
+                surfaces.push(surface);
+            }
+        }
     }
 
     fn update_output(&mut self) {
@@ -2149,7 +2162,7 @@ impl State {
                 // Of a buffer that has no texture yet it is not known what is to be drawn, but it is
                 // another one then. Nor is it known whether that takes less memory.
                 let importer = self.importer.as_ref()?;
-                let part = importer.part_to_draw(&importer.content_of(buffer.id()), &data);
+                let part = importer.part_to_draw(&importer.content_of(buffer.id()), &data, self.scale);
                 let is_new = is_new || part.map(|part| (part, attached_buffers(states))) != seen.drawn;
                 return is_new.then_some(NewerPicture::AsLarge);
             }
@@ -2175,6 +2188,7 @@ impl State {
             shm_memory,
             shm_memory_limit,
             shm_freed,
+            scale,
             ..
         } = self;
         // Whether the buffer is refused. `None` if that is as it was.
@@ -2238,7 +2252,7 @@ impl State {
                 };
                 if let Some(importer) = importer {
                     // Only of a surface that does not show all of its buffer the way it is, or NV12.
-                    let part = importer.part_to_draw(&content, &data);
+                    let part = importer.part_to_draw(&content, &data, *scale);
                     source.drawn = part.map(|part| (part, attached_buffers(states)));
                     if source.drawn.is_some() && images.get(&id).is_some_and(|(seen, _)| *seen == source) {
                         return None;

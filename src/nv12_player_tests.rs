@@ -13,9 +13,9 @@ use wayland_client::protocol::{wl_region, wl_subsurface::WlSubsurface};
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 
-use super::nv12_tests::planes;
+use super::nv12_tests::{planes, upright};
 use super::{Part as Surface, *};
-use crate::gpu_pass::tests::Nv12Picture;
+use crate::gpu_pass::tests::{Nv12Picture, Part as Shown};
 use crate::gpu_pass::Matrix;
 
 delegate_noop!(Picture: wl_region::WlRegion);
@@ -38,6 +38,14 @@ const PLAYER: (i32, i32) = (10, 20);
 struct Layout {
     player: (i32, i32),
     video: [i32; 4],
+}
+
+impl Layout {
+    /// The size of the copy of a video: as large as it is shown, or as the picture if that is smaller.
+    fn copy_of(&self, (width, height): (u32, u32)) -> (u32, u32) {
+        let [_, _, shown_width, shown_height] = self.video;
+        (width.min(shown_width as u32), height.min(shown_height as u32))
+    }
 }
 
 /// The video as wide as the player, with black above and below.
@@ -327,10 +335,15 @@ impl Player {
 
     /// The UI has this picture there, all of it.
     fn assert_shows(&self, picture: &Nv12Picture, layout: Layout) {
+        self.assert_shows_copy(picture, layout, layout.copy_of(picture.luma.size));
+    }
+
+    /// The same with a copy of this size, which may be that of the layout before.
+    fn assert_shows_copy(&self, picture: &Nv12Picture, layout: Layout, size: (u32, u32)) {
         self.assert_places(layout);
-        self.w.f.assert_shows_all_of(picture);
+        self.w.f.assert_shows_nv12(picture, Shown::whole(picture.luma.size), upright(), size);
         // Which is what was read from the texture that was drawn last.
-        let (texture, size) = (self.w.f.copies()[0], picture.luma.size);
+        let texture = self.w.f.copies()[0];
         // SAFETY: nothing draws the image.
         let image =
             unsafe { slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(texture, size.into()) }.build();
@@ -405,7 +418,7 @@ fn a_video_follows_the_size_of_its_player() {
     p.show(pool.decode(&p.w.f, 1, &picture(1)));
     p.frame();
     p.assert_shows(&picture(1), LAYOUT);
-    let copies = p.w.f.copies();
+    let mut size = VIDEO;
 
     // Larger than the picture and smaller, wider than the video and higher, and as large as it.
     let layouts = [
@@ -414,22 +427,26 @@ fn a_video_follows_the_size_of_its_player() {
         Layout { player: (16, 8), video: [0, 0, 16, 8] },
     ];
     for layout in layouts {
+        let copies = p.w.f.copies();
         p.resize(layout, VIDEO);
         // The size does not wait for a frame, and the picture is the one there was.
-        p.assert_shows(&picture(1), layout);
+        p.assert_shows_copy(&picture(1), layout, size);
         p.frame();
         p.assert_shows(&picture(1), layout);
-        assert_eq!(p.w.f.copies(), copies, "drawn again for nothing");
+        let before = std::mem::replace(&mut size, layout.copy_of(VIDEO));
+        assert_eq!(p.w.f.copies() == copies, size == before, "drawn again for nothing, or not at all");
     }
 
     // While a picture waits for its frame.
     for (number, layout) in (2..).zip(layouts) {
         p.show(pool.decode(&p.w.f, number, &picture(number)));
         p.resize(layout, VIDEO);
-        p.assert_shows(&picture(number - 1), layout);
+        p.assert_shows_copy(&picture(number - 1), layout, size);
         p.frame();
         p.assert_shows(&picture(number), layout);
+        size = layout.copy_of(VIDEO);
     }
+    // Which does not change with the size of the copies.
     p.assert_kept(&before, 3, VIDEO_PIXELS);
 }
 
