@@ -1,7 +1,7 @@
 //! Tests of what a client hears of the pointer when windows change under it while it rests.
 
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use i_slint_core::input::TouchPhase;
 use slint::platform::{PointerEventButton, WindowEvent};
@@ -236,4 +236,52 @@ pub fn another_window_comes_after_too_many_changes() {
         hears(&second, &[Heard::Motion(PLACE.0 + 1.0 + by as f64, PLACE.1)]);
     }
     hears_only(&first, &[]);
+}
+
+/// Slint gets one motion, once the windows have kept still for a while, and none after that.
+pub fn one_look_after_the_last_of_many_changes() {
+    // The changes have to follow each other sooner than the compositor looks, which is after 100 ms. A
+    // busy machine may not manage that at the first attempt. Each starts over, as what a client was
+    // told in one would not be told again in the next.
+    let steps = 20;
+    let in_time = (0..20).any(|_| {
+        let compositor = Compositor::new().unwrap();
+        let (client, ui) = entered(&compositor);
+        let motions = count_mouse_motions();
+        let mut longest = Duration::ZERO;
+        for step in 1..=steps {
+            let begin = Instant::now();
+            ui.set_desk_x(-step as f32);
+            run_event_loop_for(Duration::from_millis(20));
+            longest = longest.max(begin.elapsed());
+        }
+        if longest >= Duration::from_millis(70) {
+            return false;
+        }
+        assert_eq!(motions.get(), 0, "looked before the last change");
+        run_event_loop_for(LONG);
+        assert_eq!(motions.get(), 1);
+        hears_only(&client, &[Heard::Motion(PLACE.0 + steps as f64, PLACE.1)]);
+        true
+    });
+    assert!(in_time, "the machine is too busy");
+}
+
+/// What a window is like is known once its client has drawn in the size it was asked for. One that
+/// never does is waited for only so long, and anew with the next change.
+pub fn client_that_does_not_answer_is_waited_for() {
+    for only_acknowledges in [false, true] {
+        let compositor = Compositor::new().unwrap();
+        let (client, ui) = entered(&compositor);
+        let flag = if only_acknowledges { &client.only_acknowledges } else { &client.ignores_configures };
+        flag.store(true, SeqCst);
+        let id = ui.global::<WaylandCompositor>().get_toplevels().row_data(0).unwrap().id;
+        compositor.resize(id as u32, (WIDTH + 50) as f32, HEIGHT as f32);
+        for by in [10.0, 20.0] {
+            ui.set_desk_x(-by);
+            // Five times as long as for one that has answered.
+            hears_only(&client, &[]);
+            hears(&client, &[Heard::Motion(PLACE.0 + by as f64, PLACE.1)]);
+        }
+    }
 }
