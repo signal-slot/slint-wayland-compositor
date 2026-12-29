@@ -164,7 +164,16 @@ export component Keyboard inherits Rectangle {
     property <bool> told: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
     // It is a text field and no such list. This comes and goes with the list while the text field stays
     // in use: what is to last as long as that does goes by `told`.
-    property <bool> text-field: root.told && !(root.popup-open && TextFields.entry-marked);
+    //
+    // The order matters for what it costs: `entry-marked` comes first, so that popups are only asked
+    // about where there can be a list. Asked first, and of `popup-open`, they had cached layers drawn
+    // again with every frame of a client that has a text field, see `popup-there`.
+    property <bool> text-field: root.told && !(TextFields.entry-marked && root.popup-there);
+    // The same as `popup-open`, but set only when that changes. `popup-open` is worked out from the
+    // rows of the clients' windows, which their commits set anew: what reads it is worked out again
+    // every time, although the value stays the same, and a cached layer that hangs on that is drawn
+    // again with every frame of a client.
+    property <bool> popup-there;
     // Not every client can tell about its text fields. This is the toplevel the user called the
     // keyboard up for all the same, zero for none. It gets keys instead of text, and only while
     // it is the active one: keys go to whichever window that is.
@@ -201,6 +210,7 @@ export component Keyboard inherits Rectangle {
         root.shown = false;
     }
     changed popup-open => {
+        root.popup-there = root.popup-open;
         if !root.popup-open {
             root.making-room = false;
         }
