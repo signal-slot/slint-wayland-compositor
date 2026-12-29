@@ -5,7 +5,8 @@
 
 use smithay::input::keyboard::{xkb, Keycode};
 
-use super::{Client, Fixture, RED};
+use super::client::PointerEvent;
+use super::{drag_with_icon, Client, Fixture, BLUE, BTN_LEFT, RED};
 
 const SHIFT: &str = "\u{10}";
 const CONTROL: &str = "\u{11}";
@@ -16,6 +17,7 @@ const LEFT: &str = "\u{F702}";
 
 // Codes of `linux/input-event-codes.h`.
 const KEY_8: u32 = 9;
+const KEY_Q: u32 = 16;
 const KEY_W: u32 = 17;
 const KEY_ENTER: u32 = 28;
 const KEY_LEFTCTRL: u32 = 29;
@@ -30,6 +32,8 @@ struct Typist {
     fixture: Fixture,
     client: Client,
     layout: &'static str,
+    /// The id of the client's window.
+    window: u32,
 }
 
 /// What a client makes of its keys.
@@ -41,6 +45,9 @@ struct Typed {
     shortcuts: Vec<(bool, bool, u32)>,
     /// The keys that are still down in the end.
     down: Vec<u32>,
+    /// What the key that typed last goes on typing, if it is still down: some clients repeat a key
+    /// with the modifiers of the moment, not with those of its press.
+    repeats: String,
 }
 
 impl Typist {
@@ -60,7 +67,7 @@ impl Typist {
         let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
         fixture.compositor.activate(toplevel.id);
         fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
-        Self { fixture, client, layout }
+        Self { fixture, client, layout, window: toplevel.id }
     }
 
     /// Passes on keys of the UI, each with whether it goes down.
@@ -81,6 +88,7 @@ impl Typist {
             .expect("the keymap compiles");
         let mut state = xkb::State::new(&keymap);
         let mut typed = Typed::default();
+        let mut last = None;
         for (key, pressed) in self.log() {
             let keycode = Keycode::new(key + 8);
             if pressed {
@@ -89,6 +97,9 @@ impl Typist {
                 let is_active = |name| state.mod_name_is_active(name, xkb::STATE_MODS_EFFECTIVE);
                 let (control, shift) = (is_active(xkb::MOD_NAME_CTRL), is_active(xkb::MOD_NAME_SHIFT));
                 let text = state.key_get_utf8(keycode);
+                if !text.is_empty() {
+                    last = Some(keycode);
+                }
                 if control && !text.is_empty() {
                     typed.shortcuts.push((control, shift, state.key_get_one_sym(keycode).raw()));
                 } else {
@@ -97,10 +108,30 @@ impl Typist {
             } else {
                 assert!(typed.down.contains(&key), "{key} goes up without being down");
                 typed.down.retain(|down| *down != key);
+                last = last.filter(|last| *last != keycode);
             }
             state.update_key(keycode, if pressed { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up });
         }
+        typed.repeats = last.map(|keycode| state.key_get_utf8(keycode)).unwrap_or_default();
         typed
+    }
+
+    /// The keys that were down with each click and each step of the wheel.
+    fn down_with_the_pointer(&self) -> Vec<Vec<u32>> {
+        self.client.log(|log| {
+            let told = |event: &PointerEvent| matches!(event, PointerEvent::Button(..) | PointerEvent::Axis(..));
+            let down = |index: usize| {
+                let mut down = Vec::new();
+                for ((key, pressed), before) in log.keys.iter().zip(&log.pointer_before_keys) {
+                    if *before <= index {
+                        down.retain(|down| down != key);
+                        down.extend(pressed.then_some(*key));
+                    }
+                }
+                down
+            };
+            log.pointer.iter().enumerate().filter(|(_, event)| told(event)).map(|(index, _)| down(index)).collect()
+        })
     }
 }
 
@@ -274,4 +305,157 @@ pub fn caps_lock_and_letters_with_alt_gr() {
     let keys = [("ą", true), ("ą", false), ("Ą", true), ("Ą", false), ("€", true), ("€", false)];
     check("pl", &keys, "ąĄ€");
     check("pl", &[&caps[..], &keys].concat(), "ąĄ€");
+}
+
+/// Keys whose character needs Shift or AltGr where the user does not hold it, or the other way
+/// round, as with AltGr+Q and Shift+0 of a German keyboard.
+pub fn a_held_key_repeats_what_it_typed() {
+    let typist = Typist::new("");
+    typist.keys(&[("@", true)]);
+    assert_eq!(typist.typed().repeats, "@");
+    // Slint repeats presses as well.
+    typist.keys(&[("@", true)]);
+    assert_eq!(typist.typed().repeats, "@");
+    typist.keys(&[("@", false)]);
+    assert_eq!(typist.typed().down, []);
+
+    typist.keys(&[(SHIFT, true), ("=", true)]);
+    assert_eq!(typist.typed().repeats, "=");
+    // The user lets go of Shift first.
+    typist.keys(&[(SHIFT, false)]);
+    let typed = typist.typed();
+    assert_eq!((typed.repeats.as_str(), typed.down.len()), ("=", 1));
+    typist.keys(&[("0", false)]);
+    assert_eq!(typist.typed().down, []);
+
+    // The next key has the modifiers it needs, whichever goes up first.
+    typist.keys(&[("@", true), ("a", true)]);
+    assert_eq!(typist.typed().repeats, "a");
+    typist.keys(&[("@", false), ("a", false)]);
+    assert_eq!(typist.typed().down, []);
+    typist.keys(&[("a", true), ("@", true), ("a", false)]);
+    assert_eq!(typist.typed().repeats, "@");
+    typist.keys(&[("@", false)]);
+    let typed = typist.typed();
+    assert_eq!((typed.text.as_str(), typed.down), ("@=@aa@", vec![]));
+
+    // Shift that goes down later is the user's.
+    typist.keys(&[("@", true), (SHIFT, true), ("@", false)]);
+    assert_eq!(typist.typed().down, [KEY_LEFTSHIFT]);
+    typist.keys(&[(SHIFT, false)]);
+    assert_eq!(typist.typed().down, []);
+
+    // A letter that does not fit to Caps Lock, and a shortcut without the Shift it needs.
+    typist.keys(&[(CAPS_LOCK, true), (CAPS_LOCK, false), ("a", true)]);
+    assert_eq!(typist.typed().repeats, "a");
+    typist.keys(&[("a", false), (CAPS_LOCK, true), (CAPS_LOCK, false), (CONTROL, true), ("+", true)]);
+    assert_eq!(typist.typed().repeats, "+");
+    typist.keys(&[("+", false), (CONTROL, false)]);
+    assert_eq!(typist.typed().down, []);
+
+    // Neither Shift nor AltGr is as the user holds it.
+    let typist = Typist::new("de");
+    typist.keys(&[(SHIFT, true), ("@", true)]);
+    assert_eq!(typist.typed().repeats, "@");
+    typist.keys(&[("@", false), (SHIFT, false)]);
+    assert_eq!(typist.typed().down, []);
+}
+
+/// Or a click would become one with Shift, as a key is held.
+pub fn clicks_and_the_wheel_have_the_modifiers_of_the_user() {
+    const KEY_2: u32 = 3;
+    const KEY_EQUAL: u32 = 13;
+    for (layout, shift, text, key) in [("", false, "@", KEY_2), ("", true, "=", KEY_EQUAL), ("de", true, "@", KEY_Q)] {
+        for action in ["press", "release", "wheel"] {
+            let typist = Typist::new(layout);
+            let compositor = &typist.fixture.compositor;
+            compositor.pointer_motion(typist.window, 10.0, 10.0);
+            if action == "release" {
+                compositor.pointer_button(BTN_LEFT, true);
+            }
+            typist.keys(&[(SHIFT, true), (text, true)][usize::from(!shift)..]);
+            assert_eq!(typist.typed().repeats, text);
+            match action {
+                "press" => compositor.pointer_button(BTN_LEFT, true),
+                "release" => compositor.pointer_button(BTN_LEFT, false),
+                _ => compositor.pointer_axis(0.0, -60.0),
+            }
+            typist.fixture.settle();
+            let mut down = typist.down_with_the_pointer().pop().expect("the client was told");
+            down.sort();
+            let mut expected = vec![key];
+            expected.extend(shift.then_some(KEY_LEFTSHIFT));
+            assert_eq!(down, expected, "{layout:?} {text} {action}");
+            typist.keys(&[(text, false), (SHIFT, false)][..1 + usize::from(shift)]);
+            assert_eq!(typist.typed().down, [], "{layout:?} {text} {action}");
+            assert_eq!(typist.typed().text, text);
+        }
+    }
+}
+
+/// When the keyboard goes elsewhere while a key is held.
+pub fn a_menu_and_another_window_get_the_modifiers_of_the_user() {
+    const KEY_2: u32 = 3;
+    let open_menu = |typist: &Typist| {
+        let entered = typist.client.log(|log| log.keyboard_entered.len());
+        typist.client.run(|state, qh| {
+            state.grab_popups = true;
+            state.open_popup(qh, 20, 30, 40, 20, BLUE);
+        });
+        typist.fixture.wait("the menu", || typist.client.log(|log| log.keyboard_entered.len()) > entered);
+    };
+    let click = |typist: &Typist| {
+        typist.fixture.compositor.pointer_motion(typist.window, 10.0, 10.0);
+        typist.fixture.compositor.pointer_button(BTN_LEFT, true);
+        typist.fixture.compositor.pointer_button(BTN_LEFT, false);
+    };
+
+    let typist = Typist::new("");
+    let (other, second) = typist.fixture.client_with_window("two", 200, 100, BLUE);
+    click(&typist);
+    typist.keys(&[("@", true)]);
+    open_menu(&typist);
+    assert_eq!(typist.typed().down, [KEY_2]);
+    // In the menu, which closes when the user turns to the window of another client.
+    typist.keys(&[("@", false), ("@", true)]);
+    assert_eq!(typist.typed().repeats, "@");
+    typist.fixture.compositor.activate(second.id);
+    typist.fixture.wait("the other window", || other.log(|log| log.keyboard_focus));
+    typist.fixture.settle();
+    assert_eq!(typist.typed().down, []);
+    // The key is still held, but that window knows nothing of it.
+    typist.keys(&[("@", false)]);
+    assert_eq!(other.log(|log| log.keys.clone()), []);
+
+    // In a menu that its client closes. The window is told with `enter` what is down: no Shift,
+    // which would otherwise go up there after the key.
+    let typist = Typist::new("");
+    click(&typist);
+    typist.fixture.settle();
+    open_menu(&typist);
+    typist.keys(&[("@", true)]);
+    assert_eq!(typist.typed().repeats, "@");
+    let entered = typist.client.log(|log| log.keyboard_entered.len());
+    typist.client.run(|state, _| state.close_popup());
+    typist.fixture.wait("the window", || typist.client.log(|log| log.keyboard_entered.len()) > entered);
+    typist.fixture.settle();
+    let before = typist.log().len();
+    typist.keys(&[("@", false)]);
+    assert_eq!(typist.log()[before..], [(KEY_2, false)]);
+}
+
+/// No client gets the Escape that gives up a drag, so the key that is held goes on as before.
+pub fn escape_in_a_drag_leaves_a_held_key_alone() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    fixture.compositor.activate(toplevel.id);
+    fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
+    drag_with_icon(&fixture, &client, &toplevel);
+    let typist = Typist { fixture, client, layout: "", window: toplevel.id };
+    typist.keys(&[("@", true), ("\u{1b}", true), ("\u{1b}", false)]);
+    typist.fixture.wait("the drag to end", || !typist.fixture.drag.borrow().active);
+    let typed = typist.typed();
+    assert_eq!((typed.text.as_str(), typed.repeats.as_str()), ("@", "@"));
+    typist.keys(&[("@", false)]);
+    assert_eq!(typist.typed().down, []);
 }

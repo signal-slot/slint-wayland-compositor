@@ -91,11 +91,11 @@ pub fn keys_are_not_left_down() {
     // Another layout of the host: a character that takes Shift there and none here.
     compositor.key("\u{10}", true);
     compositor.key("1", true);
-    expect(&[(KEY_LEFTSHIFT, true), (KEY_LEFTSHIFT, false), (KEY_1, true), (KEY_LEFTSHIFT, true)]);
+    expect(&[(KEY_LEFTSHIFT, true), (KEY_LEFTSHIFT, false), (KEY_1, true)]);
     // The release can have the text of the other shift level.
     compositor.key("!", false);
     compositor.key("\u{10}", false);
-    expect(&[(KEY_1, false), (KEY_LEFTSHIFT, false)]);
+    expect(&[(KEY_1, false), (KEY_LEFTSHIFT, true), (KEY_LEFTSHIFT, false)]);
 }
 
 /// A resize a client asks for has an edge, is the only one, has the pointer, keeps to the maximum
