@@ -1,7 +1,7 @@
 // The UI of shell_surface_item.rs: an item for every toplevel, the first at 100, 50 and the
 // others 300 to the right of the one before.
 
-import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
+import { ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
 export { WaylandCompositor }
 
 export component TestWindow inherits Window {
@@ -10,6 +10,12 @@ export component TestWindow inherits Window {
     in property <int> stacking: -1;
     // Moves what the items are in.
     in property <length> desk-x;
+    // Cuts off what is outside of what the items are in, and moves all of them within it.
+    in property <bool> clips;
+    in property <length> shift;
+    // Shown by themselves, in something that scrolls.
+    in property <[WaylandToplevel]> in-a-list;
+    out property <length> scrolled: list.content-y;
     // Shows something above the first item, over its left half, that takes the pointer and leaves the
     // wheel to what is below.
     in property <bool> panel;
@@ -30,9 +36,10 @@ export component TestWindow inherits Window {
     Rectangle {
         x: root.desk-x;
         width: 1000px;
+        clip: root.clips;
 
         for toplevel[index] in WaylandCompositor.toplevels: ShellSurfaceItem {
-            x: 100px + index * 300px;
+            x: 100px + index * 300px + root.shift;
             y: 50px;
             toplevel: toplevel;
             focus-on-create: root.focus-on-create;
@@ -44,6 +51,23 @@ export component TestWindow inherits Window {
             dragged(delta-x, delta-y) => {
                 root.dragged(toplevel.id, delta-x, delta-y);
             }
+        }
+    }
+
+    list := Flickable {
+        x: 0;
+        y: 400px;
+        width: 300px;
+        height: 100px;
+        content-height: 1000px;
+        // Or it would take the presses beside the items.
+        visible: root.in-a-list.length > 0;
+
+        for toplevel in root.in-a-list: ShellSurfaceItem {
+            x: 0;
+            y: 500px;
+            toplevel: toplevel;
+            focus-on-create: false;
         }
     }
 
