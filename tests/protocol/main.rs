@@ -4461,6 +4461,17 @@ const TESTS: &[(&str, fn())] = &[
     #[cfg(target_pointer_width = "32")]
     ("hostile_files_with_the_number_of_a_pool_do_no_harm", hostile_files::with_the_number_of_a_pool_do_no_harm),
     ("hostile_files_checks_let_files_on_a_disk_be_shown", hostile_files::checks_let_files_on_a_disk_be_shown),
+    ("hostile_files_checks_let_files_in_a_tmpfs_be_shown", hostile_files::checks_let_files_in_a_tmpfs_be_shown),
+    ("hostile_files_of_huge_pages_end_only_the_client", hostile_files::of_huge_pages_end_only_the_client),
+    (
+        "hostile_files_that_cannot_be_replaced_end_only_the_client",
+        hostile_files::that_cannot_be_replaced_end_only_the_client,
+    ),
+    (
+        "hostile_files_that_grow_until_they_cannot_be_replaced_end_only_the_client",
+        hostile_files::that_grow_until_they_cannot_be_replaced_end_only_the_client,
+    ),
+    ("hostile_files_checks_let_pools_grow_with_few_addresses", hostile_files::checks_let_pools_grow_with_few_addresses),
     (
         "hostile_files_that_are_not_closed_can_get_the_clipboard",
         hostile_files::that_are_not_closed_can_get_the_clipboard,

@@ -16,7 +16,7 @@ use super::Fixture;
 pub const AS_STARTER: &str = "--as-starter";
 
 /// Runs `starter()` in a new process, with what `prepare` changes about it.
-fn run_starter(case: &str, prepare: impl FnOnce(&mut Command)) {
+pub fn run_starter(case: &str, prepare: impl FnOnce(&mut Command)) {
     let mut command = Command::new(std::env::current_exe().unwrap());
     // The case with the limit counts on threads having stacks of the usual size.
     command.args([AS_STARTER, case]).env_remove("RUST_MIN_STACK");
@@ -44,6 +44,9 @@ pub fn starter(case: &str) {
     i_slint_backend_testing::init_integration_test_with_system_time();
     if case == super::accept::OUT_FROM_THE_START {
         return super::accept::run_out_from_the_start();
+    }
+    if case.starts_with(super::hostile_files::REPLACED) {
+        return super::hostile_files::run_replaced(case);
     }
     let compositor = Compositor::new().expect("a compositor");
     let file = marker(case);
