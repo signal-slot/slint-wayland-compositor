@@ -9,12 +9,17 @@
 //! reduced list of operations that still fails, and its seed, which `RANDOM_INPUT_SEED` runs first.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::*;
 
 /// How many seeds are run if no time is given.
 const SEEDS: u64 = 1000;
+
+/// How often an operation had to release the buttons of an item that is gone, to tell how much a search
+/// has looked at that.
+static LOST: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -102,6 +107,7 @@ fn operations(seed: u64) -> Vec<Op> {
             (82..=87, _) => StartResize([1, 2, 4, 5, 6, 8, 9, 10][below(8) as usize]),
             (88..=89, _) => Settled,
             (90..=93, _) => Drag(below(3) > 0),
+            (94..=95, _) => RemoveLast,
             _ => Time([100, 500, 1200][below(3) as usize]),
         }
     };
@@ -136,6 +142,19 @@ struct World {
     first: Option<i32>,
     /// Something was dragged since the left button went down.
     dragged: bool,
+    /// The toplevel whose item got the last press.
+    last_press: i32,
+    /// Slint follows the pointer for that item, from the press to the first release.
+    followed: bool,
+    /// Buttons were down when it got a release: `ButtonsDown.adrift`.
+    adrift: bool,
+    /// Buttons that were down when the item with the press went, which only another item can release.
+    orphaned: BTreeSet<i32>,
+    /// A drag ended while buttons were down, after which the compositor lets no client move or resize
+    /// its window, or drag, until they are up.
+    given_up: bool,
+    /// Toplevels that were removed.
+    gone: BTreeSet<i32>,
 }
 
 /// The input area is the window with its popups.
@@ -167,6 +186,30 @@ impl World {
                 }
             }
         });
+        // As the compositor does, it ends a move, a resize or a drag with the last button, while it is
+        // told: an item can go on with the same event.
+        let ui = fixture.ui.as_weak();
+        let calls = fixture.calls.clone();
+        let down = RefCell::new(BTreeSet::new());
+        fixture.ui.global::<WaylandCompositor>().on_pointer_button(move |button, pressed| {
+            calls.borrow_mut().push(PointerButton(button, pressed));
+            let mut down = down.borrow_mut();
+            if pressed {
+                down.insert(button);
+            } else if down.remove(&button) && down.is_empty() {
+                let ui = ui.unwrap();
+                let global = ui.global::<WaylandCompositor>();
+                let toplevels = global.get_toplevels();
+                for row in 0..toplevels.row_count() {
+                    let mut toplevel = toplevels.row_data(row).unwrap();
+                    if toplevel.moving || toplevel.resizing {
+                        (toplevel.moving, toplevel.resizing) = (false, false);
+                        toplevels.set_row_data(row, toplevel);
+                    }
+                }
+                global.set_drag_active(false);
+            }
+        });
         // The modifiers are those of the backend, which outlives the sequence before.
         (1..5).for_each(|index| fixture.key(&key(index), false));
         fixture.take();
@@ -190,6 +233,12 @@ impl World {
             held: false,
             first: None,
             dragged: false,
+            last_press: 0,
+            followed: false,
+            adrift: false,
+            orphaned: BTreeSet::new(),
+            given_up: false,
+            gone: BTreeSet::new(),
         }
     }
 
@@ -209,6 +258,22 @@ impl World {
             let (right, bottom) = (toplevel.input_x + toplevel.input_width, toplevel.input_y + toplevel.input_height);
             (x >= toplevel.input_x && x < right && y >= toplevel.input_y && y < bottom).then_some((toplevel.id, x, y))
         })
+    }
+
+    /// Whether removing a toplevel is left out, as the item does not cope with it. No item is told
+    /// that the pointer left one that goes, and so:
+    /// - after one of several buttons went up, the release of the others, which reaches only the item
+    ///   under the pointer, can reach none. Which item that is cannot be told while one moves or
+    ///   resizes, so no toplevel goes then;
+    /// - while an item tells of a move or resize rather than of the pointer, the compositor's pointer
+    ///   stays on the window it was told about before, if the one under it goes.
+    fn strands(&self, row: usize) -> bool {
+        let gone = self.fixture.toplevels.row_data(row).map(|toplevel| toplevel.id);
+        let under = self.place.and_then(|place| self.hit(place)).map(|(id, ..)| id);
+        let told = self.pointer.map(|(id, ..)| id);
+        let busy = self.rows().iter().any(|toplevel| toplevel.moving || toplevel.resizing);
+        let adrift = self.adrift && !self.down.is_empty() && (under == gone || told == gone || busy);
+        adrift || under == gone && told.is_some() && told != gone
     }
 
     /// Does an operation, unless it makes no sense now.
@@ -287,16 +352,29 @@ impl World {
                 }
             }
             FocusElsewhere => fixture.ui.invoke_focus_elsewhere(),
-            // The compositor releases what was pressed in a window that goes, which the stand-in does not.
-            RemoveLast if count > 1 && self.down.is_empty() && !self.held => {
+            // The compositor releases what was pressed in a window that goes. The stand-in does not, as for
+            // an item that goes while its toplevel stays: the other items have to.
+            RemoveLast if count > 1 && !self.strands(count - 1) => {
                 let id = fixture.toplevels.remove(count - 1).id;
+                self.gone.insert(id);
+                if id == self.last_press {
+                    self.orphaned.extend(&self.down);
+                    self.followed = false;
+                }
                 self.pointer = self.pointer.filter(|(on, ..)| *on != id);
                 if self.active == id {
                     (self.active, self.focus) = (0, 0);
                     self.keys_down.clear();
                 }
             }
-            StartMove | StartResize(_) if !self.down.is_empty() && !busy && !global.get_drag_active() => {
+            StartMove | StartResize(_)
+                if !self.down.is_empty()
+                    && (self.orphaned.is_empty() || self.followed)
+                    && !self.given_up
+                    && !busy
+                    && !global.get_drag_active()
+                    && self.rows().iter().any(|toplevel| toplevel.id == self.pressed) =>
+            {
                 let row = self.rows().iter().position(|toplevel| toplevel.id == self.pressed).unwrap();
                 fixture.change(row, |toplevel| match op {
                     StartResize(edges) => (toplevel.resizing, toplevel.resize_edges) = (true, edges),
@@ -304,7 +382,13 @@ impl World {
                 });
             }
             Settled if !busy => self.change_all(|toplevel| toplevel.resize_edges = 0),
-            Drag(active) if !busy && (!active || !self.down.is_empty()) => {
+            // A client whose window is gone starts none.
+            Drag(active)
+                if !busy
+                    && (!active
+                        || !self.down.is_empty() && !self.given_up && (self.orphaned.is_empty() || self.followed)) =>
+            {
+                self.given_up |= !active && global.get_drag_active() && !self.down.is_empty();
                 global.set_drag_active(active);
                 self.dragged |= active;
             }
@@ -337,6 +421,9 @@ impl World {
     fn listen(&mut self, calls: &[Call]) -> Result<(), String> {
         for (index, call) in calls.iter().enumerate() {
             match *call {
+                // A press that is held back ends away from its window, also if that is gone.
+                PointerMoved(id, -10.0, -10.0)
+                    if self.gone.contains(&id) && calls.get(index + 1) == Some(&PointerButton(LEFT, false)) => {}
                 PointerMoved(id, ..) | Activate(id) if !self.rows().iter().any(|toplevel| toplevel.id == id) => {
                     return Err(format!("for a toplevel that is not there: {call:?}"));
                 }
@@ -365,10 +452,6 @@ impl World {
                 PointerButton(button, false) => {
                     if !self.down.remove(&button) {
                         return Err(format!("the release of {button}, which is up"));
-                    }
-                    if self.down.is_empty() {
-                        self.change_all(|toplevel| (toplevel.moving, toplevel.resizing) = (false, false));
-                        self.fixture.ui.global::<WaylandCompositor>().set_drag_active(false);
                     }
                 }
                 Key(ref text, pressed) => {
@@ -400,7 +483,21 @@ impl World {
             _ => self.place,
         };
         let hit = place.and_then(|place| self.hit(place));
-        let (active, pressed) = (self.active, self.pressed);
+        // After a drag was given up, the press is that of the item it was carried to.
+        let (active, pressed) = (self.active, if self.given_up { self.last_press } else { self.pressed });
+        let (orphaned, followed) = (!self.orphaned.is_empty(), self.followed);
+        // No item follows the press anymore, so the next one that the pointer moves or presses on
+        // releases the buttons, unless one of them went up in the item that is gone.
+        let lost = orphaned && !followed && !self.adrift && !held;
+        // What brings such an event: Slint follows the wheel with a move. A release on an item that did
+        // not get the press brings none.
+        let reaches = hit.is_some()
+            && match op {
+                Move(..) | Press(_) | Wheel => true,
+                TouchDown(..) => fingers == 0,
+                TouchMove(..) => fingers == 1,
+                _ => false,
+            };
         if !self.apply(op) {
             return Ok(());
         }
@@ -408,6 +505,9 @@ impl World {
         self.held = match op {
             TouchDown(..) => held || fingers == 1,
             Time(1200) => self.fingers.len() == 2,
+            // During a drag, any item takes the finger of a press whose item is gone for a second one
+            // when another finger lifts there, and holds the press back.
+            TouchUp(_) if !self.orphaned.is_empty() && drag => true,
             _ => held,
         };
         let first = self.first.take();
@@ -418,6 +518,32 @@ impl World {
         let calls = self.without_repeated_press(self.fixture.take());
         let focused = matches!(op, Activated(_)).then_some(self.focus).filter(|_| self.active != active);
         self.listen(&calls)?;
+        // Which item Slint follows the pointer for. A second finger has it release the first one.
+        if matches!(op, Release(_) | TouchUp(_) | TouchCancel | Exit) || matches!(op, TouchDown(..) if fingers == 1) {
+            if followed {
+                self.adrift = !self.down.is_empty();
+            }
+            self.followed = false;
+        }
+        // Of a press, the item tells with `pressed`, except when a press that was held back goes on.
+        let goes_on = held
+            && matches!(op, TouchDown(..) | TouchUp(_))
+            && !calls.iter().any(|call| matches!(call, PointerButton(..)));
+        let press = calls.iter().rev().find_map(|call| match *call {
+            Pressed(id) => Some(id),
+            PointerMoved(id, ..) if goes_on => Some(id),
+            _ => None,
+        });
+        if let Some(id) = press {
+            (self.last_press, self.followed, self.adrift) = (id, true, false);
+        }
+        self.given_up &= !self.down.is_empty();
+        self.orphaned.retain(|button| self.down.contains(button) && !calls.contains(&PointerButton(*button, false)));
+        // A second finger can bring the release of a lost press, after which the other has no press that
+        // could go on.
+        self.first = self.first.filter(|_| !self.down.is_empty());
+        // Such an event releases the buttons before the item does anything else with it.
+        let released = lost && reaches && !drag;
         // The one that is activated takes the focus from another.
         self.focus = focused.unwrap_or(self.focus);
         let told = |call: &Call| calls.contains(call);
@@ -426,7 +552,8 @@ impl World {
 
         // During a move, the place that was pressed stays below the pointer.
         let goes_up = matches!(op, Release(_) | TouchUp(_) | TouchCancel | Exit);
-        let follows = !goes_up && !self.let_go && !held && self.fingers.len() < 2;
+        // Once the item with the press has gone, what the windows were gripped by counts no more.
+        let follows = !goes_up && !orphaned && !self.let_go && !held && self.fingers.len() < 2;
         if let (Some(gripped), Move(x, y) | TouchMove(_, x, y)) = (&gripped, op) {
             let (from, within) = self.grip;
             if gripped.moving && follows {
@@ -442,7 +569,7 @@ impl World {
             let finger = self.fingers.values().next().copied();
             let ((from, within), place) = (self.grip, self.place.or(finger));
             // Whether the item still follows the press cannot be told from here in these.
-            if self.let_go || held || self.fingers.len() > 1 {
+            if self.let_go || held || self.fingers.len() > 1 || orphaned {
                 self.expected.insert(toplevel.id, self.at[&toplevel.id]);
             } else if let Some((x, y)) = place.filter(|place| *place != from) {
                 if toplevel.moving {
@@ -475,20 +602,49 @@ impl World {
             return wrong("a modifier is missing");
         }
 
+        if lost && reaches && !drag {
+            LOST.fetch_add(1, Ordering::Relaxed);
+            // Before what the event tells by itself.
+            let new = calls.iter().position(|call| matches!(call, PointerButton(_, true))).unwrap_or(calls.len());
+            if !down.iter().all(|button| calls[..new].contains(&PointerButton(*button, false))) {
+                return wrong("a button of an item that is gone stays down");
+            }
+        }
+        // Of several buttons of which one went up, the others are released when the pointer leaves for
+        // where there is no item. During a drag the pointer is taken away first, so nothing is dropped.
+        let first_told = calls.iter().find(|call| matches!(call, PointerLeft | PointerButton(..)));
+        let left_first = first_told == Some(&PointerLeft);
+        // What is dragged out of a window that closes is not dropped by a motion.
+        let moves = matches!(op, Move(..) | Wheel | KeyDown(_) | KeyUp(_));
+        if orphaned && drag && !held && moves && self.down != down && !left_first {
+            return wrong("dropped by a motion");
+        }
+        let left = orphaned && calls.contains(&PointerLeft) && matches!(op, Move(..)) && hit.is_none();
+
         match op {
             Move(..) if idle && self.pointer != hit => return wrong("not where the pointer is"),
             Wheel if idle && hit.is_some() != told(&PointerScrolled(3.0, 60.0)) => return wrong("the wheel"),
-            Press(button) if idle && hit.is_some() != self.down.contains(&BUTTONS[button].1) => {
+            Press(button) if idle && hit.is_some() != told(&PointerButton(BUTTONS[button].1, true)) => {
                 return wrong("no press");
             }
-            Release(button) if !held && self.down.contains(&BUTTONS[button].1) => return wrong("no release"),
-            Move(..) | Wheel | KeyDown(_) | KeyUp(_) if !held && !let_go && self.down != down => {
+            // Without the item of the press, a release where no item is reaches none.
+            Release(button) if !held && (!orphaned || hit.is_some()) && self.down.contains(&BUTTONS[button].1) => {
+                return wrong("no release")
+            }
+            Move(..) | Wheel | KeyDown(_) | KeyUp(_) if !held && !let_go && !released && !left && self.down != down => {
                 return wrong("a button without a cause");
             }
             Exit if !held && !let_go && gripped.is_none() && self.pointer.is_some() => {
                 return wrong("the pointer is still there")
             }
-            TouchDown(..) if fingers == 1 && !held && gripped.is_none() && told_buttons => {
+            // A button of an item that is gone may be released by this.
+            TouchDown(..)
+                if fingers == 1
+                    && !held
+                    && gripped.is_none()
+                    && told_buttons
+                    && (!orphaned || calls.iter().any(|call| matches!(call, PointerButton(_, true)))) =>
+            {
                 return wrong("a click for a second finger");
             }
             TouchUp(finger) if first.is_some() => {
@@ -530,6 +686,37 @@ impl World {
         Ok(())
     }
 
+    /// Buttons of an item that went can still be down when all are let go of, as nothing came to
+    /// another item since. A motion brings their release, or a press of one of them where a motion
+    /// does not: during a drag, and after one of several went up in that item.
+    fn come_back(&mut self, list: &[Op]) -> Result<(), String> {
+        if self.orphaned.is_empty() {
+            return Ok(());
+        }
+        let place = self.rows().iter().find_map(|toplevel| {
+            let at = self.at[&toplevel.id];
+            let (x, y) = (at.0 + 20.0, at.1 + 20.0);
+            let reached = self.hit((x, y)).is_some() && (0.0..1000.0).contains(&x) && (0.0..600.0).contains(&y);
+            reached.then_some((x, y))
+        });
+        // Items can be where the pointer does not get to.
+        let Some((x, y)) = place else {
+            self.down.clear();
+            return Ok(());
+        };
+        if list.iter().any(|op| matches!(op, TouchDown(..))) {
+            return [TouchDown(0, x, y), TouchUp(0)].into_iter().try_for_each(|op| self.step(op));
+        }
+        let drag = self.fixture.ui.global::<WaylandCompositor>().get_drag_active();
+        let button = BUTTONS.iter().position(|(_, code)| self.orphaned.contains(code));
+        match button {
+            Some(button) if drag || self.adrift => {
+                [Move(x, y), Press(button), Release(button)].into_iter().try_for_each(|op| self.step(op))
+            }
+            _ => self.step(Move(x, y)),
+        }
+    }
+
     fn run(&mut self, list: &[Op]) -> Result<(), String> {
         list.iter().try_for_each(|op| self.step(*op))?;
         // Everything is let go of.
@@ -538,6 +725,7 @@ impl World {
         self.buttons.clone().into_iter().try_for_each(|button| self.step(Release(button)))?;
         self.keys.clone().into_iter().try_for_each(|index| self.step(KeyUp(index)))?;
         self.step(Time(1200))?;
+        self.come_back(list)?;
         if !self.down.is_empty() || !self.keys_down.is_empty() {
             return Err(format!("still down at the end: {:?}, {:?}", self.down, self.keys_down));
         }
@@ -585,7 +773,7 @@ pub fn random_input() {
     let started = Instant::now();
     for seed in first.. {
         if seconds.map_or(seed >= first + SEEDS, |seconds| started.elapsed() >= Duration::from_secs(seconds)) {
-            println!("{} seeds", seed - first);
+            println!("{} seeds, {} releases of lost buttons", seed - first, LOST.load(Ordering::Relaxed));
             return;
         }
         let mut list = operations(seed);
