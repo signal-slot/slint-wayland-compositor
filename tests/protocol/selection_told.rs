@@ -106,7 +106,7 @@ pub fn when_the_keyboard_comes_back() {
     assert_eq!(told(&second).len(), before);
     give_keyboard(&fixture, &second, &two);
     let told = told(&second)[before..].to_vec();
-    assert_eq!(told, ["clipboard", "clipboard", "primary", "primary", "keyboard"]);
+    assert_eq!(told, ["clipboard", "clipboard", "keyboard", "primary", "primary"]);
 }
 
 pub fn to_as_many_devices_as_allowed() {
@@ -127,9 +127,34 @@ pub fn to_as_many_devices_as_allowed() {
 
 pub fn before_the_keyboard() {
     let (fixture, first, second, two) = offered(false);
-    assert_eq!(told(&first)[..3], ["clipboard", "primary", "keyboard"]);
+    assert_eq!(told(&first)[..3], ["clipboard", "keyboard", "primary"]);
     give_keyboard(&fixture, &second, &two);
-    assert_eq!(told(&second), ["clipboard", "primary", "keyboard"]);
+    assert_eq!(told(&second), ["clipboard", "keyboard", "primary"]);
+}
+
+/// GTK 3 drops a primary selection it is told while it does not have the keyboard.
+pub fn primary_after_the_keyboard() {
+    const ORDER: [&str; 3] = ["clipboard", "keyboard", "primary"];
+    let (fixture, first, second, two) = offered(false);
+    give_keyboard(&fixture, &second, &two);
+    assert_eq!(told(&second), ORDER);
+    assert_eq!(read(&second).1, ["offered"]);
+
+    // A program that is started now, whose window becomes the active one.
+    let (third, three) = fixture.client_with_window("three", 100, 100, RED);
+    give_keyboard(&fixture, &third, &three);
+    fixture.wait("the text", || !read(&third).1.is_empty());
+    assert_eq!(told(&third), ORDER);
+    assert_eq!(read(&third).1, ["offered"]);
+
+    // It goes, which gives the keyboard back.
+    let before = told(&second).len();
+    drop(third);
+    fixture.wait("the keyboard to come back", || told(&second).len() >= before + ORDER.len());
+    fixture.settle();
+    assert_eq!(told(&second)[before..], ORDER);
+    assert_eq!(read(&second).1, ["offered", "offered"]);
+    assert!(first.is_connected());
 }
 
 /// The menu of a client that only has the pointer takes the keyboard, and the window that is active
@@ -148,7 +173,7 @@ pub fn before_a_menu_gives_the_keyboard_back() {
     });
     fixture.wait("the menu to get the keyboard", || first.log(|log| log.keyboard_focus));
     fixture.settle();
-    assert_eq!(told(&first)[before.0..], ["clipboard", "primary", "keyboard"]);
+    assert_eq!(told(&first)[before.0..], ["clipboard", "keyboard", "primary"]);
 
     // A click elsewhere closes it.
     fixture.compositor.pointer_motion(two.id, 10.0, 10.0);
@@ -156,7 +181,7 @@ pub fn before_a_menu_gives_the_keyboard_back() {
     fixture.compositor.pointer_button(BTN_LEFT, false);
     fixture.wait("the keyboard to come back", || second.log(|log| log.keyboard_focus));
     fixture.settle();
-    assert_eq!(told(&second)[before.1..], ["clipboard", "primary", "keyboard"]);
+    assert_eq!(told(&second)[before.1..], ["clipboard", "keyboard", "primary"]);
 }
 
 /// Something is dragged from the first of two windows over the second, which takes it as text.
