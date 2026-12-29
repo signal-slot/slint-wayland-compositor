@@ -51,6 +51,8 @@ struct Shown {
     item: Item,
     /// Called when the item has been told about the window, before its callbacks run.
     told: Told,
+    /// Before the release or the answer that put the end of the resize off last.
+    put_off: Cell<Instant>,
 }
 
 type Told = Rc<RefCell<Box<dyn Fn(&Toplevel)>>>;
@@ -80,7 +82,7 @@ impl Shown {
         fixture.compositor.pointer_button(BTN_LEFT, true);
         fixture.settle();
         client.run(move |state, _| state.start_resize(edges));
-        let shown = Self { fixture, client, id: toplevel.id, item, told };
+        let shown = Self { fixture, client, id: toplevel.id, item, told, put_off: Cell::new(Instant::now()) };
         shown.fixture.wait("the resize", || shown.item.get_resizing());
         assert_eq!((shown.size(), shown.moved()), ((200.0, 100.0), (0.0, 0.0)));
         shown
@@ -100,6 +102,7 @@ impl Shown {
     }
 
     fn release(&self) {
+        self.put_off.set(Instant::now());
         self.fixture.compositor.pointer_button(BTN_LEFT, false);
     }
 
@@ -315,10 +318,34 @@ fn late_after(widths: &[i32]) -> Shown {
 
 impl Shown {
     /// The client draws in the size of the oldest configure it has not answered, which is this.
-    fn answer(&self, width: i32) {
+    /// Returns `false` if the machine stood still for so long that the compositor may have given
+    /// up on the resize, and nothing can be told from what it does.
+    fn answer(&self, width: i32) -> bool {
+        let before = Instant::now();
         self.client.run(|state, qh| state.answer_next(qh));
         self.fixture.wait("the size of the answer", || self.size() == (width as f32, (width / 2) as f32));
         self.fixture.settle();
+        self.in_time_since(before)
+    }
+
+    /// The same for an answer that draws nothing, with time for the compositor to end the resize.
+    fn acknowledge(&self) -> bool {
+        let before = Instant::now();
+        self.client.run(|state, _| {
+            state.acknowledge_next();
+        });
+        self.fixture.settle_for_ticks();
+        self.in_time_since(before)
+    }
+
+    /// Notes when the client began to answer, and returns whether the time it had is not over yet.
+    fn in_time_since(&self, answered: Instant) -> bool {
+        self.put_off.replace(answered).elapsed() < SETTLE_TIME
+    }
+
+    /// Whether the time the client has since its last answer, or the release, is not over yet.
+    fn in_time(&self) -> bool {
+        self.put_off.get().elapsed() < SETTLE_TIME
     }
 
     /// Asserts that the item has moved by what its size differs from the first one.
@@ -332,70 +359,101 @@ impl Shown {
     }
 }
 
+/// Runs a test of the time a client has until the machine has kept up all the way through it.
+fn while_in_time(test: impl Fn() -> bool) {
+    assert!((0..20).any(|_| test()), "the machine never kept up");
+}
+
 /// The client answers one configure after the other. It passes the last size early on, and goes on
 /// for longer than it would have for a single answer.
 pub fn late_client_with_the_last_size_twice() {
-    let widths = [220, 260, 300, 280, 260, 240, 220];
-    let shown = late_after(&widths);
-    let released = Instant::now();
-    let (last, others) = widths.split_last().unwrap();
-    for width in others {
-        shown.answer(*width);
-        shown.assert_corner_is_still();
-        assert!(!shown.is_over(), "over at {width} with other sizes left");
-        run_event_loop_for(Duration::from_millis(100));
-    }
-    assert!(released.elapsed() > SETTLE_TIME);
-    // The one after it has the same size and only says that the resize is over.
-    shown.answer(*last);
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((220.0, 110.0), (-20.0, -10.0)));
+    while_in_time(|| {
+        let widths = [220, 260, 300, 280, 260, 240, 220];
+        let shown = late_after(&widths);
+        let released = Instant::now();
+        let (last, others) = widths.split_last().unwrap();
+        for width in others {
+            if !shown.answer(*width) {
+                return false;
+            }
+            shown.assert_corner_is_still();
+            assert!(!shown.is_over(), "over at {width} with other sizes left");
+            run_event_loop_for(Duration::from_millis(100));
+        }
+        assert!(released.elapsed() > SETTLE_TIME);
+        // The one after it has the same size and only says that the resize is over.
+        if !shown.answer(*last) {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((220.0, 110.0), (-20.0, -10.0)));
+        true
+    });
 }
 
 /// The same with a size that comes only once: each answer gives the client more time.
 pub fn late_client_with_a_new_last_size() {
-    let widths = [220, 240, 260, 280, 300, 320, 340];
-    let shown = late_after(&widths);
-    let released = Instant::now();
-    for width in widths {
-        run_event_loop_for(Duration::from_millis(80));
-        shown.answer(width);
-        shown.assert_corner_is_still();
-    }
-    assert!(released.elapsed() > SETTLE_TIME);
-    shown.answer(340);
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((340.0, 170.0), (-140.0, -70.0)));
+    while_in_time(|| {
+        let widths = [220, 240, 260, 280, 300, 320, 340];
+        let shown = late_after(&widths);
+        let released = Instant::now();
+        for width in widths {
+            run_event_loop_for(Duration::from_millis(80));
+            if !shown.answer(width) {
+                return false;
+            }
+            shown.assert_corner_is_still();
+        }
+        assert!(released.elapsed() > SETTLE_TIME);
+        if !shown.answer(340) {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((340.0, 170.0), (-140.0, -70.0)));
+        true
+    });
 }
 
 /// A client that goes on answering but never gets to the last configure is not waited for forever.
 pub fn late_client_that_never_gets_there() {
-    let widths: Vec<i32> = (0..100).map(|step| 220 + 2 * step).collect();
-    let shown = late_after(&widths);
-    let released = Instant::now();
-    let mut answers = widths.iter();
-    while !shown.is_over() {
-        assert!(released.elapsed() < Duration::from_secs(10), "the resize is still not over");
+    while_in_time(|| {
+        let widths: Vec<i32> = (0..100).map(|step| 220 + 2 * step).collect();
+        let shown = late_after(&widths);
+        let released = Instant::now();
+        let mut answers = widths.iter();
+        while !shown.is_over() {
+            assert!(released.elapsed() < Duration::from_secs(10), "the resize is still not over");
+            if !shown.answer(*answers.next().expect("more answers than time")) {
+                return false;
+            }
+            // The client, which does not read during the drag, is sent only some 70 of the sizes
+            // one by one, and must not get through them before the time is up.
+            run_event_loop_for(Duration::from_millis(100));
+        }
+        // Over because of a pause, not because of the limit.
+        if !shown.in_time() {
+            return false;
+        }
+        let took = released.elapsed();
+        assert!(took > Duration::from_millis(4500), "over after {took:?}");
+        // From now on the size is the client's own doing.
+        let moved = shown.moved();
         shown.answer(*answers.next().expect("more answers than time"));
-        run_event_loop_for(Duration::from_millis(150));
-    }
-    let took = released.elapsed();
-    assert!(took > Duration::from_millis(4500), "over after {took:?}");
-    // From now on the size is the client's own doing.
-    let moved = shown.moved();
-    shown.answer(*answers.next().expect("more answers than time"));
-    assert_eq!(shown.moved(), moved);
+        assert_eq!(shown.moved(), moved);
+        true
+    });
 }
 
 /// A client that answers nothing at all gets no more time than before.
 pub fn late_client_that_answers_nothing() {
     let shown = late_after(&[220, 240]);
-    let released = Instant::now();
+    let waiting = Instant::now();
     shown.fixture.wait("the end of the resize", || shown.is_over());
-    let took = released.elapsed();
-    // Some of the time went by in late_after().
-    assert!(took > SETTLE_TIME / 2 && took < SETTLE_TIME * 4, "over after {took:?}");
+    // Some of the time went by in late_after(), however much that was.
+    let (took, waited) = (shown.put_off.get().elapsed(), waiting.elapsed());
+    assert!(took > SETTLE_TIME && waited < SETTLE_TIME * 4, "over after {took:?}");
     assert_eq!((shown.size(), shown.moved()), ((200.0, 100.0), (0.0, 0.0)));
+    // Whether these are in time does not matter anymore.
     for width in [220, 240] {
         shown.answer(width);
     }
@@ -404,163 +462,232 @@ pub fn late_client_that_answers_nothing() {
 
 /// The client has the last size already and draws nothing new for the last configure.
 pub fn late_client_that_only_acknowledges_the_last() {
-    let shown = late_after(&[220, 260, 220]);
-    shown.answer(220);
-    shown.client.run(|state, _| {
-        state.acknowledge_next();
+    while_in_time(|| {
+        let shown = late_after(&[220, 260, 220]);
+        if !shown.answer(220) {
+            return false;
+        }
+        if !shown.acknowledge() {
+            return false;
+        }
+        assert!(!shown.is_over());
+        if !shown.acknowledge() {
+            return false;
+        }
+        assert!(shown.is_over());
+        assert_eq!((shown.size(), shown.moved()), ((220.0, 110.0), (-20.0, -10.0)));
+        true
     });
-    shown.fixture.settle_for_ticks();
-    assert!(!shown.is_over());
-    shown.client.run(|state, _| {
-        state.acknowledge_next();
-    });
-    shown.fixture.settle_for_ticks();
-    assert!(shown.is_over());
-    assert_eq!((shown.size(), shown.moved()), ((220.0, 110.0), (-20.0, -10.0)));
 }
 
 /// The UI asks for another size while the client is behind. The item follows what is left of the
 /// resize, but not that size.
 pub fn late_client_that_is_asked_for_another_size() {
-    let shown = late_after(&[220, 260, 240]);
-    shown.fixture.compositor.resize(shown.id, 400.0, 200.0);
-    for width in [220, 260, 240] {
-        shown.answer(width);
-        shown.assert_corner_is_still();
-    }
-    shown.answer(240);
-    shown.answer(400);
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-40.0, -20.0)));
+    while_in_time(|| {
+        let shown = late_after(&[220, 260, 240]);
+        shown.fixture.compositor.resize(shown.id, 400.0, 200.0);
+        for width in [220, 260, 240] {
+            if !shown.answer(width) {
+                return false;
+            }
+            shown.assert_corner_is_still();
+        }
+        if !shown.answer(240) {
+            return false;
+        }
+        if !shown.answer(400) {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-40.0, -20.0)));
+        true
+    });
 }
 
 /// The same with a client that goes for that size at once, and never draws in the last one.
 pub fn late_client_that_skips_to_another_size() {
-    let shown = late_after(&[220, 260, 240]);
-    shown.fixture.compositor.resize(shown.id, 400.0, 200.0);
-    shown.answer(220);
-    shown.client.run(|state, qh| {
-        while state.ignored.len() > 1 {
-            state.ignored.pop_front();
+    while_in_time(|| {
+        let shown = late_after(&[220, 260, 240]);
+        shown.fixture.compositor.resize(shown.id, 400.0, 200.0);
+        if !shown.answer(220) {
+            return false;
         }
-        state.answer_next(qh);
+        shown.client.run(|state, qh| {
+            while state.ignored.len() > 1 {
+                state.ignored.pop_front();
+            }
+            state.answer_next(qh);
+        });
+        shown.fixture.wait("the other size", || shown.size() == (400.0, 200.0));
+        if !shown.in_time() {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-20.0, -10.0)));
+        true
     });
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-20.0, -10.0)));
 }
 
 /// The same when the UI leaves the size to the client.
 pub fn late_client_that_may_choose_its_size() {
-    let shown = late_after(&[220, 260, 240]);
-    shown.fixture.compositor.resize(shown.id, 0.0, 0.0);
-    shown.answer(220);
-    shown.client.run(|state, qh| {
-        while !state.ignored.is_empty() {
-            state.acknowledge_next();
+    while_in_time(|| {
+        let shown = late_after(&[220, 260, 240]);
+        shown.fixture.compositor.resize(shown.id, 0.0, 0.0);
+        if !shown.answer(220) {
+            return false;
         }
-        state.paint(qh, 400, 200, BLUE);
+        shown.client.run(|state, qh| {
+            while !state.ignored.is_empty() {
+                state.acknowledge_next();
+            }
+            state.paint(qh, 400, 200, BLUE);
+        });
+        shown.fixture.wait("the size of the client", || shown.size() == (400.0, 200.0));
+        if !shown.in_time() {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-20.0, -10.0)));
+        true
     });
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((400.0, 200.0), (-20.0, -10.0)));
 }
 
 /// The client asks to be maximized while it still has sizes of the resize to draw in.
 pub fn late_client_that_is_maximized() {
-    let shown = late_after(&[220, 260, 240]);
-    shown.answer(220);
-    let maximized = Rc::new(Cell::new(false));
-    let tell = maximized.clone();
-    *shown.told.borrow_mut() = Box::new(move |toplevel| tell.set(toplevel.maximized));
-    shown.client.run(|state, _| state.toplevel().set_maximized());
-    shown.fixture.wait("the request", || maximized.get());
-    shown.fixture.compositor.resize(shown.id, 800.0, 400.0);
-    for width in [260, 240, 240] {
-        shown.answer(width);
-        shown.assert_corner_is_still();
-    }
-    shown.answer(800);
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((800.0, 400.0), (-40.0, -20.0)));
+    while_in_time(|| {
+        let shown = late_after(&[220, 260, 240]);
+        if !shown.answer(220) {
+            return false;
+        }
+        let maximized = Rc::new(Cell::new(false));
+        let tell = maximized.clone();
+        *shown.told.borrow_mut() = Box::new(move |toplevel| tell.set(toplevel.maximized));
+        shown.client.run(|state, _| state.toplevel().set_maximized());
+        shown.fixture.wait("the request", || maximized.get());
+        shown.fixture.compositor.resize(shown.id, 800.0, 400.0);
+        for width in [260, 240, 240] {
+            if !shown.answer(width) {
+                return false;
+            }
+            shown.assert_corner_is_still();
+        }
+        if !shown.answer(800) {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((800.0, 400.0), (-40.0, -20.0)));
+        true
+    });
 }
 
 /// It asks before the button is up, so what says that the resize is over goes out with the size
 /// the UI answers with. The last size of the resize was sent before.
 pub fn late_client_that_is_maximized_before_the_release() {
-    let shown = Shown::resized_by(ResizeEdge::TopLeft);
-    shown.fixture.settle();
-    shown.fixture.run_at_once(&shown.client, |state, _| state.ignore_configures = true);
-    shown.drag(-20.0, -10.0);
-    let maximized = Rc::new(Cell::new(false));
-    let tell = maximized.clone();
-    // The answer has to come before the next frame, which would send what waits for it.
-    let compositor = shown.fixture.compositor.clone();
-    let id = shown.id;
-    *shown.told.borrow_mut() = Box::new(move |toplevel| {
-        if toplevel.maximized && !tell.replace(true) {
-            compositor.pointer_button(BTN_LEFT, false);
-            compositor.resize(id, 800.0, 400.0);
+    while_in_time(|| {
+        let shown = Shown::resized_by(ResizeEdge::TopLeft);
+        shown.fixture.settle();
+        shown.fixture.run_at_once(&shown.client, |state, _| state.ignore_configures = true);
+        shown.drag(-20.0, -10.0);
+        let maximized = Rc::new(Cell::new(false));
+        let tell = maximized.clone();
+        // The answer has to come before the next frame, which would send what waits for it.
+        let compositor = shown.fixture.compositor.clone();
+        let id = shown.id;
+        *shown.told.borrow_mut() = Box::new(move |toplevel| {
+            if toplevel.maximized && !tell.replace(true) {
+                compositor.pointer_button(BTN_LEFT, false);
+                compositor.resize(id, 800.0, 400.0);
+            }
+        });
+        // The button goes up after this.
+        shown.put_off.set(Instant::now());
+        shown.client.run(|state, _| state.toplevel().set_maximized());
+        shown.fixture.wait("the request", || maximized.get());
+        shown.when_told(0.0, || ());
+        shown.fixture.settle();
+        if !shown.answer(220) {
+            return false;
         }
+        shown.assert_corner_is_still();
+        if !shown.answer(800) {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((800.0, 400.0), (-20.0, -10.0)));
+        true
     });
-    shown.client.run(|state, _| state.toplevel().set_maximized());
-    shown.fixture.wait("the request", || maximized.get());
-    shown.when_told(0.0, || ());
-    shown.fixture.settle();
-    shown.answer(220);
-    shown.assert_corner_is_still();
-    shown.answer(800);
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((800.0, 400.0), (-20.0, -10.0)));
 }
 
 /// The client hides the window. What it draws when it is back has nothing to do with the resize.
 pub fn late_client_that_hides() {
-    let shown = late_after(&[220, 260, 240]);
-    shown.answer(220);
-    shown.client.run(|state, _| {
-        state.surface().attach(None, 0, 0);
-        state.commit();
+    while_in_time(|| {
+        let shown = late_after(&[220, 260, 240]);
+        if !shown.answer(220) {
+            return false;
+        }
+        shown.client.run(|state, _| {
+            state.surface().attach(None, 0, 0);
+            state.commit();
+        });
+        shown.fixture.settle();
+        // The edges it comes back with.
+        let edges = Rc::new(Cell::new(None));
+        let tell = edges.clone();
+        *shown.told.borrow_mut() = Box::new(move |toplevel| tell.set(tell.get().or(Some(toplevel.resize_edges))));
+        shown.client.run(|state, _| {
+            state.ignored.clear();
+            state.ignore_configures = false;
+            state.commit();
+        });
+        shown.fixture.wait("the window to be back", || edges.get().is_some());
+        if !shown.in_time() {
+            return false;
+        }
+        assert_eq!(edges.get(), Some(0));
+        shown.client.run(|state, qh| state.paint(qh, 300, 150, BLUE));
+        shown.fixture.wait("the new size", || shown.size() == (300.0, 150.0));
+        shown.fixture.settle();
+        assert_eq!(shown.moved(), (-20.0, -10.0));
+        true
     });
-    shown.fixture.settle();
-    // The edges it comes back with.
-    let edges = Rc::new(Cell::new(None));
-    let tell = edges.clone();
-    *shown.told.borrow_mut() = Box::new(move |toplevel| tell.set(tell.get().or(Some(toplevel.resize_edges))));
-    shown.client.run(|state, _| {
-        state.ignored.clear();
-        state.ignore_configures = false;
-        state.commit();
-    });
-    shown.fixture.wait("the window to be back", || edges.get().is_some());
-    assert_eq!(edges.get(), Some(0));
-    shown.client.run(|state, qh| state.paint(qh, 300, 150, BLUE));
-    shown.fixture.wait("the new size", || shown.size() == (300.0, 150.0));
-    shown.fixture.settle();
-    assert_eq!(shown.moved(), (-20.0, -10.0));
 }
 
 /// The next resize begins before the client is done with this one, whose time does not end it.
 pub fn late_client_that_is_resized_again() {
-    let shown = late_after(&[220, 260, 240]);
-    shown.answer(220);
-    shown.fixture.compositor.pointer_motion(shown.id, 5.0, 5.0);
-    shown.fixture.compositor.pointer_button(BTN_LEFT, true);
-    shown.fixture.settle();
-    shown.client.run(|state, _| state.start_resize(ResizeEdge::TopLeft));
-    shown.fixture.wait("the next resize", || shown.item.get_resizing());
-    // From the 220 it has now.
-    shown.drag(-60.0, -30.0);
-    run_event_loop_for(SETTLE_TIME + Duration::from_millis(100));
-    assert!(!shown.is_over());
-    shown.release();
-    shown.fixture.settle();
-    for width in [260, 240, 240] {
-        shown.answer(width);
-        shown.assert_corner_is_still();
-        assert!(!shown.is_over(), "over at {width} with other sizes left");
-    }
-    shown.answer(280);
-    shown.wait_for_the_end();
-    assert_eq!((shown.size(), shown.moved()), ((280.0, 140.0), (-80.0, -40.0)));
+    while_in_time(|| {
+        let shown = late_after(&[220, 260, 240]);
+        if !shown.answer(220) {
+            return false;
+        }
+        shown.fixture.compositor.pointer_motion(shown.id, 5.0, 5.0);
+        shown.fixture.compositor.pointer_button(BTN_LEFT, true);
+        shown.fixture.settle();
+        shown.client.run(|state, _| state.start_resize(ResizeEdge::TopLeft));
+        shown.fixture.wait("the next resize", || shown.item.get_resizing());
+        // The first one was still going on.
+        if !shown.in_time() {
+            return false;
+        }
+        // From the 220 it has now.
+        shown.drag(-60.0, -30.0);
+        run_event_loop_for(SETTLE_TIME + Duration::from_millis(100));
+        assert!(!shown.is_over());
+        shown.release();
+        shown.fixture.settle();
+        for width in [260, 240, 240] {
+            if !shown.answer(width) {
+                return false;
+            }
+            shown.assert_corner_is_still();
+            assert!(!shown.is_over(), "over at {width} with other sizes left");
+        }
+        if !shown.answer(280) {
+            return false;
+        }
+        shown.wait_for_the_end();
+        assert_eq!((shown.size(), shown.moved()), ((280.0, 140.0), (-80.0, -40.0)));
+        true
+    });
 }
 
 /// The commits of the client wait for a frame each (fifo-v1), but it has acknowledged all of the

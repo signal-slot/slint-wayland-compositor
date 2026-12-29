@@ -95,11 +95,14 @@ fn in_another_process() {
 }
 
 /// The whole example, until the programs named in `starts_programs()` have run or time is over.
+/// The time counts from when the event loop runs, so that the example has started what is named on
+/// the command line by then, however long it took to get there.
 fn program(time: Duration) {
     i_slint_backend_testing::init_integration_test_with_system_time();
     let directory = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-    let (timer, deadline) = (slint::Timer::default(), Instant::now() + time);
+    let (timer, mut deadline) = (slint::Timer::default(), None);
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(10), move || {
+        let deadline = *deadline.get_or_insert_with(|| Instant::now() + time);
         if ["client", "input-method"].iter().all(|name| directory.join(name).exists()) || Instant::now() > deadline {
             slint::quit_event_loop().unwrap();
         }
