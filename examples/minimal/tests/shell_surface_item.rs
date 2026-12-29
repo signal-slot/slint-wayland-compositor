@@ -979,6 +979,74 @@ fn cancelled_drag_drops_nothing() {
     assert_eq!(fixture.take()[..2], [PointerLeft, PointerButton(LEFT, false)]);
 }
 
+/// The first of two buttons goes up, and Slint stops following the pointer: the other one is released
+/// when the pointer leaves the window for a place without one, as its own release comes nowhere.
+fn second_button_goes_up_elsewhere() {
+    let press_both = || {
+        let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+        fixture.move_to(FIRST, 30.0, 40.0);
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Right);
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.take();
+        fixture
+    };
+    // To where there is no item.
+    let fixture = press_both();
+    fixture.move_to(FIRST, 30.0, 300.0);
+    assert_eq!(fixture.take(), [PointerButton(RIGHT, false), PointerLeft]);
+    fixture.release(FIRST, 30.0, 300.0, PointerEventButton::Right);
+    assert_eq!(fixture.take(), []);
+
+    // To another one, which gets the release.
+    let fixture = press_both();
+    fixture.move_to(SECOND, 5.0, 6.0);
+    assert_eq!(fixture.take(), [PointerMoved(2, 5.0, 6.0)]);
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Right);
+    assert_eq!(buttons(fixture.take()), [PointerButton(RIGHT, false)]);
+
+    // Over another one to where there is none.
+    let fixture = press_both();
+    fixture.move_to(SECOND, 5.0, 6.0);
+    fixture.take();
+    fixture.move_to(SECOND, 5.0, 300.0);
+    assert_eq!(fixture.take(), [PointerButton(RIGHT, false), PointerLeft]);
+
+    // The first one went down where there is none.
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 30.0, 300.0, PointerEventButton::Left);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Right);
+    fixture.move_to(FIRST, 30.0, 300.0);
+    assert_eq!(buttons(fixture.take()), [PointerButton(RIGHT, true)]);
+    fixture.release(FIRST, 30.0, 300.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 300.0, PointerEventButton::Right);
+    assert_eq!(fixture.take(), [PointerButton(RIGHT, false), PointerLeft]);
+
+    // What is dragged is not dropped.
+    let fixture = press_both();
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
+    fixture.move_to(FIRST, 30.0, 300.0);
+    assert_eq!(fixture.take(), [PointerLeft, PointerButton(RIGHT, false), PointerLeft]);
+}
+
+/// The window something is dragged out of closes: the drag goes on, over other windows and where there
+/// is none, until the button goes up.
+fn drag_from_a_closed_toplevel_goes_on() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.press(SECOND, 30.0, 40.0, PointerEventButton::Left);
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
+    fixture.toplevels.remove(1);
+    fixture.take();
+    fixture.move_to(FIRST, 5.0, 6.0);
+    fixture.move_to(FIRST, 5.0, 300.0);
+    assert_eq!(buttons(fixture.take()), []);
+    fixture.move_to(FIRST, 5.0, 6.0);
+    fixture.take();
+    fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take()[0], PointerButton(LEFT, false));
+}
+
 /// Another button goes down while the window is resized: the pointer still counts from the first
 /// press.
 fn another_button_during_a_resize() {
@@ -1121,6 +1189,74 @@ fn held_press_of_a_closed_toplevel_ends_once() {
     assert_eq!(fixture.take(), [PointerMoved(1, -10.0, -10.0), PointerButton(LEFT, false), PointerLeft]);
 }
 
+/// All touches are cancelled while a press is held back, and a finger goes down where no item is and
+/// up where there is one by then: the press ends without a click, whichever toplevel is there and
+/// whatever number the finger has.
+fn lift_over_a_toplevel_during_a_held_press() {
+    for finger in [0, 1] {
+        for same in [false, true] {
+            let fixture = Fixture::new(vec![toplevel(1)]);
+            two_fingers(&fixture);
+            fixture.touch(0, TouchPhase::Cancelled, FIRST, 30.0, 40.0);
+            fixture.touch(1, TouchPhase::Cancelled, FIRST, 150.0, 60.0);
+            fixture.touch(finger, TouchPhase::Started, SECOND, 5.0, 6.0);
+            if same {
+                fixture.ui.set_desk_x(SECOND.0 - FIRST.0);
+            } else {
+                fixture.toplevels.push(toplevel(2));
+            }
+            fixture.take();
+            fixture.touch(finger, TouchPhase::Ended, SECOND, 5.0, 6.0);
+            // Across the nearest edge, or simply outside if the item is not that of the press.
+            let outside = if same { PointerMoved(1, -10.0, 6.0) } else { PointerMoved(1, -10.0, -10.0) };
+            assert_eq!(
+                fixture.take(),
+                [outside, PointerButton(LEFT, false), PointerLeft],
+                "finger {finger}, same toplevel: {same}"
+            );
+            mock_elapsed_time(Duration::from_secs(2));
+            assert_eq!(fixture.take(), []);
+        }
+    }
+}
+
+/// The window something is dragged out of closes, and the finger goes on over another one: a second
+/// finger drops nothing there.
+fn second_finger_during_a_drag_from_a_closed_toplevel() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.touch(0, TouchPhase::Started, SECOND, 30.0, 40.0);
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
+    fixture.toplevels.remove(1);
+    fixture.take();
+    fixture.touch(0, TouchPhase::Moved, FIRST, 5.0, 6.0);
+    fixture.take();
+    fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
+    assert_eq!(buttons(fixture.take()), []);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 150.0, 60.0);
+    assert_eq!(buttons(fixture.take()), []);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 5.0, 6.0);
+    assert_eq!(fixture.take()[0], PointerButton(LEFT, false));
+}
+
+/// A window closes under a finger that lifts where there is none, and another finger comes over a
+/// window from there: without a drag it is no second finger, and the window does not keep the pointer.
+fn next_finger_after_a_closed_toplevel() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.touch(0, TouchPhase::Started, SECOND, 5.0, 6.0);
+    fixture.toplevels.remove(1);
+    fixture.take();
+    fixture.touch(0, TouchPhase::Ended, SECOND, 5.0, 6.0);
+    fixture.touch(1, TouchPhase::Started, FIRST, 50.0, 300.0);
+    fixture.touch(1, TouchPhase::Moved, FIRST, 50.0, 60.0);
+    fixture.take();
+    fixture.touch(1, TouchPhase::Ended, FIRST, 50.0, 60.0);
+    assert_eq!(fixture.take().last(), Some(&PointerLeft));
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+}
+
 /// One finger on the window and a second one beside it, both lifted, the first one first. The next
 /// tap is one of its own, although Slint gives its finger the same number.
 fn tap_after_a_second_finger_beside_the_window() {
@@ -1202,6 +1338,8 @@ const TESTS: &[(&str, fn())] = &[
     ("second_finger_after_a_cancelled_press", second_finger_after_a_cancelled_press),
     ("two_buttons", two_buttons),
     ("cancelled_drag_drops_nothing", cancelled_drag_drops_nothing),
+    ("second_button_goes_up_elsewhere", second_button_goes_up_elsewhere),
+    ("drag_from_a_closed_toplevel_goes_on", drag_from_a_closed_toplevel_goes_on),
     ("another_button_during_a_resize", another_button_during_a_resize),
     ("another_button_during_a_move", another_button_during_a_move),
     ("wheel_over_a_window_that_just_came", wheel_over_a_window_that_just_came),
@@ -1212,6 +1350,9 @@ const TESTS: &[(&str, fn())] = &[
     ("held_press_is_over_with_its_release", held_press_is_over_with_its_release),
     ("held_press_is_released_over_another_toplevel", held_press_is_released_over_another_toplevel),
     ("held_press_of_a_closed_toplevel_ends_once", held_press_of_a_closed_toplevel_ends_once),
+    ("lift_over_a_toplevel_during_a_held_press", lift_over_a_toplevel_during_a_held_press),
+    ("second_finger_during_a_drag_from_a_closed_toplevel", second_finger_during_a_drag_from_a_closed_toplevel),
+    ("next_finger_after_a_closed_toplevel", next_finger_after_a_closed_toplevel),
     ("tap_after_a_second_finger_beside_the_window", tap_after_a_second_finger_beside_the_window),
     ("two_fingers_move_together", two_fingers_move_together),
     ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
