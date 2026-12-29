@@ -526,6 +526,41 @@ fn window_beyond_the_left_edge_stays_in_reach_when_it_gets_narrower() {
     assert!(right >= 120.0, "it ends at {right}");
 }
 
+/// It was dragged beyond the left edge, and is narrower when it floats again: as the screen has become
+/// narrower, or as its client does not do what it is asked for.
+fn window_beyond_the_left_edge_is_in_reach_after_it_filled_the_area() {
+    for obeys in [true, false] {
+        let fixture = Fixture::new(&[1]);
+        move_window(&fixture, 1, LogicalPosition::new(-350.0, 100.0));
+        fixture.change(1, |toplevel| toplevel.fullscreen = true);
+        fixture.change(1, |toplevel| resize(toplevel, (218.0, 400.0)));
+        if obeys {
+            fixture.ui.window().set_size(LogicalSize::new(434.0, 600.0));
+            fixture.settle();
+        }
+        fixture.take();
+        fixture.change(1, |toplevel| toplevel.fullscreen = false);
+        let asked = size_asked_for(&fixture.take(), 1);
+        let width = if obeys { asked.0 } else { 218.0 };
+        fixture.change(1, |toplevel| resize(toplevel, (width, asked.1)));
+        let right = fixture.at(1, width, 0.0).x;
+        assert!(right >= 120.0, "obeys: {obeys}, {width} wide, it ends at {right}");
+    }
+}
+
+/// The client answers the end of the resize only when its window fills the area.
+fn window_resized_beyond_the_top_is_back_after_it_filled_the_area() {
+    let fixture = Fixture::new(&[1]);
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 1));
+    fixture.change(1, |toplevel| resize(toplevel, (SIZE.0, SIZE.1 + 300.0)));
+    assert!(fixture.at(1, 0.0, 0.0).y < 0.0);
+    fixture.click("Full screen");
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    fixture.click("Windows");
+    let top = fixture.at(1, 0.0, 0.0).y;
+    assert!(top >= 0.0, "it begins at {top}");
+}
+
 /// The frame is still about as wide as the area then, the window is not.
 fn window_dragged_while_it_begins_to_float_stays_in_reach() {
     let fixture = Fixture::new(&[]);
@@ -2881,6 +2916,14 @@ const TESTS: &[(&str, fn())] = &[
         window_beyond_the_left_edge_stays_in_reach_when_it_gets_narrower,
     ),
     ("window_dragged_while_it_begins_to_float_stays_in_reach", window_dragged_while_it_begins_to_float_stays_in_reach),
+    (
+        "window_beyond_the_left_edge_is_in_reach_after_it_filled_the_area",
+        window_beyond_the_left_edge_is_in_reach_after_it_filled_the_area,
+    ),
+    (
+        "window_resized_beyond_the_top_is_back_after_it_filled_the_area",
+        window_resized_beyond_the_top_is_back_after_it_filled_the_area,
+    ),
     (
         "new_window_wider_than_the_space_beside_the_list_is_on_the_screen",
         new_window_wider_than_the_space_beside_the_list_is_on_the_screen,
