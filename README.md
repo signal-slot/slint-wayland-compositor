@@ -281,7 +281,7 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   shown if that fails), and, while those are offered, in shared memory, which the CPU converts. A
   driver that does not name its device is offered this format alone in linux-dmabuf. Colours are taken
   for limited range, BT.709 for buffers from 1280 pixels wide or more than 576 high and BT.601
-  otherwise, whatever the video says.
+  otherwise, whatever the video says. See [Video](#video) for what was played.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter).
@@ -326,6 +326,45 @@ list (three demos and six placeholders), the demo in full screen mode. STM32MP25
 commit 18f8187, ten entries in the list (three demos and seven placeholder scripts). reTerminal:
 2026-12-25, commit 27bd90d, ten demos in the list, the demos built with Skia, with an HDMI display
 connected.
+
+### Video
+
+On the STM32MP257F-DK, H.264 is played by GStreamer with the board's hardware decoder, as a client of
+the launcher (run it with the launcher's `WAYLAND_DISPLAY`):
+
+```sh
+gst-launch-1.0 filesrc location=clip.mp4 ! qtdemux ! h264parse ! v4l2slh264dec ! waylandsink
+```
+
+The frames go to the compositor as linear NV12 dmabufs, without a copy on the CPU. For the best rate,
+run the launcher on Skia at 1280x720 in full screen mode
+(`SLINT_BACKEND=linuxkms-skia-opengl SLINT_DRM_MODE=1280x720`, started with `--fill`). Page flips per
+second for clips of 30 fps (commit 0b62493, Slint 1.19.0, GStreamer 1.22.12 of ST's image, ten
+entries in the launcher's list), a 720p clip / a 1080p clip:
+
+| Launcher | 1280x720, windows | 1280x720, full screen | 1920x1080, windows | 1920x1080, full screen |
+|---|---|---|---|---|
+| Skia | 30 / 24 | 35 to 38 / 31 | 20 / 15 | 20 / 20 |
+| FemtoVG | 16 / 15 | 24 / 22 | 14 / 8 | 12 / 12 |
+
+A flip is not always a new picture of the video: on this board every fourth one showed the previous
+picture again (the cause is not known, and it happens without video in NV12 too), and figures above
+30 include such frames. Counted as new pictures per second, Skia at 1280x720 showed 25 / 20 in
+windows mode and 25 / 25 in full screen mode, and at 1920x1080 17 / 13 and 17 / 17. The player took
+3 % and the launcher 6 to 23 % of one of the two cores. Weston, at 1920x1080, showed 30 for both
+clips. Colours were right by pixel value with both renderers (at most 2 of 255 off, commit bc59e82),
+and so were the pictures after seeking, resizing, full screen and minimizing.
+
+GStreamer before 1.24.1, like that of the board, uses its decoder's dmabufs only if NV12 is listed
+for shared memory as well, which it is while NV12 dmabufs are offered. A program that connects before
+Slint has set up its rendering is not told, so start players once the compositor shows its window.
+
+On the Raspberry Pi 5, linear NV12 dmabufs of the test client
+[`nv12-window`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/examples/minimal/examples/nv12-window.rs)
+(`nv12-window --size 1920x1080 --animate 3`) ran at 60 frames per second with the launcher on Skia
+and on FemtoVG, with its color patches within 1 of 255 (commit 7bced24, Mesa 26.2.2, Slint 1.19.0,
+1920x1080, ten entries in the launcher's list). No video player was tried there, and the board's own
+HEVC decoder gives a format that is not taken (see below).
 
 ## What does not
 
@@ -435,12 +474,21 @@ connected.
   the flags that would promise more. On the STM32MP257F-DK it was a median of 12 to 27 ms before
   the picture could be on the screen. With renderers of Slint that do not tell when they have
   rendered, no commit is ever said to have been shown.
-- No video formats but NV12 (see above): buffers of clients otherwise have to be RGB (ARGB8888,
-  XRGB8888, ABGR8888 and XBGR8888, in shared memory as well as dmabufs). At commit 033f585
-  (2026-12-25), before NV12 was added, linux-dmabuf was not offered at all on the STM32MP257F-DK,
-  whose driver does not name its device: GStreamer's `waylandsink` failed there with the hardware
-  decoder, and with `videoconvert` in between it played at 1 to 4 fps, as slowly as under Weston. `glimagesink`, with
-  `GST_GL_WINDOW=wayland GST_GL_PLATFORM=egl GST_GL_API=gles2`, played 720p at 28 to 30 fps.
+- Video: of YUV only 8-bit NV12 is taken, as a linear dmabuf or in shared memory (see [Video](#video)).
+  Other formats, like 10-bit P010, are not, nor is NV12 in a tiled or column layout or interlaced
+  NV12; buffers of clients otherwise have to be RGB (ARGB8888, XRGB8888, ABGR8888 and XBGR8888). The
+  HEVC decoder of the Raspberry Pi 5 hands over only NV12 and 10-bit P030 in columns (SAND128), so
+  its frames are not taken: players have to convert them themselves, on the GPU or on the CPU.
+- Clients cannot say which matrix and range a video has (`wp_color_representation_manager_v1` is not
+  offered). The matrix goes by the size of the buffer and limited range is assumed, so full range
+  video, as of many MJPEG cameras, and high definition video scaled down to standard definition show
+  wrong colours.
+- mpv's `--vo=dmabuf-wayland` needs version 4 of linux-dmabuf, which a driver that does not name its
+  device, like that of the STM32MP257F-DK, is not offered (it gets version 3). This was read in mpv's
+  source, not run.
+- GStreamer's `waylandsink` fails for video in software with an odd height once NV12 is listed for
+  shared memory: it cannot make its own buffer. `videoconvert ! video/x-raw,format=BGRx ! waylandsink`
+  works around it. This was seen with GStreamer 1.24.2 on a desktop, with NV12 listed for the test.
 - Where clients have to use shared memory, as with Slint rendering with GLX on X11, start mpv with
   `mpv --vo=wlshm FILE` and VLC 3.0 with `vlc --no-qt-video-autoresize --vout=wl_shm FILE`; `cvlc`
   shows no window. Their usual video outputs can fail there for reasons outside this crate (libva before
