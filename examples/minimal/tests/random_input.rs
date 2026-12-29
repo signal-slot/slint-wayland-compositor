@@ -1513,7 +1513,8 @@ impl Fixture {
         let focused = window.focus_item.borrow().upgrade().map(|item| {
             let (geometry, origin) = (item.geometry(), item.map_to_window(LogicalPoint::default()));
             let place = (origin.x, origin.y);
-            (place, (geometry.size.width, geometry.size.height))
+            // The scope of an item that has the focus reaches as far beyond the item on every side.
+            (place, (geometry.size.width + 2.0 * geometry.origin.x, geometry.size.height + 2.0 * geometry.origin.y))
         });
         let expected = world.keyboard.map(|id| {
             let window = world.window(id).unwrap();

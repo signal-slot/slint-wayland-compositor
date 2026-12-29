@@ -2774,7 +2774,74 @@ fn finger_keys_are_below_the_windows() {
     );
 }
 
+/// A low screen with a window that does not get smaller and has a text field near its lower end. It is
+/// moved up for the field to be above the keyboard.
+fn moved_up_for_a_text_field() -> Fixture {
+    let fixture = Fixture::new(&[]);
+    fixture.ui.window().set_size(LogicalSize::new(640.0, 360.0));
+    let mut window = toplevel(1);
+    resize(&mut window, (371.0, 675.0));
+    let view = WaylandView { width: 371.0, height: 675.0, ..window.views.row_data(0).unwrap() };
+    window.views = ModelRc::new(VecModel::from(vec![view]));
+    window.server_decorated = true;
+    fixture.open(window);
+    fixture.activate(1);
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_toplevel(1);
+    global.set_text_input_x(20.0);
+    global.set_text_input_y(640.0);
+    global.set_text_input_height(16.0);
+    global.set_text_input_active(true);
+    fixture.settle();
+    assert!(fixture.shows(1));
+    fixture
+}
+
+/// The window begins to fill the area. Its frame takes a moment for that, and its content is out of the
+/// frame at first.
+fn begin_to_fill_the_area(fixture: &Fixture) {
+    fixture.change_now(1, |toplevel| toplevel.fullscreen = true);
+    assert!(!fixture.shows(1), "the window stays in sight, so this tests nothing");
+}
+
+fn keys_while_a_window_is_out_of_its_frame() {
+    let fixture = moved_up_for_a_text_field();
+    fixture.assert_keys_go_to_a_window();
+    begin_to_fill_the_area(&fixture);
+    fixture.calls.take();
+    fixture.send(WindowEvent::KeyPressed { text: "a".into() });
+    fixture.send(WindowEvent::KeyReleased { text: "a".into() });
+    let calls = fixture.take();
+    assert!(calls.ends_with(&[Key("a".into(), true), Key("a".into(), false)]), "out of sight: {calls:?}");
+    assert!(fixture.shows(1));
+    fixture.assert_keys_go_to_a_window();
+}
+
+/// The same with the pointer, which moves over the list.
+fn pointer_while_a_window_is_out_of_its_frame() {
+    let fixture = moved_up_for_a_text_field();
+    begin_to_fill_the_area(&fixture);
+    fixture.send(WindowEvent::PointerMoved { position: LogicalPosition::new(10.0, 10.0) });
+    fixture.settle();
+    fixture.assert_keys_go_to_a_window();
+}
+
+/// A window that comes into sight does not take the keys from the list.
+fn list_keeps_the_keys_while_a_window_is_out_of_its_frame() {
+    let fixture = moved_up_for_a_text_field();
+    // Beside the window, which covers a part of the list on this screen.
+    fixture.click_at(LogicalPosition::new(3.0, 5.0));
+    fixture.assert_keys_go_to_the_list();
+    begin_to_fill_the_area(&fixture);
+    fixture.send(WindowEvent::PointerMoved { position: LogicalPosition::new(10.0, 10.0) });
+    fixture.settle();
+    fixture.assert_keys_go_to_the_list();
+}
+
 const TESTS: &[(&str, fn())] = &[
+    ("keys_while_a_window_is_out_of_its_frame", keys_while_a_window_is_out_of_its_frame),
+    ("pointer_while_a_window_is_out_of_its_frame", pointer_while_a_window_is_out_of_its_frame),
+    ("list_keeps_the_keys_while_a_window_is_out_of_its_frame", list_keeps_the_keys_while_a_window_is_out_of_its_frame),
     (
         "slow_client_keeps_its_size_when_it_fills_during_a_resize",
         slow_client_keeps_its_size_when_it_fills_during_a_resize,

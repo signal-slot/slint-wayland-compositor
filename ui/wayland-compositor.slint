@@ -868,6 +868,8 @@ export component ShellSurfaceItem {
         if root.focus-on-create {
             root.activate();
         }
+        // The `changed` handler of the scope is not called for what is so from the start.
+        root.reaches-out = scope.has-focus;
     }
 
     // A window that is resized by its left or top edge grows to the left or to the top.
@@ -884,7 +886,27 @@ export component ShellSurfaceItem {
         root.last-height = root.height;
     }
 
+    // Slint takes the focus from an item that is clipped away, or beyond the left or upper edge of the
+    // window, with the next key or movement of the pointer. It does not give it back: that key and all
+    // later ones would be lost, while the toplevel is still the active one. As it goes by where the item
+    // with the focus is, and not by what is seen of it, the scope reaches out of every clip while it has
+    // the focus. It draws nothing and ignores the pointer. Without the focus it is where the item is, as
+    // Slint scrolls to what gets the focus.
+    property <bool> reaches-out;
+    property <length> reach: root.reaches-out ? 1000000px : 0px;
+
     scope := FocusScope {
+        x: -root.reach;
+        y: -root.reach;
+        width: root.width + 2 * root.reach;
+        height: root.height + 2 * root.reach;
+        focus-on-click: false;
+        // Later than focus-gained, which comes before the scrolling.
+        changed has-focus => {
+            if self.has-focus {
+                root.reaches-out = true;
+            }
+        }
         // The item that had the focus before may be gone, and has not said that it lost it.
         focus-gained => {
             root.forget-modifiers();
@@ -912,7 +934,11 @@ export component ShellSurfaceItem {
         // Nobody tells when the keys that are down are released from here on. A `changed` callback
         // would run too late: after the press that moves the focus to another item, which presses
         // the modifiers for its client.
-        focus-lost => {
+        focus-lost(reason) => {
+            // It gets the focus back when the window of the UI is the active one again.
+            if reason != FocusReason.window-activation {
+                root.reaches-out = false;
+            }
             root.forget-modifiers();
             WaylandCompositor.keys-released();
         }

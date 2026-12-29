@@ -1524,7 +1524,169 @@ fn pinch_with_a_finger_beside_the_window() {
     assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)]);
 }
 
+/// The first of two toplevels has the keyboard, in something that cuts off what is outside of it.
+fn first_in_a_clip() -> Fixture {
+    let fixture = first_has_the_keyboard();
+    fixture.ui.set_clips(true);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    fixture.take();
+    fixture
+}
+
+/// Moves the items by this much. They are out of sight with more than 1000 in either direction.
+fn shift(fixture: &Fixture, shift: f32) {
+    fixture.ui.set_shift(shift);
+    fixture.take();
+}
+
+fn typed(text: &str) -> [Call; 2] {
+    [Key(text.into(), true), Key(text.into(), false)]
+}
+
+fn type_key(fixture: &Fixture, text: &str) -> Vec<Call> {
+    fixture.key(text, true);
+    fixture.key(text, false);
+    fixture.take()
+}
+
+/// Slint takes the focus from an item that is clipped away when the next key comes.
+fn keys_while_clipped_away() {
+    for away in [-5000.0, 5000.0] {
+        let fixture = first_in_a_clip();
+        shift(&fixture, away);
+        assert_eq!(type_key(&fixture, "a"), typed("a"), "out of sight");
+        shift(&fixture, 0.0);
+        assert_eq!(type_key(&fixture, "b"), typed("b"), "in sight again");
+    }
+}
+
+/// Beyond the left or the upper edge of the window, Slint does so without any clip.
+fn keys_while_out_of_the_window() {
+    let fixture = first_in_a_clip();
+    fixture.ui.set_clips(false);
+    shift(&fixture, -5000.0);
+    assert_eq!(type_key(&fixture, "a"), typed("a"), "out of sight");
+    shift(&fixture, 0.0);
+    assert_eq!(type_key(&fixture, "b"), typed("b"), "in sight again");
+}
+
+/// The window of the UI is not the active one for a while, and the pointer moves over it.
+fn inactive_while_clipped_away() {
+    let fixture = first_in_a_clip();
+    shift(&fixture, -5000.0);
+    fixture.send(WindowEvent::WindowActiveChanged(false));
+    assert_eq!(fixture.take(), [KeysReleased]);
+    fixture.move_to((0.0, 0.0), 500.0, 20.0);
+    fixture.take();
+    fixture.send(WindowEvent::WindowActiveChanged(true));
+    shift(&fixture, 0.0);
+    assert_eq!(type_key(&fixture, "a"), typed("a"));
+}
+
+/// The pointer does the same as a key.
+fn pointer_while_clipped_away() {
+    let fixture = first_in_a_clip();
+    shift(&fixture, -5000.0);
+    fixture.move_to((0.0, 0.0), 500.0, 20.0);
+    assert_eq!(fixture.take(), [PointerLeft]);
+    shift(&fixture, 0.0);
+    assert_eq!(type_key(&fixture, "a"), typed("a"));
+}
+
+/// It goes up when it is released, and not before.
+fn held_key_while_clipped_away() {
+    let fixture = first_in_a_clip();
+    fixture.key("a", true);
+    fixture.take();
+    shift(&fixture, -5000.0);
+    fixture.move_to((0.0, 0.0), 500.0, 20.0);
+    assert_eq!(fixture.take(), [PointerLeft]);
+    fixture.key("a", false);
+    assert_eq!(fixture.take(), [Key("a".into(), false)]);
+}
+
+/// Without the focus anywhere, Slint would give it to the next item that takes it.
+fn tab_while_clipped_away() {
+    let fixture = first_in_a_clip();
+    shift(&fixture, -5000.0);
+    let tab = SharedString::from(KeyName::Tab);
+    assert_eq!(type_key(&fixture, &tab), typed(&tab));
+    shift(&fixture, 0.0);
+    assert_eq!(type_key(&fixture, "a"), typed("a"));
+}
+
+/// An item that has had the focus since it was created.
+fn clipped_away_after_its_creation() {
+    let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_focus_on_create(true));
+    fixture.ui.set_clips(true);
+    shift(&fixture, -5000.0);
+    assert_eq!(type_key(&fixture, "a"), typed("a"));
+}
+
+/// Whoever took the keyboard meanwhile keeps it.
+fn clipped_away_without_the_keyboard() {
+    let fixture = first_in_a_clip();
+    shift(&fixture, -5000.0);
+    fixture.ui.invoke_focus_elsewhere();
+    assert_eq!(fixture.take(), [KeysReleased]);
+    assert_eq!(type_key(&fixture, "a"), [], "out of sight");
+    shift(&fixture, 0.0);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    fixture.take();
+    assert_eq!(type_key(&fixture, "a"), [], "in sight again");
+}
+
+/// It is for what is there, whatever the item with the keyboard does to keep that.
+fn press_beside_the_window_with_the_keyboard() {
+    let fixture = first_in_a_clip();
+    fixture.press(SECOND, 5.0, 300.0, PointerEventButton::Left);
+    fixture.release(SECOND, 5.0, 300.0, PointerEventButton::Left);
+    // What lies below the items takes the focus with a click.
+    assert_eq!(fixture.take(), [KeysReleased, PointerLeft]);
+    assert_eq!(type_key(&fixture, "a"), []);
+    // Also while the window of the UI is not the active one, as the press can come before it is.
+    let fixture = first_in_a_clip();
+    fixture.send(WindowEvent::WindowActiveChanged(false));
+    fixture.press(SECOND, 5.0, 300.0, PointerEventButton::Left);
+    fixture.release(SECOND, 5.0, 300.0, PointerEventButton::Left);
+    fixture.send(WindowEvent::WindowActiveChanged(true));
+    fixture.take();
+    assert_eq!(type_key(&fixture, "a"), []);
+    // The other toplevel, which is below the first one.
+    let fixture = first_in_a_clip();
+    fixture.change(0, |toplevel| toplevel.activated = false);
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), [vec![KeysReleased], press_calls(2, 5.0, 6.0, LEFT)].concat());
+}
+
+/// Slint scrolls to what gets the focus.
+fn window_in_a_list_is_scrolled_to() {
+    let fixture = Fixture::new(vec![]);
+    let listed = Rc::new(VecModel::from(vec![toplevel(1)]));
+    fixture.ui.set_in_a_list(ModelRc::from(listed.clone()));
+    fixture.settle();
+    assert_eq!(fixture.ui.get_scrolled(), 0.0);
+    listed.set_row_data(0, WaylandToplevel { activated: true, ..toplevel(1) });
+    fixture.settle();
+    for _ in 0..10 {
+        mock_elapsed_time(Duration::from_millis(100));
+    }
+    assert_eq!(fixture.ui.get_scrolled(), -500.0);
+    fixture.take();
+    assert_eq!(type_key(&fixture, "a"), typed("a"));
+}
+
 const TESTS: &[(&str, fn())] = &[
+    ("keys_while_clipped_away", keys_while_clipped_away),
+    ("keys_while_out_of_the_window", keys_while_out_of_the_window),
+    ("inactive_while_clipped_away", inactive_while_clipped_away),
+    ("pointer_while_clipped_away", pointer_while_clipped_away),
+    ("held_key_while_clipped_away", held_key_while_clipped_away),
+    ("tab_while_clipped_away", tab_while_clipped_away),
+    ("clipped_away_after_its_creation", clipped_away_after_its_creation),
+    ("clipped_away_without_the_keyboard", clipped_away_without_the_keyboard),
+    ("press_beside_the_window_with_the_keyboard", press_beside_the_window_with_the_keyboard),
+    ("window_in_a_list_is_scrolled_to", window_in_a_list_is_scrolled_to),
     ("click_and_motion", click_and_motion),
     ("other_buttons", other_buttons),
     ("positions_with_a_popup", positions_with_a_popup),
