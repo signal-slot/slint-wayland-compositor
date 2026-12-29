@@ -321,7 +321,7 @@ export component Keyboard inherits Rectangle {
     }
 
     property <string> purpose: "normal";
-    // "letters", "symbols" or "digits".
+    // "letters", "symbols", "digits" or, for text fields only, "edit".
     property <string> page: "letters";
     // For the next letter only. Among the symbols it shows the rest of them.
     property <bool> shift;
@@ -360,6 +360,10 @@ export component Keyboard inherits Rectangle {
     changed by-keys => {
         root.let-go();
         root.control = false;
+        // What sends keys has Ctrl and the arrows on every page with letters.
+        if root.by-keys && root.page == "edit" {
+            root.show-page("letters");
+        }
         // It can begin with the menu that room was just made for.
         if !root.by-keys {
             root.making-room = false;
@@ -400,16 +404,30 @@ export component Keyboard inherits Rectangle {
     function press(key: string) {
         root.window-pressed-last = false;
         if root.wanted {
+            // A capital says nothing with Ctrl: the client goes by the Shift that is down.
+            let with-shift = root.control && root.shift && root.page == "letters" && key != key.to-lowercase();
             if root.control {
                 WaylandCompositor.key(Key.Control, true);
             }
+            if with-shift {
+                WaylandCompositor.key(Key.Shift, true);
+            }
             WaylandCompositor.key(key, true);
             WaylandCompositor.key(key, false);
+            if with-shift {
+                WaylandCompositor.key(Key.Shift, false);
+            }
             if root.control {
                 WaylandCompositor.key(Key.Control, false);
             }
         }
         root.control = false;
+    }
+    // What programs do with Ctrl and a letter. Nothing if their keymap has no key for the letter.
+    function shortcut(letter: string) {
+        root.let-go();
+        root.control = true;
+        root.press(letter);
     }
     // A key that is down until the finger leaves it. The client repeats it, like that of any
     // keyboard, and so never faster than it can follow: presses made up here would pile up in a
@@ -498,7 +516,7 @@ export component Keyboard inherits Rectangle {
         }
     }
 
-    if root.page != "digits": VerticalLayout {
+    if root.page != "digits" && root.page != "edit": VerticalLayout {
         padding: root.gap;
         spacing: root.gap;
 
@@ -623,6 +641,15 @@ export component Keyboard inherits Rectangle {
                 }
             }
 
+            if !root.by-keys-shown: KeyCap {
+                width: root.key-width;
+                text: "Edit";
+                font-size: min(20px, self.width / 2.6);
+                tapped => {
+                    root.show-page("edit");
+                }
+            }
+
             KeyCap {
                 width: root.key-width;
                 text: ",";
@@ -653,6 +680,93 @@ export component Keyboard inherits Rectangle {
                 font-size: min(20px, self.width / 4);
                 tapped => {
                     root.press(Key.Return);
+                }
+            }
+        }
+    }
+
+    // What a finger cannot do in the window itself. As high as the letters, so that no window has
+    // to change its size. Like the other pages, nothing here reads what a client's commit sets anew,
+    // or the layer would be drawn again with every frame of a client.
+    if root.page == "edit": VerticalLayout {
+        padding: root.gap;
+        spacing: root.gap;
+
+        HorizontalLayout {
+            spacing: root.gap;
+
+            for action in [
+                { label: "Undo", letter: "z" },
+                { label: "Select all", letter: "a" },
+                { label: "Cut", letter: "x" },
+                { label: "Copy", letter: "c" },
+                { label: "Paste", letter: "v" },
+            ]: KeyCap {
+                width: (root.width - 6 * root.gap) / 5;
+                text: action.label;
+                font-size: min(20px, self.width / 5.5);
+                tapped => {
+                    root.shortcut(action.letter);
+                }
+            }
+        }
+
+        for row in [
+            [{ sign: "Home", key: Key.Home }, { sign: "↑", key: Key.UpArrow }, { sign: "End", key: Key.End }],
+            [{ sign: "←", key: Key.LeftArrow }, { sign: "↓", key: Key.DownArrow }, { sign: "→", key: Key.RightArrow }],
+        ]: HorizontalLayout {
+            spacing: root.gap;
+
+            for move in row: KeyCap {
+                horizontal-stretch: 1;
+                text: move.sign;
+                tapped => {
+                    root.hold(move.key);
+                }
+                let-go => {
+                    root.let-go();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: root.gap;
+
+            KeyCap {
+                width: root.wide-key-width;
+                text: "abc";
+                tapped => {
+                    root.show-page("letters");
+                }
+            }
+
+            KeyCap {
+                width: root.key-width;
+                text: "Hide";
+                font-size: min(20px, self.width / 2.6);
+                on-release: true;
+                tapped => {
+                    root.put-away-now();
+                }
+            }
+
+            KeyCap {
+                horizontal-stretch: 1;
+                text: "Tab";
+                tapped => {
+                    root.press(Key.Tab);
+                }
+            }
+
+            KeyCap {
+                width: root.wide-key-width;
+                text: "Backspace";
+                font-size: min(20px, self.width / 6);
+                tapped => {
+                    root.hold(Key.Backspace);
+                }
+                let-go => {
+                    root.let-go();
                 }
             }
         }

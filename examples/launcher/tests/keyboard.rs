@@ -2401,6 +2401,98 @@ fn ctrl_is_for_one_key() {
     }
 }
 
+/// What a finger cannot do in the window of a client: the keys of a text field that need Ctrl, and
+/// moving the text cursor by one character.
+fn edit_page() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    for fill in [false, true] {
+        let fixture = Fixture::with_keyboard();
+        if fill {
+            fixture.full_screen();
+        }
+        let hide = fixture.position_of("Hide");
+        assert_eq!(fixture.sent("Edit"), []);
+        assert!(!fixture.has_letters());
+        // No window has to change its size for it.
+        assert_eq!(fixture.position_of("Hide").y, hide.y);
+        for (label, name) in [("Undo", "z"), ("Select all", "a"), ("Cut", "x"), ("Copy", "c"), ("Paste", "v")] {
+            let [down, up] = letter(name);
+            assert_eq!(fixture.sent(label), [ctrl_down.clone(), down, up, ctrl_up.clone()], "\"{label}\"");
+        }
+        let keys = [("Tab", Key::Tab), ("Backspace", Key::Backspace)];
+        for (label, expected) in keys {
+            assert_eq!(fixture.sent(label), key(expected), "\"{label}\"");
+        }
+        // These repeat like the arrows of the keyboard that sends keys.
+        let moves = [
+            ("Home", Key::Home),
+            ("End", Key::End),
+            ("←", Key::LeftArrow),
+            ("↓", Key::DownArrow),
+            ("↑", Key::UpArrow),
+            ("→", Key::RightArrow),
+        ];
+        for (label, moved) in moves {
+            fixture.down(0, label);
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.take(), half(moved, true), "{label}");
+            fixture.up(0);
+            assert_eq!(fixture.take(), half(moved, false), "{label}");
+        }
+
+        // It is still there in the next text field, to paste into it.
+        fixture.go_to(2, Some("normal"));
+        fixture.wait(A_WHILE);
+        assert!(fixture.find("Paste").is_some());
+        // No Ctrl is left over for what is typed then.
+        fixture.sent("abc");
+        fixture.assert_types_text();
+    }
+
+    // The keyboard that sends keys has Ctrl and the arrows itself. When the text field goes and
+    // the keyboard changes to that one, it shows the letters.
+    let fixture = by_keys();
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    fixture.sent("Edit");
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    fixture.assert_sends_keys();
+    assert_eq!(fixture.find("Edit"), None);
+}
+
+/// A client goes by the Shift that is down and not by the capital: Ctrl, Shift and C copy in a
+/// terminal, where Ctrl and C interrupt the command.
+fn ctrl_and_a_capital_press_shift() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    let [shift_down, shift_up] = key(Key::Shift);
+    let fixture = by_keys();
+    for name in ["C", "V"] {
+        // In either order of Ctrl and Shift.
+        for modifiers in [["Ctrl", "Shift"], ["Shift", "Ctrl"]] {
+            for modifier in modifiers {
+                assert_eq!(fixture.sent(modifier), []);
+            }
+            let [down, up] = letter(name);
+            let expected = [ctrl_down.clone(), shift_down.clone(), down, up, shift_up.clone(), ctrl_up.clone()];
+            assert_eq!(fixture.sent(name), expected, "{modifiers:?} and {name}");
+        }
+    }
+    // A capital without Ctrl is typed as it is, and nothing but a capital gets the Shift.
+    fixture.sent("Shift");
+    assert_eq!(fixture.sent("C"), letter("C"));
+    for (label, expected) in [("Space", letter(" ")), ("Return", key(Key::Return)), ("Tab", key(Key::Tab))] {
+        fixture.sent("Shift");
+        fixture.sent("Ctrl");
+        let [down, up] = expected;
+        assert_eq!(fixture.sent(label), [ctrl_down.clone(), down, up, ctrl_up.clone()], "\"{label}\"");
+        // Space has taken the Shift along, which the other two have not.
+        if fixture.find("C").is_some() {
+            fixture.sent("Shift");
+        }
+    }
+}
+
 /// The keyboard called up for the first window, which does not tell about text fields.
 fn by_keys() -> Fixture {
     by_keys_in(false)
@@ -2637,6 +2729,8 @@ const TESTS: &[(&str, fn())] = &[
     ("full_screen_window_on_a_narrow_screen_shows_its_cursor", full_screen_window_on_a_narrow_screen_shows_its_cursor),
     ("special_keys_arrive_as_themselves", special_keys_arrive_as_themselves),
     ("ctrl_is_for_one_key", ctrl_is_for_one_key),
+    ("edit_page", edit_page),
+    ("ctrl_and_a_capital_press_shift", ctrl_and_a_capital_press_shift),
     ("drags_do_not_go_through_the_keyboard", drags_do_not_go_through_the_keyboard),
 ];
 
