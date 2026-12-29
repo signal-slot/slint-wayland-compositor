@@ -190,8 +190,8 @@ release**. If it does, stay on the last version that worked: keep your `Cargo.lo
 that version exactly in your own `Cargo.toml` (`slint = "=1.19.1"` and `slint-build = "=1.19.1"`).
 
 A [weekly job](https://github.com/signal-slot/slint-wayland-compositor/blob/main/.github/workflows/slint-latest.yml)
-builds the workspace and runs the protocol tests with the newest published Slint to notice such a
-break. It runs
+builds the workspace and runs the protocol tests, the unit tests of the library and the tests of the
+examples with the newest published Slint to notice such a break. It runs
 [`scripts/test-latest-slint.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/test-latest-slint.sh),
 which you can run yourself; it leaves `Cargo.lock` as it was.
 
@@ -260,7 +260,7 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and, where Slint renders with OpenGL ES on EGL, on the GPU
-  without a copy (but see viewports and transforms): linux-dmabuf, and with the `bind-wayland-display` feature the protocol of drivers
+  without a copy (but see viewports, transforms and video): linux-dmabuf, and with the `bind-wayland-display` feature the protocol of drivers
   that have their own (Vivante). How much memory either kind may take is limited
   (`Compositor::set_shm_memory_limit()` and `set_gpu_memory_limit()`). Buffers on the GPU were seen
   to work on boards of the table below; the protocol tests have no GPU.
@@ -276,18 +276,26 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   (2026-12-25, commit ba9950e, Slint 1.19.0). Drivers with a protocol of their own were not tried, nor
   was the reTerminal. If OpenGL cannot draw the copy, the buffer is shown whole and the way it is, and
   that is reported once.
+- Video in NV12 (two planes of YUV), where buffers on the GPU are offered and the GPU can take each
+  plane as a texture: in linear dmabufs, which are drawn into a copy in RGB on the GPU (nothing is
+  shown if that fails), and, while those are offered, in shared memory, which the CPU converts. A
+  driver that does not name its device is offered this format alone in linux-dmabuf. Colours are taken
+  for limited range, BT.709 for buffers from 1280 pixels wide or more than 576 high and BT.601
+  otherwise, whatever the video says.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter).
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
-  The tests render nothing, so they cover what happens without a frame. On the STM32MP257F-DK and
+  The protocol tests render nothing, so they cover what happens without a frame;
+  `tests/rendered_frames.rs` covers what follows one, without a screen. On the STM32MP257F-DK and
   the reTerminal of the table below, clients got one round of callbacks per rendered frame, also
   below 60 Hz.
 - fifo-v1: a client can queue frames that are shown one after the other, each for one that is
   rendered, or at the pace of the frame callbacks where there is none. SDL 3 only starts as a Wayland
-  client by itself where this is offered, and otherwise prefers X11.
+  client by itself where this is offered, and otherwise prefers X11. SDL 2 programs that load GLEW,
+  like SuperTux 0.6.3, ask SDL for X11 whatever the session: start them with `SDL_VIDEODRIVER=wayland`.
 - presentation-time: clients learn which of their commits were shown and which were not. The time
   is when Slint had rendered the frame, see below. The protocol tests cover which commits are
   discarded; what is reported as shown was seen on the STM32MP257F-DK, where every commit got one
@@ -355,6 +363,9 @@ connected.
   `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
   a click of the left button (272) on nothing.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
+- A compositor that runs as a client has a clipboard of its own: Weston 13 and cage 0.1.5 make no
+  `wl_data_device` on the compositor they run in, so what is copied outside cannot be pasted inside
+  them, nor the other way round.
 - Drag and drop between programs needs version 3 of `wl_data_device_manager` on both ends. A drag
   passes over the windows of a program with an older version and reaches nothing there, not even a
   window behind them, so nothing can be dropped there; what such a program drags cannot be dropped
@@ -411,7 +422,8 @@ connected.
   backend a dead key followed by space types a space. That backend does not report Caps Lock
   either, so it does not reach clients (a capital typed with it arrives with Shift), and Num Lock
   never does. Keys of the keypad arrive as the main keys: a digit as that of the top row, Enter as
-  Return.
+  Return. Right Alt arrives as Left Alt where the host's layout has it as an Alt, as Slint has no
+  name of its own for it.
 - A tab dragged out of Chrome gets a window of its own only when the button is released: no window
   follows the pointer before that, as the compositor offers no `xdg_toplevel_drag_v1`.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`
@@ -423,12 +435,12 @@ connected.
   the flags that would promise more. On the STM32MP257F-DK it was a median of 12 to 27 ms before
   the picture could be on the screen. With renderers of Slint that do not tell when they have
   rendered, no commit is ever said to have been shown.
-- No video formats, like NV12 or other YUV: buffers of clients have to be RGB (ARGB8888, XRGB8888,
-  ABGR8888 and XBGR8888, in shared memory as well as dmabufs). On the STM32MP257F-DK
-  linux-dmabuf is not offered at all, as the driver does not name its device: GStreamer's `waylandsink` fails there with the
-  hardware decoder, and with `videoconvert` in between it plays at 1 to 4 fps, as slowly as under
-  Weston. `glimagesink`, with `GST_GL_WINDOW=wayland GST_GL_PLATFORM=egl GST_GL_API=gles2`, played
-  720p at 28 to 30 fps (2026-12-25, commit 033f585).
+- No video formats but NV12 (see above): buffers of clients otherwise have to be RGB (ARGB8888,
+  XRGB8888, ABGR8888 and XBGR8888, in shared memory as well as dmabufs). At commit 033f585
+  (2026-12-25), before NV12 was added, linux-dmabuf was not offered at all on the STM32MP257F-DK,
+  whose driver does not name its device: GStreamer's `waylandsink` failed there with the hardware
+  decoder, and with `videoconvert` in between it played at 1 to 4 fps, as slowly as under Weston. `glimagesink`, with
+  `GST_GL_WINDOW=wayland GST_GL_PLATFORM=egl GST_GL_API=gles2`, played 720p at 28 to 30 fps.
 - Where clients have to use shared memory, as with Slint rendering with GLX on X11, start mpv with
   `mpv --vo=wlshm FILE` and VLC 3.0 with `vlc --no-qt-video-autoresize --vout=wl_shm FILE`; `cvlc`
   shows no window. Their usual video outputs can fail there for reasons outside this crate (libva before
