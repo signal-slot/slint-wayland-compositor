@@ -57,7 +57,7 @@ use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTa
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ShellClient, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState,
-    XdgToplevelSurfaceData,
+    XdgToplevelSurfaceData, XdgToplevelSurfaceRoleAttributes,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
@@ -218,6 +218,8 @@ struct ToplevelEntry {
     /// see `keep_size()`.
     drawn: Size<i32, Logical>,
     answered: Option<Size<i32, Logical>>,
+    /// What `keep_size()` has made of commits whose buffers may still be refused.
+    taken: Option<TakenSize>,
     frame: FrameWait,
     /// The surfaces of the views the UI knows, one for each row of its model.
     told_views: Vec<ObjectId>,
@@ -274,6 +276,17 @@ struct ResizeSettling {
     /// the item moves by a change of the size in a `changed` callback, which Slint runs after its
     /// timers, and it has to find the edges then.
     over: bool,
+}
+
+/// A size `ToplevelEntry::keep_size()` has put in the place of the one that was asked for. It rests on
+/// an estimate of which surfaces will be shown (`State::counts()`), so this has what is needed to
+/// make up for it, see `ToplevelEntry::settle_size()`.
+#[derive(Clone, Copy)]
+struct TakenSize {
+    size: Size<i32, Logical>,
+    /// The size asked for, and that of the window, before the first of the commits.
+    asked: Size<i32, Logical>,
+    drawn: Size<i32, Logical>,
 }
 
 /// The size in the last configure of a toplevel, and the first of those in a row that have it.
@@ -454,7 +467,7 @@ impl ToplevelEntry {
         // Noted with every commit, whatever is made of it: a client that is asked for the size it
         // has already may acknowledge that and draw nothing.
         let before = std::mem::replace(&mut self.drawn, size);
-        let answered = &mut self.answered;
+        let (answered, taken) = (&mut self.answered, &mut self.taken);
         with_states(self.window.toplevel().expect("only xdg toplevels are tracked").wl_surface(), |states| {
             let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return };
             let mut data = data.lock().unwrap();
@@ -477,6 +490,8 @@ impl ToplevelEntry {
             let is_answer = *answered != Some(asked) && before != asked;
             *answered = Some(asked);
             if !is_answer && size != before {
+                let first = taken.filter(|taken| taken.size == asked);
+                *taken = Some(TakenSize { size, ..first.unwrap_or(TakenSize { size, asked, drawn: before }) });
                 *answered = Some(size);
                 told.size = Some(size);
                 if let Some(next) = data.server_pending.as_mut().filter(|next| next.size == Some(asked)) {
@@ -484,6 +499,51 @@ impl ToplevelEntry {
                 }
             }
         });
+    }
+
+    /// Called once it is known which surfaces of the window are shown. If the size `keep_size()` took
+    /// over is not what came of it, as a buffer was refused, the size the window really has takes its
+    /// place, or what was asked for before if the window is as large as it was.
+    fn settle_size(&mut self) {
+        let Some(taken) = self.taken.take() else { return };
+        let size = self.window.geometry().size;
+        let right = if size == taken.drawn { taken.asked } else { size };
+        if right == taken.size || size.w <= 0 || size.h <= 0 {
+            return;
+        }
+        if self.answered == Some(taken.size) {
+            self.answered = Some(right);
+        }
+        with_states(self.surface(), |states| {
+            let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>() else { return };
+            let mut data = data.lock().unwrap();
+            // A configure that has gone out with that size already is followed by another one, which
+            // `send_frames()` sends.
+            let is_sent = data.pending_configures().last().is_some_and(|sent| sent.state.size == Some(taken.size));
+            if is_sent && data.server_pending.is_none() {
+                data.server_pending = Some(data.current_server_state().clone());
+            }
+            let XdgToplevelSurfaceRoleAttributes { last_acked, server_pending, .. } = &mut *data;
+            for state in [last_acked, server_pending].into_iter().flatten() {
+                if state.size == Some(taken.size) {
+                    state.size = Some(right);
+                }
+            }
+        });
+    }
+
+    /// The window turned out to have another size than was estimated with the last commit, before the
+    /// UI was told of either. What was noted meanwhile goes by the real one from now on; for the size
+    /// that is asked for see `settle_size()`. One that was filled in waits for the UI, and is filled in
+    /// anew by the timer if that gives no answer.
+    fn correct_size(&mut self, estimated: Size<i32, Logical>, size: Size<i32, Logical>) {
+        if let Some((before, _)) = self.size_before_filling.as_mut().filter(|(before, _)| *before == estimated) {
+            *before = size;
+        }
+        // It did not get to the last size of a resize after all, or not to that of its own.
+        if let Some(last) = self.resize_settling.as_mut().filter(|last| last.reached == Some(estimated)) {
+            last.reached = None;
+        }
     }
 }
 
@@ -914,9 +974,12 @@ impl State {
         match buffer_type(buffer) {
             Some(BufferType::Shm) => {
                 let size = shm_layout(&data).and_then(|layout| layout.bytes()).filter(|_| is_small_enough(buffer));
-                size.is_some_and(|size| {
-                    self.shm_memory.of_others(surface).saturating_add(size) <= self.shm_memory_limit
-                })
+                // Others may be about to need less, as with the same commit, so what they take now says
+                // little. One that is refused after all is taken out by `measure_again()`, and
+                // `settle_size()` puts the size that is asked for right. If it was refused before, it may
+                // well be again.
+                let others = if self.refused.contains_key(&id) { self.shm_memory.of_others(surface) } else { 0 };
+                size.is_some_and(|size| others.saturating_add(size) <= self.shm_memory_limit)
             }
             Some(BufferType::SinglePixel) => true,
             _ => self.importer.is_some() && !self.refused.contains_key(&id),
@@ -926,7 +989,10 @@ impl State {
     /// Measures the windows anew in which a surface is shown now that was not, or the other way
     /// round. No client has changed its size by that, so `keep_size()` must not take it for one that
     /// did with the next commit.
-    fn measure_again(&mut self) {
+    ///
+    /// `after_commit` says that this is about what was just committed: the size from before is then
+    /// an estimate that was wrong.
+    fn measure_again(&mut self, after_commit: bool) {
         for id in std::mem::take(&mut self.to_measure) {
             let Some(entry) = self.entry(id) else { continue };
             let (surface, before) = (entry.surface().clone(), entry.window.geometry());
@@ -939,9 +1005,33 @@ impl State {
             if entry.drawn == before.size {
                 entry.drawn = now.size;
             }
+            if after_commit {
+                entry.correct_size(before.size, now.size);
+                if let Some(grab) = self.resize.as_mut().filter(|grab| grab.id == id) {
+                    if grab.initial_size == before.size {
+                        grab.initial_size = now.size;
+                    }
+                }
+            }
             self.dirty.insert(id);
             // The pointer is told relative to where the window begins.
             self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
+        }
+    }
+
+    /// Measures again what was just converted or got its texture, and has the sizes that clients are
+    /// asked for follow, except for windows with surfaces that still wait for either.
+    fn settle_sizes(&mut self) {
+        self.measure_again(true);
+        let settled = |entry: &&ToplevelEntry| entry.taken.is_some() && !entry.holds_pictures;
+        let mut settled: Vec<u32> = self.toplevels.iter().filter(settled).map(|entry| entry.id).collect();
+        if settled.is_empty() {
+            return;
+        }
+        let waiting: HashSet<u32> = self.pending_imports.iter().filter_map(|s| self.toplevel_of(s)).collect();
+        settled.retain(|id| !waiting.contains(id));
+        for entry in self.toplevels.iter_mut().filter(|entry| settled.contains(&entry.id)) {
+            entry.settle_size();
         }
     }
 
@@ -1655,7 +1745,7 @@ impl State {
         }
         self.mark_all_dirty();
         self.to_measure.extend(self.toplevels.iter().map(|t| t.id));
-        self.measure_again();
+        self.measure_again(false);
         // What is not shown anymore does not keep the pointer.
         self.look_under_pointer = true;
         // Dropping a large buffer can make room for a smaller one that was refused before.
@@ -1720,7 +1810,7 @@ impl State {
                 self.cursor_changed |= self.is_cursor(&surface);
             }
         }
-        self.measure_again();
+        self.measure_again(false);
     }
 
     /// Remembers the surfaces of a tree that was committed for [`State::convert_committed`].
@@ -1777,7 +1867,7 @@ impl State {
         for surface in surfaces {
             self.update_image(&surface);
         }
-        self.measure_again();
+        self.settle_sizes();
     }
 
     /// Returns those of the surfaces that are to be converted now. The others stay in `committed`:
@@ -2089,7 +2179,7 @@ impl State {
             }
         }
         self.rendering = false;
-        self.measure_again();
+        self.settle_sizes();
     }
 
     /// Frees the destroyed buffers and the copies that no surface shows anymore. This is for when
@@ -2149,7 +2239,7 @@ impl State {
         self.waiting_buffers.clear();
         // Also for those that waited.
         self.to_measure.extend(self.toplevels.iter().map(|t| t.id));
-        self.measure_again();
+        self.measure_again(false);
     }
 
     /// Slint begins to render a frame, which shows the toplevels the UI knows by now. One
@@ -3038,7 +3128,7 @@ impl State {
         let (edges, initial) = (grab.edges, grab.initial_size);
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         // From here on the size is the user's.
-        entry.filled_in = false;
+        (entry.filled_in, entry.taken) = (false, None);
 
         let mut size = initial;
         if edges & EDGE_LEFT != 0 {
@@ -3442,7 +3532,7 @@ impl State {
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         let size = (width > 0 && height > 0).then(|| (width, height).into());
         entry.toplevel().with_pending_state(|state| state.size = size);
-        entry.filled_in = false;
+        (entry.filled_in, entry.taken) = (false, None);
         // The last size of a resize that ended while the change waited was never sent. The client
         // draws in this one instead, and the item must not move by what that changes. If it was
         // sent, `follow_settling()` tells the answer to it from that to this one.
@@ -3568,7 +3658,7 @@ impl State {
         (entry.resize_edges, entry.resize_settling) = (0, None);
         (entry.size_before_filling, entry.unanswered) = (None, None);
         // No size is asked for anymore, so none was answered or filled in either.
-        (entry.answered, entry.filled_in) = (None, false);
+        (entry.answered, entry.taken, entry.filled_in) = (None, None, false);
         // It is configured again when the client asks for that with its next commit, and not
         // before. smithay notices only then that the content is gone.
         entry.toplevel().reset_initial_configure_sent();
@@ -3609,13 +3699,20 @@ impl State {
         }
     }
 
-    /// Takes the pointer from a toplevel that is minimized, hidden, refused or gone, and ends the press that was
-    /// given to it: the item that got it is gone as well, so the UI may never tell that the button is
-    /// up, and the next press would be taken for this one. If it does tell, that changes nothing.
+    /// Takes the pointer from a toplevel that is minimized, hidden, refused or gone, and ends the
+    /// press that was given to it, or to nobody where it takes no input: the item that got it is gone
+    /// as well, so the UI may never tell that the button is up, and the next press would be taken for
+    /// this one. If it does tell, that changes nothing.
     ///
     /// A drag that began with the press goes on, and needs its release.
     fn end_pointer_use(&mut self, id: u32) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        // A press where the toplevel takes no input was given to nobody, but its item got it all the same.
+        let is_untold = self.pressed_toplevel.is_none()
+            && self.pointer_over.is_some_and(|(over, ..)| over == id)
+            && !self.buttons_down.is_empty()
+            && !self.has_drag_grab()
+            && !self.drag_given_up;
         // First, so that the grab of the press does not give the pointer back when it ends.
         // One that is left out of a drag would get the pointer when the drag is over.
         if [self.pointer_over, self.kept_from_drag].iter().flatten().any(|(over, ..)| *over == id) {
@@ -3630,7 +3727,7 @@ impl State {
         if self.pointer_taken_from == Some(id) {
             self.pointer_taken_from = None;
         }
-        if self.pressed_toplevel != Some(id) {
+        if self.pressed_toplevel != Some(id) && !is_untold {
             return;
         }
         self.pressed_toplevel = None;
@@ -4144,6 +4241,7 @@ impl XdgShellHandler for State {
             resize_settling: None,
             drawn: Size::default(),
             answered: None,
+            taken: None,
             frame: FrameWait::default(),
             told_views: Vec::new(),
             told_area: None,
