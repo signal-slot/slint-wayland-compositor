@@ -720,8 +720,8 @@ mod tests {
         ANY_FILE_IS_A_DMABUF.set(true);
         let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
         let (none, interlaced) = (DmabufFlags::empty(), DmabufFlags::INTERLACED);
-        // The modifier of the second plane, the flags and whether smithay gets to see the request. It
-        // refuses all NV12, as that is not offered, with another answer.
+        // The modifier of the second plane, the flags and whether smithay gets to see the request. This
+        // server offers no NV12, for which smithay has an answer of its own.
         for (modifier, flags, is_passed_on) in [
             (linear, none, true),
             (linear, DmabufFlags::Y_INVERT, true),
@@ -890,13 +890,37 @@ mod tests {
         assert_eq!(state.note_gpu_support(no("one"), no("other")), None);
         assert_eq!(state.gpu_unavailable.as_deref(), Some("no dmabufs (one), no protocol of the driver (other)"));
 
+        state.nv12_in_dmabufs = Ok(());
         assert_eq!(state.note_gpu_support(Ok(()), no("other")), None);
         assert_eq!(state.gpu_unavailable, None);
+        state.nv12_in_dmabufs = no("no NV12");
 
         let message = state.note_gpu_support(no("the reason"), Ok(())).unwrap();
         assert!(message.ends_with(": the reason"), "{message}");
         assert_eq!(state.gpu_unavailable, None);
         assert_eq!(state.note_gpu_support(no("the reason"), Ok(())), None);
+    }
+
+    #[test]
+    fn missing_nv12_is_reported_once() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        assert!(state.nv12_in_dmabufs.is_err(), "nothing is offered yet");
+
+        // With dmabufs in RGB, whether or not the driver has a protocol.
+        for driver in [Ok(()), Err("other".to_string())] {
+            state = State::new(display.handle());
+            state.nv12_in_dmabufs = Err("the reason".into());
+            let message = state.note_gpu_support(Ok(()), driver.clone()).unwrap();
+            assert!(message.contains("NV12") && message.ends_with(": the reason"), "{message}");
+            assert_eq!(state.gpu_unavailable, None);
+            assert_eq!(state.note_gpu_support(Ok(()), driver), None);
+        }
+
+        // Nothing is offered once Slint has stopped to render.
+        state.nv12_in_dmabufs = Ok(());
+        state.rendering_teardown();
+        assert!(state.nv12_in_dmabufs.is_err());
     }
 
     #[test]
@@ -1049,7 +1073,11 @@ mod tests {
     }
 
     /// A server that offers NV12 and draws with this context, which has to outlive it.
-    fn nv12_server(_context: &crate::gpu_pass::tests::Context) -> Server {
+    fn nv12_server(context: &crate::gpu_pass::tests::Context) -> Server {
+        nv12_server_with_device(context, Some(0))
+    }
+
+    fn nv12_server_with_device(_context: &crate::gpu_pass::tests::Context, device: Option<libc::dev_t>) -> Server {
         use smithay::backend::egl::ffi::egl;
         let display = Display::new().unwrap();
         let mut state = State::new(display.handle());
@@ -1057,9 +1085,71 @@ mod tests {
         unsafe { state.rendering_setup(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
         // After what the context may have offered: a client takes the last.
         let format = Format { code: Fourcc::Nv12, modifier: Modifier::Linear };
-        state.offer_dmabufs(Some(0), vec![format]).unwrap();
+        state.offer_dmabufs(device, vec![format]).unwrap();
         assert_eq!(state.events.len(), 0);
         Server { display, state }
+    }
+
+    /// What is wrong is found before anything is imported.
+    #[test]
+    fn malformed_nv12_ends_or_refuses_only_its_client() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let Some(context) = crate::gpu_pass::tests::Context::new() else { return };
+        let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
+        // All of it is 64x64 in files of 1 MiB. The offset, the stride and the modifier of each plane, and
+        // the error for `create`, or that it is answered with the event `failed`.
+        type Planes<'a> = &'a [(u32, u32, Modifier)];
+        let (luma, chroma, end) = ((0, 64, linear), (4096, 64, linear), 1 << 20);
+        let cases: [(&str, Planes, Option<Error>); 16] = [
+            ("no plane", &[], Some(Error::Incomplete)),
+            ("one plane", &[luma], None),
+            ("three planes", &[luma, chroma, chroma], None),
+            ("four planes", &[luma, chroma, chroma, chroma], None),
+            ("rows of luma overlap", &[(0, 63, linear), chroma], None),
+            ("rows of chroma overlap", &[luma, (4096, 62, linear)], None),
+            ("no rows", &[(0, 0, linear), (4096, 0, linear)], None),
+            ("odd stride of chroma", &[luma, (4096, 65, linear)], None),
+            ("odd offset of chroma", &[luma, (4097, 64, linear)], None),
+            ("a byte of luma is missing", &[(end - 4096 + 1, 64, linear), chroma], Some(Error::OutOfBounds)),
+            ("a row of chroma is missing", &[luma, (end - 2048 + 2, 64, linear)], None),
+            ("chroma is beyond the end", &[luma, (2 * end, 64, linear)], Some(Error::OutOfBounds)),
+            ("the largest numbers", &[luma, (u32::MAX - 1, u32::MAX - 1, linear)], Some(Error::OutOfBounds)),
+            ("tiled", &[(0, 64, tiled), (4096, 64, tiled)], None),
+            ("no modifier", &[(0, 64, Modifier::Invalid), (4096, 64, Modifier::Invalid)], None),
+            ("only chroma is tiled", &[luma, (4096, 64, tiled)], None),
+        ];
+        for (device, version) in [(None, 3), (Some(0), 4)] {
+            let mut server = nv12_server_with_device(&context, device);
+            let mut other = server.connect_with_version(version);
+            for (name, planes, expected) in cases {
+                for immediately in [false, true] {
+                    let mut client = server.connect_with_version(version);
+                    for (number, (offset, stride, modifier)) in (0..).zip(planes) {
+                        client.add_numbered_plane(number, *offset, *stride, *modifier);
+                    }
+                    client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::empty(), immediately);
+                    let answer = server.dispatch(&mut client);
+                    let case = format!("{name}, {device:?}, {immediately}");
+                    match (expected, immediately) {
+                        (None, false) => assert_eq!(answer, [(PARAMS, 1, vec![])], "{case}"),
+                        // There is no event for it, so this ends the client.
+                        (None, true) => {
+                            assert_eq!(error(&answer), Some((PARAMS, Error::InvalidWlBuffer as u32)), "{case}");
+                        }
+                        (Some(expected), _) => {
+                            assert_eq!(error(&answer), Some((PARAMS, expected as u32)), "{case}");
+                        }
+                    }
+                    // `wl_display.sync`, which the others get their answer to.
+                    for client in [&mut other, &mut server.connect_with_version(version)] {
+                        client.send(1, 0, &[NEXT], None);
+                        let answer = server.dispatch(client);
+                        assert!(answer.iter().any(|(object, ..)| *object == NEXT), "{case}: {answer:?}");
+                        assert_eq!(error(&answer), None, "{case}");
+                    }
+                }
+            }
+        }
     }
 
     /// Nothing is imported: all of this is known before.

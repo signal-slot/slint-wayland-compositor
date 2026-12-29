@@ -4,7 +4,8 @@
 //! how the memory is laid out. What [`crate::nv12`] checks is that there is enough of it for linear
 //! rows, so nothing else may be read. smithay also has large offsets and strides wrap around.
 
-use std::os::fd::AsRawFd;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use smithay::backend::allocator::{Fourcc, Modifier};
 use smithay::backend::egl::ffi::egl;
@@ -18,7 +19,6 @@ const EXTENSION: &str = "EGL_EXT_image_dma_buf_import_modifiers";
 
 /// Whether [`import_plane`] can work on this display, or why not. Which formats the driver takes is
 /// another question.
-#[cfg_attr(not(test), expect(dead_code, reason = "for NV12, once it is offered to clients"))]
 pub fn can_import_planes(display: &EGLDisplay) -> Result<(), String> {
     check(display.extensions())
 }
@@ -28,7 +28,6 @@ pub fn can_import_planes(display: &EGLDisplay) -> Result<(), String> {
 ///
 /// Whether there is enough memory behind the plane is for the caller to check. The image is to be
 /// destroyed with `eglDestroyImageKHR`, which exists if there is an image.
-#[cfg_attr(not(test), expect(dead_code, reason = "for NV12, once it is offered to clients"))]
 pub fn import_plane(display: &EGLDisplay, plane: &Plane<'_>, format: Fourcc) -> Result<EglImage, String> {
     // SAFETY: the display exists, and with it EGL is loaded.
     unsafe { import(**display.get_display_handle(), display.extensions(), plane, format) }
@@ -53,6 +52,72 @@ unsafe fn import(
         return Err(format!("EGL cannot import a plane of a dmabuf: error {:#x}", egl::GetError()));
     }
     Ok(image)
+}
+
+/// Dmabufs of ordinary memory with this many bytes, one from each place that gives any, to try an import
+/// with. Often there is none, as all of these places can be closed to the user. Nothing is written into
+/// them. `size` has to be a multiple of the size of a page.
+///
+/// Other heaps than these are left alone, as some have memory that is protected from the GPU.
+pub fn small_dmabufs(size: u64) -> impl Iterator<Item = OwnedFd> {
+    // Contiguous memory first, which every GPU can read. The kernel has had three names for it.
+    let heaps = ["linux,cma", "default_cma_region", "reserved", "system"];
+    heaps
+        .into_iter()
+        .filter_map(move |heap| from_heap(heap, size))
+        .chain(std::iter::once_with(move || from_memfd(size)).flatten())
+}
+
+/// A dmabuf of one of the kernel's heaps.
+fn from_heap(name: &str, size: u64) -> Option<OwnedFd> {
+    /// `struct dma_heap_allocation_data`.
+    #[repr(C)]
+    struct Allocation {
+        len: u64,
+        fd: u32,
+        fd_flags: u32,
+        heap_flags: u64,
+    }
+    const DMA_HEAP_IOCTL_ALLOC: u32 = 0xc018_4800;
+
+    let heap = File::open(format!("/dev/dma_heap/{name}")).ok()?;
+    let mut allocation =
+        Allocation { len: size, fd: 0, fd_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32, heap_flags: 0 };
+    // SAFETY: the request has this struct, and the descriptor it returns is nobody else's.
+    unsafe {
+        let result = libc::ioctl(heap.as_raw_fd(), DMA_HEAP_IOCTL_ALLOC as _, &mut allocation);
+        (result == 0).then(|| OwnedFd::from_raw_fd(allocation.fd as i32))
+    }
+}
+
+/// A dmabuf the kernel makes of the memory of a process.
+fn from_memfd(size: u64) -> Option<OwnedFd> {
+    /// `struct udmabuf_create`.
+    #[repr(C)]
+    struct Create {
+        memfd: u32,
+        flags: u32,
+        offset: u64,
+        size: u64,
+    }
+    const UDMABUF_CREATE: u32 = 0x4018_7542;
+    const UDMABUF_FLAGS_CLOEXEC: u32 = 1;
+
+    let device = File::options().read(true).write(true).open("/dev/udmabuf").ok()?;
+    // SAFETY: the name ends with a NUL byte, the request has this struct, and the descriptors that are
+    // returned are nobody else's.
+    unsafe {
+        let memory = libc::memfd_create(c"dmabuf".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
+        let memory = (memory >= 0).then(|| File::from_raw_fd(memory))?;
+        memory.set_len(size).ok()?;
+        // The kernel asks for this seal.
+        if libc::fcntl(memory.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) != 0 {
+            return None;
+        }
+        let create = Create { memfd: memory.as_raw_fd() as u32, flags: UDMABUF_FLAGS_CLOEXEC, offset: 0, size };
+        let dmabuf = libc::ioctl(device.as_raw_fd(), UDMABUF_CREATE as _, &create);
+        (dmabuf >= 0).then(|| OwnedFd::from_raw_fd(dmabuf))
+    }
 }
 
 fn check(extensions: &[String]) -> Result<(), String> {
@@ -101,9 +166,8 @@ fn attributes(plane: &Plane<'_>, format: Fourcc) -> Result<[i32; 17], String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
     use std::num::NonZeroU32;
-    use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, BorrowedFd};
     use std::os::unix::fs::FileExt;
 
     use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
@@ -179,6 +243,19 @@ mod tests {
             // SAFETY: it is not used, as an extension is missing.
             let error = unsafe { import(egl::NO_DISPLAY, &others, &plane, Fourcc::R8) }.unwrap_err();
             assert_eq!(error, "EGL has no EGL_EXT_image_dma_buf_import_modifiers");
+        }
+    }
+
+    /// There may be none, but what there is has to be right.
+    #[test]
+    fn small_dmabufs_are_dmabufs_of_their_size() {
+        for dmabuf in small_dmabufs(1 << 15) {
+            assert_eq!(crate::gpu::memory_size(dmabuf.as_fd()), Some(1 << 15));
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", dmabuf.as_raw_fd())).unwrap();
+            assert!(info.contains("exp_name:"), "{info}");
+            // SAFETY: this only asks for the flags of a descriptor that is open.
+            assert_eq!(unsafe { libc::fcntl(dmabuf.as_raw_fd(), libc::F_GETFD) }, libc::FD_CLOEXEC);
+            eprintln!("{}", info.lines().find(|line| line.starts_with("exp_name:")).unwrap());
         }
     }
 
