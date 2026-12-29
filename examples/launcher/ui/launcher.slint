@@ -92,6 +92,15 @@ global Presses {
     }
 }
 
+// What a finger does in the windows of clients, which know nothing but a pointer with a left button.
+// `TouchKeys` chooses something else than that, and the `TouchArea` in `ClientWindow` does it.
+global Touch {
+    // A drag scrolls what is below it, and a tap is a click with the left button as ever.
+    in-out property <bool> scrolls;
+    // The next tap is a click with the right button.
+    in-out property <bool> right-click;
+}
+
 // Something that a client drags. The compositor only knows where the windows are, and not what the
 // launcher has beside and above them.
 global Drags {
@@ -1313,6 +1322,95 @@ component ClientWindow inherits Rectangle {
         }
     }
 
+    // Takes the finger from the client, while that is to scroll or to click with the right button. The
+    // client is told nothing before it is clear what the finger does: a press cannot be taken back.
+    // Not from an input method, whose keys need plain taps, nor while something is dragged, which goes
+    // by what the item tells.
+    TouchArea {
+        // The finger has gone this far from where it landed: it does not tap anymore.
+        property <length> slack: 10px;
+        property <bool> tapping;
+        property <bool> scrolling;
+        // Where the finger landed, in the client's part of the window.
+        property <length> press-x;
+        property <length> press-y;
+        // Where it was last, in the window of the launcher: this area can change under it.
+        property <length> last-x;
+        property <length> last-y;
+
+        function point-at(x: length, y: length) {
+            // Also for a mouse: the motion that is made up for its cursor would be one of the drag.
+            WaylandCompositor.pointer-is-finger = true;
+            WaylandCompositor.pointer-moved(toplevel.id, x, y);
+        }
+
+        enabled: (Touch.scrolls || Touch.right-click) && root.visible && !toplevel.input-method && !WaylandCompositor.drag-active;
+        x: surface.x + toplevel.input-x;
+        y: surface.y + toplevel.input-y;
+        width: toplevel.input-width;
+        height: toplevel.input-height;
+
+        pointer-event(event) => {
+            let x = self.absolute-position.x + self.mouse-x;
+            let y = self.absolute-position.y + self.mouse-y;
+            if event.kind == PointerEventKind.cancel {
+                if self.scrolling {
+                    WaylandCompositor.pointer-left();
+                }
+                self.tapping = false;
+                self.scrolling = false;
+            } else if event.kind == PointerEventKind.down {
+                // Not for a finger that has been down all the time, beside another one.
+                self.tapping = Fingers.press(event.touch-finger-id, x, y) && event.button == PointerEventButton.left;
+                self.scrolling = false;
+                self.press-x = toplevel.input-x + self.mouse-x;
+                self.press-y = toplevel.input-y + self.mouse-y;
+                self.last-x = x;
+                self.last-y = y;
+            } else if event.kind == PointerEventKind.move {
+                if self.tapping && (abs(x - self.last-x) > self.slack || abs(y - self.last-y) > self.slack) {
+                    self.tapping = false;
+                    self.scrolling = Touch.scrolls && !Touch.right-click;
+                    if self.scrolling {
+                        // All of it goes to what the finger landed on.
+                        self.point-at(self.press-x, self.press-y);
+                    }
+                }
+                if self.scrolling && root.visible {
+                    WaylandCompositor.pointer-scrolled(x - self.last-x, y - self.last-y);
+                    self.last-x = x;
+                    self.last-y = y;
+                }
+            } else if event.kind == PointerEventKind.up {
+                // Not when it only is another finger that landed.
+                let taps = Fingers.release(event.touch-finger-id, x, y) && self.tapping;
+                if taps {
+                    let button = Touch.right-click ? 273 : 272;
+                    Touch.right-click = false;
+                    // What a press on the item does, which does not get this one.
+                    surface.activate();
+                    root.raise();
+                    root.pressed();
+                    self.point-at(self.press-x, self.press-y);
+                    WaylandCompositor.pointer-button(button, true);
+                    WaylandCompositor.pointer-button(button, false);
+                }
+                if taps || self.scrolling {
+                    WaylandCompositor.pointer-left();
+                }
+                self.tapping = false;
+                self.scrolling = false;
+            }
+        }
+        // The wheel of a mouse, whose movements the client is not told about either.
+        scroll-event(event) => {
+            self.point-at(toplevel.input-x + self.mouse-x, toplevel.input-y + self.mouse-y);
+            WaylandCompositor.pointer-scrolled(event.delta-x, event.delta-y);
+            WaylandCompositor.pointer-left();
+            return accept;
+        }
+    }
+
     // What is still to be seen of this window beside a new one that is smaller than the area is
     // not to be used anymore.
     if root.fill-mode && !toplevel.activated: TapArea { }
@@ -1559,6 +1657,46 @@ component MinimizedEntry inherits Rectangle {
     }
 }
 
+// The keys for `Touch`. They act like those of the keyboard: the focus stays where it is, and a menu
+// stays open.
+component TouchKeys inherits Rectangle {
+    property <length> gap: 6px;
+    property <length> font-size: root.width < 180px ? 13px : 16px;
+
+    height: 48px;
+
+    KeyCap {
+        x: 0;
+        width: (root.width - root.gap) * 0.39;
+        text: "Scroll";
+        font-size: root.font-size;
+        highlighted: Touch.scrolls;
+        on-release: true;
+        tapped => {
+            Touch.scrolls = !Touch.scrolls;
+        }
+    }
+
+    KeyCap {
+        x: root.width - self.width;
+        width: (root.width - root.gap) * 0.61;
+        text: "Right click";
+        font-size: root.font-size;
+        highlighted: Touch.right-click;
+        on-release: true;
+        tapped => {
+            Touch.right-click = !Touch.right-click;
+        }
+    }
+
+    DragShield {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+}
+
 export component LauncherWindow inherits Window {
     title: "Slint Launcher (" + WaylandCompositor.socket-name + ")";
     preferred-width: 1280px;
@@ -1577,7 +1715,18 @@ export component LauncherWindow inherits Window {
     // rest of the column: 229px for the padding, the heading, the mode switch, the status line and
     // the spacing between them, and 100px for the demos, which is one entry and part of the next.
     // And 64px for the control that brings the keyboard up.
-    property <length> beside-minimized: 229px + 100px + (keyboard.available ? 64px : 0px);
+    property <length> beside-minimized: 229px + 100px + (root.has-keys ? 64px : 0px);
+    // There is something for the keys at the bottom left to work on.
+    property <bool> has-keys: keyboard.available || !root.no-keyboard-window;
+    // Where `TouchKeys` are: right of the Keyboard button, and left of the keyboard, where they stay
+    // when that comes. Where that leaves too little room, they take the place of the button while there
+    // is a keyboard. If that is too little as well, they are above the keyboard, and so are the windows
+    // above them while they float; in full screen mode the windows are beside them.
+    property <bool> touch-keys-fit: keyboard.x >= 292px;
+    property <bool> touch-keys-above: keyboard.shown && keyboard.x < 170px;
+    property <length> touch-keys-x: keyboard.shown && !root.touch-keys-fit && !root.touch-keys-above ? 24px : 156px;
+    property <length> touch-keys-end: min(354px, root.width - 6px,
+        root.touch-keys-fit || (keyboard.shown && !root.touch-keys-above) ? keyboard.x - 6px : 354px);
     // Grows with every window that is raised above the others.
     property <int> top;
     // Several windows raised at once, so that none of them is seen on top but the last: for each
@@ -1605,7 +1754,8 @@ export component LauncherWindow inherits Window {
     // Grows with every window that appears.
     property <int> opened;
     // Where the windows end: above the keyboard while there is one.
-    property <length> area-bottom: keyboard.shown ? keyboard.y : root.height;
+    property <length> area-bottom: !keyboard.shown ? root.height
+        : root.touch-keys-above && !root.fill-mode ? keyboard.y - 60px : keyboard.y;
     // The windows take the whole space next to the list. Those of input methods do not.
     property <bool> windows-fill: root.fill-mode && filling-windows.preferred-height > 0;
     // Added to the z of an input method's window, for it to be above all others: more than windows
@@ -1759,6 +1909,8 @@ export component LauncherWindow inherits Window {
     property <bool> no-keyboard-window: keyboard-windows.preferred-height == 0;
     changed no-keyboard-window => {
         if root.no-keyboard-window {
+            Touch.scrolls = false;
+            Touch.right-click = false;
             key-handler.focus();
         }
     }
@@ -1911,7 +2063,7 @@ export component LauncherWindow inherits Window {
 
         // The place of the control that brings the keyboard up, also while there is a keyboard:
         // the list is not to jump.
-        if keyboard.available: Rectangle {
+        if root.has-keys: Rectangle {
             height: 48px;
 
             // When the keyboard comes up by itself, a finger may be on its way to the control. That
@@ -2063,6 +2215,15 @@ export component LauncherWindow inherits Window {
                 root.top += 1;
                 self.order = root.top;
             }
+        }
+
+        // Among the windows for its z: above all of them but those of input methods. These open at the
+        // bottom too, and have keys of their own that nothing is to cover.
+        if !root.no-keyboard-window: TouchKeys {
+            x: root.touch-keys-x;
+            y: root.touch-keys-above ? keyboard.y - self.height - 6px : root.height - self.height - 24px;
+            z: root.above-windows - 1;
+            width: root.touch-keys-end - self.x;
         }
     }
 
