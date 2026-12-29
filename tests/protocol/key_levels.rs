@@ -17,6 +17,7 @@ const LEFT: &str = "\u{F702}";
 
 // Codes of `linux/input-event-codes.h`.
 const KEY_8: u32 = 9;
+const KEY_EQUAL: u32 = 13;
 const KEY_Q: u32 = 16;
 const KEY_W: u32 = 17;
 const KEY_ENTER: u32 = 28;
@@ -307,6 +308,68 @@ pub fn caps_lock_and_letters_with_alt_gr() {
     check("pl", &[&caps[..], &keys].concat(), "ąĄ€");
 }
 
+/// The Urdu layout has U0627 where libxkbcommon says Arabic_alef, and so on.
+pub fn characters_named_by_another_keysym_arrive() {
+    check("pk", &[("\u{627}", true), ("\u{627}", false), ("\u{628}", true), ("\u{628}", false)], "\u{627}\u{628}");
+    check("ua", &[("\u{2019}", true), ("\u{2019}", false)], "\u{2019}");
+}
+
+/// No level of these layouts has the capitals. Caps Lock makes them, which the clients have on.
+pub fn capitals_only_caps_lock_makes_arrive() {
+    let caps = [(CAPS_LOCK, true), (CAPS_LOCK, false)];
+    for (layout, letter) in [("fr", "É"), ("cz", "Š"), ("it", "È")] {
+        check(layout, &[&caps[..], &[(letter, true), (letter, false)]].concat(), letter);
+        let typist = Typist::new(layout);
+        typist.keys(&[&caps[..], &[(SHIFT, true), (letter, true)]].concat());
+        assert_eq!(typist.typed().repeats, letter);
+    }
+    // The first key for ł, AltGr+K, makes Ł of it. AltGr+Shift+L does not.
+    let held = [(SHIFT, true), (ALT_GR, true)];
+    for held in [&held[..], &[]] {
+        let typist = Typist::new("al");
+        typist.keys(&[&caps[..], held, &[("ł", true)]].concat());
+        assert_eq!(typist.typed().repeats, "ł", "{held:?}");
+        typist.keys(&[("ł", false), (ALT_GR, false), (SHIFT, false)]);
+        let typed = typist.typed();
+        assert_eq!((typed.text.as_str(), typed.down), ("ł", vec![]), "{held:?}");
+    }
+}
+
+/// With Caps Lock another key has the small ł, and Slint repeats the press.
+pub fn a_held_letter_that_caps_lock_moves_goes_up() {
+    let typist = Typist::new("al");
+    typist.keys(&[("ł", true), (CAPS_LOCK, true), (CAPS_LOCK, false), ("ł", true)]);
+    assert_eq!(typist.typed().repeats, "ł");
+    typist.keys(&[("ł", false)]);
+    assert_eq!(typist.typed().down, []);
+}
+
+/// With such an option, Alt and Shift take the clients' keymap to its second layout. The text is
+/// searched for in the first one, so that has to count for the key.
+pub fn keys_count_in_the_first_layout_of_the_keymap() {
+    const ALT: &str = "\u{12}";
+    let before = std::env::var_os("XKB_DEFAULT_OPTIONS");
+    std::env::set_var("XKB_DEFAULT_OPTIONS", "grp:alt_shift_toggle");
+    let typist = Typist::new("us,ru");
+    match before {
+        Some(before) => std::env::set_var("XKB_DEFAULT_OPTIONS", before),
+        None => std::env::remove_var("XKB_DEFAULT_OPTIONS"),
+    }
+    let layout_of = |code: u32| {
+        typist.client.log(|log| {
+            let index = log.keys.iter().rposition(|key| *key == (code, true)).expect("the key was pressed");
+            log.key_layouts[index]
+        })
+    };
+    typist.keys(&[(ALT, true), (SHIFT, true), (SHIFT, false), (ALT, false)]);
+    assert_eq!(typist.client.log(|log| log.layout), 1, "the option does what it is for");
+    typist.keys(&[("a", true), ("a", false)]);
+    assert_eq!(layout_of(KEY_A), 0);
+    // The Shift that is faked for the plus switches the layout as well while Alt is down.
+    typist.keys(&[(ALT, true), ("+", true), ("+", false), (ALT, false)]);
+    assert_eq!(layout_of(KEY_EQUAL), 0);
+}
+
 /// Keys whose character needs Shift or AltGr where the user does not hold it, or the other way
 /// round, as with AltGr+Q and Shift+0 of a German keyboard.
 pub fn a_held_key_repeats_what_it_typed() {
@@ -364,7 +427,6 @@ pub fn a_held_key_repeats_what_it_typed() {
 /// Or a click would become one with Shift, as a key is held.
 pub fn clicks_and_the_wheel_have_the_modifiers_of_the_user() {
     const KEY_2: u32 = 3;
-    const KEY_EQUAL: u32 = 13;
     for (layout, shift, text, key) in [("", false, "@", KEY_2), ("", true, "=", KEY_EQUAL), ("de", true, "@", KEY_Q)] {
         for action in ["press", "release", "wheel"] {
             let typist = Typist::new(layout);

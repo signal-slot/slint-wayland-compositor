@@ -23,8 +23,8 @@ pub struct Keymap {
     keymap: xkb::Keymap,
     by_keysym: HashMap<u32, KeyLocation>,
     /// By character, as layouts name many of them by another keysym than
-    /// `xkb::utf32_to_keysym()` does, like U0627 for Arabic_alef.
-    by_char: HashMap<char, KeyLocation>,
+    /// `xkb::utf32_to_keysym()` does, like U0627 for Arabic_alef. The best key comes first.
+    by_char: HashMap<char, Vec<KeyLocation>>,
 }
 
 /// A Slint key event resolved against the keymap.
@@ -79,7 +79,7 @@ impl Keymap {
             this.by_keysym.entry(keysym).or_insert(location);
             if let Some(ch @ '!'..) = char::from_u32(xkb::keysym_to_utf32(keysym.into())) {
                 if this.types_its_level(location) {
-                    this.by_char.entry(ch).or_insert(location);
+                    this.by_char.entry(ch).or_default().push(location);
                 }
             }
         }
@@ -90,15 +90,19 @@ impl Keymap {
     /// The digits of most keypads need Num Lock instead, and with Shift the client gets an arrow or
     /// the like.
     fn types_its_level(&self, location: KeyLocation) -> bool {
-        let mask = |name: &str, set: bool| match self.keymap.mod_get_index(name) {
-            index if set && index < 32 => 1 << index,
-            _ => 0,
-        };
-        let shift = mask(xkb::MOD_NAME_SHIFT, self.wants_shift(location, false));
-        let level3 = mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
+        let shift = self.mask(xkb::MOD_NAME_SHIFT, self.wants_shift(location, false));
+        let level3 = self.mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
         let mut state = xkb::State::new(&self.keymap);
         state.update_mask(shift | level3, 0, 0, 0, 0, 0);
         state.key_get_level(location.keycode, 0) == location.level
+    }
+
+    /// The bit of a modifier if it is set, for `xkb::State::update_mask()`.
+    fn mask(&self, name: &str, set: bool) -> xkb::ModMask {
+        match self.keymap.mod_get_index(name) {
+            index if set && index < 32 => 1 << index,
+            _ => 0,
+        }
     }
 
     pub fn is_shift(&self, keycode: Keycode) -> bool {
@@ -128,19 +132,47 @@ impl Keymap {
     /// That turns the meaning of Shift around for most letters, but not for all: on a French
     /// layout, the key of é types 2 with Shift either way.
     pub fn wants_shift(&self, location: KeyLocation, caps_lock: bool) -> bool {
-        let mask = |name: &str, set: bool| match self.keymap.mod_get_index(name) {
-            index if set && index < 32 => 1 << index,
-            _ => 0,
-        };
-        let locked = mask(xkb::MOD_NAME_CAPS, caps_lock);
-        let level3 = mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
+        let locked = self.mask(xkb::MOD_NAME_CAPS, caps_lock);
+        let level3 = self.mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
         let mut state = xkb::State::new(&self.keymap);
         let mut reaches = |shift: bool| {
-            state.update_mask(mask(xkb::MOD_NAME_SHIFT, shift) | level3, 0, locked, 0, 0, 0);
+            state.update_mask(self.mask(xkb::MOD_NAME_SHIFT, shift) | level3, 0, locked, 0, 0, 0);
             state.key_get_level(location.keycode, 0) == location.level
         };
         // Neither does for the levels of keys with unusual types: go by the order of the levels.
         !reaches(false) && (reaches(true) || location.level % 2 == 1)
+    }
+
+    /// The best key for a character.
+    fn best(&self, ch: char) -> Option<&KeyLocation> {
+        self.by_char.get(&ch)?.first()
+    }
+
+    /// The key for the `text` of a character, and whether Shift and AltGr have to be down for it,
+    /// for a client with this state of Caps Lock. A Shift the user holds is only unwanted if it
+    /// makes another character. `None` if the keymap lacks the character.
+    ///
+    /// The level alone does not tell: where Caps Lock does not change it, it still makes a capital
+    /// of the letter there. That is also the only way to some capitals, like É on a French layout.
+    pub fn reach(&self, text: &str, shift_held: bool, caps_lock: bool) -> Option<(KeyLocation, bool, bool)> {
+        let ch = text.chars().next()?;
+        let shift_mask = self.mask(xkb::MOD_NAME_SHIFT, true);
+        let locked = self.mask(xkb::MOD_NAME_CAPS, caps_lock);
+        let mut state = xkb::State::new(&self.keymap);
+        let small = small_letter(ch).filter(|_| caps_lock);
+        for location in [Some(ch), small].into_iter().flatten().filter_map(|ch| self.by_char.get(&ch)).flatten() {
+            let level3 = location.level >= 2;
+            let level3_mask = self.mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, level3);
+            for shift in [shift_held, false, true] {
+                state.update_mask(if shift { shift_mask } else { 0 } | level3_mask, 0, locked, 0, 0, 0);
+                if state.key_get_utf32(location.keycode) == ch as u32 {
+                    return Some((*location, shift, level3));
+                }
+            }
+        }
+        // Better a letter of the wrong case than none.
+        let location = *self.best(ch)?;
+        Some((location, self.wants_shift(location, caps_lock), location.level >= 2))
     }
 
     /// Resolves the `text` of a Slint `KeyEvent`.
@@ -154,15 +186,22 @@ impl Keymap {
         let (location, printable) = match special_keysym(ch) {
             Some(keysym) => (self.by_keysym.get(&keysym), false),
             // Control+letter as a control character, as far as no special key claims it.
-            None if matches!(ch, '\u{0001}'..='\u{001a}') => (self.by_char.get(&char::from(ch as u8 + 0x60)), false),
+            None if matches!(ch, '\u{0001}'..='\u{001a}') => (self.best(char::from(ch as u8 + 0x60)), false),
             // Slint's linuxkms backend reports keys it has no name for as NUL. 0x1c to 0x1f would
             // be Control with \ ] ^ _, which no backend of Slint 1.19 sends as such: they send the
             // character of the key.
             None if ch < ' ' => return None,
-            None => (self.by_char.get(&ch), true),
+            // A capital that no level has is still on the key of its small letter, see `reach()`.
+            None => (self.best(ch).or_else(|| self.best(small_letter(ch)?)), true),
         };
         Some(ResolvedKey { location: *location?, printable })
     }
+}
+
+/// The letter that Caps Lock makes this capital of.
+fn small_letter(ch: char) -> Option<char> {
+    let mut small = ch.to_lowercase();
+    small.next().filter(|small| *small != ch).filter(|_| small.next().is_none())
 }
 
 /// Whether the `text` of a Slint key event is a character, not the name of a special key.
@@ -390,6 +429,49 @@ mod tests {
         for (layout, ch) in [("us", '!'), ("us", '<'), ("fr", '2'), ("us", '¦')] {
             assert_eq!(shift_for(layout, ch), (true, true), "{layout} {ch:?}");
         }
+    }
+
+    /// The evdev code of the key for a character, and whether it needs Shift and AltGr.
+    fn reach(layout: &str, text: &str, shift_held: bool, caps_lock: bool) -> Option<(u32, bool, bool)> {
+        let keymap = Keymap::for_layout(layout, "").expect("the keymap compiles");
+        let (location, shift, level3) = keymap.reach(text, shift_held, caps_lock)?;
+        Some((location.keycode.raw() - 8, shift, level3))
+    }
+
+    #[test]
+    fn capitals_that_no_level_has_need_caps_lock() {
+        for (layout, text, code) in [("fr", "É", 3), ("cz", "Š", 4), ("it", "È", 26)] {
+            assert_eq!(reach(layout, text, false, true), Some((code, false, false)), "{layout}");
+            // Shift gives the digit or the other letter there.
+            assert_eq!(reach(layout, text, true, true), Some((code, false, false)), "{layout}");
+            assert_eq!(reach(layout, text, false, false), None, "{layout}");
+        }
+    }
+
+    #[test]
+    fn small_letters_stay_small_with_caps_lock() {
+        // The first key for ł, AltGr+K, gives Ł then. AltGr+Shift+L does not.
+        assert_eq!(reach("al", "ł", false, false), Some((37, false, true)));
+        assert_eq!(reach("al", "ł", false, true), Some((38, true, true)));
+        assert_eq!(reach("us", "a", false, true), Some((30, true, false)));
+        assert_eq!(reach("us", "A", false, true), Some((30, false, false)));
+    }
+
+    #[test]
+    fn a_held_shift_is_wanted_unless_it_makes_another_character() {
+        assert_eq!(reach("us", "A", true, false), Some((30, true, false)));
+        assert_eq!(reach("us", "a", true, false), Some((30, false, false)));
+        assert_eq!(reach("us", "=", true, false), Some((13, false, false)));
+        // The key of this digit has no other level.
+        assert_eq!(reach("in(guj)", "\u{aec}", true, false), Some((7, true, false)));
+        assert_eq!(reach("in(guj)", "\u{aec}", false, false), Some((7, false, false)));
+    }
+
+    #[test]
+    fn a_character_out_of_reach_is_taken_by_its_level() {
+        // Caps Lock leaves no way to é there, which is better as É than lost.
+        assert_eq!(reach("fr", "é", false, true), Some((3, false, false)));
+        assert_eq!(reach("us", "é", false, true), None);
     }
 
     #[test]

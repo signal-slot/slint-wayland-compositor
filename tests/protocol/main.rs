@@ -3718,6 +3718,13 @@ const TESTS: &[(&str, fn())] = &[
     ("key_levels_repeated_presses_and_released_keys", key_levels::repeated_presses_and_released_keys),
     ("key_levels_modifiers_stay_with_keys_and_shortcuts", key_levels::modifiers_stay_with_keys_and_shortcuts),
     ("key_levels_caps_lock_and_letters_with_alt_gr", key_levels::caps_lock_and_letters_with_alt_gr),
+    ("key_levels_characters_named_by_another_keysym_arrive", key_levels::characters_named_by_another_keysym_arrive),
+    ("key_levels_capitals_only_caps_lock_makes_arrive", key_levels::capitals_only_caps_lock_makes_arrive),
+    ("key_levels_a_held_letter_that_caps_lock_moves_goes_up", key_levels::a_held_letter_that_caps_lock_moves_goes_up),
+    (
+        "key_levels_keys_count_in_the_first_layout_of_the_keymap",
+        key_levels::keys_count_in_the_first_layout_of_the_keymap,
+    ),
     ("key_levels_a_held_key_repeats_what_it_typed", key_levels::a_held_key_repeats_what_it_typed),
     (
         "key_levels_clicks_and_the_wheel_have_the_modifiers_of_the_user",
