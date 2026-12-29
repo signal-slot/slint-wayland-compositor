@@ -7,17 +7,21 @@
 //! of them on their way than one process can open (often 1024). So a client could end the one it
 //! pastes from by asking thousands of times while that is busy.
 //!
-//! The objects of offers are smithay's own, which it neither lets others dispatch nor asks
-//! anybody about. [`CheckedOffer`] is therefore put around their data once they were made. What
-//! is too much is not passed on: its file descriptor is closed, and who asked reads nothing, as
-//! it does with a type that was not offered.
+//! The offers of selections are made here, with [`CheckedOffer`] around their data. Those of drags
+//! are smithay's own, which it neither lets others dispatch nor asks anybody about, so it is put
+//! around their data once they were made. What is too much is not passed on: its file descriptor is
+//! closed, and who asked reads nothing, as it does with a type that was not offered.
 //!
 //! That a client has read what it was sent is known from the answer to a ping of xdg_shell. There
 //! is one on its way whenever there are requests that may not have been read.
 //!
-//! Two more things about offers are done here because smithay does not: a device that is made while
-//! its client has the keyboard is told the selection, and the source of a drag is told which type
-//! the client below takes, also that it takes none once the drag has left it. The latter are events
+//! The clients are told the selections here as well, and not by smithay: whoever gets the keyboard,
+//! whoever has it when a selection changes, and a device that is made meanwhile. smithay tells the
+//! latter nothing, and what it offers the others would have to be searched for among all objects of
+//! the client.
+//!
+//! One more thing about offers is done here because smithay does not: the source of a drag is told
+//! which type the client below takes, also that it takes none once the drag has left it. These are events
 //! another client causes, too, and count like requests. What is too much of what the source is to be
 //! told about the type is kept back like an action: only the last, until the source has read, and at
 //! the latest until the drop.
@@ -57,6 +61,7 @@ use smithay::wayland::selection::data_device::{with_source_metadata, DataDeviceH
 use smithay::wayland::selection::{SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::ShellClient;
 
+use crate::limits::SelectionDevices;
 use crate::pool_files;
 use crate::selection::{MAX_BYTES, MAX_TYPES};
 use crate::state::{ClientState, State};
@@ -171,8 +176,10 @@ impl Source {
         let offer = Arc::new(SelectionOffer { source: self.id.clone(), types });
         let checked = Arc::new(CheckedOffer { offer, source: self.client.clone(), drag: None });
         let client = device.client()?.id();
-        let id = display.backend_handle().create_object::<State>(client, Offer::interface(), device.version(), checked);
-        Some((Offer::from_id(display, id.ok()?).ok()?, mime_types))
+        let handle = display.backend_handle();
+        let id = handle.create_object::<State>(client.clone(), Offer::interface(), device.version(), checked).ok()?;
+        with_devices(&handle, client, SelectionDevices::add_offer);
+        Some((Offer::from_id(display, id).ok()?, mime_types))
     }
 }
 
@@ -251,34 +258,46 @@ impl Offers {
         client.is_some_and(|client| self.focused.as_ref() == Some(&client.id()))
     }
 
-    /// To be called when smithay has told the client that gets the keyboard about the selections.
-    pub fn focus_changed(&mut self, handle: &Handle, client: Option<&Client>) {
+    /// Tells the client that gets the keyboard about the selections. To be called before it gets it.
+    ///
+    /// smithay is never told which client that is (`set_data_device_focus()`, `set_primary_focus()`),
+    /// and so tells nobody about a selection: the offers it makes would have to be searched for among
+    /// all objects of the client, see [`check_offers`].
+    pub fn focus_changed(&mut self, display: &DisplayHandle, client: Option<&Client>) {
         self.focused = client.map(|client| client.id());
-        if let Some(client) = client {
-            check_offers::<WlDataOffer>(handle, client, self.clipboard.as_ref().map(|source| &source.client), None);
-            check_offers::<ZwpPrimarySelectionOfferV1>(
-                handle,
-                client,
-                self.primary.as_ref().map(|source| &source.client),
-                None,
-            );
-        }
+        self.tell_focused(display, SelectionTarget::Clipboard);
+        self.tell_focused(display, SelectionTarget::Primary);
     }
 
-    /// To be called when a request to set a selection was handled: smithay has told this client about
-    /// it if the selection is its own now.
-    pub fn selection_told(&self, handle: &Handle, client: &Client) {
-        if !self.is_focused(Some(client)) {
-            return;
+    /// Tells all devices of the client that has the keyboard what a selection is now. To be called
+    /// after every change of one, as nobody else does.
+    pub fn tell_focused(&self, display: &DisplayHandle, target: SelectionTarget) {
+        let Some(client) = self.focused.clone() else { return };
+        let ids = with_devices(&display.backend_handle(), client, |devices| -> Vec<ObjectId> {
+            match target {
+                SelectionTarget::Clipboard => devices.data_device_ids().cloned().collect(),
+                SelectionTarget::Primary => devices.primary_device_ids().cloned().collect(),
+            }
+        });
+        for id in ids.unwrap_or_default() {
+            match target {
+                SelectionTarget::Clipboard => {
+                    if let Ok(device) = WlDataDevice::from_id(display, id) {
+                        self.tell_data_device(display, &device);
+                    }
+                }
+                SelectionTarget::Primary => {
+                    if let Ok(device) = ZwpPrimarySelectionDeviceV1::from_id(display, id) {
+                        self.tell_primary_device(display, &device);
+                    }
+                }
+            }
         }
-        let of_client = |source: &Option<Source>| source.as_ref().map(|source| source.client.clone());
-        check_offers::<WlDataOffer>(handle, client, of_client(&self.clipboard).as_ref(), None);
-        check_offers::<ZwpPrimarySelectionOfferV1>(handle, client, of_client(&self.primary).as_ref(), None);
     }
 
     /// Tells a device what the clipboard is. To be called for one that was made while its client has
-    /// the keyboard: smithay tells those there are when the client gets it. It could only be made to
-    /// tell all of them again, which for a client that makes many is more than its connection holds.
+    /// the keyboard: the others know it already, and to tell all of them again is, for a client that
+    /// makes many, more than its connection holds.
     pub fn tell_data_device(&self, display: &DisplayHandle, device: &WlDataDevice) {
         let offer = self.clipboard.as_ref().and_then(|source| source.offer_to::<WlDataOffer>(display, device));
         let Some((offer, mime_types)) = offer else { return device.selection(None) };
@@ -419,8 +438,15 @@ impl Offers {
     }
 }
 
-/// Puts the limit in front of the offers a client was just told about. To be called before any
-/// other request of it is handled.
+/// Does something with what is known of the devices and offers of a client, if it is still there.
+pub fn with_devices<T>(handle: &Handle, client: ClientId, f: impl FnOnce(&mut SelectionDevices) -> T) -> Option<T> {
+    let data = handle.get_client_data(client).ok()?;
+    let mut devices = (*data).downcast_ref::<ClientState>()?.selection_devices.lock().unwrap();
+    Some(f(&mut devices))
+}
+
+/// Puts the limit in front of the offers of a drag a client was just told about, and counts them. To
+/// be called before any other request of it is handled.
 ///
 /// smithay does not say which ones those are, but all others have a limit already. Returns those that
 /// got one.
@@ -445,6 +471,7 @@ fn check_offers<Offer: Resource>(
         let checked = Arc::new(CheckedOffer { offer, source: source.clone(), drag: drag.cloned() });
         handle.set_object_data::<State>(id.clone(), checked).is_ok()
     });
+    with_devices(handle, client.id(), |devices| offers.iter().for_each(|_| devices.add_offer()));
     offers
 }
 
@@ -849,6 +876,7 @@ impl ObjectData<State> for CheckedOffer {
 
     fn destroyed(self: Arc<Self>, handle: &Handle, state: &mut State, client: ClientId, offer: ObjectId) {
         self.offer.clone().destroyed(handle, state, client.clone(), offer);
+        with_devices(handle, client.clone(), SelectionDevices::remove_offer);
         if let Some(drag) = &self.drag {
             drag.offer_gone(&client);
         }

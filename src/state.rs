@@ -47,11 +47,11 @@ use smithay::wayland::dmabuf::{
 use smithay::wayland::fractional_scale::{with_fractional_scale, FractionalScaleHandler, FractionalScaleManagerState};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
-    clear_data_device_selection, set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
-    DnDGrab, ServerDndGrabHandler,
+    clear_data_device_selection, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, DnDGrab,
+    ServerDndGrabHandler,
 };
 use smithay::wayland::selection::primary_selection::{
-    clear_primary_selection, set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
+    clear_primary_selection, PrimarySelectionHandler, PrimarySelectionState,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
@@ -3100,9 +3100,11 @@ impl State {
         }
         if self.offers.take_lost_selection(SelectionTarget::Clipboard) {
             clear_data_device_selection(&self.display_handle, &self.seat);
+            self.offers.tell_focused(&self.display_handle, SelectionTarget::Clipboard);
         }
         if self.offers.take_lost_selection(SelectionTarget::Primary) {
             clear_primary_selection(&self.display_handle, &self.seat);
+            self.offers.tell_focused(&self.display_handle, SelectionTarget::Primary);
         }
     }
 
@@ -3193,13 +3195,10 @@ impl State {
     /// be told. To be called before it gets the keyboard, as the protocols have it: `focus_changed()`
     /// comes after. Without a client, the next one is told in any case.
     fn tell_selections(&mut self, client: Option<Client>) {
-        // smithay makes no offers then, and looking for them goes through all objects of the client.
         if self.offers.is_focused(client.as_ref()) {
             return;
         }
-        set_data_device_focus(&self.display_handle, &self.seat, client.clone());
-        set_primary_focus(&self.display_handle, &self.seat, client.clone());
-        self.offers.focus_changed(&self.display_handle.backend_handle(), client.as_ref());
+        self.offers.focus_changed(&self.display_handle, client.as_ref());
     }
 
     /// Ends the keyboard's part of the grab of popups that are gone. Smithay would notice with

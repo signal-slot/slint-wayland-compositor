@@ -185,6 +185,9 @@ pub struct State {
     /// The clipboard and the primary selection, of whichever client.
     pub offer: Option<wl_data_offer::WlDataOffer>,
     pub primary_offer: Option<primary_offer::ZwpPrimarySelectionOfferV1>,
+    /// All of them, as this client destroys none by itself.
+    pub offers: Vec<wl_data_offer::WlDataOffer>,
+    pub primary_offers: Vec<primary_offer::ZwpPrimarySelectionOfferV1>,
     /// How often to ask for what is dropped, before the usual once.
     pub requests_on_drop: usize,
     /// How often to change the action of what is dropped, from copying to moving, before finishing.
@@ -443,6 +446,12 @@ impl State {
         self.offer_more_types(&source, |mime_type| source.offer(mime_type));
         self.selection = Some(text.into());
         self.primary_sources.push(source);
+    }
+
+    /// Leaves nothing to paste, neither in the clipboard nor in the primary selection.
+    pub fn clear_selections(&self) {
+        self.data_device.as_ref().expect("wl_data_device").set_selection(None, 0);
+        self.primary_device.as_ref().expect("primary selection device").set_selection(None, 0);
     }
 
     /// Another device for the clipboard, next to the one every client here has.
@@ -1330,6 +1339,8 @@ impl Client {
             drag_offer: None,
             offer: None,
             primary_offer: None,
+            offers: Vec::new(),
+            primary_offers: Vec::new(),
             requests_on_drop: 0,
             actions_on_drop: 0,
             primary_manager: None,
@@ -1880,6 +1891,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                 let write = read_into(state.log.clone(), |log, text| log.clipboard.push(text));
                 offer.receive(TEXT.into(), write.as_fd());
                 state.in_flight.push(write);
+                state.offers.push(offer.clone());
                 state.offer = Some(offer);
             }
             wl_data_device::Event::Selection { id: None } => state.log.lock().unwrap().no_clipboard += 1,
@@ -2125,6 +2137,7 @@ impl Dispatch<primary_device::ZwpPrimarySelectionDeviceV1, ()> for State {
                 let write = read_into(state.log.clone(), |log, text| log.primary.push(text));
                 offer.receive(TEXT.into(), write.as_fd());
                 state.in_flight.push(write);
+                state.primary_offers.push(offer.clone());
                 state.primary_offer = Some(offer);
             }
             primary_device::Event::Selection { id: None } => state.log.lock().unwrap().no_primary += 1,
