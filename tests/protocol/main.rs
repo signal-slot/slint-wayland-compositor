@@ -90,6 +90,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ChangeCause, ContentHint, ContentPurpose};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+mod calls_back;
 mod drag_target_gone;
 mod dropped_seat;
 mod event_handler;
@@ -5074,6 +5075,17 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_receive_of_a_drop", hostile_receive::drop_of_a_drag),
     ("hostile_receive_every_type_of_a_busy_client", hostile_receive::every_type_of_a_busy_client),
     ("hostile_receive_again_and_again", hostile_receive::again_and_again),
+    (
+        "calls_back_the_same_memory_limit_in_every_event_comes_to_rest",
+        calls_back::the_same_memory_limit_in_every_event_comes_to_rest,
+    ),
+    ("calls_back_a_drag_is_told_before_its_position", calls_back::a_drag_is_told_before_its_position),
+    ("calls_back_the_same_position_of_a_drag_is_told_once", calls_back::the_same_position_of_a_drag_is_told_once),
+    ("calls_back_getters_can_be_ahead_of_events", calls_back::getters_can_be_ahead_of_events),
+    (
+        "calls_back_a_second_drag_where_the_first_ended_is_told_its_position",
+        calls_back::a_second_drag_where_the_first_ended_is_told_its_position,
+    ),
     ("window_measure_subsurfaces_swap_sizes", window_measure::subsurfaces_swap_sizes),
     ("window_measure_swapped_size_is_asked_for", window_measure::swapped_size_is_asked_for),
     ("window_measure_size_with_new_content_is_asked_for", window_measure::size_with_new_content_is_asked_for),

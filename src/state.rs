@@ -667,6 +667,10 @@ pub struct State {
     pub fifo: Fifo,
     /// The UI has to be told about the drag or its icon.
     drag_changed: bool,
+    /// A drag began, so where it is has to be told once the UI knows that.
+    drag_started: bool,
+    /// The position of the drag the UI was told last.
+    told_drag_position: Option<(f32, f32)>,
     /// Where the pointer was last reported in the window of the UI, if the UI told where
     /// the item is that it was reported for.
     pointer_position: Option<(f32, f32)>,
@@ -879,6 +883,8 @@ impl State {
             presentation: Presentation::new(dh),
             fifo: Fifo::new(dh),
             drag_changed: false,
+            drag_started: false,
+            told_drag_position: None,
             pointer_position: None,
             pointer_over: None,
             pointer_origins: [None, None],
@@ -1418,6 +1424,10 @@ impl State {
         if std::mem::take(&mut self.drag_changed) {
             self.queue(Event::DragChanged { active: self.dragging, icon: self.describe_drag_icon() });
         }
+        if std::mem::take(&mut self.drag_started) && self.dragging {
+            // The pointer may not move for a while.
+            self.tell_drag_position();
+        }
         if std::mem::take(&mut self.all_dirty) {
             self.dirty.extend(self.toplevels.iter().map(|t| t.id));
         }
@@ -1788,6 +1798,10 @@ impl State {
     /// Sets how much the copies of all shm buffers may take. With less room than is in
     /// use, the largest buffers go first; they come back when there is room again.
     pub fn set_shm_memory_limit(&mut self, bytes: usize) {
+        // Nothing changes, and a UI that sets this in every event has to come to rest.
+        if bytes == self.shm_memory_limit {
+            return;
+        }
         let more = bytes > self.shm_memory_limit;
         self.shm_memory_limit = bytes;
         let used = self.shm_memory.total();
@@ -2614,7 +2628,8 @@ impl State {
         self.kept_from_drag = None;
         self.pointer_position = self.item_positions.get(&id).map(|(left, top)| (left + x, top + y));
         // What is dragged stays where it is when only what is below it is looked up again.
-        if self.dragging && !self.following {
+        // Nor is the same position told again, or a UI that reports it in answer never comes to rest.
+        if self.dragging && !self.following && self.pointer_position != self.told_drag_position {
             self.tell_drag_position();
         }
         // While a button is down, the UI reports the pointer to the toplevel the button
@@ -2788,6 +2803,7 @@ impl State {
 
     /// Tells the UI where in its window to draw what is dragged.
     fn tell_drag_position(&mut self) {
+        self.told_drag_position = self.pointer_position;
         if let Some((x, y)) = self.pointer_position {
             self.queue(Event::DragMoved { x, y });
         }
@@ -4673,9 +4689,9 @@ impl ClientDndGrabHandler for State {
             self.send_scale(icon);
         }
         self.drag_changed = true;
+        // Where it is follows in `refresh()`, after what tells that there is a drag.
+        self.drag_started = true;
         self.offers.drag_started(source.as_ref());
-        // The pointer may not move for a while.
-        self.tell_drag_position();
     }
 
     fn dropped(&mut self, target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
