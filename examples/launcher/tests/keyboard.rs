@@ -1020,6 +1020,83 @@ fn text_field_stays_in_sight_in_a_later_part() {
     assert_shown(&fixture, 28.0, 30.0, "after a letter");
 }
 
+/// The first window on a low screen in full screen mode. It does not get as small as the area, which
+/// shows one of four parts of it, the first one to begin with.
+fn window_in_parts() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.ui.global::<Launcher>().on_window_name(|title, _| title);
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    fixture.full_screen();
+    fixture.change(1, |toplevel| toplevel.title = "Large".into());
+    draw_large(&fixture, 700.0);
+    fixture.wait(A_WHILE);
+    fixture
+}
+
+/// The client draws the first window wider than the area of a low screen, and in this height.
+fn draw_large(fixture: &Fixture, height: f32) {
+    fixture.change(1, |toplevel| {
+        (toplevel.width, toplevel.height) = (875.0, height);
+        (toplevel.input_width, toplevel.input_height) = (875.0, height);
+    });
+}
+
+/// The text cursor is as far from the left and the top of the window, and to be seen.
+fn assert_part_shown(fixture: &Fixture, x: f32, y: f32) {
+    assert_in_sight(fixture, y, "from the top");
+    let left = fixture.place(1).0 + x;
+    assert!((378.0..853.0).contains(&left), "{x} is at {left}");
+}
+
+/// The client says where the cursor is along with the text field, or the part with the place before
+/// would be shown first.
+fn enter_field_in_part(fixture: &Fixture, x: f32, y: f32) {
+    let global = fixture.compositor();
+    global.set_text_input_toplevel(1);
+    global.set_text_input_active(true);
+    fixture.set_cursor(x, y, 16.0);
+}
+
+/// One that is open before the keyboard is there holds the window, but only until then.
+fn popup_does_not_keep_the_part_with_the_text_field_away() {
+    let fixture = window_in_parts();
+    fixture.open_popup(1);
+    enter_field_in_part(&fixture, 700.0, 30.0);
+    fixture.wait(A_WHILE);
+    assert_part_shown(&fixture, 700.0, 30.0);
+}
+
+fn full_screen_mode_begins_with_the_part_with_the_text_field() {
+    for maximized in [false, true] {
+        let fixture = Fixture::new();
+        fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+        fixture.change(1, |toplevel| toplevel.maximized = maximized);
+        draw_large(&fixture, 400.0);
+        enter_field_in_part(&fixture, 700.0, 30.0);
+        fixture.wait(A_WHILE);
+        fixture.full_screen();
+        assert_part_shown(&fixture, 700.0, 30.0);
+    }
+}
+
+/// While the mode changes, the window still has the size it floated with.
+fn full_screen_mode_does_not_remember_a_part_of_the_floating_window() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    enter_field_in_part(&fixture, 20.0, 600.0);
+    fixture.wait(A_WHILE);
+    fixture.click_at(fixture.find_as(AccessibleRole::Text, "Full screen").unwrap());
+    fixture.settle();
+    fixture.set_cursor(20.0, 601.0, 16.0);
+    draw(&fixture, 428.0, 0.0);
+    fixture.set_cursor(20.0, 30.0, 16.0);
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    draw(&fixture, 900.0, 0.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).1, 52.0);
+}
+
 /// A screen that is narrower than the windows of the tests.
 const NARROW: (f32, f32) = (480.0, 800.0);
 
@@ -3145,6 +3222,15 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("cursor_told_after_the_mode_changed", cursor_told_after_the_mode_changed),
     ("text_field_stays_in_sight_in_a_later_part", text_field_stays_in_sight_in_a_later_part),
+    ("popup_does_not_keep_the_part_with_the_text_field_away", popup_does_not_keep_the_part_with_the_text_field_away),
+    (
+        "full_screen_mode_begins_with_the_part_with_the_text_field",
+        full_screen_mode_begins_with_the_part_with_the_text_field,
+    ),
+    (
+        "full_screen_mode_does_not_remember_a_part_of_the_floating_window",
+        full_screen_mode_does_not_remember_a_part_of_the_floating_window,
+    ),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),
