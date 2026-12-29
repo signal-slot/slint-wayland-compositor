@@ -24,7 +24,7 @@ use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHand
 use smithay::wayland::output::{OutputManagerState, OutputUserData, WlOutputData};
 use smithay::wayland::seat::{KeyboardUserData, PointerUserData, SeatGlobalData, SeatUserData, TouchUserData};
 
-use crate::limits::{end_client_of, identify, MAX_LISTED_OBJECTS};
+use crate::limits::{count_sent_descriptor, end_client_of, identify, MAX_LISTED_OBJECTS};
 use crate::state::{ClientState, State};
 
 /// How many objects in smithay's lists a client has.
@@ -76,6 +76,7 @@ impl Dispatch<WlSeat, SeatUserData<State>> for State {
         use wl_seat::Request;
         let makes_object =
             matches!(request, Request::GetPointer { .. } | Request::GetKeyboard { .. } | Request::GetTouch { .. });
+        let makes_keyboard = matches!(request, Request::GetKeyboard { .. });
         let mut new_pointer = None;
         let request = match request {
             Request::GetPointer { id } => {
@@ -90,6 +91,10 @@ impl Dispatch<WlSeat, SeatUserData<State>> for State {
         // Not before, as smithay is what initializes the object.
         if makes_object {
             count(display, client, seat.id());
+        }
+        // smithay has sent it the keymap.
+        if makes_keyboard {
+            count_sent_descriptor(display, client, seat);
         }
         // smithay tells a new keyboard that it has the focus, but not a new pointer.
         let pointer = new_pointer.and_then(|id| WlPointer::from_id(display, id).ok());

@@ -2462,10 +2462,13 @@ impl State {
     /// takes no more, and does not try again by itself. The timer does, see `frames_waiting()`.
     pub fn note_full_sockets(&mut self) {
         let handle = self.display_handle.backend_handle();
-        self.unflushed = self.clients.iter().any(|client| {
-            let data = handle.get_client_data(client.clone()).ok();
-            data.is_some_and(|data| data.downcast_ref::<ClientState>().is_some_and(|data| data.backlog.is_full()))
-        });
+        self.unflushed = false;
+        for client in &self.clients {
+            let Ok(data) = handle.get_client_data(client.clone()) else { continue };
+            let Some(data) = data.downcast_ref::<ClientState>() else { continue };
+            data.backlog.before_flush();
+            self.unflushed |= data.backlog.is_full();
+        }
     }
 
     /// How long until there is something for the timer to do, if there is anything: flushing the

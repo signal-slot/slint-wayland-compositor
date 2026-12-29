@@ -15,6 +15,7 @@ use super::hostile_limits::wait_until_handled;
 use super::hostile_requests::Scene;
 
 const MAX_LISTED_OBJECTS: usize = 4096;
+const MAX_UNREAD_DESCRIPTORS: usize = 128;
 
 /// What a client with a window has: its surface, the seat, a pointer, a keyboard and the output.
 const OF_THE_WINDOW: usize = 5;
@@ -91,6 +92,42 @@ pub fn as_many_as_allowed_and_one_more() {
         assert!(scene.hostile.connection.backend().last_error().is_none(), "{interface}");
         scene.send_too_much(move |state, qh, _| drop(make(state, qh)));
         scene.expect_no_memory(interface);
+    }
+}
+
+/// Makes keyboards whose events are dropped as they are read. All the requests fit into the
+/// connection, so nothing is read before they are sent.
+fn make_keyboards(state: &State, count: usize, release: bool) {
+    for _ in 0..count {
+        let request = wl_seat::Request::GetKeyboard {};
+        let keyboard: WlKeyboard = state.seat().send_constructor(request, Arc::new(Discard)).unwrap();
+        if release {
+            keyboard.release();
+        }
+    }
+}
+
+/// Every new keyboard is sent a file descriptor, and the user can only have so many of them that
+/// were not read. Releasing the keyboard does not take it back.
+pub fn keyboards_whose_keymaps_are_not_read() {
+    for release in [false, true] {
+        let scene = Scene::new();
+        scene.send_too_much(move |state, _, _| make_keyboards(state, MAX_UNREAD_DESCRIPTORS + 1, release));
+        scene.expect_no_memory("wl_seat");
+    }
+}
+
+/// What was read does not count, however much it was.
+pub fn keyboards_whose_keymaps_are_read() {
+    for release in [false, true] {
+        let scene = Scene::new();
+        scene.send(move |state, _, connection| {
+            for _ in 0..4 {
+                make_keyboards(state, MAX_UNREAD_DESCRIPTORS, release);
+                wait_until_handled(connection);
+            }
+        });
+        scene.expect_not_disturbed();
     }
 }
 
