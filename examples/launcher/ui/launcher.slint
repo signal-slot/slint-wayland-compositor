@@ -575,6 +575,9 @@ component ClientWindow inherits Rectangle {
         }
         root.reveal-cursor();
         root.reveal-sideways();
+        if !root.held-by-menu && root.part-waits {
+            root.show-part-with-cursor();
+        }
     }
     // A menu stays where it is in its window. When the keyboard comes or goes and the window moves up or
     // down for that, a menu that would leave the screen is closed: opened again, it is put where it has
@@ -711,6 +714,7 @@ component ClientWindow inherits Rectangle {
         if Launcher.panned != toplevel.id {
             return;
         }
+        root.part-due = false;
         if root.part-column + 1 < root.columns {
             root.part-column += 1;
         } else {
@@ -726,7 +730,8 @@ component ClientWindow inherits Rectangle {
     // Shows the part with the text cursor if that is out of sight: when a text field comes into use
     // and when the cursor moves. Not at other times, as the user may have gone on to another part.
     function show-part-with-cursor() {
-        if !root.has-text-field || root.cursor-height <= 0 || root.held-by-menu {
+        root.part-waits = root.has-text-field && root.held-by-menu;
+        if root.part-due || !root.has-text-field || root.cursor-height <= 0 || root.held-by-menu {
             return;
         }
         if root.cursor-x < root.pan-x || root.cursor-x > root.pan-x + root.area-width {
@@ -735,6 +740,20 @@ component ClientWindow inherits Rectangle {
         let middle = root.cursor-y + root.cursor-height / 2;
         if middle < root.pan-y || middle > root.pan-y + root.full-height {
             root.part-row = clamp(floor(middle / root.full-height), 0, root.rows - 1);
+        }
+    }
+    // The part was asked for while a popup held the window, as one does until the keyboard is there.
+    property <bool> part-waits;
+    // Full screen mode begins with the first part, and the text field in use can be in another, although
+    // the cursor has not moved. Only once the client had time to draw in its new size: most get as small
+    // as the area, and then there is one part.
+    property <bool> part-due;
+    Timer {
+        interval: 700ms;
+        running: root.part-due;
+        triggered => {
+            root.part-due = false;
+            root.show-part-with-cursor();
         }
     }
     property <length> cursor-x: WaylandCompositor.text-input-x;
@@ -1176,6 +1195,7 @@ component ClientWindow inherits Rectangle {
         }
     }
     changed fill-mode => {
+        root.part-due = root.fill-mode;
         if root.fill-mode {
             root.begin-filling();
         } else {
