@@ -4194,6 +4194,7 @@ const TESTS: &[(&str, fn())] = &[
     ("selection_told_when_the_same_client_gets_the_keyboard_back", selection_told::when_the_keyboard_comes_back),
     ("selection_told_to_as_many_devices_as_allowed", selection_told::to_as_many_devices_as_allowed),
     ("selection_told_before_the_keyboard", selection_told::before_the_keyboard),
+    ("selection_told_primary_after_the_keyboard", selection_told::primary_after_the_keyboard),
     ("selection_told_before_a_menu_gets_the_keyboard_back", selection_told::before_a_menu_gives_the_keyboard_back),
     ("selection_told_target_of_a_drag", selection_told::target_of_a_drag),
     ("selection_told_no_target_after_the_drop", selection_told::no_target_after_the_drop),

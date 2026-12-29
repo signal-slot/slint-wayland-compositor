@@ -188,6 +188,8 @@ impl Source {
 pub struct Offers {
     /// The client that was last given the keyboard, which is the one that can set a selection.
     focused: Option<ClientId>,
+    /// That client is still to be told the primary selection, once it has the keyboard.
+    primary_untold: bool,
     /// The source a client asks to make a selection, while smithay decides about that.
     asked_for: Option<ObjectId>,
     clipboard: Option<Source>,
@@ -258,15 +260,25 @@ impl Offers {
         client.is_some_and(|client| self.focused.as_ref() == Some(&client.id()))
     }
 
-    /// Tells the client that gets the keyboard about the selections. To be called before it gets it.
+    /// Tells the client that gets the keyboard about the clipboard. To be called before it gets it.
+    /// [`Offers::keyboard_entered`] is to follow, for the primary selection.
     ///
     /// smithay is never told which client that is (`set_data_device_focus()`, `set_primary_focus()`),
     /// and so tells nobody about a selection: the offers it makes would have to be searched for among
     /// all objects of the client, see [`check_offers`].
     pub fn focus_changed(&mut self, display: &DisplayHandle, client: Option<&Client>) {
         self.focused = client.map(|client| client.id());
+        self.primary_untold = client.is_some();
         self.tell_focused(display, SelectionTarget::Clipboard);
-        self.tell_focused(display, SelectionTarget::Primary);
+    }
+
+    /// Tells the client that was given to [`Offers::focus_changed`] about the primary selection, if
+    /// that was not done since. To be called once it was sent `wl_keyboard.enter`: GTK 3 drops a
+    /// primary selection it is told while it does not have the keyboard.
+    pub fn keyboard_entered(&mut self, display: &DisplayHandle) {
+        if std::mem::take(&mut self.primary_untold) {
+            self.tell_focused(display, SelectionTarget::Primary);
+        }
     }
 
     /// Tells all devices of the client that has the keyboard what a selection is now. To be called

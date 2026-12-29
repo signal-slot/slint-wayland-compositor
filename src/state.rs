@@ -3191,9 +3191,9 @@ impl State {
         self.seat.get_keyboard().is_some_and(|keyboard| keyboard.client_of_object_has_focus(&object.id()))
     }
 
-    /// Tells a client what the clipboard and the primary selection are, unless it was the last one to
-    /// be told. To be called before it gets the keyboard, as the protocols have it: `focus_changed()`
-    /// comes after. Without a client, the next one is told in any case.
+    /// Tells a client what the clipboard is, unless it was the last one to be told. To be called
+    /// before it gets the keyboard, as the protocol has it: `focus_changed()` comes after, and tells
+    /// the primary selection. Without a client, the next one is told in any case.
     fn tell_selections(&mut self, client: Option<Client>) {
         if self.offers.is_focused(client.as_ref()) {
             return;
@@ -4757,6 +4757,8 @@ impl SeatHandler for State {
         self.activation.focus_changed(client.as_ref().map(|client| client.id()), toplevel);
         // Whatever gives the keyboard has done this before, unless smithay did it by itself.
         self.tell_selections(client);
+        // smithay has sent wl_keyboard.enter by now.
+        self.offers.keyboard_entered(&self.display_handle);
         self.text_inputs.set_focus(focused);
     }
 
