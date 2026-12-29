@@ -33,6 +33,10 @@ mod nv12_tests;
 #[path = "nv12_player_tests.rs"]
 mod nv12_player_tests;
 
+/// Windows whose buffers cannot be shown, and minimized ones.
+#[path = "nv12_unshown_tests.rs"]
+mod nv12_unshown_tests;
+
 const WIDTH: u32 = 8;
 const HEIGHT: u32 = 6;
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;

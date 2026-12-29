@@ -685,6 +685,9 @@ pub struct State {
     /// Surfaces whose buffer is not shown, and why. Those that did not fit into the limit
     /// are tried again when there is room.
     refused: HashMap<ObjectId, (WlSurface, RefusalReason)>,
+    /// Surfaces with a buffer on the GPU that is not shown for another reason: it got no texture, or
+    /// is in NV12 and could not be converted. The UI is told no reason, and only another commit helps.
+    unshown: HashSet<ObjectId>,
     /// The toplevels with surfaces that may count differently now for the size of their window, see
     /// [`State::measure_again`].
     to_measure: HashSet<u32>,
@@ -844,6 +847,7 @@ impl State {
             shm_memory: ShmMemory::default(),
             shm_memory_limit: DEFAULT_SHM_MEMORY_LIMIT,
             refused: HashMap::new(),
+            unshown: HashSet::new(),
             to_measure: HashSet::new(),
             shm_freed: false,
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
@@ -901,12 +905,11 @@ impl State {
     /// if it is shown, or is about to be. Of a buffer that was just committed that is an estimate, as
     /// it is converted only later, but the size is needed with the commit (`keep_size()`). One that
     /// waits for its texture counts from the start, or the window would change its size again with
-    /// the next frame, but not if it was refused before: it may well be again.
+    /// the next frame, but not if the buffer before was not shown: this one may well not be, either.
     fn counts(&self, surface: &WlSurface, states: &SurfaceData) -> bool {
         let id = surface.id();
         if !self.committed.1.contains(&id) {
-            let waits = self.waits_for_texture(surface) && !self.refused.contains_key(&id);
-            return waits || self.images.contains_key(&id);
+            return self.waits_for_texture(surface) || self.images.contains_key(&id);
         }
         let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return false };
         let data = data.lock().unwrap();
@@ -919,7 +922,7 @@ impl State {
                 })
             }
             Some(BufferType::SinglePixel) => true,
-            _ => self.importer.is_some() && !self.refused.contains_key(&id),
+            _ => self.importer.is_some() && !self.cannot_be_seen(surface),
         }
     }
 
@@ -1197,8 +1200,8 @@ impl State {
             CursorImageStatus::Surface(surface) => {
                 let Some(shown @ (_, image)) = self.images.get(&surface.id()) else {
                     // A picture that is not shown must not take the pointer away.
-                    let refused = self.refused.contains_key(&surface.id());
-                    return if refused { Cursor::Named("default") } else { Cursor::Hidden };
+                    let unseen = self.cannot_be_seen(surface);
+                    return if unseen { Cursor::Named("default") } else { Cursor::Hidden };
                 };
                 with_states(surface, |states| {
                     let hotspot = states
@@ -1347,8 +1350,8 @@ impl State {
     }
 
     /// Keys and the pointer must not go on into what cannot be seen, because its buffer is
-    /// refused: a window hands the focus on, like one that is minimized, and a menu is closed. A
-    /// press, move or resize ends with the item that got it.
+    /// refused or cannot be shown: a window hands the focus on, like one that is minimized, and a
+    /// menu is closed. A press, move or resize ends with the item that got it.
     ///
     /// Handing on the focus configures windows, and a client can have that again and again. It
     /// cannot be ended here, see [`State::limit_configures_of_client`]: its next commit is.
@@ -1356,7 +1359,7 @@ impl State {
         let gone: Vec<u32> = self
             .toplevels
             .iter()
-            .filter(|entry| entry.announced && self.refused.contains_key(&entry.surface().id()))
+            .filter(|entry| entry.announced && self.cannot_be_seen(entry.surface()))
             .map(|entry| entry.id)
             .collect();
         for entry in self.toplevels.iter_mut().filter(|entry| gone.contains(&entry.id)) {
@@ -1371,15 +1374,20 @@ impl State {
         }
     }
 
+    /// Whether the last buffer of a surface that was looked at is not shown, be it refused or not.
+    fn cannot_be_seen(&self, surface: &WlSurface) -> bool {
+        self.refused.contains_key(&surface.id()) || self.unshown.contains(&surface.id())
+    }
+
     /// Closes the menu that has a grab if it cannot be seen, or what it is a menu of.
     fn close_refused_menu(&mut self) {
-        if self.refused.is_empty() {
+        if self.refused.is_empty() && self.unshown.is_empty() {
             return;
         }
         let Some(popup) = self.open_menu() else { return };
-        // From the menu that has the keyboard down to the window, until something is refused.
+        // From the menu that has the keyboard down to the window, until something cannot be seen.
         let Some(mut part) = popup.current_grab() else { return };
-        while !self.refused.contains_key(&part.id()) {
+        while !self.cannot_be_seen(&part) {
             let parent = match self.popups.find_popup(&part) {
                 Some(PopupKind::Xdg(menu)) => menu.get_parent_surface(),
                 _ => None,
@@ -1589,9 +1597,12 @@ impl State {
 
     /// Whether a surface shows a buffer on the GPU that gets its texture when Slint renders. One that
     /// waited and then got a buffer in shared memory is still in `pending_imports`, but not in
-    /// `gpu_buffers`.
+    /// `gpu_buffers`. One whose buffer before was not shown does not count as waiting: this one may well
+    /// not be shown, either, and a row that comes and goes with every commit helps nobody.
     fn waits_for_texture(&self, surface: &WlSurface) -> bool {
-        self.gpu_buffers.contains_key(&surface.id()) && self.pending_imports.contains(surface)
+        self.gpu_buffers.contains_key(&surface.id())
+            && self.pending_imports.contains(surface)
+            && !self.cannot_be_seen(surface)
     }
 
     /// Hands out the surfaces of a surface tree, bottom most first.
@@ -1807,6 +1818,7 @@ impl State {
                 due.push(surface);
             } else {
                 entry.holds_pictures = true;
+                self.keep_held_buffer(&surface);
                 self.committed.1.insert(surface.id());
                 self.committed.0.push(surface);
             }
@@ -1819,15 +1831,46 @@ impl State {
         due
     }
 
-    /// The picture in shared memory that is to take the place of one a surface shows, if there is
-    /// one. A surface that shows nothing yet, or something else, has none to hold on to.
+    /// Has a buffer on the GPU whose picture is held back stay until that is drawn, also if its client
+    /// destroys it before.
+    fn keep_held_buffer(&mut self, surface: &WlSurface) {
+        let Some(importer) = &self.importer else { return };
+        let content = with_renderer_surface_state(surface, |data| {
+            let buffer = data.buffer()?;
+            let on_gpu = !matches!(buffer_type(buffer), Some(BufferType::Shm | BufferType::SinglePixel));
+            on_gpu.then(|| importer.content_of(buffer.id()))
+        });
+        let before = match content.flatten() {
+            Some(content) => self.gpu_buffers.insert(surface.id(), content),
+            None => self.gpu_buffers.remove(&surface.id()),
+        };
+        // Only a frame frees one that was held back before and is not needed anymore.
+        self.needs_redraw |= before.is_some_and(|before| self.dead_buffers.contains(&before));
+    }
+
+    /// The picture that is to take the place of one a surface shows, if there is one and it takes
+    /// work: if what is shown was converted from shared memory, or drawn from a buffer on the GPU. A
+    /// surface that shows nothing yet, or something else, has none to hold on to.
     fn newer_picture(&self, surface: &WlSurface) -> Option<NewerPicture> {
         let (seen, _) = self.images.get(&surface.id())?;
-        let before = seen.shm?;
         with_states(surface, |states| {
             let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
+            let is_new = seen.commit != Some(data.current_commit());
+            if seen.drawn.is_some() {
+                let buffer = data.buffer()?;
+                if matches!(buffer_type(buffer), Some(BufferType::SinglePixel)) {
+                    return None;
+                }
+                // Of a buffer that has no texture yet it is not known what is to be drawn, but it is
+                // another one then. Nor is it known whether that takes less memory.
+                let importer = self.importer.as_ref()?;
+                let part = importer.part_to_draw(&importer.content_of(buffer.id()), &data);
+                let is_new = is_new || part.map(|part| (part, attached_buffers(states))) != seen.drawn;
+                return is_new.then_some(NewerPicture::AsLarge);
+            }
+            let before = seen.shm?;
             let layout = shm_layout(&data)?;
-            let is_newer = layout != before || seen.commit != Some(data.current_commit());
+            let is_newer = layout != before || is_new;
             let is_smaller = layout.bytes() < before.bytes();
             is_newer.then_some(if is_smaller { NewerPicture::Smaller } else { NewerPicture::AsLarge })
         })
@@ -1978,12 +2021,17 @@ impl State {
                 None
             }
         });
-        match shown {
-            Some(Err(reason)) => self.refuse(surface, reason),
-            Some(Ok(())) => {
-                self.refused.remove(&surface.id());
+        if let Some(shown) = shown {
+            self.unshown.remove(&surface.id());
+            match shown {
+                Err(reason) => self.refuse(surface, reason),
+                Ok(()) => {
+                    self.refused.remove(&surface.id());
+                    if self.importer.is_some() && !self.images.contains_key(&surface.id()) && has_content(surface) {
+                        self.unshown.insert(surface.id());
+                    }
+                }
             }
-            None => {}
         }
         self.forget_unused_copies(&surface.id());
         // A popup or subsurface takes the pointer only while it is shown, and this can change without a
@@ -2397,7 +2445,7 @@ impl State {
             .iter()
             // One that is being hidden still has the size it had, see `follow_mapping()`.
             .filter(|entry| entry.announced && entry.mapped && !entry.minimized)
-            .filter(|entry| !self.refused.contains_key(&entry.surface().id()))
+            .filter(|entry| !self.cannot_be_seen(entry.surface()))
             .filter_map(|entry| {
                 let (left, top) = *self.item_positions.get(&entry.id)?;
                 let geometry = entry.window.geometry();
@@ -2448,7 +2496,7 @@ impl State {
             return;
         }
         // An application may go on reporting the pointer for a window that is gone from the UI.
-        if !entry.mapped || entry.minimized || self.refused.contains_key(&entry.surface().id()) {
+        if !entry.mapped || entry.minimized || self.cannot_be_seen(entry.surface()) {
             return self.pointer_leave();
         }
         // Popups and subsurfaces are of the same client.
@@ -3356,8 +3404,11 @@ impl State {
     fn activate_toplevel(&mut self, id: u32) {
         // An id of a toplevel that is gone, hidden or refused must not take the focus from the one
         // that has it.
-        let can_be_seen = |t: &ToplevelEntry| t.mapped && !self.refused.contains_key(&t.surface().id());
-        let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id && can_be_seen(t)) else { return };
+        let Some(index) = self.toplevels.iter().position(|t| t.id == id) else { return };
+        if !self.toplevels[index].mapped || self.cannot_be_seen(self.toplevels[index].surface()) {
+            return;
+        }
+        let entry = &mut self.toplevels[index];
         let for_typing = entry.input_method;
         if for_typing && std::mem::take(&mut entry.minimized) {
             self.dirty.insert(id);
@@ -3508,8 +3559,8 @@ impl State {
     /// Activates the toplevel that was used before the one with this id, if there is one.
     fn activate_next(&mut self, id: u32) {
         let can_be_active = |t: &&ToplevelEntry| {
-            let refused = self.refused.contains_key(&t.surface().id());
-            t.id != id && t.announced && t.mapped && !t.minimized && !t.input_method && !refused
+            let unseen = self.cannot_be_seen(t.surface());
+            t.id != id && t.announced && t.mapped && !t.minimized && !t.input_method && !unseen
         };
         // `None`, one that was never activated, orders below every `Some`, and of those the
         // newest is taken.
@@ -4034,6 +4085,7 @@ impl CompositorHandler for State {
         self.committed.1.remove(&surface.id());
         self.shm_freed |= self.shm_memory.remove(surface);
         self.refused.remove(&surface.id());
+        self.unshown.remove(&surface.id());
         self.idle.forget(surface);
         self.presentation.forget(surface);
         self.waiting_buffers.forget(surface);
