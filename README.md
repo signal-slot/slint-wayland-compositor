@@ -228,7 +228,8 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 ## What works
 
 - xdg-shell windows with subsurfaces and popups, server side and client side decoration
-  (xdg-decoration).
+  (xdg-decoration). Programs that use libdecor, as SDL and GLFW programs can, get server side
+  decoration from it too and draw no borders of their own (seen with libdecor 0.2.2).
 - Pointer and keyboard, the cursor of clients, as an image of theirs or by name (cursor-shape),
   moving and resizing started by clients.
 - Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
@@ -413,7 +414,10 @@ HEVC decoder gives a format that is not taken (see below).
   its clipboard does.
 - The user interface is not told the minimum or maximum size of a window. A request of its to
   maximize a window that allows one size only is ignored. It can still maximize one whose maximum
-  size is smaller than the room there is, and the client may keep to that size. See
+  size is smaller than the room there is, and the client may keep to that size. SDL 2 (seen with
+  2.30) tells no size limits for a window that cannot be resized while the compositor offers
+  xdg-decoration, until, for instance, it has been full screen: a maximize button then maximizes
+  such a game, which may draw in a part of the window only. See
   [docs/api-review.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/api-review.md).
 - Popups, like menus, are kept within the window of the user interface when they open or their client
   places them again, if the client allows it and the user interface tells where the windows are, as
