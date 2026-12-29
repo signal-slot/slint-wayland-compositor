@@ -9,6 +9,7 @@
 
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use smithay::reexports::wayland_server::backend::DisconnectReason;
@@ -31,7 +32,13 @@ const FREE: libc::c_int = 8;
 /// The file descriptor belongs to the backend, which closes it only after it told that the client
 /// is disconnected. A duplicate would take another descriptor per client.
 #[derive(Default)]
-pub struct Backlog(Mutex<Option<(RawFd, libc::c_int)>>);
+pub struct Backlog {
+    connection: Mutex<Option<(RawFd, libc::c_int)>>,
+    /// File descriptors the client was sent that were flushed and may not have been read.
+    flushed_descriptors: AtomicUsize,
+    /// Those of this turn, which may still be with the backend.
+    new_descriptors: AtomicUsize,
+}
 
 impl Backlog {
     /// The stream has to become the connection of the client this is for.
@@ -42,7 +49,7 @@ impl Backlog {
         let result = unsafe {
             libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw mut size).cast(), &mut length)
         };
-        Self(Mutex::new((result == 0).then(|| (stream.as_raw_fd(), size))))
+        Self { connection: Mutex::new((result == 0).then(|| (stream.as_raw_fd(), size))), ..Self::default() }
     }
 
     /// The client is gone, or ended because what it was told did not fit anymore.
@@ -51,7 +58,7 @@ impl Backlog {
     /// client, and its windows would stay as long. Shutting the connection down is something to
     /// read. libwayland ends the client by itself, and may have an error to send still.
     pub fn disconnected(&self, reason: &DisconnectReason) {
-        let Some((connection, _)) = self.0.lock().unwrap().take() else { return };
+        let Some((connection, _)) = self.connection.lock().unwrap().take() else { return };
         if cfg!(not(feature = "bind-wayland-display")) && matches!(reason, DisconnectReason::ConnectionClosed) {
             // SAFETY: this takes any number. The descriptor is still open, see above. It fails if
             // the other end is gone, which is fine.
@@ -70,9 +77,30 @@ impl Backlog {
         self.has_unread(|size| size - size / FREE)
     }
 
+    /// Notes that the client was sent another file descriptor, and returns how many it may not
+    /// have read. The kernel does not tell about single messages, but whoever has an empty socket
+    /// has read them all.
+    pub fn count_descriptor(&self) -> usize {
+        self.forget_read_descriptors();
+        self.flushed_descriptors.load(Ordering::Relaxed) + self.new_descriptors.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Has to be called before every flush, for every client.
+    pub fn before_flush(&self) {
+        self.forget_read_descriptors();
+        self.flushed_descriptors.fetch_add(self.new_descriptors.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// Those of this turn stay, as an empty socket does not tell whether they were sent.
+    fn forget_read_descriptors(&self) {
+        if self.flushed_descriptors.load(Ordering::Relaxed) > 0 && !self.has_unread(|_| 0) {
+            self.flushed_descriptors.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Whether more than a part of the size of the socket is taken.
     fn has_unread(&self, part: impl Fn(libc::c_int) -> libc::c_int) -> bool {
-        let Some((connection, size)) = *self.0.lock().unwrap() else { return false };
+        let Some((connection, size)) = *self.connection.lock().unwrap() else { return false };
         let mut unread: libc::c_int = 0;
         // SAFETY: SIOCOUTQ, which is the same number as TIOCOUTQ, writes an int, and this one lives
         // for the call. The descriptor is that of the client, as `disconnected()` has not run.

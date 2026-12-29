@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use smithay::reexports::wayland_server::backend::protocol::Message;
 use smithay::reexports::wayland_server::backend::{ClientId, Handle, ObjectData, ObjectId};
 use smithay::reexports::wayland_server::protocol::{wl_region::WlRegion, wl_surface::WlSurface};
-use smithay::reexports::wayland_server::{DataInit, DisplayHandle, New, Resource};
+use smithay::reexports::wayland_server::{Client, DataInit, DisplayHandle, New, Resource};
 use smithay::utils::Rectangle;
 use smithay::wayland::compositor::{
     get_parent, with_states, with_surface_tree_upward, Cacheable, Damage, SurfaceAttributes, SurfaceData,
@@ -115,6 +115,16 @@ const UNMAP_PATIENCE: Duration = Duration::from_secs(1);
 /// subsurfaces than any is known to use. To remove as many takes about as long as a frame.
 pub const MAX_LISTED_OBJECTS: usize = 4096;
 
+/// How many file descriptors a client can be sent because it asked and leave unread: the keymap of
+/// every new keyboard, and the table of formats of every feedback object of linux-dmabuf. Linux
+/// limits those that were sent and not read yet per user, over all processes, to the open file
+/// limit of whoever sends one, which often is 1024. Beyond that every other client that is sent
+/// one stalls or is disconnected.
+///
+/// Clients make a keyboard or a few. Mesa asks for feedback once or twice per window, with EGL and
+/// with Vulkan, and waits for the answer each time, so windows do not add up.
+const MAX_UNREAD_DESCRIPTORS: usize = 128;
+
 /// How many configures of a toplevel or a popup can be without an answer when its client asks
 /// for something that leads to another one. smithay keeps all of them until they are answered.
 /// Clients answer within a frame or two, and one that is busy while the user resizes its window
@@ -150,6 +160,16 @@ pub fn end_client_of(display: &DisplayHandle, object: ObjectId, message: &str) {
     // away the wl_display. What counts is that the client goes, and the message.
     let id = wl_display.unwrap_or(object);
     handle.post_error(id, NO_MEMORY, CString::new(message).unwrap_or_default());
+}
+
+/// Counts a file descriptor a client was just sent because of a request on this object, and ends
+/// the client if it leaves too many unread. The number of objects does not tell: one that is
+/// destroyed leaves its descriptor behind. What the request creates has to be initialized.
+pub fn count_sent_descriptor(display: &DisplayHandle, client: &Client, object: &impl Resource) {
+    let Some(state) = client.get_data::<ClientState>() else { return };
+    if state.backlog.count_descriptor() > MAX_UNREAD_DESCRIPTORS {
+        end_client(display, object, "too many file descriptors that were not read");
+    }
 }
 
 /// Stands in for the data of an object until smithay sets it, or for good if the client is

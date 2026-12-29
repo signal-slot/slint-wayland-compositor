@@ -32,7 +32,7 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::dmabuf::{DmabufData, DmabufFeedbackData, DmabufGlobalData, DmabufParamsData, DmabufState};
 
-use crate::limits::{end_client, identify};
+use crate::limits::{count_sent_descriptor, end_client, identify};
 use crate::state::{ClientState, State};
 use crate::{nv12, pool_files};
 
@@ -340,6 +340,8 @@ impl Dispatch<ZwpLinuxDmabufV1, DmabufData> for State {
                 let object = data_init.init(id, SentOnce);
                 if let Some(feedback) = &state.dmabuf_feedback {
                     feedback.send(&object);
+                    // The table of formats is in a file.
+                    count_sent_descriptor(display, client, dmabuf);
                 }
             }
             other => {
@@ -460,7 +462,8 @@ pub mod tests {
         fn bind(&mut self, version: u32) -> (TestClient, u32, Vec<Message>) {
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
-            let client = self.display.handle().insert_client(server, Arc::new(ClientState::default())).unwrap();
+            let data = Arc::new(ClientState::new(&server));
+            let client = self.display.handle().insert_client(server, data).unwrap();
             let mut client = TestClient { stream, client };
 
             client.send(1, 1, &[REGISTRY], None);
@@ -477,15 +480,30 @@ pub mod tests {
 
         /// Has the requests handled and returns the answers to this client.
         fn dispatch(&mut self, client: &mut TestClient) -> Vec<Message> {
+            self.handle(client);
+            client.read()
+        }
+
+        /// Has the requests handled and the answers sent, which this client does not read yet.
+        fn handle(&mut self, client: &TestClient) {
             // libwayland reads once each time, and a message with a file descriptor ends that:
             // four planes and the request for a buffer take five times.
             for _ in 0..6 {
                 self.display.dispatch_clients(&mut self.state).unwrap();
             }
+            // As `State::note_full_sockets()` does. A client that was ended has no data.
+            if let Some(data) = client.client.get_data::<ClientState>() {
+                data.backlog.before_flush();
+            }
             self.display.flush_clients().unwrap();
+        }
+    }
+
+    impl TestClient {
+        fn read(&mut self) -> Vec<Message> {
             let mut bytes = Vec::new();
             // Ends with an error, as there is nothing more to read, or with the connection.
-            let _ = client.stream.read_to_end(&mut bytes);
+            let _ = self.stream.read_to_end(&mut bytes);
             let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
             let mut rest = &words[..];
             let mut messages = Vec::new();
@@ -496,9 +514,7 @@ pub mod tests {
             }
             messages
         }
-    }
 
-    impl TestClient {
         fn send(&self, object: u32, opcode: u32, args: &[u32], fd: Option<&OwnedFd>) {
             let size = 8 + 4 * args.len() as u32;
             let mut words = [&[object, size << 16 | opcode], args].concat();
@@ -1010,6 +1026,82 @@ pub mod tests {
             client.send(feedback, 0, &[], None);
         }
         assert_eq!(error(&server.dispatch(&mut client)), None);
+    }
+
+    /// Asks for feedback this often, for a surface or not, and destroys the objects if told so.
+    /// `next` is the first object that was not used before. All of it is sent at once.
+    fn ask_for_feedback(client: &TestClient, next: &mut u32, times: u32, surface: Option<u32>, destroy: bool) {
+        for _ in 0..times {
+            match surface {
+                Some(surface) => client.send(DMABUF, 3, &[*next, surface], None),
+                None => client.send(DMABUF, 2, &[*next], None),
+            }
+            if destroy {
+                client.send(*next, 0, &[], None);
+            }
+            *next += 1;
+        }
+    }
+
+    /// A surface of the client, which takes three objects.
+    fn make_surface(server: &mut Server, client: &mut TestClient, next: &mut u32) -> u32 {
+        let (registry, compositor, surface) = (*next, *next + 1, *next + 2);
+        *next += 3;
+        let interface: Vec<u32> =
+            b"wl_compositor\0\0\0".chunks(4).map(|c| u32::from_ne_bytes(c.try_into().unwrap())).collect();
+        // Another registry is told the globals once more.
+        client.send(1, 1, &[registry], None);
+        let globals = server.dispatch(client);
+        let global = globals.iter().find(|(_, _, args)| args[2..].starts_with(&interface)).expect("wl_compositor");
+        client.send(REGISTRY, 0, &[&[global.2[0], 14][..], &interface, &[4, compositor]].concat(), None);
+        client.send(compositor, 0, &[surface], None);
+        assert_eq!(error(&server.dispatch(client)), None);
+        surface
+    }
+
+    /// `MAX_UNREAD_DESCRIPTORS` in `crate::limits`. Every feedback comes with a file descriptor.
+    const MAX_UNREAD: u32 = 128;
+    const NO_MEMORY: u32 = 2;
+
+    #[test]
+    fn client_that_does_not_read_its_feedback_goes() {
+        for (of_a_surface, destroy) in [(false, false), (false, true), (true, false)] {
+            // At once, and with a flush in between, which the client does not read either.
+            for first in [MAX_UNREAD, 50] {
+                let mut server = Server::new();
+                let mut client = server.connect();
+                let mut other = server.connect();
+                let mut next = NEXT;
+                let surface = of_a_surface.then(|| make_surface(&mut server, &mut client, &mut next));
+
+                ask_for_feedback(&client, &mut next, first, surface, destroy);
+                server.handle(&client);
+                ask_for_feedback(&client, &mut next, MAX_UNREAD - first, surface, destroy);
+                server.handle(&client);
+                assert!(client.client.get_data::<ClientState>().is_some(), "{of_a_surface}, {destroy}, {first}");
+
+                ask_for_feedback(&client, &mut next, 1, surface, false);
+                let error = error(&server.dispatch(&mut client)).expect("an error");
+                // libwayland-server does not let the compositor name the wl_display.
+                let object = if cfg!(feature = "bind-wayland-display") { DMABUF } else { 1 };
+                assert_eq!(error, (object, NO_MEMORY), "{of_a_surface}, {destroy}, {first}");
+
+                other.send(DMABUF, 2, &[NEXT], None);
+                assert_eq!(server.dispatch(&mut other).last(), Some(&(NEXT, 0, vec![])));
+            }
+        }
+    }
+
+    #[test]
+    fn client_that_reads_its_feedback_can_ask_for_more() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let mut next = NEXT;
+        for _ in 0..4 {
+            ask_for_feedback(&client, &mut next, MAX_UNREAD, None, false);
+            let answer = server.dispatch(&mut client);
+            assert_eq!(answer.last(), Some(&(next - 1, 0, vec![])));
+        }
     }
 
     /// Adds two planes for 64x64 in NV12 with these halves of their modifier.

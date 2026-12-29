@@ -5039,6 +5039,8 @@ const TESTS: &[(&str, fn())] = &[
         hostile_sizes::subsurface_that_is_not_shown_changes_no_size_that_is_asked_for,
     ),
     ("hostile_objects_as_many_as_allowed_and_one_more", hostile_objects::as_many_as_allowed_and_one_more),
+    ("hostile_objects_keyboards_whose_keymaps_are_not_read", hostile_objects::keyboards_whose_keymaps_are_not_read),
+    ("hostile_objects_keyboards_whose_keymaps_are_read", hostile_objects::keyboards_whose_keymaps_are_read),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
     ("views_leave_the_shadow_outside", gaps::views_leave_the_shadow_outside),
