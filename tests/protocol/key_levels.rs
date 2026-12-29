@@ -17,8 +17,14 @@ const LEFT: &str = "\u{F702}";
 // Codes of `linux/input-event-codes.h`.
 const KEY_8: u32 = 9;
 const KEY_W: u32 = 17;
+const KEY_ENTER: u32 = 28;
+const KEY_LEFTCTRL: u32 = 29;
 const KEY_A: u32 = 30;
 const KEY_LEFTSHIFT: u32 = 42;
+const KEY_SPACE: u32 = 57;
+/// The key xkbcommon's keymaps have for nothing but AltGr.
+const KEY_LEVEL3: u32 = 84;
+const KEY_LEFT: u32 = 105;
 
 struct Typist {
     fixture: Fixture,
@@ -237,4 +243,35 @@ pub fn repeated_presses_and_released_keys() {
     assert_eq!(typist.log().len(), before);
     typist.keys(&[(",", true), (",", false)]);
     assert_eq!(typist.typed().down, []);
+}
+
+/// Shift with an arrow selects text. Whatever level a key that types nothing has in the
+/// keymap, what is held stays down around it.
+pub fn modifiers_stay_with_keys_and_shortcuts() {
+    for (modifier, code) in [(SHIFT, KEY_LEFTSHIFT), (ALT_GR, KEY_LEVEL3)] {
+        for (key, key_code) in [(LEFT, KEY_LEFT), (" ", KEY_SPACE), ("\n", KEY_ENTER)] {
+            let typist = Typist::new("");
+            typist.keys(&[(modifier, true), (key, true), (key, false), (modifier, false)]);
+            let expected = [(code, true), (key_code, true), (key_code, false), (code, false)];
+            assert_eq!(typist.log(), expected, "{modifier:?} {key:?}");
+        }
+    }
+    // Nor around a letter of a shortcut.
+    let typist = Typist::new("");
+    typist.keys(&[(CONTROL, true), (ALT_GR, true), ("a", true), ("a", false), (ALT_GR, false), (CONTROL, false)]);
+    let (control, level3) = (KEY_LEFTCTRL, KEY_LEVEL3);
+    let expected = [(control, true), (level3, true), (KEY_A, true), (KEY_A, false), (level3, false), (control, false)];
+    assert_eq!(typist.log(), expected);
+    // But an on-screen keyboard has no Shift down for Control and a symbol, which needs it.
+    let typist = Typist::new("");
+    typist.keys(&[(CONTROL, true), ("+", true), ("+", false), (CONTROL, false)]);
+    assert_eq!(typist.typed().shortcuts, [(true, true, xkb::keysyms::KEY_plus)]);
+}
+
+/// The Polish letters are on AltGr, and Caps Lock turns Shift around for them, too.
+pub fn caps_lock_and_letters_with_alt_gr() {
+    let caps = [(CAPS_LOCK, true), (CAPS_LOCK, false)];
+    let keys = [("ą", true), ("ą", false), ("Ą", true), ("Ą", false), ("€", true), ("€", false)];
+    check("pl", &keys, "ąĄ€");
+    check("pl", &[&caps[..], &keys].concat(), "ąĄ€");
 }

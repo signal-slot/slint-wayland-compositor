@@ -1,12 +1,12 @@
 //! What text-input-v3 and input-method-v2 promise and no other test would miss.
 
-use slint_wayland_compositor::{TextCursor, TextInput, TextInputPurpose};
+use slint_wayland_compositor::{TextCursor, TextInput, TextInputPurpose, Toplevel};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose};
 
 use crate::client::Client;
 use crate::{
     client_with_text_field, input_method_client, take_text_input, wait_for_input_method, wait_for_text_input, Fixture,
-    RED,
+    BLUE, BTN_LEFT, RED,
 };
 
 /// Has the text field of [`client_with_text_field`] say what is around its cursor.
@@ -235,4 +235,83 @@ pub fn unavailable_input_method_types_nothing() {
     fixture.settle();
     first.run(|state, _| state.input_methods[0].commit(1));
     take_text_input(&fixture, &client, &["commit yes", "preedit \"maybe\" 0 0", "done 1"]);
+}
+
+/// A client says that it is done with a text field after the keyboard has left, too. Text with a
+/// serial that is not the number of its commits is for a state it has left behind.
+pub fn commits_without_the_keyboard_count() {
+    let fixture = Fixture::new();
+    let (client, one) = client_with_text_field(&fixture);
+    fixture.compositor.set_minimized(one.id, true);
+    take_text_input(&fixture, &client, &["leave"]);
+    client.run(|state, _| {
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+    });
+    fixture.settle();
+
+    fixture.compositor.activate(one.id);
+    take_text_input(&fixture, &client, &["enter"]);
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    fixture.compositor.commit_text("a");
+    take_text_input(&fixture, &client, &["commit a", "done 3"]);
+}
+
+/// What came with a commit that is dropped is not typed with the next one either.
+pub fn dropped_input_method_commit_leaves_nothing() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+    surround(&fixture, &client, "abcd", 2, 2);
+    wait_for_input_method(
+        &fixture,
+        &typist,
+        &["surrounding \"abcd\" 2 2", "cause InputMethod", "type 0 Normal", "done"],
+    );
+
+    typist.run(|state, _| {
+        let input_method = &state.input_methods[0];
+        input_method.delete_surrounding_text(1, 1);
+        input_method.commit_string("old".into());
+        input_method.set_preedit_string("older".into(), 0, 0);
+        // For the text field as it was before it told its text.
+        input_method.commit(1);
+        input_method.commit(2);
+        input_method.commit_string("new".into());
+        input_method.commit(2);
+    });
+    take_text_input(&fixture, &client, &["done 2", "commit new", "done 2"]);
+}
+
+/// Like a popover with a shadow around it, which the UI places without that.
+pub fn text_input_in_a_popup_with_a_shadow() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    client.run(|state, qh| state.add_text_input(qh));
+    fixture.compositor.activate(toplevel.id);
+    fixture.compositor.pointer_motion(toplevel.id, 10.0, 10.0);
+    fixture.compositor.pointer_button(BTN_LEFT, true);
+    fixture.wait("the button", || client.log(|log| log.pointer.len() == 2));
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    client.run(|state, qh| {
+        state.grab_popups = true;
+        state.open_popup(qh, 30, 40, 100, 60, BLUE);
+    });
+    let popup = |t: &Toplevel| t.views.get(1).map(|view| (view.x, view.y));
+    fixture.wait_for_toplevel("one", |t| popup(t) == Some((30.0, 40.0)));
+    take_text_input(&fixture, &client, &["enter", "leave", "enter another surface"]);
+    client.run(|state, _| {
+        state.set_popup_geometry(7, 9, 80, 40);
+        state.text_inputs[0].enable();
+        state.text_inputs[0].set_cursor_rectangle(15, 16, 1, 10);
+        state.text_inputs[0].commit();
+    });
+    fixture.wait_for_toplevel("one", |t| popup(t) == Some((23.0, 31.0)));
+    let cursor = TextCursor { x: 38.0, y: 47.0, width: 1.0, height: 10.0 };
+    fixture.wait("the cursor", || fixture.text_input.borrow().cursor == Some(cursor));
 }

@@ -415,3 +415,21 @@ pub fn held_since_before_the_drag_stays_with_its_client() {
     assert_eq!(target.log(|log| log.drag.clone()), ["enter 50 60", "leave"]);
     assert!(target.log(|log| log.dropped.is_empty()));
 }
+
+/// The release of the Escape that gave up a drag never comes if the keyboard is taken from the
+/// UI first. The next Escape is a key like any other then.
+pub fn is_forgotten_when_the_keys_are_released() {
+    let scene = Scene::new();
+    let Scene { fixture, target, .. } = &scene;
+    let compositor = &fixture.compositor;
+    scene.give_keyboard_to_target();
+    compositor.key(ESCAPE, true);
+    scene.expect_given_up();
+    compositor.release_keys();
+    compositor.pointer_button(BTN_LEFT, false);
+
+    compositor.key(ESCAPE, true);
+    compositor.key(ESCAPE, false);
+    fixture.wait("the keys", || target.log(|log| log.keys.len() == 2));
+    assert_eq!(target.log(|log| log.keys.clone()), [(KEY_ESC, true), (KEY_ESC, false)]);
+}

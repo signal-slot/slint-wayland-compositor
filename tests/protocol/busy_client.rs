@@ -161,6 +161,26 @@ pub fn gets_what_was_scrolled_with_a_modifier_before_it_is_released() {
     });
 }
 
+/// The same when the user lets go of it.
+pub fn gets_what_was_scrolled_with_a_modifier_before_it_goes_up() {
+    let fixture = Fixture::new();
+    let compositor = &fixture.compositor;
+    let (client, _) = client_in_use(&fixture);
+    let busy = fixture.keep_busy(&client);
+    compositor.key(CONTROL, true);
+    many_times(|_| compositor.pointer_axis(0.0, -60.0));
+    compositor.key(CONTROL, false);
+
+    drop(busy);
+    let distance = MANY as f64 * 15.0;
+    fixture.wait("the scrolling", || client.log(|log| log.keys.len() == 2 && scrolled(&log.pointer) == distance));
+    client.log(|log| {
+        assert_eq!(log.keys, [(KEY_LEFTCTRL, true), (KEY_LEFTCTRL, false)]);
+        let (press, release) = (log.pointer_before_keys[0], log.pointer_before_keys[1]);
+        assert_eq!(scrolled(&log.pointer[press..release]), distance);
+    });
+}
+
 /// Keys the client is not told about do not make it get what is held back.
 pub fn survives_keys_that_repeat_or_go_elsewhere() {
     let fixture = Fixture::new();

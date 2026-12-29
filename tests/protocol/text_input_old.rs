@@ -693,3 +693,66 @@ pub fn hostile_values() {
     assert_eq!(told().toplevel, Some(toplevel.id));
     scene.expect_bystander_is_served();
 }
+
+/// Where a deletion begins is counted from the cursor, which can be at either end of the
+/// selection. And the cursor in preedit text that selects a part of it is at the end of that.
+pub fn counts_from_the_cursor() {
+    let fixture = Fixture::new();
+    let (client, _, object) = client_with_old_field(&fixture);
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 7 Normal", "done"]);
+    // "é" is selected, from its end.
+    say(&fixture, &client, &object, |object| object.set_surrounding_text("aéxb".into(), 3, 1));
+    let known = ["surrounding \"aéxb\" 3 1", "cause InputMethod", "type 7 Normal", "done"];
+    wait_for_input_method(&fixture, &typist, &known);
+    typist.run(|state, _| {
+        state.input_methods[0].delete_surrounding_text(1, 1);
+        state.input_methods[0].commit_string("q".into());
+        state.input_methods[0].set_preedit_string("xyz".into(), 1, 2);
+        state.input_methods[0].commit(2);
+    });
+    let expected = ["delete -3 4", "commit q serial 0", "styling 0 3", "cursor 2", "preedit \"xyz\" \"\" serial 0"];
+    take_text_input(&fixture, &client, &expected);
+}
+
+/// Of two text inputs that were activated for a window, the last one is typed into, also when the
+/// keyboard comes back.
+pub fn last_activated_comes_back() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
+    let objects = add_old(&fixture, &client, 2);
+    fixture.compositor.activate(toplevel.id);
+    fixture.wait("the keyboard", || client.log(|log| log.keyboard_focus));
+    activate(&client, &objects[0]);
+    activate(&client, &objects[1]);
+    take_text_input(&fixture, &client, &["enter", "leave", "enter"]);
+    fixture.compositor.set_minimized(toplevel.id, true);
+    take_text_input(&fixture, &client, &["leave"]);
+    fixture.compositor.activate(toplevel.id);
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    fixture.settle();
+    assert_eq!(client.log(|log| log.text_input.clone()), [(OLD + 1, "enter".to_string())]);
+}
+
+/// A client may go on to another text field by activating the text input again, without ending it
+/// before. What was typed is for the text field before that, and so is what was said about it.
+pub fn activated_again_in_the_same_turn() {
+    let fixture = Fixture::new();
+    let (client, _, object) = client_with_old_field(&fixture);
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 7 Normal", "done"]);
+    let input_method = ask(&fixture, &typist, |state| state.input_methods[0].clone());
+    let (seat, surface) = ask(&fixture, &client, |state| (state.seat().clone(), state.surface().clone()));
+    let typed = || {
+        input_method.commit_string("for the first".into());
+        input_method.commit(1);
+    };
+    let said = || {
+        object.set_content_type(ContentHint::Password, ContentPurpose::Password);
+        object.activate(&seat, &surface);
+    };
+    in_one_turn(&fixture, (&typist, typed), (&client, said));
+    take_text_input(&fixture, &client, &["commit for the first serial 0", "enter"]);
+    assert_eq!(fixture.text_input.borrow().purpose, TextInputPurpose::Normal);
+    assert!(!fixture.text_input.borrow().is_sensitive());
+}
