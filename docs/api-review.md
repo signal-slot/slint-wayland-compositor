@@ -992,6 +992,28 @@ than it varied from run to run. A client that came to the front committed again 
 configure that activated it, against 8 to 18 ms without the change. These are figures of that
 machine, not of a board.
 
+**What it is worth on boards** (2026-12-29, commit `8467f71`, Slint 1.19.0, launcher on Skia, full
+screen mode, `energy-monitor` in front, redrawing all the time like the demos behind it unless said
+otherwise). Minimized windows stand for what the property would give, as it takes over their pace;
+the property itself was not tried on a board.
+
+| STM32MP257F-DK (demos on Skia, 1280x720, ten entries) | Frames per second in front |
+|---|---|
+| Alone | 49 |
+| One demo in a background tab | 31 |
+| Two demos in background tabs | 30 |
+| The same two minimized | 47 |
+| The gallery behind, left on its start page, which draws by itself | 43.5 |
+
+On the reTerminal (demos on Skia with wgpu, nine entries), two demos in background tabs took the one
+in front from 60 to 56 frames per second at scale 1. No frames were lost with one demo, or at scale
+1.5. Against the same two minimized, two in background tabs cost 26 to 31 points of GPU load and
+about 0.9 of a CPU core, at both scales.
+
+Also for it: Qt 6.4 to 6.6 takes a window for hidden and stops drawing when a frame callback takes
+more than 100 ms (6.4.2 was tried, under `examples/minimal` on a virtual machine, with minimized
+windows), which is what one wants for a window that is not shown.
+
 Three other ways were tried or read. A launcher that minimizes its background tabs (tried) has an
 empty area when the front window closes, as `activate_next()` passes over minimized windows, can no
 longer tell them from those the user minimized, and closes their menus. The `xdg_toplevel` state
