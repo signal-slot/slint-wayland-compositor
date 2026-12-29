@@ -2032,6 +2032,18 @@ export component LauncherWindow inherits Window {
     changed menu-open => {
         Menus.open = root.menu-open;
     }
+    // The keyboard only goes by the windows that matter to it. A popup without a grab, as a tooltip, is not
+    // closed when its window is left, and a client that hangs never takes it away.
+    keyboard-menu-windows := VerticalLayout {
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: (toplevel.activated || toplevel.input-method) && toplevel.views[toplevel.views.length - 1].popup ? 1px : 0px;
+        }
+    }
+    property <bool> keyboard-menu-open: keyboard-menu-windows.preferred-height > 0;
     property <bool> no-keyboard-window: keyboard-windows.preferred-height == 0;
     changed no-keyboard-window => {
         if root.no-keyboard-window {
@@ -2361,7 +2373,7 @@ export component LauncherWindow inherits Window {
         width: min(root.width, max(560px, root.width - root.area-x));
         active-toplevel: round(active-window-high.preferred-height / 1px) * 65536
             + round(active-window-low.preferred-height / 1px);
-        popup-open: root.menu-open;
+        popup-open: root.keyboard-menu-open;
 
         DragShield {
             enabled: keyboard.shown;
