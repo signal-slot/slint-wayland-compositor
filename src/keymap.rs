@@ -22,6 +22,9 @@ pub struct KeyLocation {
 pub struct Keymap {
     keymap: xkb::Keymap,
     by_keysym: HashMap<u32, KeyLocation>,
+    /// By character, as layouts name many of them by another keysym than
+    /// `xkb::utf32_to_keysym()` does, like U0627 for Arabic_alef.
+    by_char: HashMap<char, KeyLocation>,
 }
 
 /// A Slint key event resolved against the keymap.
@@ -56,26 +59,46 @@ impl Keymap {
                 || matches!(name, "TLDE" | "BKSL" | "SPCE")
                 || (name.len() == 4 && ["AE", "AD", "AC", "AB"].iter().any(|row| name.starts_with(row)));
             for level in 0..keymap.num_levels_for_key(keycode, 0).min(4) {
-                for sym in keymap.key_get_syms_by_level(keycode, 0, level) {
-                    // A keymap has keys for some characters that keyboards lack, like the
-                    // parentheses of a keypad or a dollar key. Those only count for what no other
-                    // key has. Slint may tell the release of a key as another of its characters,
-                    // which has to lead to the same key.
-                    //
-                    // Not so for keys like Menu or Delete, and Space: State::key() adds no Shift
-                    // or AltGr for them, so their lowest level wins, whatever key that is on.
-                    let character = !matches!(xkb::keysym_to_utf32(*sym), 0..=0x20 | 0x7f);
-                    let rank = (character && !typing, character && level >= 2, character && extra, level, raw);
-                    found.push((rank, sym.raw(), KeyLocation { keycode, level }));
-                }
+                // A key that types several characters at once is the key of none of them.
+                let [sym] = keymap.key_get_syms_by_level(keycode, 0, level) else { continue };
+                // A keymap has keys for some characters that keyboards lack, like the
+                // parentheses of a keypad or a dollar key. Those only count for what no other
+                // key has. Slint may tell the release of a key as another of its characters,
+                // which has to lead to the same key.
+                //
+                // Not so for keys like Menu or Delete, and Space: State::key() adds no Shift
+                // or AltGr for them, so their lowest level wins, whatever key that is on.
+                let character = !matches!(xkb::keysym_to_utf32(*sym), 0..=0x20 | 0x7f);
+                let rank = (character && !typing, character && level >= 2, character && extra, level, raw);
+                found.push((rank, sym.raw(), KeyLocation { keycode, level }));
             }
         }
         found.sort_by_key(|(rank, ..)| *rank);
-        let mut by_keysym = HashMap::new();
+        let mut this = Self { keymap, by_keysym: HashMap::new(), by_char: HashMap::new() };
         for (_, keysym, location) in found {
-            by_keysym.entry(keysym).or_insert(location);
+            this.by_keysym.entry(keysym).or_insert(location);
+            if let Some(ch @ '!'..) = char::from_u32(xkb::keysym_to_utf32(keysym.into())) {
+                if this.types_its_level(location) {
+                    this.by_char.entry(ch).or_insert(location);
+                }
+            }
         }
-        Some(Self { keymap, by_keysym })
+        Some(this)
+    }
+
+    /// Whether a key is at its level with the Shift and AltGr that State::key() has down for it.
+    /// The digits of most keypads need Num Lock instead, and with Shift the client gets an arrow or
+    /// the like.
+    fn types_its_level(&self, location: KeyLocation) -> bool {
+        let mask = |name: &str, set: bool| match self.keymap.mod_get_index(name) {
+            index if set && index < 32 => 1 << index,
+            _ => 0,
+        };
+        let shift = mask(xkb::MOD_NAME_SHIFT, self.wants_shift(location, false));
+        let level3 = mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
+        let mut state = xkb::State::new(&self.keymap);
+        state.update_mask(shift | level3, 0, 0, 0, 0, 0);
+        state.key_get_level(location.keycode, 0) == location.level
     }
 
     pub fn is_shift(&self, keycode: Keycode) -> bool {
@@ -128,18 +151,17 @@ impl Keymap {
             // Composed text (for example from an input method) has no key.
             return None;
         }
-        let (keysym, printable) = match special_keysym(ch) {
-            Some(keysym) => (keysym, false),
+        let (location, printable) = match special_keysym(ch) {
+            Some(keysym) => (self.by_keysym.get(&keysym), false),
             // Control+letter as a control character, as far as no special key claims it.
-            None if matches!(ch, '\u{0001}'..='\u{001a}') => (xkb::utf32_to_keysym(ch as u32 + 0x60).raw(), false),
+            None if matches!(ch, '\u{0001}'..='\u{001a}') => (self.by_char.get(&char::from(ch as u8 + 0x60)), false),
             // Slint's linuxkms backend reports keys it has no name for as NUL. 0x1c to 0x1f would
             // be Control with \ ] ^ _, which no backend of Slint 1.19 sends as such: they send the
             // character of the key.
             None if ch < ' ' => return None,
-            None => (xkb::utf32_to_keysym(ch as u32).raw(), true),
+            None => (self.by_char.get(&ch), true),
         };
-        let location = *self.by_keysym.get(&keysym)?;
-        Some(ResolvedKey { location, printable })
+        Some(ResolvedKey { location: *location?, printable })
     }
 }
 
@@ -284,6 +306,22 @@ mod tests {
         for text in ["", "\0", " ", "\n", "\u{1}", "\u{10}", "\u{13}", "\u{7f}", "\u{F700}", "ab"] {
             assert!(!is_character(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn characters_the_layout_names_by_another_keysym() {
+        // U0627 in the Urdu layout is what libxkbcommon calls Arabic_alef, U2019 in the Ukrainian
+        // one rightsinglequotemark and U2116 in the Georgian one numerosign.
+        for (layout, ch, key) in [("pk", '\u{627}', (30, 0)), ("ua", '\u{2019}', (3, 3)), ("ge", '\u{2116}', (5, 2))] {
+            assert_eq!(key_of(layout, ch), Some(key), "{layout} {ch:?}");
+        }
+    }
+
+    #[test]
+    fn what_needs_num_lock_is_no_key_of_a_character() {
+        // The Armenian layout has no digits but those of the keypad, which Shift does not give.
+        assert_eq!(key_of("am", '1'), None);
+        assert_eq!(key_of("us", '1'), Some((2, 0)));
     }
 
     #[test]
