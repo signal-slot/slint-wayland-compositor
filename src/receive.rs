@@ -644,6 +644,10 @@ struct Chosen {
     left: bool,
     /// The target got the drop, and the source waits to hear what became of it.
     dropped: bool,
+    /// The target takes one of the types, as far as smithay knows: it counts what was not answered yet
+    /// as accepted.
+    accepted: bool,
+    /// The source was told that the target has finished, and is to hear nothing after that.
     finished: bool,
 }
 
@@ -657,7 +661,14 @@ struct HeldAction {
 
 impl DragActions {
     fn new(source: WlDataSource) -> Self {
-        let chosen = Chosen { told: DndAction::empty(), held: None, left: false, dropped: false, finished: false };
+        let chosen = Chosen {
+            told: DndAction::empty(),
+            held: None,
+            left: false,
+            dropped: false,
+            accepted: true,
+            finished: false,
+        };
         Self { source, chosen: Mutex::new(chosen) }
     }
 
@@ -696,7 +707,8 @@ impl DragActions {
         let allowed = with_source_metadata(&self.source, |source| source.dnd_action).unwrap_or(DndAction::empty());
         let action = state.action_choice(allowed & actions, preferred);
         let mut chosen = self.chosen.lock().unwrap();
-        if chosen.left {
+        // smithay would tell the source of an action even after the target has finished.
+        if chosen.left || chosen.finished {
             return None;
         }
         chosen.held = None;
@@ -722,12 +734,24 @@ impl DragActions {
         held.offer.request(handle, state, held.client, held.request);
     }
 
+    /// Takes note of the type the target takes, before smithay hears of it.
+    fn accept(&self, mime_type: Option<&String>) {
+        let has = |mime_type| with_source_metadata(&self.source, |source| source.mime_types.contains(mime_type));
+        self.chosen.lock().unwrap().accepted = mime_type.is_some_and(|mime_type| has(mime_type).unwrap_or(false));
+    }
+
     /// To be called before smithay hears that the target has finished. The source has to know the
     /// action by then, whether it reads or not. It is only once that this goes beyond the limit.
+    ///
+    /// Without a drop, a type or an action, finishing is an error that ends the target. smithay tells
+    /// the source nothing then, so it still waits, for [`DragActions::offer_gone`].
     fn finish(&self, handle: &Handle, state: &mut State) {
-        if !std::mem::replace(&mut self.chosen.lock().unwrap().finished, true) {
-            self.tell_held(handle, state);
+        if self.chosen.lock().unwrap().finished {
+            return;
         }
+        self.tell_held(handle, state);
+        let mut chosen = self.chosen.lock().unwrap();
+        chosen.finished = chosen.dropped && chosen.accepted && !chosen.told.is_empty();
     }
 
     fn leave(&self) {
@@ -737,7 +761,7 @@ impl DragActions {
     }
 
     /// To be called when an offer of this client was destroyed. smithay tells the source that nothing
-    /// comes of the drop if the client asks for that, but not if it disconnects.
+    /// comes of the drop if the client asks for that, but not if it disconnects or is ended for an error.
     fn offer_gone(&self, client: &ClientId) {
         let mut chosen = self.chosen.lock().unwrap();
         let is_waiting = std::mem::take(&mut chosen.dropped) && !chosen.finished;
@@ -868,7 +892,11 @@ impl ObjectData<State> for CheckedOffer {
         let is_answer = request.sender_id.interface().name == WlDataOffer::interface().name
             && request.opcode == wl_data_offer::REQ_ACCEPT_OPCODE;
         if let (true, Some(Argument::Str(mime_type))) = (is_answer, request.args.get(1)) {
-            let mime_type = mime_type.as_ref().and_then(|mime_type| mime_type.to_str().ok()).map(String::from);
+            // Like smithay reads it.
+            let mime_type = mime_type.as_ref().map(|mime_type| mime_type.to_string_lossy().into_owned());
+            if let Some(drag) = &self.drag {
+                drag.accept(mime_type.as_ref());
+            }
             state.offers.accepted(handle, &request.sender_id, mime_type);
         }
         self.offer.clone().request(handle, state, client, request)
