@@ -548,6 +548,33 @@ fn when_window_is_sized<C: slint::ComponentHandle + 'static>(
     timer
 }
 
+/// Prints whether clients can use GPU buffers, as soon as that is known.
+///
+/// The answer comes with the first frame, which on a slow start under Wayland can be after the
+/// timer has asked for the first time: it asks until the answer changes. With some renderers that
+/// never happens, so the tenth answer is printed whatever it is. Waiting ends when the returned
+/// timer is dropped.
+fn report_gpu_buffers(compositor: &slint_wayland_compositor::Compositor) -> std::rc::Rc<slint::Timer> {
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let not_yet = compositor.gpu_buffers_unavailable_reason();
+    let (compositor, weak, mut tries) = (compositor.clone(), std::rc::Rc::downgrade(&timer), 0);
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(2), move || {
+        let reason = compositor.gpu_buffers_unavailable_reason();
+        tries += 1;
+        if reason == not_yet && tries < 10 {
+            return;
+        }
+        if let Some(timer) = weak.upgrade() {
+            timer.stop();
+        }
+        match reason {
+            None => eprintln!("Clients can use GPU buffers"),
+            Some(reason) => eprintln!("Clients have to use shared memory: {reason}"),
+        }
+    });
+    timer
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Before the window opens: a mistake on the command line ends the program right away.
     let arguments = parse_arguments(std::env::args().skip(1)).unwrap_or_else(|error| {
@@ -566,16 +593,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CATALOG.iter().filter_map(|entry| find_binary(entry.binary, &search_dirs).map(|path| (entry, path))).collect();
 
     let ui = LauncherWindow::new()?;
+    // On Wayland the window has no name for the compositor around it otherwise.
+    slint::set_xdg_app_id(env!("CARGO_PKG_NAME"))?;
     let compositor = slint_wayland_compositor::Compositor::new()?;
     compositor.bind(&ui);
 
-    let status = compositor.clone();
-    slint::Timer::single_shot(std::time::Duration::from_secs(2), move || {
-        match status.gpu_buffers_unavailable_reason() {
-            None => eprintln!("Clients can use GPU buffers"),
-            Some(reason) => eprintln!("Clients have to use shared memory: {reason}"),
-        }
-    });
+    let _reporting = report_gpu_buffers(&compositor);
 
     let launcher = ui.global::<Launcher>();
     launcher.set_entries(ModelRc::new(
