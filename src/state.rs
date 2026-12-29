@@ -607,6 +607,10 @@ pub struct State {
     pub dmabuf_feedback: Option<DmabufFeedback>,
     /// It was printed why there are no dmabufs.
     dmabufs_reported: bool,
+    /// Whether clients are offered dmabufs in NV12, or why not.
+    pub nv12_in_dmabufs: Result<(), String>,
+    /// It was printed why only NV12 is missing.
+    nv12_reported: bool,
     /// Present while Slint renders in a way that can show buffers on the GPU.
     importer: Option<GpuImporter>,
     /// Why clients cannot hand over buffers on the GPU.
@@ -857,6 +861,8 @@ impl State {
             dmabuf_global: None,
             dmabuf_feedback: None,
             dmabufs_reported: false,
+            nv12_in_dmabufs: Err("Slint has not started to render".into()),
+            nv12_reported: false,
             importer: None,
             gpu_unavailable: Some("Slint has not started to render".into()),
             rendering: false,
@@ -2232,7 +2238,12 @@ impl State {
             }
         };
 
-        let dmabuf = importer.dmabuf_support().and_then(|(device, formats)| self.offer_dmabufs(device, formats));
+        let dmabuf = importer.dmabuf_support().and_then(|support| {
+            self.offer_dmabufs(support.device, support.formats)?;
+            Ok(support.nv12)
+        });
+        self.nv12_in_dmabufs = dmabuf.clone().flatten();
+        let dmabuf = dmabuf.map(|_| ());
         let driver = importer.bind_wayland_display(&self.display_handle);
         if let Some(message) = self.note_gpu_support(dmabuf, driver) {
             eprintln!("slint-wayland-compositor: {message}");
@@ -2242,19 +2253,30 @@ impl State {
     }
 
     /// Notes whether clients can hand over buffers on the GPU in one of the two ways. Returns what is
-    /// to be printed, once: `gpu_unavailable` tells only if they can in neither.
+    /// to be printed, once: `gpu_unavailable` tells only if they can in neither, and nothing else tells
+    /// of what is missing beside something that works. [`Self::nv12_in_dmabufs`] has to be known before.
+    ///
+    /// Where NV12 is all that is offered and the driver has no protocol, this counts as buffers on the
+    /// GPU, as clients can use them for video then. Those that draw in RGB use shared memory all the same.
     pub fn note_gpu_support(&mut self, dmabuf: Result<(), String>, driver: Result<(), String>) -> Option<String> {
         let (unavailable, message) = match (dmabuf, driver) {
             (Err(dmabuf), Err(driver)) => {
                 (Some(format!("no dmabufs ({dmabuf}), no protocol of the driver ({driver})")), None)
             }
             (Err(dmabuf), Ok(())) if !self.dmabufs_reported => {
+                self.dmabufs_reported = true;
                 (None, Some(format!("clients cannot use linux-dmabuf, only the protocol of the driver: {dmabuf}")))
             }
-            _ => (None, None),
+            (Ok(()), _) => {
+                let missing = self.nv12_in_dmabufs.as_ref().err().filter(|_| !self.nv12_reported);
+                let message =
+                    missing.map(|reason| format!("clients cannot use linux-dmabuf for video (NV12): {reason}"));
+                self.nv12_reported |= message.is_some();
+                (None, message)
+            }
+            (Err(_), Ok(())) => (None, None),
         };
         self.gpu_unavailable = unavailable;
-        self.dmabufs_reported |= message.is_some();
         message
     }
 
@@ -2336,6 +2358,7 @@ impl State {
     pub fn rendering_teardown(&mut self) {
         // Until the next frame, if there is one.
         self.follows_rendering = false;
+        self.nv12_in_dmabufs = Err("Slint has stopped to render".into());
         if let Some(global) = self.dmabuf_global.take() {
             self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
         }

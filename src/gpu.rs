@@ -9,7 +9,8 @@
 //!
 //! - as dmabufs, with the linux-dmabuf protocol, which is what Mesa does,
 //! - with a protocol private to the driver, which the EGL of the compositor has to provide
-//!   (`EGL_WL_bind_wayland_display`). The drivers of Vivante GPUs work only this way.
+//!   (`EGL_WL_bind_wayland_display`). Programs that draw with the drivers of Vivante GPUs use only
+//!   this; dmabufs are for video there.
 //!
 //! Slint shows a texture whole and the way it is. For a surface that shows a part of its buffer,
 //! or one that is turned or flipped, what is to be seen is drawn into a texture of our own, see
@@ -28,6 +29,7 @@ use std::sync::{Mutex, PoisonError};
 
 use slint::{BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin, Image};
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags, WeakDmabuf};
+use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::{Buffer, Format, Fourcc, Modifier};
 use smithay::backend::egl::{ffi as egl_ffi, EGLDevice, EGLDisplay};
 use smithay::backend::renderer::gles::ffi as gl;
@@ -43,7 +45,7 @@ use smithay::wayland::dmabuf::get_dmabuf;
 
 use crate::buffer::GpuPart;
 use crate::gpu_pass::{self, Matrix, Nv12Source, Pass, Targets};
-use crate::{nv12, RefusalReason};
+use crate::{egl_planes, nv12, RefusalReason};
 
 pub type EglImage = egl_ffi::egl::types::EGLImage;
 
@@ -51,22 +53,73 @@ pub type EglImage = egl_ffi::egl::types::EGLImage;
 /// plane with four bytes per pixel, which [`has_memory`] relies on.
 const FORMATS: [Fourcc; 4] = [Fourcc::Argb8888, Fourcc::Xrgb8888, Fourcc::Abgr8888, Fourcc::Xbgr8888];
 
-/// The dmabuf formats to offer, of those the driver can import, or why there are none. They depend on
-/// whether it `names_device`.
+/// Video, with the one modifier [`nv12::layout`] takes. It is not in [`FORMATS`], as it has two planes.
+const NV12: Format = Format { code: Fourcc::Nv12, modifier: Modifier::Linear };
+
+/// The dmabuf formats to offer, or why there are none: those in RGB that the driver can import, which
+/// depend on whether it `names_device`, and [`NV12`] if that can be shown, see [`Nv12Facts`].
 ///
-/// Drivers that do not are known to have a protocol of their own, which clients that draw with them
+/// What the driver says about NV12 does not count, as only its planes are imported. smithay also adds
+/// [`Modifier::Invalid`] to every format of the driver, and a client that took that would be refused.
+///
+/// Drivers that do not name it are known to have a protocol of their own, which clients that draw with them
 /// use whatever is offered here. RGB dmabufs are left out there: programs that would turn to them have
 /// shared memory otherwise, where translucent content and an opaque region are shown right, which
 /// buffers on the GPU are not. That was tried with the driver of a Vivante GPU.
-fn offered_formats(names_device: bool, importable: impl Iterator<Item = Format>) -> Result<Vec<Format>, String> {
-    if !names_device {
-        return Err("the driver does not name its device, without which no format is offered".into());
+fn offered_formats(
+    names_device: bool,
+    importable: impl Iterator<Item = Format>,
+    nv12: &Result<(), String>,
+) -> Result<Vec<Format>, String> {
+    let rgb = importable.filter(|format| names_device && FORMATS.contains(&format.code));
+    let formats: Vec<Format> = rgb.chain(nv12.is_ok().then_some(NV12)).collect();
+    match nv12 {
+        _ if !formats.is_empty() => Ok(formats),
+        Err(reason) if !names_device => Err(format!(
+            "the driver does not name its device, without which only video (NV12) is offered, and that cannot be \
+             shown: {reason}"
+        )),
+        _ => Err("the GPU cannot import dmabufs".into()),
     }
-    let formats: Vec<Format> = importable.filter(|format| FORMATS.contains(&format.code)).collect();
-    if formats.is_empty() {
-        return Err("the GPU cannot import dmabufs".into());
+}
+
+/// What has to be known to tell whether NV12 can be shown.
+struct Nv12Facts<'a> {
+    /// What [`egl_planes::can_import_planes`] says.
+    planes: Result<(), String>,
+    /// The formats EGL can make ordinary textures of, which are not those that are external only.
+    textures: &'a FormatSet,
+    /// Whether both planes of a buffer of our own became textures. `None` if there is no such buffer.
+    trial: Option<Result<(), String>>,
+    /// Whether the driver takes the program that converts it.
+    program: Result<(), String>,
+}
+
+impl Nv12Facts<'_> {
+    /// Whether NV12 can be shown, or why not. A client that was offered it in vain shows no video,
+    /// where it would have used another format.
+    fn check(self) -> Result<(), String> {
+        self.planes?;
+        for (code, plane) in [(Fourcc::R8, "luma"), (Fourcc::Gr88, "chroma")] {
+            if !self.textures.contains(&Format { code, modifier: Modifier::Linear }) {
+                return Err(format!("EGL makes no ordinary texture of linear {code:?}, the format of its {plane}"));
+            }
+        }
+        // The formats that are listed prove nothing: Mesa's llvmpipe can list both and refuse all dmabufs.
+        self.trial.unwrap_or(Ok(()))?;
+        self.program
     }
-    Ok(formats)
+}
+
+/// What to tell clients about dmabufs.
+#[derive(Debug, PartialEq)]
+pub struct DmabufSupport {
+    /// The device to render on, so that nothing has to be copied, if the driver names it.
+    pub device: Option<libc::dev_t>,
+    /// The formats and modifiers that can be shown.
+    pub formats: Vec<Format>,
+    /// Whether [`NV12`] is one of them, or why not.
+    pub nv12: Result<(), String>,
 }
 
 /// Whether OpenGL draws on the CPU, by what it says for `GL_RENDERER`.
@@ -601,6 +654,23 @@ pub fn stand_in_for_destroyed<D>(
     );
 }
 
+/// The pass of a [`GpuImporter`], made if there is none yet, with what converts NV12 if that `is_nv12`.
+///
+/// # Safety
+///
+/// The context the importer was made in has to be current, and the pass may only be dropped while it is.
+unsafe fn ready_pass<'a>(
+    pass: &'a OnceCell<Result<Pass, String>>,
+    gl: &gl::Gles2,
+    is_nv12: bool,
+) -> Result<&'a Pass, String> {
+    let pass = pass.get_or_init(|| Pass::new(gl.clone())).as_ref().map_err(String::clone)?;
+    if is_nv12 {
+        pass.prepare_nv12()?;
+    }
+    Ok(pass)
+}
+
 impl GpuImporter {
     /// Looks at the OpenGL context that is current.
     ///
@@ -678,10 +748,9 @@ impl GpuImporter {
         unsafe { egl_ffi::egl::GetCurrentContext() == self.context }
     }
 
-    /// What to tell clients about dmabufs: the device to render on, so that nothing has to
-    /// be copied, if the driver names it, and the formats and modifiers that can be shown.
-    /// The OpenGL context has to be current.
-    pub fn dmabuf_support(&self) -> Result<(Option<libc::dev_t>, Vec<Format>), String> {
+    /// What to tell clients about dmabufs, or why they cannot use any. The OpenGL context has to be
+    /// current.
+    pub fn dmabuf_support(&self) -> Result<DmabufSupport, String> {
         let device = self.device();
         let node = device.as_ref().and_then(|device| device.try_get_render_node().ok().flatten());
         let device_is_software = device.as_ref().is_some_and(EGLDevice::is_software);
@@ -689,8 +758,58 @@ impl GpuImporter {
         if is_software {
             return Err("Slint renders in software".into());
         }
-        let formats = offered_formats(node.is_some(), self.egl.dmabuf_texture_formats().iter().copied())?;
-        Ok((node.map(|node| node.dev_id()), formats))
+        let nv12 = self.nv12_support();
+        let formats = offered_formats(node.is_some(), self.egl.dmabuf_texture_formats().iter().copied(), &nv12)?;
+        Ok(DmabufSupport { device: node.map(|node| node.dev_id()), formats, nv12 })
+    }
+
+    /// Whether NV12 can be shown, or why not. The OpenGL context has to be current.
+    fn nv12_support(&self) -> Result<(), String> {
+        let facts = Nv12Facts {
+            planes: egl_planes::can_import_planes(&self.egl),
+            // What smithay calls render formats is what is not external only. The pass reads the planes
+            // as `GL_TEXTURE_2D`, which those would not be.
+            textures: self.egl.dmabuf_render_formats(),
+            trial: self.try_nv12(),
+            // SAFETY: the context is current.
+            program: unsafe { ready_pass(&self.pass, &self.gl, true) }.map(|_| ()),
+        };
+        facts.check()
+    }
+
+    /// Imports a buffer of our own in NV12 and makes textures of its planes, or tells what fails. The
+    /// driver may take the memory of one device and not of another, so one that works is enough.
+    ///
+    /// `None` if there is no memory to try it with, which takes permissions the compositor need not
+    /// have. Nothing is drawn: llvmpipe crashes when it reads memory of a foreign device that it had
+    /// imported without an error. The OpenGL context has to be current.
+    fn try_nv12(&self) -> Option<Result<(), String>> {
+        // Rows and a beginning of chroma that suit every driver known, and memory to spare.
+        const SIDE: i32 = 64;
+        const STRIDE: u32 = 256;
+        const CHROMA: u32 = STRIDE * SIDE as u32;
+
+        let mut result = None;
+        for file in egl_planes::small_dmabufs(2 * u64::from(CHROMA)) {
+            let Ok(second) = file.try_clone() else { continue };
+            let mut dmabuf = Dmabuf::builder((SIDE, SIDE), NV12.code, NV12.modifier, DmabufFlags::empty());
+            dmabuf.add_plane(file, 0, 0, STRIDE);
+            dmabuf.add_plane(second, 1, CHROMA, STRIDE);
+            let Some(dmabuf) = dmabuf.build() else { continue };
+            let tried = self.import_planes(&dmabuf).and_then(|images| {
+                let textures = self.nv12_textures(images);
+                self.destroy_image(images);
+                let textures = textures.ok_or("OpenGL makes no texture of a plane of a dmabuf")?;
+                // SAFETY: the context is current, and nothing has seen these.
+                unsafe { self.gl.DeleteTextures(2, textures.map(NonZeroU32::get).as_ptr()) };
+                Ok(())
+            });
+            if tried.is_ok() {
+                return Some(tried);
+            }
+            result = Some(tried);
+        }
+        result
     }
 
     /// The device of the EGL display, if the driver names it.
@@ -740,30 +859,22 @@ impl GpuImporter {
     pub fn check_dmabuf(&self, dmabuf: &Dmabuf) -> Result<DmabufImages, Option<RefusalReason>> {
         self.count.admit_dmabuf(dmabuf)?;
         if dmabuf.format().code == Fourcc::Nv12 {
-            return self.import_planes(dmabuf).ok_or(None);
+            return self.import_planes(dmabuf).map_err(|_| None);
         }
         self.egl.create_image_from_dmabuf(dmabuf).map(DmabufImages::Rgb).map_err(|_| None)
     }
 
-    /// Both planes of an NV12 dmabuf, or nothing.
-    fn import_planes(&self, dmabuf: &Dmabuf) -> Option<DmabufImages> {
-        let nv12::Layout { luma, chroma } = nv12::layout(dmabuf).ok()?;
-        let luma = self.import_plane(&luma, Fourcc::R8)?;
-        let Some(chroma) = self.import_plane(&chroma, Fourcc::Gr88) else {
-            self.destroy_image(DmabufImages::Rgb(luma));
-            return None;
-        };
-        Some(DmabufImages::Nv12 { luma, chroma })
-    }
-
-    /// A plane as a picture of its own. smithay takes only whole dmabufs, which own their file
-    /// descriptors, so this has one of its own until EGL has seen it.
-    fn import_plane(&self, plane: &nv12::Plane, format: Fourcc) -> Option<EglImage> {
-        let handle = plane.handle.try_clone_to_owned().ok()?;
-        let size = (i32::try_from(plane.width).ok()?, i32::try_from(plane.height).ok()?);
-        let mut dmabuf = Dmabuf::builder(size, format, Modifier::Linear, DmabufFlags::empty());
-        dmabuf.add_plane(handle, 0, plane.offset, plane.stride);
-        self.egl.create_image_from_dmabuf(&dmabuf.build()?).ok()
+    /// Both planes of an NV12 dmabuf, or why it is not taken.
+    fn import_planes(&self, dmabuf: &Dmabuf) -> Result<DmabufImages, String> {
+        let layout = nv12::layout(dmabuf).map_err(|refusal| format!("not a buffer that can be shown: {refusal:?}"))?;
+        let luma = egl_planes::import_plane(&self.egl, &layout.luma, Fourcc::R8)?;
+        match egl_planes::import_plane(&self.egl, &layout.chroma, Fourcc::Gr88) {
+            Ok(chroma) => Ok(DmabufImages::Nv12 { luma, chroma }),
+            Err(error) => {
+                self.destroy_image(DmabufImages::Rgb(luma));
+                Err(error)
+            }
+        }
     }
 
     /// Sets how much memory the buffers and the copies may take, at four bytes per pixel.
@@ -801,7 +912,7 @@ impl GpuImporter {
         let Self { reader, driver_buffers, count, .. } = self;
         driver_buffers.hold(count, &buffer.id(), || {
             let contents = reader.as_ref()?.egl_buffer_contents(buffer).ok()?;
-            // Video formats would need a shader of their own to be shown.
+            // Video is not shown: what converts NV12 is for dmabufs.
             if !matches!(contents.format, Format::RGB | Format::RGBA) {
                 return None;
             }
@@ -883,19 +994,15 @@ impl GpuImporter {
 
         if let Some(dmabuf) = get_dmabuf(buffer).ok().filter(|_| !stands_in) {
             let (size, y_inverted) = (dmabuf.size(), dmabuf.y_inverted());
-            return match *self.dmabuf_images.get(id)? {
+            let images = *self.dmabuf_images.get(id)?;
+            return match images {
                 DmabufImages::Rgb(egl_image) => {
                     let opaque = matches!(dmabuf.format().code, Fourcc::Xrgb8888 | Fourcc::Xbgr8888);
                     self.texture(egl_image, size.w, size.h, y_inverted, opaque)
                 }
-                DmabufImages::Nv12 { luma, chroma } => {
+                DmabufImages::Nv12 { .. } => {
                     let size = (u32::try_from(size.w).ok()?, u32::try_from(size.h).ok()?);
-                    let luma = self.gl_texture(luma, false)?;
-                    let Some(chroma) = self.gl_texture(chroma, false) else {
-                        // SAFETY: the context is current, and nothing has seen this one.
-                        unsafe { self.gl.DeleteTextures(1, &luma.get()) };
-                        return None;
-                    };
+                    let [luma, chroma] = self.nv12_textures(images)?;
                     Some(Texture { content: Content::Nv12 { luma, chroma }, size, y_inverted })
                 }
             };
@@ -914,6 +1021,18 @@ impl GpuImporter {
 
         #[cfg(not(feature = "bind-wayland-display"))]
         None
+    }
+
+    /// The textures of both planes of NV12, luma first, or none.
+    fn nv12_textures(&self, images: DmabufImages) -> Option<[NonZeroU32; 2]> {
+        let DmabufImages::Nv12 { luma, chroma } = images else { return None };
+        let luma = self.gl_texture(luma, false)?;
+        let Some(chroma) = self.gl_texture(chroma, false) else {
+            // SAFETY: the context is current, and nothing has seen this one.
+            unsafe { self.gl.DeleteTextures(1, &luma.get()) };
+            return None;
+        };
+        Some([luma, chroma])
     }
 
     /// The texture and the image of a buffer with one plane. `opaque` is that of
@@ -1001,12 +1120,9 @@ impl GpuImporter {
         let (width, height) = part.size();
         let (size, corners) = (texture.size, part.corners(texture.y_inverted));
         let is_nv12 = matches!(texture.content, Content::Nv12 { .. });
-        // SAFETY: the context is current, and `drop()` leaves the pass alone if it is not then.
-        let pass = pass.get_or_init(|| unsafe { Pass::new(gl.clone()) }).as_ref().map_err(String::clone);
         // Before anything is reserved: what cannot be drawn does not lack room.
-        // SAFETY: the context is current.
-        let pass = pass.and_then(|pass| if is_nv12 { unsafe { pass.prepare_nv12() }.map(|()| pass) } else { Ok(pass) });
-        let drawn = match pass {
+        // SAFETY: the context is current, and `drop()` leaves the pass alone if it is not then.
+        let drawn = match unsafe { ready_pass(pass, gl, is_nv12) } {
             Ok(pass) => {
                 let targets = copies.reserve(count, surface, width as usize * height as usize).map_err(Some)?;
                 // SAFETY: the context is current, `gl_texture()` made the textures in it, and all
@@ -2309,13 +2425,120 @@ mod offer_tests {
             format(Fourcc::Xbgr8888, Modifier::Invalid),
             format(Fourcc::Xbgr8888, Modifier::Broadcom_vc4_t_tiled),
         ];
-        let others = [format(Fourcc::Nv12, Modifier::Linear), format(Fourcc::Rgb565, Modifier::Linear)];
+        // What the driver says of NV12 makes no difference.
+        let others = [
+            format(Fourcc::Nv12, Modifier::Linear),
+            format(Fourcc::Nv12, Modifier::Invalid),
+            format(Fourcc::Nv12, Modifier::Broadcom_vc4_t_tiled),
+            format(Fourcc::Rgb565, Modifier::Linear),
+        ];
+        let linear_nv12 = others[0];
         let importable = || others.into_iter().chain(rgb);
+        let (shown, not_shown) = (Ok(()), Err("the reason".to_string()));
 
-        assert_eq!(offered_formats(true, importable()), Ok(rgb.to_vec()));
-        assert_eq!(offered_formats(true, others.into_iter()), Err("the GPU cannot import dmabufs".into()));
-        let reason = offered_formats(false, importable()).unwrap_err();
-        assert!(reason.contains("does not name its device"), "{reason}");
+        assert_eq!(offered_formats(true, importable(), &shown), Ok([&rgb[..], &[linear_nv12]].concat()));
+        assert_eq!(offered_formats(true, rgb.into_iter(), &shown), Ok([&rgb[..], &[linear_nv12]].concat()));
+        assert_eq!(offered_formats(true, importable(), &not_shown), Ok(rgb.to_vec()));
+        assert_eq!(offered_formats(true, others.into_iter(), &shown), Ok(vec![linear_nv12]));
+        let nothing = Err("the GPU cannot import dmabufs".into());
+        assert_eq!(offered_formats(true, others.into_iter(), &not_shown), nothing);
+        // Only video.
+        assert_eq!(offered_formats(false, importable(), &shown), Ok(vec![linear_nv12]));
+        let reason = offered_formats(false, importable(), &not_shown).unwrap_err();
+        assert!(reason.contains("does not name its device") && reason.ends_with(": the reason"), "{reason}");
+    }
+
+    /// What the driver of a Vivante GPU lists for the planes, and smithay adds.
+    fn plane_formats() -> Vec<Format> {
+        let modifiers = [Modifier::Linear, Modifier::Vivante_split_super_tiled, Modifier::Invalid];
+        let codes = [Fourcc::R8, Fourcc::Gr88];
+        codes.into_iter().flat_map(|code| modifiers.map(|modifier| Format { code, modifier })).collect()
+    }
+
+    fn facts(textures: &FormatSet) -> Nv12Facts<'_> {
+        Nv12Facts { planes: Ok(()), textures, trial: Some(Ok(())), program: Ok(()) }
+    }
+
+    #[test]
+    fn nv12_is_offered_if_nothing_speaks_against_it() {
+        let textures = plane_formats().into_iter().collect();
+        assert_eq!(facts(&textures).check(), Ok(()));
+        // Without memory to try it with, the rest has to do.
+        assert_eq!(Nv12Facts { trial: None, ..facts(&textures) }.check(), Ok(()));
+    }
+
+    #[test]
+    fn nv12_is_not_offered_if_one_thing_is_missing() {
+        let textures = plane_formats().into_iter().collect();
+        let no = || Err("the reason".to_string());
+        for trial in [None, Some(Ok(()))] {
+            assert_eq!(Nv12Facts { planes: no(), trial: trial.clone(), ..facts(&textures) }.check(), no());
+            assert_eq!(Nv12Facts { program: no(), trial, ..facts(&textures) }.check(), no());
+        }
+        assert_eq!(Nv12Facts { trial: Some(no()), ..facts(&textures) }.check(), no());
+    }
+
+    /// Those that are external only are not in the list either.
+    #[test]
+    fn nv12_is_not_offered_unless_both_planes_can_be_linear_textures() {
+        for (code, plane) in [(Fourcc::R8, "luma"), (Fourcc::Gr88, "chroma")] {
+            let missing = Format { code, modifier: Modifier::Linear };
+            let textures = plane_formats().into_iter().filter(|format| *format != missing).collect();
+            for trial in [None, Some(Ok(()))] {
+                let reason = Nv12Facts { trial, ..facts(&textures) }.check().unwrap_err();
+                assert!(reason.contains(plane), "{reason}");
+            }
+        }
+    }
+
+    fn importer(_: &Context) -> GpuImporter {
+        // SAFETY: the context is current, and these are its functions.
+        unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) }.unwrap()
+    }
+
+    #[test]
+    fn nv12_is_not_offered_without_the_program() {
+        let Some(context) = Context::new() else { return };
+        for break_it in [GpuImporter::break_nv12, GpuImporter::break_pass] {
+            let mut importer = importer(&context);
+            break_it(&mut importer);
+            // What fails before that depends on the machine, and is told instead.
+            let expected = match importer.try_nv12() {
+                Some(Err(reason)) => reason,
+                _ => "broken by a test".into(),
+            };
+            assert_eq!(importer.nv12_support(), Err(expected));
+        }
+    }
+
+    /// Takes a dmabuf and an EGL that imports it, like the others with this in their names, or says that
+    /// it was skipped.
+    #[test]
+    fn planes_of_a_dmabuf_of_our_own_are_tried() {
+        let Some(context) = Context::new() else { return };
+        let importer = importer(&context);
+        let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        importer.try_nv12();
+        let before = descriptors();
+        let tried = importer.try_nv12();
+        // SAFETY: the context is current.
+        let is_left = (1..100).any(|name| unsafe { importer.gl.IsTexture(name) } == gl::TRUE);
+        assert!(!is_left, "a texture is left");
+        match tried {
+            None => eprintln!("SKIPPED, no dmabuf was imported: there is none"),
+            Some(Err(reason)) => {
+                assert_eq!(importer.nv12_support(), Err(reason.clone()));
+                eprintln!("SKIPPED, no dmabuf was imported: {reason}");
+            }
+            Some(Ok(())) => {
+                assert_eq!(importer.nv12_support(), Ok(()));
+                // Other tests open files meanwhile, but not that many.
+                for _ in 0..200 {
+                    importer.try_nv12();
+                }
+                assert!(descriptors() < before + 200, "descriptors are left");
+            }
+        }
     }
 
     /// A device that is not one of software does not overrule the name, see
@@ -2337,9 +2560,8 @@ mod offer_tests {
     /// device is known depends on what other tests did before, see [`GpuImporter::device`].
     #[test]
     fn name_of_the_renderer_agrees_with_the_device() {
-        let Some(_context) = Context::new() else { return };
-        // SAFETY: the context is current, and these are its functions.
-        let importer = unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) }.unwrap();
+        let Some(context) = Context::new() else { return };
+        let importer = importer(&context);
         let name = importer.renderer_name().unwrap();
         if importer.device().is_some_and(|device| device.is_software()) {
             assert!(is_software_renderer(&name), "{name}");
