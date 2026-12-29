@@ -1,7 +1,7 @@
 # Publishing 0.1.0
 
-The owner's list. On 2026-12-29 `cargo package` was run at commit `c334b16` and the lock file
-commands at `5695d84`, both with Rust 1.100.1. The known faults of section 3 were compared with the
+The owner's list. On 2026-12-29 `cargo package` and the lock file commands were run at commit
+`e7fed9d` with Rust 1.100.1. The known faults of section 3 were compared with the
 code of `6f09a93` on 2026-12-28, as far as reading it can tell (none was reproduced). A statement
 with an older commit or date was not checked again.
 
@@ -45,7 +45,7 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`c334b16`, clean checkout, in no fixed order):
+are all the warnings it prints (`e7fed9d`, clean checkout, in no fixed order):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -65,7 +65,7 @@ The choice is yours, and no agent updates the lock file:
   `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
   each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
 
-Run in a scratch clone at `5695d84`, the commands left `cargo package` without a warning. The
+Run in a scratch clone at `e7fed9d`, the commands left `cargo package` without a warning. The
 checks below passed after them at `20f27f8`, and were not repeated for this list. Run them in this
 order:
 
@@ -264,8 +264,9 @@ Nothing here has to be decided or done before publishing.
 dialogs are not tied to their windows (`set_parent` needs new API); a menu stays open after a click
 on the desktop, and after one on a title bar or a task bar only if the UI activates no other window
 on that click (`dismiss_popups()`,
-[Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)); a drag passes over clients
-with less than version 3 of `wl_data_device_manager`; there is no pointer lock although browsers
+[Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)); programs with less than
+version 3 of `wl_data_device_manager` can neither be dropped on nor drag to other programs (a drag
+passes over their windows); there is no pointer lock although browsers
 claim it; characters without a key in the clients' keymap are lost; a tab dragged out of Chrome
 gets its window only when the button is released, as smithay 0.7.0 does not implement
 `xdg_toplevel_drag_v1`; dragging to an EFL 1.27 test program did not work (not tried again).
@@ -276,8 +277,7 @@ It does not have these:
   socket buffer would help, which takes a dependency on `wayland-server`.
 - A client that was clicked into while another window is active, and that the UI does not activate
   for that, can take the keys with a new menu.
-- Drags: programs with version 1 or 2 of `wl_data_device_manager` cannot drag to other programs
-  either; a drag whose window unmaps, released where no window is, stays on until the next click,
+- Drags: a drag whose window unmaps, released where no window is, stays on until the next click,
   which ends it without a drop; the dragged icon is drawn over the cursor; non-ASCII text from
   Qt 6.4 arrives garbled in GTK (Qt's fault).
 - Ctrl held during a drag does not make it a copy: with Thunar, a file dragged onto a folder with
@@ -332,11 +332,10 @@ It does not have these:
 
 - `ci.yml` could have `permissions: contents: read` and `persist-credentials: false`, as
   `slint-latest.yml` has.
-- CI runs the protocol tests with `bind-wayland-display`, but not in a release build. By hand at
-  `18f8187` (2026-12-25, rustc 1.100.1): `cargo test --release --test protocol`, three runs, 756
-  passed each; `cargo test --lib --features bind-wayland-display`, 148 passed;
-  `cargo test --test protocol --features bind-wayland-display`, three runs, each with one or two of
-  756 failed, in two tests that have been fixed since.
+- CI does not run the protocol tests in a release build. By hand at `18f8187` (2026-12-25,
+  rustc 1.100.1): `cargo test --release --test protocol`, three runs, 756 passed each.
+- CI does not run `examples/minimal/tests/random_input.rs` (random input to `ShellSurfaceItem`);
+  `cargo test -p minimal` in section 2 does.
 - `target/smoke-test` could be uploaded after a failure.
 - When the window is not drawn, `scripts/smoke-test.sh` takes about 90 s after the build to fail: it
   waits that long for the window.

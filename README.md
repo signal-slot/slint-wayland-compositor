@@ -355,10 +355,12 @@ connected.
   `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
   a click of the left button (272) on nothing.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
-- Drag and drop needs clients that use version 3 of `wl_data_device_manager`: a drag passes over the
-  windows of a client with an older version as if they were not there. Of the programs tried on
-  Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind version 1, and their clipboard works.
-  Dragging to an EFL 1.27 test program did not work either; its clipboard does.
+- Drag and drop between programs needs version 3 of `wl_data_device_manager` on both ends. A drag
+  passes over the windows of a program with an older version and reaches nothing there, not even a
+  window behind them, so nothing can be dropped there; what such a program drags cannot be dropped
+  in another one. Of the programs tried on Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind
+  version 1, and their clipboard works. Dragging to an EFL 1.27 test program did not work either;
+  its clipboard does.
 - The user interface is not told the minimum or maximum size of a window. A request of its to
   maximize a window that allows one size only is ignored. It can still maximize one whose maximum
   size is smaller than the room there is, and the client may keep to that size. See
