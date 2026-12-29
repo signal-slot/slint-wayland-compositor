@@ -594,13 +594,34 @@ struct Borrowed {
     lifted: Vec<Keycode>,
 }
 
+/// Over how many lists the surfaces are spread.
+const SURFACE_LISTS: usize = 64;
+
+/// Makes the lists of surfaces. smithay makes two globals along with each: those of all but the
+/// first are removed before there is a client that could see them.
+fn compositor_states(display: &DisplayHandle) -> Vec<CompositorState> {
+    let first = CompositorState::new::<State>(display);
+    let others = (1..SURFACE_LISTS).map(|_| {
+        let state = CompositorState::new::<State>(display);
+        display.remove_global::<State>(state.compositor_global());
+        display.remove_global::<State>(state.subcompositor_global());
+        state
+    });
+    std::iter::once(first).chain(others).collect()
+}
+
 pub struct State {
     /// The clients that were added, for [`Self::disconnect_clients`]. Those that are gone
     /// are taken out when the next one comes.
     clients: Vec<ClientId>,
     start: Instant,
     display_handle: DisplayHandle,
-    compositor_state: CompositorState,
+    /// smithay 0.7.0 searches the list of surfaces in one of these for each surface that goes, and
+    /// uses it for nothing else. So the surfaces of all clients are spread over [`SURFACE_LISTS`]
+    /// of them. Only the globals of the first are left, see [`compositor_states`].
+    compositor_states: Vec<CompositorState>,
+    /// Which of them has the surface that is being made or destroyed, see [`Self::use_list_of`].
+    surface_list: usize,
     xdg_shell_state: XdgShellState,
     #[allow(dead_code)] // keeps the global alive
     xdg_decoration_state: XdgDecorationState,
@@ -884,7 +905,8 @@ impl State {
         let mut state = Self {
             clients: Vec::new(),
             start: Instant::now(),
-            compositor_state: CompositorState::new::<State>(dh),
+            compositor_states: compositor_states(dh),
+            surface_list: 0,
             // Without the window menu, which nobody would show.
             xdg_shell_state: XdgShellState::new_with_capabilities::<State>(
                 dh,
@@ -4520,9 +4542,19 @@ fn is_taken_out(surface: &WlSurface) -> bool {
     get_role(&root_surface(surface)) == Some(SUBSURFACE_ROLE)
 }
 
+impl State {
+    /// Has smithay use the list this surface belongs in. To be called right before smithay makes
+    /// or destroys a surface, which are the only times it asks for `compositor_state()`. Surfaces
+    /// of several clients can have the same number and then share a list, in which smithay tells
+    /// them apart by their whole id.
+    pub fn use_list_of(&mut self, surface: &ObjectId) {
+        self.surface_list = surface.protocol_id() as usize % SURFACE_LISTS;
+    }
+}
+
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
-        &mut self.compositor_state
+        &mut self.compositor_states[self.surface_list]
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {

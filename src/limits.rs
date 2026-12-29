@@ -119,7 +119,15 @@ const UNMAP_PATIENCE: Duration = Duration::from_secs(1);
 /// How many surfaces, seats, pointers, keyboards, touches and outputs a client can have, all
 /// together, see `crate::objects`. Toolkits have one or two surfaces per window, and a handful of
 /// the others. This is four times [`MAX_TREE_SURFACES`], so several windows have room for far more
-/// subsurfaces than any is known to use. To remove as many takes about as long as a frame.
+/// subsurfaces than any is known to use.
+///
+/// To remove as many blocks the event loop. In a release build on a virtual machine, 4000 surfaces
+/// took 9 ms, and 11 ms with libwayland-server; while three other clients had as many each, 10 and
+/// 27 ms. 4000 toplevels without content took 44 and 50 ms, then 45 and 69 ms; only up to about
+/// 1000 of them is it less than a frame. smithay searches a list for each surface, which is one of
+/// 64 (`State::use_list_of()`): with a single list, 4000 surfaces took 1.1 s with libwayland-server
+/// and the three others. A client that makes 63 other objects between any two surfaces has them all
+/// in the same list, and then 4000 take 62 and 265 ms by themselves.
 pub const MAX_LISTED_OBJECTS: usize = 4096;
 
 /// How many toplevels and popups a client can have, whether or not their surfaces still exist, see
