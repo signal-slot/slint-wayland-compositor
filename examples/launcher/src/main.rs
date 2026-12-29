@@ -22,6 +22,7 @@
 //!
 //! The demos run with `SLINT_BACKEND` set to the value of `SLINT_CLIENT_BACKEND`, or `winit`
 //! if that is not set, because what suits the launcher (like `linuxkms`) does not suit them.
+//! They get no `DISPLAY`, so that none opens its window on an X server, outside of the launcher.
 
 slint::include_modules!();
 
@@ -29,8 +30,9 @@ mod window_name;
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use slint_wayland_compositor::ui::WaylandToplevel;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -149,21 +151,81 @@ fn started_at(pid: u32) -> Option<u64> {
     fields.nth(18)?.parse().ok()
 }
 
+/// The environment variable that marks what one start of the launcher began: a program passes it
+/// on to those it starts, whatever becomes of their parents.
+const MARK: &str = "SLINT_LAUNCHER_START";
+
+/// `NAME=value`, as `env` takes it and as it is in `/proc/<pid>/environ`.
+fn mark(start: u32) -> String {
+    format!("{MARK}={}.{start}", std::process::id())
+}
+
+/// The environment `pid` was started with, or `None` if the process may not be looked at or is
+/// gone.
+///
+/// This reads the memory of the process on the thread of the event loop. Linux does not wait for
+/// files there, which a process could make never answer (`FOLL_ANON`), but a process can say that
+/// its environment is gigabytes long (`PR_SET_MM_MAP`), hence the limit. No environment a program
+/// is started with is as long as that.
+fn environment(pid: u32) -> Option<Vec<u8>> {
+    let mut environment = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/environ")).ok()?.take(8 << 20).read_to_end(&mut environment).ok()?;
+    Some(environment)
+}
+
 /// A process the launcher started. The system gives the id of one that is gone to another
 /// sooner or later, which the start time tells apart.
 #[derive(Clone, Copy, PartialEq)]
 struct Process {
     pid: u32,
     started_at: Option<u64>,
+    /// Which of the launcher's starts this was, see `mark()`.
+    start: u32,
 }
 
 impl Process {
-    fn new(pid: u32) -> Self {
-        Self { pid, started_at: started_at(pid) }
+    fn new(pid: u32, start: u32) -> Self {
+        Self { pid, started_at: started_at(pid), start }
     }
 
     fn is_running(self) -> bool {
         self.started_at.is_some() && started_at(self.pid) == self.started_at
+    }
+
+    /// Whether `pid` is this process or one that comes from it. Not told for a process that may
+    /// not be looked at, like one of another user.
+    fn began(self, pid: u32) -> bool {
+        let mark = mark(self.start);
+        environment(pid)
+            .is_some_and(|environment| environment.split(|&byte| byte == 0).any(|variable| variable == mark.as_bytes()))
+    }
+
+    /// Whether this process still runs, or one that comes from it: a script may start the program
+    /// in the background and end.
+    fn is_alive(self) -> bool {
+        let found = || {
+            std::fs::read_dir("/proc").is_ok_and(|processes| {
+                processes.flatten().any(|entry| {
+                    entry.file_name().to_str().and_then(|name| name.parse().ok()).is_some_and(|pid| self.began(pid))
+                })
+            })
+        };
+        // Looked for twice: a process tells no environment while it executes another program.
+        self.is_running() || found() || found()
+    }
+
+    /// The ids of the toplevels of this process. If it has none, those of the processes that come
+    /// from it: a script may run the program as a process of its own. Not both, or what is started
+    /// in a terminal would count as the terminal's.
+    fn windows(self, toplevels: &impl Model<Data = WaylandToplevel>) -> Vec<i32> {
+        let of = |test: &dyn Fn(u32) -> bool| -> Vec<i32> {
+            toplevels.iter().filter(|toplevel| test(toplevel.pid as u32)).map(|toplevel| toplevel.id).collect()
+        };
+        let own = of(&|pid| pid == self.pid && self.is_running());
+        if !own.is_empty() {
+            return own;
+        }
+        of(&|pid| self.began(pid))
     }
 }
 
@@ -283,8 +345,8 @@ impl Starting {
 
     fn look(&self, ui: &LauncherWindow) {
         let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
-        let has_window = |process: Process| toplevels.iter().any(|toplevel| toplevel.pid == process.pid as i32);
-        self.progress.borrow_mut().update(Instant::now(), has_window, Process::is_running);
+        let has_window = |process: Process| !process.windows(&toplevels).is_empty();
+        self.progress.borrow_mut().update(Instant::now(), has_window, Process::is_alive);
         if self.progress.borrow().is_settled() {
             self.timer.stop();
         }
@@ -331,14 +393,13 @@ impl Windows {
         self.compositor.activate(id as u32);
     }
 
-    /// Raises all toplevels of a process, brings back those that are minimized, and gives the
-    /// keyboard to the one used last. Returns false if it has none.
-    fn raise(&self, ui: &LauncherWindow, pid: u32) -> bool {
+    /// Raises all toplevels of a process and of what comes from it, brings back those that are
+    /// minimized, and gives the keyboard to the one used last. Returns false if it has none.
+    fn raise(&self, ui: &LauncherWindow, process: Process) -> bool {
         self.forget_closed(ui);
         let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
 
-        let mut ids: Vec<i32> =
-            toplevels.iter().filter(|toplevel| toplevel.pid == pid as i32).map(|toplevel| toplevel.id).collect();
+        let mut ids = process.windows(&toplevels);
         // Those that were never used go to the bottom.
         ids.sort_by_key(|id| self.used.borrow().iter().position(|other| other == id));
         let Some(&last) = ids.last() else { return false };
@@ -376,13 +437,15 @@ struct Launching {
     /// The process each entry was started as, to switch to it instead of starting another.
     running: RefCell<HashMap<&'static str, Process>>,
     client_backend: String,
+    /// How many demos were started.
+    starts: Cell<u32>,
 }
 
 impl Launching {
     fn launch(&self, ui: &LauncherWindow, entry: &CatalogEntry, path: &std::path::Path) {
         let started = self.running.borrow().get(entry.binary).copied();
-        if let Some(process) = started.filter(|process| process.is_running()) {
-            if self.windows.raise(ui, process.pid) {
+        if let Some(process) = started.filter(|process| process.is_alive()) {
+            if self.windows.raise(ui, process) {
                 return;
             }
             if self.starting.waits_for(process) {
@@ -391,13 +454,12 @@ impl Launching {
             }
             // It closed its window and may never open another: start the demo anew.
         }
-        // `env` sets the backend of the client, without a shell in between.
-        let mut arguments = vec![std::ffi::OsString::from(format!("SLINT_BACKEND={}", self.client_backend))];
-        arguments.push(path.into());
-        arguments.extend(entry.args.iter().map(std::ffi::OsString::from));
+        let start = self.starts.get() + 1;
+        self.starts.set(start);
+        let arguments = client_arguments(&self.client_backend, start, path, entry.args);
         match self.windows.compositor.spawn_program("env", arguments) {
             Ok(pid) => {
-                let process = Process::new(pid);
+                let process = Process::new(pid, start);
                 self.running.borrow_mut().insert(entry.binary, process);
                 self.starting.add(ui, entry.title, process);
             }
@@ -406,6 +468,19 @@ impl Launching {
             }
         }
     }
+}
+
+/// What `env` is run with to start a demo, without a shell in between.
+fn client_arguments(backend: &str, start: u32, path: &std::path::Path, args: &[&str]) -> Vec<std::ffi::OsString> {
+    // Without `DISPLAY`: there is no XWayland, and a program that takes X11 would open its window
+    // on the X server the launcher itself runs on, if any, where the launcher knows nothing of it.
+    let mut arguments: Vec<std::ffi::OsString> = vec!["-u".into(), "DISPLAY".into()];
+    arguments.push(mark(start).into());
+    // The backend of the client, not that of the launcher.
+    arguments.push(format!("SLINT_BACKEND={backend}").into());
+    arguments.push(path.into());
+    arguments.extend(args.iter().map(std::ffi::OsString::from));
+    arguments
 }
 
 /// What an argument asks for.
@@ -526,7 +601,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let starting = Rc::new(Starting::default());
     let starting_input_method = starting.clone();
-    let launching = Launching { windows, starting, running: Default::default(), client_backend };
+    let launching =
+        Launching { windows, starting, running: Default::default(), client_backend, starts: Default::default() };
 
     let mut starts = Vec::new();
     for argument in arguments {
@@ -577,11 +653,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
-    const PUZZLE: Process = Process { pid: 10, started_at: Some(100) };
-    const CAROUSEL: Process = Process { pid: 11, started_at: Some(110) };
+    const PUZZLE: Process = Process { pid: 10, started_at: Some(100), start: 1 };
+    const CAROUSEL: Process = Process { pid: 11, started_at: Some(110), start: 2 };
 
     fn after(seconds: u64, start: Instant) -> Instant {
         start + Duration::from_secs(seconds)
+    }
+
+    /// A script that waits for the program, and one that starts it in the background and ends.
+    #[test]
+    fn finds_the_window_of_a_program_that_a_script_starts() {
+        use std::io::BufRead;
+        let window = |id, pid: u32| WaylandToplevel { id, pid: pid as i32, ..Default::default() };
+        let scripts = [("sleep 30 & echo $!; wait", true), ("sleep 30 >/dev/null & echo $!", false)];
+        for (start, (script, waits)) in (100..).zip(scripts) {
+            let mut shell = std::process::Command::new("env")
+                .args([&mark(start), "sh", "-c", script])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let process = Process::new(shell.id(), start);
+            let mut line = String::new();
+            std::io::BufReader::new(shell.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            let program: u32 = line.trim().parse().unwrap();
+            if !waits {
+                shell.wait().unwrap();
+            }
+            // The shell tells the id before its child has executed `sleep`, and there is no
+            // environment to read while it does.
+            let executed = || {
+                std::fs::read_to_string(format!("/proc/{program}/comm")).is_ok_and(|name| name == "sleep\n")
+                    && environment(program).is_some_and(|environment| !environment.is_empty())
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !executed() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let toplevels = VecModel::from(vec![window(1, program), window(2, std::process::id())]);
+            let found = (process.windows(&toplevels), process.is_alive());
+            // A window of its own counts, and then what it started does not.
+            let both = VecModel::from(vec![window(1, program), window(3, shell.id())]);
+            let own = process.windows(&both);
+            std::process::Command::new("kill").arg(program.to_string()).status().unwrap();
+            shell.wait().unwrap();
+            assert_eq!(found, (vec![1], true), "{script}");
+            assert_eq!(own, if waits { vec![3] } else { vec![1] }, "{script}");
+            // The program is no child of this one: somebody else reaps it, soon.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while process.is_alive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!process.is_alive(), "{script}");
+            assert!(process.windows(&toplevels).is_empty(), "{script}");
+        }
+    }
+
+    #[test]
+    fn keeps_demos_away_from_an_x_server() {
+        let printed = &["DISPLAY", "SLINT_BACKEND", MARK];
+        let arguments = client_arguments("winit", 7, std::path::Path::new("printenv"), printed);
+        let output = std::process::Command::new("env").args(arguments).env("DISPLAY", ":7").output().unwrap();
+        let expected = format!("winit\n{}.7\n", std::process::id());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
     }
 
     #[test]
@@ -728,7 +861,7 @@ mod tests {
     #[test]
     fn a_demo_runs_until_it_ends_and_its_id_is_not_enough() {
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
-        let process = Process::new(child.id());
+        let process = Process::new(child.id(), 1);
         let running = process.is_running();
         // The system has given the id to a program that was started at another time.
         let successor = Process { started_at: process.started_at.map(|time| time + 1), ..process };
@@ -760,6 +893,7 @@ mod tests {
         windows_of_a_demo_are_raised_in_the_order_of_their_use(&compositor);
         windows_the_compositor_activates_are_noted_as_used(&compositor);
         a_tap_on_a_demo_that_runs_or_starts_starts_no_other(&compositor);
+        a_demo_that_a_script_starts_is_told_apart_by_what_it_inherits(&compositor);
     }
 
     /// A window of the launcher, and the model that stands for the windows of its clients.
@@ -780,7 +914,9 @@ mod tests {
     fn windows_of_a_demo_are_raised_in_the_order_of_their_use(compositor: &slint_wayland_compositor::Compositor) {
         let windows = Windows::new(compositor.clone());
         let ui = LauncherWindow::new().unwrap();
-        let toplevels = [(1, 10), (2, 11), (3, 10), (4, 10)];
+        // This process and one that is not there.
+        let (own, other) = (std::process::id() as i32, i32::MAX);
+        let toplevels = [(1, own), (2, other), (3, own), (4, own)];
         let toplevels = toplevels.map(|(id, pid)| WaylandToplevel { id, pid, ..Default::default() });
         ui.global::<WaylandCompositor>().set_toplevels(ModelRc::new(VecModel::from_iter(toplevels)));
         let stacking = Rc::new(RefCell::new(HashMap::new()));
@@ -795,14 +931,14 @@ mod tests {
         for id in [3, 4, 2, 3] {
             windows.record(id);
         }
-        assert!(windows.raise(&ui, 10));
+        assert!(windows.raise(&ui, Process::new(own as u32, 1)));
         settle();
         let mut stacked = [1, 2, 3, 4];
         stacked.sort_by_key(|id| stacking.borrow()[id]);
         assert_eq!(stacked, [2, 1, 4, 3]);
         assert_eq!(ui.global::<Launcher>().get_chosen(), 3);
         assert_eq!(*windows.used.borrow(), [2, 1, 4, 3]);
-        assert!(!windows.raise(&ui, 12));
+        assert!(!windows.raise(&ui, Process::new(i32::MAX as u32 - 1, 1)));
         ui.hide().unwrap();
     }
 
@@ -834,6 +970,7 @@ mod tests {
             starting: Default::default(),
             running: Default::default(),
             client_backend: "winit".into(),
+            starts: Default::default(),
         };
         let (ui, toplevels) = launcher_with_toplevels();
         let tap = || {
@@ -859,6 +996,75 @@ mod tests {
         assert_eq!(ui.global::<Launcher>().get_chosen(), 7, "not raised");
     }
 
+    /// The entry is a script that waits for the program, or one that starts it in the background
+    /// and ends: the status line, a second tap and the raising all go by the program's window.
+    fn a_demo_that_a_script_starts_is_told_apart_by_what_it_inherits(
+        compositor: &slint_wayland_compositor::Compositor,
+    ) {
+        const WAITS: CatalogEntry =
+            CatalogEntry { binary: "waits", title: "Waits", description: "", args: &["-c", "sleep 30 & wait"] };
+        const ENDS: CatalogEntry =
+            CatalogEntry { binary: "ends", title: "Ends", description: "", args: &["-c", "sleep 30 &"] };
+        for entry in [&WAITS, &ENDS] {
+            let launching = Launching {
+                windows: Rc::new(Windows::new(compositor.clone())),
+                starting: Default::default(),
+                running: Default::default(),
+                client_backend: "winit".into(),
+                starts: Default::default(),
+            };
+            let (ui, toplevels) = launcher_with_toplevels();
+            let tap = || {
+                launching.launch(&ui, entry, std::path::Path::new("sh"));
+                launching.running.borrow()[entry.binary]
+            };
+
+            let script = tap();
+            // The `sleep` of this start, once it has been executed.
+            let find = || {
+                std::fs::read_dir("/proc").unwrap().flatten().find_map(|process| {
+                    let pid: u32 = process.file_name().to_str()?.parse().ok()?;
+                    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+                    (name == "sleep\n" && script.began(pid)).then_some(pid)
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut found = find();
+            while found.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+                found = find();
+            }
+            let program = found.expect("the script has not started the program");
+            while entry.binary == ENDS.binary && script.is_running() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            launching.starting.look(&ui);
+            let before = ui.global::<Launcher>().get_status();
+            let while_starting = tap();
+            toplevels.push(WaylandToplevel { id: 9, pid: program as i32, ..Default::default() });
+            launching.starting.look(&ui);
+            let after = ui.global::<Launcher>().get_status();
+            let while_running = tap();
+            // With what a second start would have left: everything that has the mark of one.
+            for started in [script, while_starting, while_running] {
+                for process in std::fs::read_dir("/proc").unwrap().flatten() {
+                    let pid = process.file_name().to_str().and_then(|name| name.parse().ok());
+                    if let Some(pid) = pid.filter(|&pid| started.began(pid)) {
+                        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+                    }
+                }
+            }
+
+            let title = entry.title;
+            assert_eq!(before, format!("Starting {title} …"), "{title}");
+            assert_eq!(while_starting.pid, script.pid, "{title} started again while it was starting");
+            assert_eq!(after, "", "{title}");
+            assert_eq!(while_running.pid, script.pid, "{title} started again while it was running");
+            assert_eq!(ui.global::<Launcher>().get_chosen(), 9, "{title} not raised");
+        }
+    }
+
     /// The timer is that of the launcher, which looks every 200 ms.
     #[test]
     fn status_line_tells_of_a_demo_until_its_own_window_is_there() {
@@ -873,7 +1079,7 @@ mod tests {
             ui.global::<Launcher>().get_status()
         };
         // A process that runs for as long as the test.
-        let process = Process::new(std::process::id());
+        let process = Process::new(std::process::id(), 1);
         starting.add(&ui, "Puzzle", process);
         assert_eq!(ui.global::<Launcher>().get_status(), "Starting Puzzle …");
         open(process.pid as i32 + 1);
