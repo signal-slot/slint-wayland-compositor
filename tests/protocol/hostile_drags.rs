@@ -3,14 +3,16 @@
 
 use std::cell::RefCell;
 use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 
 use slint_wayland_compositor::Toplevel;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::QueueHandle;
 
 use crate::client::{Client, PointerEvent, State};
-use crate::{drag_icon_geometry, Fixture, BLUE, BTN_LEFT, RED};
+use crate::{drag_icon_geometry, run_event_loop_for, Fixture, BLUE, BTN_LEFT, RED};
 
 /// Presses the button at a position of a window, and returns the serial its client got.
 fn press_at(fixture: &Fixture, client: &Client, toplevel: &Toplevel, x: f32, y: f32) -> u32 {
@@ -325,4 +327,75 @@ pub fn checks_let_the_action_change() {
     fixture.wait("the end", || told(&source).len() >= expected.len());
     assert_eq!(told(&source), expected);
     fixture.wait("the text", || target.log(|log| log.dropped == ["dragged"]));
+}
+
+/// Takes the offer from a client, which then does nothing by itself about a drop.
+fn keep_offer(fixture: &Fixture, client: &Client) -> WlDataOffer {
+    ask(fixture, client, |state, _| state.drag_offer.take().expect("a drag"))
+}
+
+/// A client may choose an action before it has read that the drag has left it. A source
+/// that is told of a move deletes what another client only copied.
+pub fn late_action_of_a_window_that_is_left() {
+    let fixture = Fixture::new();
+    let (source, target, one) = drag_over_second(&fixture);
+    let (third, three) = fixture.client_with_window("three", 200, 100, RED);
+    fixture.compositor.set_item_position(three.id, 600.0, 0.0);
+    let offer = keep_offer(&fixture, &target);
+    fixture.compositor.pointer_motion(one.id, 650.0, 60.0);
+    fixture.wait("the drag over the third", || third.log(|log| !log.drag.is_empty()));
+    fixture.settle();
+    let before = told(&source);
+    assert_eq!(before.last().unwrap(), COPY);
+
+    target.run(move |_, _| offer.set_actions(DndAction::Move, DndAction::Move));
+    fixture.settle();
+    assert_eq!(told(&source), before);
+    drop_it(&fixture);
+    fixture.wait("the end", || told(&source).last().unwrap() == "finished");
+    assert_eq!(told(&source)[before.len()..], ["drop performed", "finished"]);
+    assert!(target.is_connected() && target.log(|log| log.dropped.is_empty()));
+}
+
+/// Like `ask()`, but waits as long as `Fixture::catch_up()`: 5 s can be too few for many requests
+/// on a busy machine.
+fn ask_at_length(client: &Client, command: impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static) {
+    let (send, done) = channel();
+    client.run(move |state, qh| {
+        command(state, qh);
+        send.send(()).unwrap();
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while done.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "timed out waiting for the client");
+        run_event_loop_for(Duration::from_millis(1));
+    }
+}
+
+/// What the target chose last is what the source is told before the end, whichever it is and
+/// whichever the source was told before it had too much to read.
+pub fn last_action_before_the_end() {
+    for (last, event) in [(DndAction::Copy, COPY), (DndAction::Move, MOVE)] {
+        let fixture = Fixture::new();
+        let (source, target, _) = drag_over_second(&fixture);
+        let offer = keep_offer(&fixture, &target);
+        let busy = fixture.keep_busy(&source);
+        drop_it(&fixture);
+        fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
+        let connection = target.connection.clone();
+        ask_at_length(&target, move |_, _| {
+            for _ in 0..MAX_UNREAD {
+                offer.set_actions(DndAction::Copy, DndAction::Copy);
+                offer.set_actions(DndAction::Move, DndAction::Move);
+            }
+            offer.set_actions(last, last);
+            offer.finish();
+            connection.roundtrip().expect("the target to be connected");
+        });
+        drop(busy);
+        fixture.wait("the end", || told(&source).last().unwrap() == "finished" || !source.is_connected());
+        assert!(source.is_connected(), "the source of the drag is disconnected");
+        let events = told(&source);
+        assert_eq!(events[events.len() - 2..], [event, "finished"]);
+    }
 }

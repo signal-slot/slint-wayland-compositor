@@ -5,9 +5,10 @@ use std::cell::Cell;
 use std::sync::mpsc::channel;
 
 use slint_wayland_compositor::Toplevel;
+use wayland_client::protocol::wl_data_offer::WlDataOffer;
 
 use crate::client::{Client, Log};
-use crate::{drag_with_icon, Fixture, Held, BLUE, BTN_LEFT, RED};
+use crate::{drag_with_icon, Cursor, Fixture, Held, BLUE, BTN_LEFT, RED};
 
 /// The type the clients of the tests offer.
 const TEXT: &str = "text/plain;charset=utf-8";
@@ -235,4 +236,48 @@ pub fn overtaken_before_the_drop() {
     scene.drop();
     scene.expect_last(busy, Some(TEXT));
     assert_eq!(scene.source.log(|log| log.drag_ends.first().copied()), Some("performed"));
+}
+
+/// Takes the offer from the target, to answer it when the drag is elsewhere already.
+fn keep_offer(scene: &Scene) -> WlDataOffer {
+    let (send, offers) = channel();
+    scene.target.run(move |state, _| send.send(state.drag_offer.take().unwrap()).unwrap());
+    scene.sync(&scene.target);
+    offers.try_recv().expect("an offer")
+}
+
+/// A client may not have read yet that the drag has left it. What it says then is about nothing.
+pub fn late_refusal_over_another_client() {
+    let scene = Scene::new();
+    let (third, three) = scene.fixture.client_with_window("three", 200, 100, RED);
+    scene.fixture.compositor.set_item_position(three.id, 600.0, 0.0);
+    let offer = keep_offer(&scene);
+    scene.move_to(650.0);
+    scene.fixture.wait("the drag over the third", || third.log(|log| !log.drag.is_empty()));
+    scene.fixture.settle();
+    assert_eq!(scene.targets(), [text(), None, text()]);
+
+    scene.target.run(move |_, _| offer.accept(0, None));
+    scene.fixture.settle();
+    assert_eq!(scene.targets(), [text(), None, text()]);
+    // The pointer still shows that the third one takes it, which it does.
+    let cursor = scene.fixture.cursor.borrow().clone();
+    assert!(matches!(cursor, Some(Cursor::Named("copy"))), "{cursor:?}");
+    scene.drop();
+    assert_eq!(third.log(|log| log.dropped.clone()), ["dragged"]);
+    assert_eq!(scene.source.log(|log| log.drag_ends.clone()), ["performed", "finished"]);
+}
+
+/// The same while the drag is over nothing.
+pub fn late_acceptance_over_nothing() {
+    let scene = Scene::new();
+    let offer = keep_offer(&scene);
+    scene.move_to(NOWHERE);
+    scene.fixture.settle();
+    assert_eq!(scene.targets(), [text(), None]);
+    scene.target.run(move |_, _| offer.accept(0, text()));
+    scene.fixture.settle();
+    assert_eq!(scene.targets(), [text(), None]);
+    scene.drop();
+    assert_eq!(scene.source.log(|log| log.drag_ends.clone()), ["cancelled"]);
 }
