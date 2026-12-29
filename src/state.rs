@@ -748,6 +748,9 @@ pub struct State {
     /// The toplevels with surfaces that may count differently now for the size of their window, see
     /// [`State::measure_again`].
     to_measure: HashSet<u32>,
+    /// The clients that have destroyed a surface or taken one out of its window, see
+    /// [`State::measure_after_removal`].
+    removed_from: HashSet<ClientId>,
     /// There is more room for shm buffers than there was.
     shm_freed: bool,
     /// How much memory the buffers on the GPU may take, at four bytes per pixel.
@@ -905,6 +908,7 @@ impl State {
             shm_memory_limit: DEFAULT_SHM_MEMORY_LIMIT,
             refused: HashMap::new(),
             to_measure: HashSet::new(),
+            removed_from: HashSet::new(),
             shm_freed: false,
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
             gpu_freed: false,
@@ -1016,6 +1020,34 @@ impl State {
             self.dirty.insert(id);
             // The pointer is told relative to where the window begins.
             self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
+        }
+    }
+
+    /// Notes that a client has destroyed a surface or the role of a subsurface, which may have made
+    /// one of its windows smaller without a commit.
+    pub fn surface_removed(&mut self, client: ClientId) {
+        self.removed_from.insert(client);
+    }
+
+    /// Measures the windows of the clients that have destroyed a surface or a subsurface. Which
+    /// window that was in cannot be told anymore. The client has changed the size itself, so unlike
+    /// in `measure_again()` it is left to `keep_size()` to see that with the next commit.
+    #[allow(clippy::mutable_key_type)] // neither the hash nor `==` of an id read what can change
+    fn measure_after_removal(&mut self) {
+        let clients = std::mem::take(&mut self.removed_from);
+        if clients.is_empty() {
+            return;
+        }
+        let is_of_them = |surface: &WlSurface| surface.client().is_some_and(|client| clients.contains(&client.id()));
+        let windows = self.toplevels.iter().filter(|entry| is_of_them(entry.surface()));
+        let windows: Vec<_> = windows.map(|t| (t.id, t.surface().clone(), t.window.geometry())).collect();
+        for (id, surface, before) in windows {
+            self.update_bounds(&surface);
+            if self.entry(id).is_some_and(|entry| entry.window.geometry() != before) {
+                self.dirty.insert(id);
+                // The pointer is told relative to where the window begins.
+                self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
+            }
         }
     }
 
@@ -1866,6 +1898,8 @@ impl State {
     /// Converts the buffers of the surfaces that were committed into images. smithay releases
     /// a buffer when a commit replaces it, so those that are converted are still held.
     fn convert_committed(&mut self) {
+        // As with a commit, before it is known what comes of the buffers.
+        self.measure_after_removal();
         let (surfaces, known) = &mut self.committed;
         let mut surfaces = std::mem::take(surfaces);
         surfaces.retain(|surface| known.remove(&surface.id()));
