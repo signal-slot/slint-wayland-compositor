@@ -56,6 +56,7 @@ mod menu_switch;
 mod minimized_use;
 mod old_drags;
 mod opaque;
+mod pid_namespace;
 mod refusals;
 mod refused_use;
 mod scale;
@@ -3400,6 +3401,8 @@ const TESTS: &[(&str, fn())] = &[
     ("globals_of_a_seat_are_announced_before_it", globals_order::seat_comes_last),
     ("random_requests", random_requests::random_requests),
     ("hostile_request_without_its_file", random_requests::missing_file),
+    ("pid_namespace_ordinary_client_has_its_process", pid_namespace::ordinary_client_has_its_process),
+    ("pid_namespace_client_from_another_one_is_shown", pid_namespace::client_from_another_one_is_shown),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),
     ("window_that_is_covered_whole_is_opaque", opaque::window_that_is_covered_whole_is_opaque),
     ("window_of_which_a_part_is_covered_keeps_its_alpha", opaque::window_of_which_a_part_is_covered_keeps_its_alpha),
@@ -5202,6 +5205,12 @@ fn raise_file_limit() {
 fn main() {
     if std::env::args().any(|argument| argument == hostile_files::AS_FILESYSTEM) {
         return hostile_files::filesystem();
+    }
+    if std::env::args().any(|argument| argument == pid_namespace::AS_CLIENT) {
+        return pid_namespace::run_as_client();
+    }
+    if std::env::args().any(|argument| argument == pid_namespace::AS_COMPOSITOR) {
+        return pid_namespace::run_as_compositor();
     }
     if std::env::args().any(|argument| argument == AS_INPUT_METHOD) {
         return run_as_input_method();
