@@ -4,7 +4,9 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use wayland_client::protocol::{wl_data_device_manager::WlDataDeviceManager, wl_surface::WlSurface};
+use wayland_client::protocol::{
+    wl_data_device::WlDataDevice, wl_data_device_manager::WlDataDeviceManager, wl_surface::WlSurface,
+};
 use wayland_client::{Connection, QueueHandle};
 
 use super::client::State;
@@ -22,6 +24,8 @@ const COPIES_PER_SURFACE: usize = 3;
 const SURFACES: usize = MAX_KEPT / MAX_REGION_RECTANGLES / COPIES_PER_SURFACE;
 /// Toplevels and popups. The window is one of them.
 const MAX_ROLES: usize = 4096;
+/// Offers of selections and drags that were not destroyed.
+const MAX_OFFERS: usize = 4096;
 
 /// Does something this often. The compositor answers some requests, so what it says is read now
 /// and then, or the connection would be full.
@@ -188,6 +192,116 @@ pub fn roles_that_are_gone_do_not_count() {
         });
     });
     scene.expect_not_disturbed();
+}
+
+fn give_keyboard(scene: &Scene) {
+    let id = scene.fixture.toplevel("hostile").unwrap().id;
+    scene.fixture.compositor.activate(id);
+    scene.fixture.wait("the keyboard focus", || scene.hostile.log(|log| log.keyboard_focus));
+}
+
+pub fn offers_that_are_kept() {
+    type Select = fn(&mut State, &QueueHandle<State>);
+    let select: [(&str, Select); 2] = [
+        ("wl_data_device", |state, qh| state.copy(qh, "copied")),
+        ("zwp_primary_selection_device_v1", |state, qh| state.select(qh, "selected")),
+    ];
+    for (interface, select) in select {
+        let scene = Scene::new();
+        give_keyboard(&scene);
+        // What the client is offered it only handles after this.
+        scene.send_too_much(move |state, qh, connection| {
+            repeat(connection, MAX_OFFERS, || select(state, qh));
+            assert!(connection.backend().last_error().is_none());
+            // One request, as the types come after it.
+            select(state, qh);
+        });
+        scene.expect_no_memory(interface);
+    }
+}
+
+/// Offers of both kinds, which the client destroys once another has taken their place.
+pub fn offers_that_are_gone_do_not_count() {
+    const AT_ONCE: usize = 500;
+    let scene = Scene::new();
+    give_keyboard(&scene);
+    for i in 1..=MAX_OFFERS / AT_ONCE + 1 {
+        scene.hostile.run(|state, qh| {
+            for _ in 0..AT_ONCE / 2 {
+                state.copy(qh, "copied");
+                state.select(qh, "selected");
+            }
+        });
+        let told = || scene.hostile.log(|log| log.selections_and_keyboard.len());
+        scene.fixture.wait("the offers", || told() >= i * AT_ONCE);
+        scene.hostile.run(|state, _| {
+            state.offers.drain(..).for_each(|offer| offer.destroy());
+            state.primary_offers.drain(..).for_each(|offer| offer.destroy());
+        });
+        scene.fixture.settle();
+    }
+    scene.expect_not_disturbed();
+}
+
+/// How long it takes at best to handle this in one go.
+fn time_at_once(scene: &Scene, what: fn(&mut State, &QueueHandle<State>)) -> Duration {
+    let time = || {
+        scene.fixture.settle();
+        scene.fixture.run_at_once(&scene.hostile, what);
+        let start = Instant::now();
+        run_event_loop_for(Duration::ZERO);
+        start.elapsed()
+    };
+    (0..3).map(|_| time()).min().unwrap()
+}
+
+/// A client that sets a selection is offered it. That must not take a search of all it has.
+pub fn selections_with_many_objects() {
+    const REGIONS: usize = 100_000;
+    let scene = Scene::new();
+    give_keyboard(&scene);
+    let select = |state: &mut State, qh: &QueueHandle<State>| (0..300).for_each(|_| state.copy(qh, "copied"));
+    let with_few = time_at_once(&scene, select);
+    scene.send(|state, qh, connection| {
+        repeat(connection, REGIONS, || drop(state.compositor().create_region(qh, ())));
+    });
+    let with_many = time_at_once(&scene, select);
+    scene.expect_not_disturbed();
+    assert!(with_many < 5 * with_few + Duration::from_millis(30), "{with_many:?}, {with_few:?} with few objects");
+}
+
+/// Who has the keyboard is told each change of a selection of its own, with a device of version 1 as
+/// well, and nobody is told what a client without the keyboard asks for.
+pub fn own_selections_are_told_at_once() {
+    let fixture = Fixture::new();
+    let (client, one) = fixture.client_with_window("one", 50, 50, RED);
+    let (other, _) = fixture.client_with_window("other", 50, 50, BLUE);
+    fixture.compositor.activate(one.id);
+    fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
+    let counts = || client.log(|log| (log.clipboard.len(), log.no_clipboard, log.primary.len(), log.no_primary));
+    let before = counts();
+    client.run(|state, qh| {
+        let manager: WlDataDeviceManager = state.bind_again(qh, 1);
+        let device: WlDataDevice = manager.get_data_device(state.seat(), qh, ());
+        assert_eq!(wayland_client::Proxy::version(&device), 1);
+        state.copy(qh, "copied");
+        state.select(qh, "copied");
+    });
+    // The new device is told that there is nothing, and then both of them the text.
+    let told = (before.0 + 2, before.1 + 1, before.2 + 1, before.3);
+    fixture.wait("the texts", || counts() == told);
+    client.run(|state, _| {
+        state.clear_selections();
+    });
+    fixture.wait("the empty selections", || counts() == (told.0, told.1 + 2, told.2, told.3 + 1));
+
+    other.run(|state, qh| {
+        state.copy(qh, "denied");
+        state.select(qh, "denied");
+    });
+    fixture.settle();
+    assert_eq!(counts(), (told.0, told.1 + 2, told.2, told.3 + 1));
+    assert!(other.log(|log| log.clipboard.is_empty() && log.primary.is_empty()));
 }
 
 /// Makes objects of one kind, this often.

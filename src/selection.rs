@@ -18,8 +18,10 @@
 //! smithay does not notice when the source of a selection or a drag goes away. What came from it is
 //! noted in `crate::receive::Offers`, and ended by `State::end_what_lost_its_source()`.
 //!
-//! A device that is made while its client has the keyboard is told the selection, which smithay
-//! only tells those that are there when the client gets the keyboard.
+//! smithay tells nobody about the selections, as it does not know who has the keyboard: that is done
+//! by `crate::receive::Offers`, here after a client has set one and for a device that is made while
+//! its client has the keyboard. A client that keeps too many of the offers it gets for what it does
+//! is disconnected.
 //!
 //! That is all this module adds to `delegate_data_device!` and `delegate_primary_selection!`,
 //! which it takes the place of.
@@ -47,9 +49,11 @@ use smithay::wayland::selection::data_device::{DataDeviceState, DataDeviceUserDa
 use smithay::wayland::selection::primary_selection::{
     PrimaryDeviceManagerGlobalData, PrimaryDeviceUserData, PrimarySelectionState, PrimarySourceUserData,
 };
+use smithay::wayland::selection::SelectionTarget;
 
 use crate::limits::{end_client, give_back, identify, SelectionDevices};
-use crate::state::{ClientState, State};
+use crate::receive;
+use crate::state::State;
 
 /// How many MIME types a source can offer. Office programs offer some dozens.
 pub const MAX_TYPES: usize = 256;
@@ -181,10 +185,14 @@ fn with_devices<T>(
     client: ClientId,
     f: impl FnOnce(&mut SelectionDevices) -> T,
 ) -> Option<T> {
-    let data = resource.handle().upgrade()?.get_client_data(client).ok()?;
-    let data = (*data).downcast_ref::<ClientState>()?;
-    let mut devices = data.selection_devices.lock().unwrap();
-    Some(f(&mut devices))
+    receive::with_devices(&resource.handle().upgrade()?, client, f)
+}
+
+/// To be called when a client was made offers for what it has just asked for.
+fn limit_offers(client: &Client, object: &impl Resource, display: &DisplayHandle) {
+    if let Some(Err(message)) = with_devices(object, client.id(), |devices| devices.check_offers()) {
+        end_client(display, object, message);
+    }
 }
 
 /// Has smithay forget the devices that are gone.
@@ -296,6 +304,7 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
             with_devices(manager, client.id(), |devices| devices.add_data_device(id, version));
             if state.client_has_keyboard(&device) {
                 state.offers.tell_data_device(display, &device);
+                limit_offers(client, manager, display);
             }
         }
     }
@@ -328,8 +337,9 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
             state.offers.selection_asked_for(source.as_ref().map(Resource::id));
         }
         <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, device, request, data, display, data_init);
-        if is_selection {
-            state.offers.selection_told(&display.backend_handle(), client);
+        if is_selection && state.offers.is_focused(Some(client)) {
+            state.offers.tell_focused(display, SelectionTarget::Clipboard);
+            limit_offers(client, device, display);
         }
     }
 
@@ -372,8 +382,10 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for State {
             state, client, manager, request, data, display, data_init,
         );
         if let Some(device) = made.and_then(|id| ZwpPrimarySelectionDeviceV1::from_id(display, id).ok()) {
+            with_devices(manager, client.id(), |devices| devices.add_primary_device(device.id()));
             if state.client_has_keyboard(&device) {
                 state.offers.tell_primary_device(display, &device);
+                limit_offers(client, manager, display);
             }
         }
     }
@@ -400,8 +412,9 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for State {
         <PrimarySelectionState as Dispatch<_, _, Self>>::request(
             state, client, device, request, data, display, data_init,
         );
-        if is_selection {
-            state.offers.selection_told(&display.backend_handle(), client);
+        if is_selection && state.offers.is_focused(Some(client)) {
+            state.offers.tell_focused(display, SelectionTarget::Primary);
+            limit_offers(client, device, display);
         }
     }
 
@@ -412,7 +425,10 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for State {
         device: &ZwpPrimarySelectionDeviceV1,
         data: &PrimaryDeviceUserData,
     ) {
-        with_devices(device, client.clone(), SelectionDevices::remove);
+        with_devices(device, client.clone(), |devices| {
+            devices.remove_primary_device(&device.id());
+            devices.remove();
+        });
         state.gone_devices.primary.push(device.clone());
         <PrimarySelectionState as Dispatch<_, _, Self>>::destroyed(state, client, device, data);
     }

@@ -147,6 +147,12 @@ const MAX_CONFIGURES: usize = 4096;
 /// each per seat.
 const MAX_SELECTION_DEVICES: usize = 256;
 
+/// How many offers of selections and drags a client can have that it did not destroy. It is made one
+/// per device for each selection it sets, for each time it gets the keyboard and for each of its
+/// surfaces a drag gets to, and wayland-backend searches all of them for a free id. Toolkits destroy
+/// an offer as soon as another takes its place.
+const MAX_OFFERS: usize = 4096;
+
 /// `wl_display.error.no_memory`. There is no Rust type for the interface on the server side.
 const NO_MEMORY: u32 = 2;
 
@@ -630,8 +636,12 @@ pub struct SelectionDevices {
     count: usize,
     /// The version of each `wl_data_device`, which drags ask with every motion, see
     /// `crate::drag_targets`. By its id, as a device that is destroyed no longer tells its
-    /// version with libwayland-server.
-    data_devices: HashMap<ObjectId, u32>,
+    /// version with libwayland-server. In the order they were made in, in which they are told.
+    data_devices: Vec<(ObjectId, u32)>,
+    /// The devices for the primary selection, in the same order.
+    primary_devices: Vec<ObjectId>,
+    /// How many offers there are that the client did not destroy, see [`MAX_OFFERS`].
+    offers: usize,
 }
 
 impl SelectionDevices {
@@ -651,22 +661,56 @@ impl SelectionDevices {
 
     /// Notes the version of a `wl_data_device` that was made, and counted by [`Self::add`].
     pub fn add_data_device(&mut self, device: ObjectId, version: u32) {
-        self.data_devices.insert(device, version);
+        self.data_devices.push((device, version));
     }
 
     /// Forgets the version of a `wl_data_device` that is gone.
     pub fn remove_data_device(&mut self, device: &ObjectId) {
-        self.data_devices.remove(device);
+        self.data_devices.retain(|(known, _)| known != device);
+    }
+
+    /// Notes a device for the primary selection that was made, and counted by [`Self::add`].
+    pub fn add_primary_device(&mut self, device: ObjectId) {
+        self.primary_devices.push(device);
+    }
+
+    /// Forgets a device for the primary selection that is gone.
+    pub fn remove_primary_device(&mut self, device: &ObjectId) {
+        self.primary_devices.retain(|known| known != device);
     }
 
     /// The versions of the `wl_data_device` objects the client has.
     pub fn data_devices(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
-        self.data_devices.values().copied()
+        self.data_devices.iter().map(|(_, version)| *version)
     }
 
     /// The `wl_data_device` objects the client has.
     pub fn data_device_ids(&self) -> impl Iterator<Item = &ObjectId> {
-        self.data_devices.keys()
+        self.data_devices.iter().map(|(device, _)| device)
+    }
+
+    /// The devices for the primary selection the client has.
+    pub fn primary_device_ids(&self) -> impl Iterator<Item = &ObjectId> {
+        self.primary_devices.iter()
+    }
+
+    /// Counts an offer that was made for the client.
+    pub fn add_offer(&mut self) {
+        self.offers += 1;
+    }
+
+    /// Forgets an offer that is gone.
+    pub fn remove_offer(&mut self) {
+        self.offers = self.offers.saturating_sub(1);
+    }
+
+    /// Whether the client has destroyed enough of its offers. To be asked only for what the client
+    /// itself does, as others can have it told about selections and drags.
+    pub fn check_offers(&self) -> Result<(), &'static str> {
+        if self.offers > MAX_OFFERS {
+            return Err("too many offers that were not destroyed");
+        }
+        Ok(())
     }
 }
 
