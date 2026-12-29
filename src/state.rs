@@ -18,7 +18,7 @@ use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager,
     PopupUngrabStrategy,
 };
-use smithay::input::keyboard::{xkb, FilterResult, Keycode, XkbConfig};
+use smithay::input::keyboard::{xkb, FilterResult, Keycode, Layout, XkbConfig};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, ClickGrab, CursorImageStatus, CursorImageSurfaceData, Focus, GrabStartData, MotionEvent,
     PointerGrab,
@@ -3615,16 +3615,33 @@ impl State {
             return;
         }
 
-        let Some(resolved) = keymap.resolve(text) else {
+        let caps_lock = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().caps_lock);
+        // Whether a letter of a shortcut is a capital says nothing: that can come from Caps Lock.
+        // What counts is the Shift the user holds.
+        let shortcut = text.chars().all(char::is_alphabetic)
+            && self.pressed_keys.values().any(|k| keymap.is_shortcut_modifier(*k));
+        let wanted = keymap.resolve(text).and_then(|resolved| {
+            // Only for characters Shift and AltGr are changed.
+            let enforced = resolved.printable && !shortcut;
+            let by_level = (resolved.location, false, resolved.location.level >= 2);
+            let reached = if enforced { keymap.reach(text, self.held_levels(keymap).0, caps_lock)? } else { by_level };
+            Some((resolved.printable, reached))
+        });
+        let Some((printable, (location, wants_shift, wants_level3))) = wanted else {
             self.note_gone_press(text.to_lowercase());
             return;
         };
-        let keycode = resolved.location.keycode;
+        let keycode = location.keycode;
         if self.pressed_keys.values().any(|k| *k == keycode) {
             return;
         }
         self.release_pointer_before_key();
         self.give_back_modifiers();
+        // Caps Lock can move a letter to another key while it is held and repeated. The one before
+        // would stay down, as there is one release for both.
+        if let Some(before) = self.pressed_keys.remove(&text.to_lowercase()) {
+            self.send_key(before, false);
+        }
         let Some(keymap) = &self.keymap else { return };
 
         // The window showing the compositor may use another keyboard layout than the keymap
@@ -3632,21 +3649,13 @@ impl State {
         // the user is holding, which is faked until something else is done or the key is up:
         // clients repeat a key with the modifiers of the moment.
         let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
-        let caps_lock = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().caps_lock);
-        let wants_shift = keymap.wants_shift(resolved.location, caps_lock);
-        let wants_level3 = resolved.location.level >= 2;
-        // Whether a letter of a shortcut is a capital says nothing: that can come from Caps Lock.
-        // What counts is the Shift the user holds.
-        let shortcut = text.chars().all(char::is_alphabetic)
-            && self.pressed_keys.values().any(|k| keymap.is_shortcut_modifier(*k));
-        let fake_shift =
-            keymap.shift().filter(|_| resolved.printable && wants_shift && shift_keys.is_empty() && !shortcut);
-        let lift_shift = resolved.printable && !wants_shift && !shortcut;
+        let fake_shift = keymap.shift().filter(|_| printable && wants_shift && shift_keys.is_empty() && !shortcut);
+        let lift_shift = printable && !wants_shift && !shortcut;
         let level3 = keymap.level3();
         let level3_key = self.pressed_keys.values().copied().find(|k| Some(*k) == level3);
         let held = (!shift_keys.is_empty(), level3_key.is_some());
-        let fake_level3 = level3.filter(|_| resolved.printable && wants_level3 && level3_key.is_none());
-        let lift_level3 = level3_key.filter(|_| resolved.printable && !wants_level3 && !shortcut);
+        let fake_level3 = level3.filter(|_| printable && wants_level3 && level3_key.is_none());
+        let lift_level3 = level3_key.filter(|_| printable && !wants_level3 && !shortcut);
 
         let lifted: Vec<Keycode> = shift_keys.into_iter().filter(|_| lift_shift).chain(lift_level3).collect();
         let faked: Vec<Keycode> = fake_shift.into_iter().chain(fake_level3).collect();
@@ -3660,9 +3669,20 @@ impl State {
         self.pressed_with.insert(text.to_lowercase(), held);
         self.pressed_keys.insert(text.to_lowercase(), keycode);
         self.gone_presses.remove(&text.to_lowercase());
+        self.use_first_layout();
         self.send_key(keycode, true);
         if !faked.is_empty() || !lifted.is_empty() {
             self.borrowed = Some(Borrowed { keycode, faked, lifted });
+        }
+    }
+
+    /// With options like `grp:alt_shift_toggle`, the keys clients get switch their keymap to its
+    /// next layout, also a Shift that is faked. `Keymap` searches the first one only, so that has to
+    /// count for the key that comes next. The client is told at once.
+    fn use_first_layout(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        if keyboard.modifier_state().serialized.layout_effective != 0 {
+            keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(0)));
         }
     }
 

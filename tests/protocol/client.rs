@@ -68,6 +68,9 @@ pub struct Log {
     pub pointer: Vec<PointerEvent>,
     /// Key code and whether it was pressed.
     pub keys: Vec<(u32, bool)>,
+    /// The layout of the keymap that counted for each of them, and the one that counts now.
+    pub key_layouts: Vec<u32>,
+    pub layout: u32,
     /// How many events of the pointer were there before each of them.
     pub pointer_before_keys: Vec<usize>,
     pub keyboard_focus: bool,
@@ -1658,9 +1661,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(key_state), .. } => {
                 state.key_serial = serial;
                 log.keys.push((key, key_state == wl_keyboard::KeyState::Pressed));
+                let layout = log.layout;
+                log.key_layouts.push(layout);
                 let before = log.pointer.len();
                 log.pointer_before_keys.push(before);
             }
+            wl_keyboard::Event::Modifiers { group, .. } => log.layout = group,
             _ => {}
         }
     }
