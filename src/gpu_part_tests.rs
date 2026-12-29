@@ -1162,6 +1162,49 @@ fn a_window_is_measured_again_when_its_textures_go() {
 }
 
 /// It does not wait for a texture anymore then, and must not keep an empty row until a frame.
+/// smithay applies no commit of a surface that was taken out of its window, so its client could not
+/// have the copies freed.
+#[test]
+fn copies_go_when_a_surface_is_taken_out_of_its_window() {
+    let Some(mut w) = Window::new() else { return };
+    let outer = w.subsurface(&w.main.client.clone(), 0, 0);
+    let inner = w.subsurface(&outer.client, 1, 1);
+    let (whole, turned) = (w.f.buffer(1, false), w.f.buffer(2, false));
+    let put_turned = |w: &mut Window| {
+        w.f.commit_to(&inner.server, |attributes, _| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(turned.clone()));
+            attributes.buffer_transform = WlTransform::_180;
+        });
+    };
+    w.put(&outer.server, &whole);
+    put_turned(&mut w);
+    w.commit();
+    assert_eq!(w.frame().len(), 3);
+    assert_eq!(w.f.importer().counted().0, 2 * PIXELS);
+
+    outer.client.destroy();
+    w.dispatch();
+    // What is to be drawn into a copy with the next frame gets none.
+    w.f.state.pending_imports.push(inner.server.clone());
+    assert_eq!(surfaces(&w.told()), [w.main.server.id()]);
+    w.f.frame();
+    assert_eq!(w.f.importer().counted().0, 0);
+
+    // It has kept its buffer, and shows that again in another place.
+    let qh = w.queue.handle();
+    let subcompositor: wl_subcompositor::WlSubcompositor = w.globals.bind(&qh, 1..=1, ()).unwrap();
+    subcompositor.get_subsurface(&inner.client, &w.main.client, &qh, ());
+    w.main.client.commit();
+    w.dispatch();
+    // The commit was one of the client, which knows nothing of the transform.
+    w.f.commit_to(&inner.server, |attributes, _| attributes.buffer_transform = WlTransform::_180);
+    w.commit();
+    let views = w.frame();
+    assert_eq!(surfaces(&views), [w.main.server.id(), inner.server.id()]);
+    assert!(views[1].1.image != Image::default(), "shows nothing");
+    assert_eq!(w.f.importer().counted().0, 2 * PIXELS);
+}
+
 #[test]
 fn the_row_goes_when_shared_memory_is_refused_instead() {
     let Some(mut w) = Window::new() else { return };

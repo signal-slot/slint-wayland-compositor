@@ -66,6 +66,7 @@ mod scale;
 mod shm_formats;
 mod submenu;
 mod subsurface_moves;
+mod taken_out;
 mod text_input_again;
 mod text_input_old;
 mod transforms;
@@ -4665,6 +4666,15 @@ const TESTS: &[(&str, fn())] = &[
     ("commit_cost_size_as_a_resize_begins", commit_cost::size_as_a_resize_begins),
     ("commit_cost_size_as_a_subsurface_goes", commit_cost::size_as_a_subsurface_goes),
     ("commit_cost_size_of_what_is_behind_a_minimized_window", commit_cost::size_of_what_is_behind_a_minimized_window),
+    ("taken_out_popup_moves_under_the_pointer", taken_out::popup_moves_under_the_pointer),
+    ("taken_out_menu_moves_under_the_pointer", taken_out::menu_moves_under_the_pointer),
+    ("taken_out_popup_moves_too_often", taken_out::popup_moves_too_often),
+    ("taken_out_nothing_moves_under_the_pointer", taken_out::nothing_moves_under_the_pointer),
+    ("taken_out_popup_moves_under_a_drag", taken_out::popup_moves_under_a_drag),
+    ("taken_out_role_gives_its_memory_back", taken_out::role_gives_its_memory_back),
+    ("taken_out_role_makes_room_for_what_was_refused", taken_out::role_makes_room_for_what_was_refused),
+    ("taken_out_nested_gives_its_memory_back", taken_out::nested_gives_its_memory_back),
+    ("taken_out_shown_again_with_a_new_role", taken_out::shown_again_with_a_new_role),
     ("pointer_order_subsurface_below_its_parent", pointer_order::subsurface_below_its_parent),
     ("pointer_order_subsurface_above_its_parent", pointer_order::subsurface_above_its_parent),
     ("look_under_pointer_when_the_role_is_destroyed", look_under::when_the_role_is_destroyed),

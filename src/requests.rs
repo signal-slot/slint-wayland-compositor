@@ -31,8 +31,8 @@ use smithay::reexports::wayland_server::{
     Resource, WEnum,
 };
 use smithay::wayland::compositor::{
-    is_sync_subsurface, with_states, CompositorState, RegionUserData, SubsurfaceUserData, SurfaceAttributes,
-    SurfaceUserData,
+    get_children, is_sync_subsurface, with_states, CompositorState, RegionUserData, SubsurfaceUserData,
+    SurfaceAttributes, SurfaceUserData,
 };
 use smithay::wayland::shm::{ShmBufferUserData, ShmPoolUserData, ShmState};
 
@@ -170,7 +170,10 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
         objects::forget(surface, client.clone());
         destroy_callbacks(surface);
+        // Before smithay takes them from it.
+        let subsurfaces = get_children(surface);
         <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client.clone(), surface, data);
+        subsurfaces.iter().for_each(|subsurface| state.taken_out(subsurface));
         state.surface_removed(client);
     }
 }
@@ -288,6 +291,7 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
         // to its toplevel anymore.
         state.mark_all_dirty();
         state.subsurface_removed();
+        state.taken_out(data.surface());
         state.surface_removed(client);
     }
 }
