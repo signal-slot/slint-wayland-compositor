@@ -2722,6 +2722,141 @@ fn keyboard_called_up_tells_large_ids_apart() {
     }
 }
 
+/// A tap on another text field brings the keyboard back that was put away, also while "Scroll" is on. And what
+/// is known about popups ends with them: a client that tells a wide text cursor has a text field and not the
+/// list of a combo box, which only a popup can be.
+fn text_field_has_the_keyboard_after_a_scrolling_finger_and_a_menu() {
+    let fixture = put_away();
+    fixture.tap("Scroll");
+    fixture.tap_window(1);
+    fixture.wait(A_MOMENT);
+    fixture.move_cursor(140.0);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard after a tap on a text field");
+
+    let fixture = Fixture::with_keyboard();
+    fixture.compositor().set_text_input_width(200.0);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard for a wide cursor");
+    fixture.open_popup(1);
+    fixture.wait(A_WHILE);
+    assert!(!fixture.shown(), "a keyboard for the list of a combo box");
+    fixture.close_popup(1);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard for a wide cursor after a popup");
+}
+
+/// The size a window is asked to have beside the list of a small screen: as wide as is of use, but no wider
+/// than the screen, and only in full screen mode, where a tap on its tab shows the rest. It ends where the
+/// keyboard begins there, as the two keys for fingers are beside it.
+fn window_is_asked_for_a_size_that_can_be_seen() {
+    for (screen, fill, expected) in [(320.0, true, 320.0), (480.0, true, 340.0), (480.0, false, 102.0)] {
+        let fixture = Fixture::new();
+        fixture.ui.window().set_size(LogicalSize::new(screen, 800.0));
+        fixture.wait(A_WHILE);
+        fixture.take();
+        if fill {
+            // The window is above the switch on the smallest screen.
+            fixture.ui.set_fill_mode(true);
+        } else {
+            fixture.change(1, |toplevel| toplevel.maximized = true);
+        }
+        fixture.wait(A_WHILE);
+        let (width, _) = fixture.size_asked_for(1).expect("no size was asked for");
+        assert_eq!(width, expected, "screen {screen}, full screen mode {fill}");
+        if fill {
+            let calls = fixture.tap("Keyboard");
+            let height = calls.iter().rev().find_map(|call| match call {
+                Resize(1, _, height) => Some(*height),
+                _ => None,
+            });
+            let bottom = fixture.place(1).1 + height.expect("no size was asked for");
+            // The first row of keys, below the edge of the keyboard.
+            assert_eq!(bottom, fixture.position_of("Esc").y - 30.0, "screen {screen}");
+        }
+    }
+}
+
+/// A cursor can get out of sight without moving in its window: when the screen gets narrower, and when the
+/// window gets as wide as its client has said the cursor is. It is brought to the middle of the screen,
+/// where there is room to type on. But nothing moves away from a finger that drags an edge of the window.
+fn window_shows_its_cursor_after_a_change_of_size() {
+    let fixture = Fixture::new();
+    enter_field_at(&fixture, 500.0);
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    assert!(fixture.shown());
+    fixture.ui.window().set_size(LogicalSize::new(NARROW.0, NARROW.1));
+    fixture.wait(A_WHILE);
+    assert!(place.0.min(NARROW.0 - 120.0) + 500.0 > NARROW.0, "in sight without a move");
+    assert_eq!(fixture.place(1).0 + 500.0, NARROW.0 / 2.0);
+
+    let grow = |fixture: &Fixture, width| {
+        fixture.change(1, |toplevel| (toplevel.width, toplevel.input_width) = (width, width))
+    };
+    for resizing in [false, true] {
+        let fixture = Fixture::new();
+        fixture.ui.window().set_size(LogicalSize::new(NARROW.0, NARROW.1));
+        grow(&fixture, 100.0);
+        fixture.settle();
+        enter_field_at(&fixture, 400.0);
+        fixture.wait(A_WHILE);
+        let place = fixture.place(1);
+        if resizing {
+            fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 8));
+        }
+        grow(&fixture, 700.0);
+        fixture.wait(A_WHILE);
+        if resizing {
+            fixture.set_cursor(390.0, 100.0, 16.0);
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.place(1), place, "moved under the finger");
+        } else {
+            assert_on_screen(&fixture, 400.0, "after it grew");
+        }
+    }
+}
+
+/// The keyboard that sends keys does not tell where those end up in the window, which goes back to where the
+/// user had it: when the keyboard had been called up before there was a text field, and when it is after it.
+/// A menu that is beyond the left edge then is closed.
+fn window_moved_sideways_goes_back_for_keys() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(NARROW.0, NARROW.1));
+    fixture.settle();
+    let place = fixture.place(1);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    enter_field_at(&fixture, 600.0);
+    fixture.wait(A_WHILE);
+    assert_on_screen(&fixture, 600.0, "in a text field");
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    fixture.assert_sends_keys();
+    assert_eq!(fixture.place(1).0, place.0, "with the keyboard for keys");
+
+    // One that was dragged beyond the left edge is moved to the right for its cursor.
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(NARROW.0, NARROW.1));
+    fixture.change(1, |toplevel| toplevel.server_decorated = true);
+    fixture.wait(A_WHILE);
+    drag_window(&fixture, -200.0 - fixture.place(1).0);
+    let place = fixture.place(1);
+    assert_eq!(place.0, -200.0, "not dragged there");
+    enter_field_at(&fixture, 30.0);
+    fixture.wait(A_WHILE);
+    assert_on_screen(&fixture, 30.0, "in a text field");
+    // At the left end of the window.
+    fixture.open_popup(1);
+    fixture.leave_field();
+    fixture.take();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.take(), [], "the menu was closed");
+    assert_eq!(fixture.tap("Keyboard"), [PointerButton(true), PointerButton(false)]);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).0, place.0, "with the keyboard for keys");
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
@@ -2817,6 +2952,13 @@ const TESTS: &[(&str, fn())] = &[
     ("edit_page", edit_page),
     ("ctrl_and_a_capital_press_shift", ctrl_and_a_capital_press_shift),
     ("drags_do_not_go_through_the_keyboard", drags_do_not_go_through_the_keyboard),
+    (
+        "text_field_has_the_keyboard_after_a_scrolling_finger_and_a_menu",
+        text_field_has_the_keyboard_after_a_scrolling_finger_and_a_menu,
+    ),
+    ("window_is_asked_for_a_size_that_can_be_seen", window_is_asked_for_a_size_that_can_be_seen),
+    ("window_shows_its_cursor_after_a_change_of_size", window_shows_its_cursor_after_a_change_of_size),
+    ("window_moved_sideways_goes_back_for_keys", window_moved_sideways_goes_back_for_keys),
 ];
 
 fn main() {
