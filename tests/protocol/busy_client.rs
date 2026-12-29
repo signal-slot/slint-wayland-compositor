@@ -406,3 +406,35 @@ pub fn window_goes_with_a_client_that_is_ended() {
     let _busy = (!cfg!(feature = "bind-wayland-display")).then_some(busy);
     fixture.wait("the window to go", || fixture.toplevel("busy").is_none());
 }
+
+/// A client that hangs below a drag does not keep it: whatever comes next is told right away.
+pub fn does_not_keep_a_drag() {
+    let fixture = Fixture::new();
+    let compositor = &fixture.compositor;
+    let (source, one) = fixture.client_with_window("one", 200, 100, RED);
+    let (target, two) = fixture.client_with_window("two", 400, 300, BLUE);
+    let (next, three) = fixture.client_with_window("three", 200, 100, RED);
+    compositor.set_item_position(one.id, 0.0, 0.0);
+    compositor.set_item_position(two.id, 300.0, 0.0);
+    compositor.set_item_position(three.id, 800.0, 0.0);
+    compositor.pointer_motion(one.id, 10.0, 10.0);
+    compositor.pointer_button(BTN_LEFT, true);
+    wait_for_pointer(&fixture, &source, PointerEvent::Button(BTN_LEFT, true));
+    source.run(|state, qh| state.start_drag(qh, "dragged"));
+    fixture.wait("the drag", || fixture.drag.borrow().active);
+    compositor.pointer_motion(one.id, 350.0, 60.0);
+    fixture.wait("the drag over the target", || target.log(|log| log.drag == ["enter 50 60"]));
+    fixture.settle();
+
+    let busy = fixture.keep_busy(&target);
+    many_times(|step| compositor.pointer_motion(one.id, 310.0 + step, 20.0));
+    compositor.pointer_motion(one.id, 850.0, 60.0);
+    fixture.wait("the drag over the next window", || next.log(|log| log.drag == ["enter 50 60"]));
+    // Its answer has to be there before the drop.
+    fixture.settle();
+    compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait("the drop", || next.log(|log| log.dropped == ["dragged"]));
+    drop(busy);
+    fixture.wait("the drag to leave", || target.log(|log| log.drag.last().is_some_and(|last| last == "leave")));
+    assert!(target.is_connected() && target.log(|log| log.dropped.is_empty()));
+}

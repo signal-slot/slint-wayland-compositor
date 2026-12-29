@@ -162,3 +162,18 @@ pub fn with_a_menu_open() {
         drop(fixture);
     });
 }
+
+/// Many programs have a device for one of the two selections only.
+pub fn with_one_kind_of_device() {
+    assert_closed_after(|fixture| {
+        let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+        client.run(|state, qh| {
+            state.release_data_device();
+            // With this one, the compositor forgets the one that was released.
+            state.another_primary_device(qh);
+            state.paint(qh, 210, 100, RED);
+        });
+        fixture.wait_for_toplevel("one", |t| t.width == 210.0);
+        drop(fixture);
+    });
+}

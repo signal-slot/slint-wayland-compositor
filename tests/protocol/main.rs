@@ -98,6 +98,7 @@ mod fifo;
 mod frame_callbacks;
 mod gaps;
 mod gaps_more;
+mod gaps_pointer;
 mod gaps_text;
 mod gaps_windows;
 mod globals_order;
@@ -3617,6 +3618,7 @@ const TESTS: &[(&str, fn())] = &[
     ("dropped_seat_during_a_drag_without_a_source", dropped_seat::during_a_drag_without_a_source),
     ("dropped_seat_during_a_resize", dropped_seat::during_a_resize),
     ("dropped_seat_with_a_menu_open", dropped_seat::with_a_menu_open),
+    ("dropped_seat_with_one_kind_of_device", dropped_seat::with_one_kind_of_device),
     ("dropping_lets_go_of_client_memory", dropping::lets_go_of_client_memory),
     ("dropping_lets_go_of_the_memory_of_every_client", dropping::lets_go_of_the_memory_of_every_client),
     ("dropping_lets_go_from_the_event_handler", dropping::lets_go_from_the_event_handler),
@@ -3627,6 +3629,19 @@ const TESTS: &[(&str, fn())] = &[
     ("accept_pauses_while_descriptors_are_out", accept::accept_pauses_while_descriptors_are_out),
     ("accept_paused_compositor_goes_away_at_once", accept::accept_paused_compositor_goes_away_at_once),
     ("accept_output_is_left_when_a_toplevel_goes_away", accept::output_is_left_when_a_toplevel_goes_away),
+    (
+        "gaps_pointer_first_of_two_buttons_to_go_up_ends_nothing",
+        gaps_pointer::the_first_of_two_buttons_to_go_up_ends_nothing,
+    ),
+    ("gaps_pointer_resize_stays_above_the_minimum_size", gaps_pointer::a_resize_stays_above_the_minimum_size),
+    (
+        "gaps_pointer_first_size_after_being_restored_is_no_choice",
+        gaps_pointer::the_first_size_after_being_restored_is_no_choice,
+    ),
+    (
+        "gaps_pointer_window_geometry_beside_the_surface_is_none",
+        gaps_pointer::a_window_geometry_beside_the_surface_is_none,
+    ),
     ("gaps_windows_a_menu_with_a_grab_passes_scrolling_on", gaps_windows::a_menu_with_a_grab_passes_scrolling_on),
     ("gaps_windows_the_wheel_is_told_in_notches", gaps_windows::the_wheel_is_told_in_notches),
     (
@@ -3918,6 +3933,8 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_leave_told_once_a_busy_source_reads", drag_leave::told_once_a_busy_source_reads),
     ("drag_leave_told_before_the_drop_over_nothing", drag_leave::told_before_the_drop_over_nothing),
     ("drag_leave_overtaken_before_the_drop", drag_leave::overtaken_before_the_drop),
+    ("drag_leave_late_refusal_over_another_client", drag_leave::late_refusal_over_another_client),
+    ("drag_leave_late_acceptance_over_nothing", drag_leave::late_acceptance_over_nothing),
     ("drag_rest_window_behind_one_that_closes", drag_rest::window_behind_one_that_closes),
     ("drag_rest_window_behind_one_that_is_minimized", drag_rest::window_behind_one_that_is_minimized),
     ("drag_rest_window_behind_one_that_hides_itself", drag_rest::window_behind_one_that_hides_itself),
@@ -3975,6 +3992,8 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_drags_actions_after_the_drop", hostile_drags::actions_after_the_drop),
     ("hostile_drags_actions_of_a_window_that_is_left", hostile_drags::actions_of_a_window_that_is_left),
     ("hostile_drags_checks_let_the_action_change", hostile_drags::checks_let_the_action_change),
+    ("hostile_drags_late_action_of_a_window_that_is_left", hostile_drags::late_action_of_a_window_that_is_left),
+    ("hostile_drags_last_action_before_the_end", hostile_drags::last_action_before_the_end),
     ("client_asks_to_be_maximized", client_asks_to_be_maximized),
     ("shell_window_menu_is_not_announced", shell_answers::window_menu_is_not_announced),
     ("shell_states_that_are_the_case_are_answered", shell_answers::states_that_are_the_case_are_answered),
@@ -4863,6 +4882,7 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("busy_client_keeps_the_pointer_while_a_button_is_down", busy_client::keeps_the_pointer_while_a_button_is_down),
     ("busy_client_catches_up_with_a_drag", busy_client::catches_up_with_a_drag),
+    ("busy_client_does_not_keep_a_drag", busy_client::does_not_keep_a_drag),
     ("busy_client_has_a_menu_open", busy_client::has_a_menu_open),
     (
         "busy_client_starts_a_drag_from_a_menu_of_a_window_that_was_never_active",
