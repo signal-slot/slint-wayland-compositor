@@ -18,7 +18,7 @@
 //! could not show, and a buffer without alpha where OpenGL reads its fourth byte as alpha all the
 //! same, as OpenGL ES 2.0 has no texture swizzle.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr};
 use std::fs::File;
@@ -301,11 +301,50 @@ pub struct GpuImporter {
     /// It was reported that a buffer got no texture, of which nothing is shown: one with a single
     /// plane, and one in NV12.
     no_texture_reported: [bool; 2],
+    /// The kinds of [`DmabufFault`] that were printed, a bit for each. There are only so many of
+    /// them, however many buffers clients send.
+    dmabuf_faults_reported: Cell<u16>,
     #[cfg(feature = "bind-wayland-display")]
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
     #[cfg(feature = "bind-wayland-display")]
     driver_buffers: DriverBuffers<smithay::backend::egl::EGLBuffer>,
     stand_ins: StandIns,
+}
+
+/// What can be wrong with a dmabuf that is not taken, apart from the limits. Each is printed once.
+#[derive(Clone, Copy)]
+enum DmabufFault {
+    Format,
+    Memory,
+    Planes,
+    Modifier,
+    Stride,
+    Alignment,
+    PlaneMemory,
+    Interlaced,
+    Import,
+    PlaneImport,
+}
+
+/// What [`BufferCount::admit_dmabuf`] finds wrong with a dmabuf that is within the limits.
+fn fault_of(dmabuf: &Dmabuf) -> (DmabufFault, &'static str) {
+    if dmabuf.format().code != Fourcc::Nv12 {
+        return if FORMATS.contains(&dmabuf.format().code) {
+            (DmabufFault::Memory, "there is less memory than its size needs")
+        } else {
+            (DmabufFault::Format, "its format cannot be shown")
+        };
+    }
+    match nv12::layout(dmabuf).err() {
+        Some(nv12::Refusal::Planes) => (DmabufFault::Planes, "it does not have two planes"),
+        Some(nv12::Refusal::Modifier) => (DmabufFault::Modifier, "it is not linear"),
+        Some(nv12::Refusal::Stride) => (DmabufFault::Stride, "the stride of a plane is too small for its width"),
+        Some(nv12::Refusal::Alignment) => (DmabufFault::Alignment, "the offset or stride of its chroma plane is odd"),
+        Some(nv12::Refusal::Format) => (DmabufFault::Format, "its format cannot be shown"),
+        Some(nv12::Refusal::Memory) | None => {
+            (DmabufFault::PlaneMemory, "there is less memory behind a plane than it needs")
+        }
+    }
 }
 
 /// What the buffers that something is kept for take of the limits.
@@ -743,6 +782,7 @@ impl GpuImporter {
             failure_reported: false,
             nv12_failure_reported: false,
             no_texture_reported: [false; 2],
+            dmabuf_faults_reported: Cell::new(0),
             #[cfg(feature = "bind-wayland-display")]
             reader: None,
             #[cfg(feature = "bind-wayland-display")]
@@ -866,12 +906,65 @@ impl GpuImporter {
     ///
     /// An error with a reason means that the buffer is one too many or too large, one
     /// without that it is nothing the GPU can show.
+    ///
+    /// Why a buffer is nothing the GPU can show is printed, once for each kind of fault.
     pub fn check_dmabuf(&self, dmabuf: &Dmabuf) -> Result<DmabufImages, Option<RefusalReason>> {
-        self.count.admit_dmabuf(dmabuf)?;
-        if dmabuf.format().code == Fourcc::Nv12 {
-            return self.import_planes(dmabuf).map_err(|_| None);
+        let (result, message) = self.check_dmabuf_with_message(dmabuf);
+        if let Some(message) = message {
+            report!("slint-wayland-compositor: {message}");
         }
-        self.egl.create_image_from_dmabuf(dmabuf).map(DmabufImages::Rgb).map_err(|_| None)
+        result
+    }
+
+    /// [`Self::check_dmabuf`], which prints what this returns beside its result.
+    pub fn check_dmabuf_with_message(
+        &self,
+        dmabuf: &Dmabuf,
+    ) -> (Result<DmabufImages, Option<RefusalReason>>, Option<String>) {
+        let is_nv12 = dmabuf.format().code == Fourcc::Nv12;
+        let refused = |fault, why: &str| (Err(None), self.first_fault(is_nv12, fault, why));
+        match self.count.admit_dmabuf(dmabuf) {
+            Ok(()) => {}
+            Err(Some(reason)) => return (Err(Some(reason)), None),
+            Err(None) => {
+                let (fault, why) = fault_of(dmabuf);
+                return refused(fault, why);
+            }
+        }
+        let imported = if is_nv12 {
+            self.import_planes(dmabuf).map_err(|error| (DmabufFault::PlaneImport, error))
+        } else {
+            let image = self.egl.create_image_from_dmabuf(dmabuf).map(DmabufImages::Rgb);
+            image.map_err(|error| (DmabufFault::Import, format!("EGL cannot import it: {error}")))
+        };
+        match imported {
+            Ok(images) => (Ok(images), None),
+            Err((fault, why)) => refused(fault, &why),
+        }
+    }
+
+    /// What to print about NV12 that is refused for these flags or for a modifier before there is
+    /// a [`Dmabuf`] of it, see [`nv12::can_be_shown`]. `None` if that was said already.
+    pub fn unshowable_nv12(&self, flags: u32) -> Option<String> {
+        let (fault, why) = if DmabufFlags::from_bits_truncate(flags).contains(DmabufFlags::INTERLACED) {
+            (DmabufFault::Interlaced, "it is interlaced")
+        } else {
+            (DmabufFault::Modifier, "it is not linear")
+        };
+        self.first_fault(true, fault, why)
+    }
+
+    /// The line about a refused dmabuf, if it is the first with this kind of fault. The text of
+    /// `why` can have numbers of the client in it, so it is not what is told apart.
+    fn first_fault(&self, is_nv12: bool, fault: DmabufFault, why: &str) -> Option<String> {
+        let reported = self.dmabuf_faults_reported.get();
+        let bit = 1 << fault as u16;
+        if reported & bit != 0 {
+            return None;
+        }
+        self.dmabuf_faults_reported.set(reported | bit);
+        let what = if is_nv12 { "video in a dmabuf (NV12)" } else { "a dmabuf" };
+        Some(format!("{what} of a client is refused, which is said once for this kind of fault: {why}"))
     }
 
     /// Both planes of an NV12 dmabuf, or why it is not taken.
