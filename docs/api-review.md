@@ -1514,6 +1514,13 @@ name kept, nothing has to change.
   them `item-shown` (Q25). The property `shown` of Q25 is not in this list: it is on
   `ShellSurfaceItem`.
 - Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
+- For the owner, only with Q1 and Q5 decided: several input rectangles per toplevel. `ShellSurfaceItem`
+  has one, around the window and its popups, so while a menu reaches out of its window, a click into
+  the empty corner between the two closes the menu and does not reach the window behind; the second
+  click does (seen with GTK 4 at `525d441`). Several would remove this and need a new field of
+  `WaylandToplevel`. That breaks no `.slint` code, but it breaks Rust code with a literal of
+  `ui::WaylandToplevel` without `..Default::default()` (Q5), and the same field in `Toplevel` breaks
+  literals and patterns of it without Q1.
 
 ## Documentation that is wrong or missing
 
