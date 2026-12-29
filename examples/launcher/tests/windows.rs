@@ -551,6 +551,23 @@ fn window_dragged_while_it_begins_to_float_stays_in_reach() {
     assert!(right >= 120.0, "it ends at {right}");
 }
 
+/// The buttons that answer a dialog are at its right end.
+fn new_window_wider_than_the_space_beside_the_list_is_on_the_screen() {
+    for (width, client) in [(SCREEN.0, 1000.0), (800.0, 780.0), (800.0, SIZE.0)] {
+        for server_decorated in [false, true] {
+            let fixture = Fixture::new(&[]);
+            fixture.ui.window().set_size(LogicalSize::new(width, 480.0));
+            for id in 1..=3 {
+                let mut wide = WaylandToplevel { server_decorated, ..toplevel(id) };
+                resize(&mut wide, (client, 400.0));
+                fixture.open(wide);
+                let left = fixture.at(id, 0.0, 0.0).x;
+                assert!(left >= 0.0 && left + client <= width, "{id}, {client} wide, is at {left} of {width}");
+            }
+        }
+    }
+}
+
 /// The buttons in the title bar of the only window can be seen as a whole, and do what they are for.
 fn assert_buttons_on_screen(fixture: &Fixture, id: i32, width: f32) {
     let client = fixture.toplevels.row_data(fixture.row(id)).unwrap().width;
@@ -978,7 +995,9 @@ fn tabs_stay_in_reach_while_typing_with_a_popup() {
 
 /// Its title bar would be below the tabs. A client that leaves again and again gets its way.
 fn client_that_leaves_full_screen_is_sent_back() {
-    let fixture = Fixture::new(&[1]);
+    let fixture = Fixture::new(&[]);
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+    fixture.activate(1);
     fixture.click("Full screen");
     let leave = || {
         fixture.change(1, |toplevel| toplevel.fullscreen = true);
@@ -995,6 +1014,90 @@ fn client_that_leaves_full_screen_is_sent_back() {
         fixture.settle();
     }
     assert_eq!(leave(), [SetFullscreen(1, true)]);
+}
+
+/// The calls that put a toplevel in a state or end one.
+fn states(calls: Vec<Call>) -> Vec<Call> {
+    calls.into_iter().filter(|call| matches!(call, SetFullscreen(..) | SetMaximized(..))).collect()
+}
+
+/// Does what the launcher asked for, the way the compositor does: it tells the launcher at once,
+/// without any time going by. Returns what that made the launcher ask for.
+fn follow_states(fixture: &Fixture, calls: &[Call]) -> Vec<Call> {
+    for call in calls {
+        match *call {
+            SetFullscreen(id, on) => fixture.change_now(id, |toplevel| toplevel.fullscreen = on),
+            SetMaximized(id, on) => fixture.change_now(id, |toplevel| toplevel.maximized = on),
+            _ => {}
+        }
+    }
+    states(fixture.calls.take())
+}
+
+/// GTK has the name field and the buttons of a file dialog in the title bar it draws itself, and
+/// hides that in full screen, but not when maximized.
+fn client_that_draws_its_title_bar_keeps_it_in_full_screen_mode() {
+    let fixture = Fixture::new(&[]);
+    fixture.ui.set_fill_mode(true);
+    fixture.open(toplevel(1));
+    let calls = states(fixture.take());
+    assert_eq!(calls, [SetMaximized(1, true)]);
+    assert_eq!(follow_states(&fixture, &calls), []);
+    // It is sent back like any other when it leaves that.
+    fixture.change(1, |toplevel| toplevel.maximized = false);
+    let calls = states(fixture.take());
+    assert_eq!(calls, [SetMaximized(1, true)]);
+    assert_eq!(follow_states(&fixture, &calls), []);
+
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(2) });
+    let calls = states(fixture.take());
+    assert_eq!(calls, [SetFullscreen(2, true)]);
+    assert_eq!(follow_states(&fixture, &calls), []);
+
+    fixture.ui.set_fill_mode(false);
+    let calls = states(fixture.take());
+    assert!(calls.contains(&SetMaximized(1, false)) && calls.contains(&SetFullscreen(2, false)), "{calls:?}");
+    assert_eq!(follow_states(&fixture, &calls), []);
+    let left = |id| fixture.toplevels.row_data(fixture.row(id)).unwrap();
+    assert!([1, 2].iter().all(|id| !left(*id).maximized && !left(*id).fullscreen));
+}
+
+/// What a client asked for itself before the mode is not ended with the mode, and the size it had
+/// before that is still the one to go back to.
+fn client_that_was_maximized_stays_so_after_full_screen_mode() {
+    let fixture = Fixture::new(&[1]);
+    let asked = switch(&fixture, 1, Fill::Maximized, true);
+    fixture.change(1, |toplevel| resize(toplevel, asked));
+    let calls = fixture.click("Full screen");
+    assert_eq!(states(calls.clone()), [SetMaximized(1, true)]);
+    fixture.change(1, |toplevel| resize(toplevel, size_asked_for(&calls, 1)));
+    let calls = states(fixture.click("Windows"));
+    assert!(!calls.contains(&SetMaximized(1, false)), "{calls:?}");
+    assert_eq!(switch(&fixture, 1, Fill::Maximized, false), SIZE);
+}
+
+/// The state follows who draws the title bar, but not without an end: a client may change that
+/// whenever it is put in another state.
+fn state_follows_the_decoration_in_full_screen_mode() {
+    let fixture = Fixture::new(&[1]);
+    let calls = states(fixture.click("Full screen"));
+    follow_states(&fixture, &calls);
+    let decorate = |on| {
+        fixture.change_now(1, |toplevel| toplevel.server_decorated = on);
+        let calls = states(fixture.calls.take());
+        assert_eq!(follow_states(&fixture, &calls), [], "after {calls:?}");
+        calls
+    };
+    assert_eq!(decorate(true), [SetFullscreen(1, true)]);
+    // It would not show its title bar in full screen.
+    assert_eq!(decorate(false), [SetMaximized(1, true), SetFullscreen(1, false)]);
+    assert_eq!(decorate(true), [SetFullscreen(1, true)]);
+    assert_eq!(decorate(false), [], "without an end");
+
+    let calls = states(fixture.click("Windows"));
+    follow_states(&fixture, &calls);
+    let toplevel = fixture.toplevels.row_data(fixture.row(1)).unwrap();
+    assert!(!toplevel.maximized && !toplevel.fullscreen, "{calls:?}");
 }
 
 fn minimized_window_is_hidden() {
@@ -1057,10 +1160,12 @@ fn size_asked_for(calls: &[Call], id: i32) -> (f32, f32) {
     sizes.next_back().unwrap_or_else(|| panic!("no size for {id} in {calls:?}"))
 }
 
-/// Asserts that a toplevel is to be full screen, in a size that fills what is right of the list
-/// and below the tabs.
+/// Asserts that a toplevel is to be full screen, or maximized if it draws its own title bar, in a
+/// size that fills what is right of the list and below the tabs.
 fn assert_fills(fixture: &Fixture, calls: &[Call], id: i32) {
-    assert!(calls.contains(&SetFullscreen(id, true)), "{calls:?}");
+    let decorated = fixture.toplevels.row_data(fixture.row(id)).unwrap().server_decorated;
+    let state = if decorated { SetFullscreen(id, true) } else { SetMaximized(id, true) };
+    assert!(calls.contains(&state), "{calls:?}");
     let (width, height) = size_asked_for(calls, id);
     let corner = fixture.at(id, width, height);
     assert_eq!((corner.x, corner.y), SCREEN, "the bottom right corner of {id}");
@@ -1080,19 +1185,19 @@ fn full_screen_mode_and_back() {
         // The client does what it is asked.
         let (width, height) = size_asked_for(&calls, id);
         fixture.change(id, |toplevel| {
-            (toplevel.width, toplevel.height, toplevel.fullscreen) = (width, height, true);
+            (toplevel.width, toplevel.height, toplevel.maximized) = (width, height, true);
             (toplevel.input_width, toplevel.input_height) = (width, height);
         });
     }
     assert_eq!(requests(fixture.take()), [], "asked again");
 
     let mut calls = fixture.click("Windows");
-    assert!(!calls.iter().any(|call| matches!(call, SetFullscreen(_, true))), "{calls:?}");
+    assert!(!calls.iter().any(|call| matches!(call, SetFullscreen(_, true) | SetMaximized(_, true))), "{calls:?}");
     for id in [1, 2] {
-        assert!(calls.contains(&SetFullscreen(id, false)), "{calls:?}");
-        fixture.change(id, |toplevel| toplevel.fullscreen = false);
+        assert!(calls.contains(&SetMaximized(id, false)), "{calls:?}");
+        fixture.change(id, |toplevel| toplevel.maximized = false);
     }
-    // The window floats, and is asked for the size it had, once the client is not full screen.
+    // The window floats, and is asked for the size it had, once the client is not maximized.
     calls.extend(fixture.take());
     for id in [1, 2] {
         assert_eq!(size_asked_for(&calls, id), SIZE);
@@ -2709,6 +2814,10 @@ const TESTS: &[(&str, fn())] = &[
         window_beyond_the_left_edge_stays_in_reach_when_it_gets_narrower,
     ),
     ("window_dragged_while_it_begins_to_float_stays_in_reach", window_dragged_while_it_begins_to_float_stays_in_reach),
+    (
+        "new_window_wider_than_the_space_beside_the_list_is_on_the_screen",
+        new_window_wider_than_the_space_beside_the_list_is_on_the_screen,
+    ),
     ("new_window_has_its_buttons_on_a_narrow_screen", new_window_has_its_buttons_on_a_narrow_screen),
     ("new_window_is_no_larger_than_the_screen", new_window_is_no_larger_than_the_screen),
     ("active_tab_stays_in_sight", active_tab_stays_in_sight),
@@ -2727,6 +2836,15 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_does_not_leave_the_screen_when_keys_are_called_up", menu_does_not_leave_the_screen_when_keys_are_called_up),
     ("tabs_stay_in_reach_while_typing_with_a_popup", tabs_stay_in_reach_while_typing_with_a_popup),
     ("client_that_leaves_full_screen_is_sent_back", client_that_leaves_full_screen_is_sent_back),
+    (
+        "client_that_draws_its_title_bar_keeps_it_in_full_screen_mode",
+        client_that_draws_its_title_bar_keeps_it_in_full_screen_mode,
+    ),
+    (
+        "client_that_was_maximized_stays_so_after_full_screen_mode",
+        client_that_was_maximized_stays_so_after_full_screen_mode,
+    ),
+    ("state_follows_the_decoration_in_full_screen_mode", state_follows_the_decoration_in_full_screen_mode),
     ("minimized_window_is_hidden", minimized_window_is_hidden),
     ("minimized_window_comes_back", minimized_window_comes_back),
     ("minimized_window_is_hidden_in_full_screen_mode", minimized_window_is_hidden_in_full_screen_mode),

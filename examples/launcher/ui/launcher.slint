@@ -1134,11 +1134,9 @@ component ClientWindow inherits Rectangle {
         let place = root.next-place();
         let columns = clamp(floor((root.drag-right - width - root.area-x - 16px) / 40px) + 1, 1, 6);
         let rows = clamp(floor((root.drag-bottom - height - 40px) / 48px) + 1, 1, 6);
-        // Beside the list, but where that leaves too little room for the title bar as it is seen
-        // (see `bar-width`), over the list: its buttons have to be on the screen.
-        // Of one without a title bar of ours, as much as stays in sight when it is dragged.
-        let bar = min(width, toplevel.server-decorated ? 120px + root.buttons-width : 120px);
-        let left = min(root.area-x, max(0px, root.drag-right - bar));
+        // Beside the list, but over it as far as the window needs that to be on the screen as a whole:
+        // the buttons that answer a dialog are at its right end.
+        let left = min(root.area-x, max(0px, root.drag-right - width));
         root.float-x = max(left, min(root.area-x + 16px + mod(place, columns) * 40px, root.drag-right - width));
         root.float-y = max(0px, min(40px + mod(place, rows) * 48px, root.drag-bottom - height));
     }
@@ -1147,8 +1145,9 @@ component ClientWindow inherits Rectangle {
         root.place();
         self.settled-fill = self.fill;
         self.appear = 1;
+        root.decorated-before = toplevel.server-decorated;
         if root.fill-mode {
-            WaylandCompositor.set-fullscreen(toplevel.id, true);
+            root.begin-filling();
         }
         if root.fill {
             root.apply-mode();
@@ -1158,9 +1157,29 @@ component ClientWindow inherits Rectangle {
         // `changed` handlers have run once is not told.
         WaylandCompositor.item-moved(toplevel.id, surface.absolute-position.x, surface.absolute-position.y);
     }
-    // Clients drop their decoration for the mode, and get it back when it ends.
+    // Clients drop their decoration for the mode, and get it back when it ends. Not those that draw
+    // their own: GTK has the buttons of a dialog in its title bar, and the name field of a file dialog,
+    // and hides all that in full screen, but not when maximized.
+    property <bool> maximized-for-mode;
+    function begin-filling() {
+        if toplevel.server-decorated {
+            WaylandCompositor.set-fullscreen(toplevel.id, true);
+        } else {
+            // One that its client had maximized already stays so when the mode ends.
+            root.maximized-for-mode = root.maximized-for-mode || !toplevel.maximized;
+            WaylandCompositor.set-maximized(toplevel.id, true);
+        }
+    }
     changed fill-mode => {
-        WaylandCompositor.set-fullscreen(toplevel.id, root.fill-mode);
+        if root.fill-mode {
+            root.begin-filling();
+        } else {
+            WaylandCompositor.set-fullscreen(toplevel.id, false);
+            if root.maximized-for-mode {
+                root.maximized-for-mode = false;
+                WaylandCompositor.set-maximized(toplevel.id, false);
+            }
+        }
     }
     changed fill => {
         root.part-column = 0;
@@ -1178,16 +1197,26 @@ component ClientWindow inherits Rectangle {
         settle.restart();
         root.apply-mode();
     }
-    // In full screen mode a client that leaves full screen, by a button of its own or a key, would
-    // only get its title bar back, below the tabs. One that insists gets its way: there are three
-    // tries, and again three after it was quiet for ten seconds.
-    property <bool> client-fullscreen: toplevel.fullscreen;
+    // In full screen mode a client that leaves the state it was put in, by a button of its own or a
+    // key, would only get its title bar back, below the tabs, or the shadow of a floating window. It is
+    // sent back, and one that begins or ceases to draw its own title bar is put in the other state. One
+    // that insists gets its way: there are three tries, and again three after it was quiet for ten
+    // seconds. So a client that changes its decoration with the state does not go on forever.
+    property <bool> fills-as-told: toplevel.server-decorated ? toplevel.fullscreen : toplevel.maximized;
+    property <bool> decorated-before;
+    // All that is looked at, for one change to be one try.
+    property <int> client-state: (toplevel.server-decorated ? 4 : 0) + (toplevel.fullscreen ? 2 : 0) + (toplevel.maximized ? 1 : 0);
     property <int> returns;
-    changed client-fullscreen => {
-        if root.fill-mode && !root.client-fullscreen && root.returns < 3 {
+    changed client-state => {
+        let turned = root.decorated-before != toplevel.server-decorated;
+        root.decorated-before = toplevel.server-decorated;
+        if root.fill-mode && (turned || !root.fills-as-told) && root.returns < 3 {
             root.returns += 1;
             quiet.restart();
-            WaylandCompositor.set-fullscreen(toplevel.id, true);
+            root.begin-filling();
+            if turned && !toplevel.server-decorated {
+                WaylandCompositor.set-fullscreen(toplevel.id, false);
+            }
         }
     }
     quiet := Timer {
