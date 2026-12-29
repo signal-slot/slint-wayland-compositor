@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use wayland_protocols::wp::fifo::v1::client::{
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 
 use crate::client::{Client, State};
+use crate::hostile_devices::ALLOCATED;
 use crate::hostile_limits::{flush, wait_until_handled};
 use crate::hostile_requests::Scene;
 use crate::{assert_shows, drawing, run_event_loop_for, Event, Fixture, Toplevel, BLUE, RED};
@@ -215,6 +217,34 @@ pub fn minimized_window_gets_a_turn_per_second() {
     let start = Instant::now();
     fixture.wait_for_toplevel("one", |t| t.width == 120.0);
     assert!(start.elapsed() < Duration::from_millis(900), "{:?}", start.elapsed());
+}
+
+/// Nothing is kept of a barrier that is over, or a client that animates for days has the compositor
+/// grow with every frame.
+pub fn barriers_do_not_pile_up() {
+    const COMMITS: usize = 500;
+    let (fixture, client, queue) = window();
+    let commit = |times: usize| {
+        for _ in 0..times {
+            let (queue, connection) = (queue.clone(), client.connection.clone());
+            make(&fixture, &client, move |_, _| {
+                for _ in 0..COMMITS {
+                    // Each is applied at once, and its barrier takes the place of the one before.
+                    queue.fifo.set_barrier();
+                    queue.surface.commit();
+                }
+                flush(&connection);
+                wait_until_handled(&connection);
+            });
+        }
+        fixture.settle();
+        ALLOCATED.load(Ordering::Relaxed)
+    };
+    // Whatever is only allocated once is there after some.
+    let before = commit(4);
+    let grown = commit(20).saturating_sub(before);
+    // One barrier alone takes more than this.
+    assert!(grown < 20 * COMMITS * 10, "{grown} bytes more after {} commits", 20 * COMMITS);
 }
 
 /// Nobody ever shows it.
