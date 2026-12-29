@@ -2526,6 +2526,37 @@ fn drags_do_not_go_through_the_keyboard() {
     assert!(fixture.take().contains(&PointerLeft));
 }
 
+/// Ids count up with every window, so they get large. A length is an `f32`, which has no whole number
+/// for each id above 16777216: the keyboard called up for one window must not take another whose id
+/// comes to the same for its own.
+fn keyboard_called_up_tells_large_ids_apart() {
+    for fill in [false, true] {
+        let ids = [(16777217, 16777216), (2147483646, 2147483647), (2147483647, 2147483646)];
+        for (called_for, other) in ids {
+            let case = format!("called up for {called_for}, full screen mode: {fill}");
+            let fixture = in_mode(fill);
+            for id in [other, called_for] {
+                fixture.toplevels.push(toplevel(id));
+                fixture.settle();
+            }
+            fixture.go_to(called_for, None);
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.sent("Keyboard"), [], "{case}");
+            fixture.wait(A_WHILE);
+            fixture.assert_sends_keys();
+
+            // What the keyboard was called up for has another window's keys to keep.
+            fixture.go_to(other, None);
+            assert_keys_go_nowhere(&fixture);
+            fixture.wait(A_WHILE);
+            fixture.assert_only_the_button();
+            fixture.go_to(called_for, None);
+            fixture.wait(A_WHILE);
+            fixture.assert_sends_keys();
+        }
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
@@ -2594,6 +2625,7 @@ const TESTS: &[(&str, fn())] = &[
     ("put_away_in_a_text_field_it_stays_away_without_one", put_away_in_a_text_field_it_stays_away_without_one),
     ("minimized_window_takes_its_keys_with_it", minimized_window_takes_its_keys_with_it),
     ("closed_window_takes_its_keys_with_it", closed_window_takes_its_keys_with_it),
+    ("keyboard_called_up_tells_large_ids_apart", keyboard_called_up_tells_large_ids_apart),
     (
         "input_method_takes_the_place_of_the_keyboard_that_sends_keys",
         input_method_takes_the_place_of_the_keyboard_that_sends_keys,
