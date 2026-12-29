@@ -21,10 +21,15 @@ Environment=SLINT_DRM_OUTPUT=DSI-1
 Environment=SLINT_SCALE_FACTOR=1.5
 # What is left beside the list is narrower than most windows: --fill gives them the size of it.
 ExecStart=/opt/slint-demo/launcher --fill
+# Brings the login prompt back, which nothing else does. Only when the unit is being stopped, and
+# not when it is restarted or the launcher ended by itself: the two would share tty1.
+ExecStop=-+/bin/sh -c 'systemctl list-jobs --no-legend slint-launcher.service | grep -qw stop && systemctl --no-block --job-mode=fail start getty@tty1.service'
 TTYPath=/dev/tty1
 TTYReset=yes
 TTYVHangup=yes
-StandardInput=tty
+# Not "tty": the keys of a keyboard go to tty1 as well, and Ctrl+C would end the launcher with all
+# its demos.
+StandardInput=null
 StandardOutput=journal
 StandardError=journal
 Restart=always
