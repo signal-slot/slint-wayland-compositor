@@ -598,6 +598,7 @@ const TESTS: &[(&str, fn())] = &[
     ("another_window_comes_after_too_many_changes", resting_pointer::another_window_comes_after_too_many_changes),
     ("resize_opposite_corner_stays_in_every_frame", resize_frames::opposite_corner_stays_in_every_frame),
     ("resize_other_edges_show_the_size_at_once", resize_frames::other_edges_show_the_size_at_once),
+    ("resize_motion_before_the_request_counts", resize_frames::motion_before_the_request_counts),
     ("resize_ends_during_slow_frames", resize_frames::resize_ends_during_slow_frames),
     ("queued_commits_survive_slow_frames", resize_frames::queued_commits_survive_slow_frames),
     ("queued_commits_go_on_without_frames", resize_frames::queued_commits_go_on_without_frames),
