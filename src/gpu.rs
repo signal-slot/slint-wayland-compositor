@@ -230,6 +230,9 @@ pub struct GpuImporter {
     failure_reported: bool,
     /// The same for NV12, of which nothing is shown then.
     nv12_failure_reported: bool,
+    /// It was reported that a buffer got no texture, of which nothing is shown: one with a single
+    /// plane, and one in NV12.
+    no_texture_reported: [bool; 2],
     #[cfg(feature = "bind-wayland-display")]
     reader: Option<smithay::backend::egl::display::EGLBufferReader>,
     #[cfg(feature = "bind-wayland-display")]
@@ -647,6 +650,7 @@ impl GpuImporter {
             pass: OnceCell::new(),
             failure_reported: false,
             nv12_failure_reported: false,
+            no_texture_reported: [false; 2],
             #[cfg(feature = "bind-wayland-display")]
             reader: None,
             #[cfg(feature = "bind-wayland-display")]
@@ -841,10 +845,26 @@ impl GpuImporter {
     pub fn import(&mut self, buffer: &WlBuffer) -> bool {
         let id = self.content_of(buffer.id());
         if !self.textures.contains_key(&id) {
-            let Some(texture) = self.make_texture(buffer, &id) else { return false };
+            let Some(texture) = self.make_texture(buffer, &id) else {
+                self.report_no_texture(&id);
+                return false;
+            };
             self.textures.insert(id, texture);
         }
         true
+    }
+
+    /// Says once for each kind of buffer that OpenGL refused one that EGL had taken. One that
+    /// nothing is kept for is not about OpenGL, as with a driver's buffer that finds no room.
+    fn report_no_texture(&mut self, buffer: &ObjectId) {
+        if !self.knows(buffer) {
+            return;
+        }
+        let is_nv12 = matches!(self.dmabuf_images.get(buffer), Some(DmabufImages::Nv12 { .. }));
+        if !std::mem::replace(&mut self.no_texture_reported[usize::from(is_nv12)], true) {
+            let what = if is_nv12 { "video in a buffer (NV12)" } else { "a buffer" };
+            eprintln!("slint-wayland-compositor: {what} on the GPU is not shown, as OpenGL makes no texture of it");
+        }
     }
 
     /// `id` is that of the buffer whose content this one shows.
