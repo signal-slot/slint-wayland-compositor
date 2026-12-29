@@ -150,8 +150,9 @@ pub struct View {
 /// A window of a client.
 #[derive(Clone, Debug)]
 pub struct Toplevel {
-    /// Identifies the toplevel in the methods of [`Compositor`]. Ids start at 1 and are not
-    /// used again for another toplevel.
+    /// Identifies the toplevel in the methods of [`Compositor`]. Ids start at 1 and count up to
+    /// `i32::MAX`. Then they start over, so the id of a toplevel that is gone can come to be that
+    /// of a new one, but two toplevels that are there never share one.
     pub id: u32,
     /// The process of the client, which is what [`Compositor::spawn_program`] returned if
     /// the client was started with it. Zero if it is not known.
