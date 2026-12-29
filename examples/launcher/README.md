@@ -98,7 +98,11 @@ On a low screen in full screen mode the window covers the tabs while keys are ty
 like a terminal to have its prompt above the keyboard. Hide brings the tabs back.
 
 Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the
-other keys, and an arrow or Backspace after Ctrl, type once.
+other keys, and an arrow or Backspace after Ctrl, type once. In a text field, holding a letter offers
+its accents: after half a second they are shown above the key, and the finger slides sideways to one and
+lifts (`?` and `!` offer `¿` and `¡`). Without sliding it types the plain letter. Keys that offer
+something this way therefore type when the finger is lifted, not when it lands. The keyboard that sends
+keys offers none.
 
 To its clients a finger is the left button of a mouse, with which most programs neither scroll nor open
 a context menu. Two keys at the bottom left change that. While Scroll is on, a drag over a window
