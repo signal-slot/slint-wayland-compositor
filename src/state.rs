@@ -36,9 +36,9 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    add_pre_commit_hook, get_parent, get_role, is_sync_subsurface, send_surface_state, with_states,
+    add_pre_commit_hook, get_children, get_parent, get_role, is_sync_subsurface, send_surface_state, with_states,
     with_surface_tree_upward, Cacheable, CompositorClientState, CompositorHandler, CompositorState, RectangleKind,
-    SurfaceAttributes, SurfaceData, TraversalAction,
+    SurfaceAttributes, SurfaceData, TraversalAction, SUBSURFACE_ROLE,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
@@ -1096,10 +1096,13 @@ impl State {
         for index in 0..self.toplevels.len() {
             let entry = &self.toplevels[index];
             let id = entry.id;
-            let is_of_them = || entry.surface().client().is_some_and(|client| clients.contains(&client.id()));
-            if !noted.contains(&id) && !is_of_them() {
+            let is_of_them = entry.surface().client().is_some_and(|client| clients.contains(&client.id()));
+            if !noted.contains(&id) && !is_of_them {
                 continue;
             }
+            // A popup without a window geometry begins somewhere else once a subsurface in it is gone,
+            // which the size of the window does not tell.
+            self.look_under_pointer |= is_of_them && self.pointer_over.is_some_and(|(over, ..)| over == id);
             let before = entry.window.geometry();
             self.measure(index);
             if self.toplevels[index].window.geometry() != before {
@@ -1175,6 +1178,27 @@ impl State {
     /// one of its windows smaller without a commit.
     pub fn surface_removed(&mut self, client: ClientId) {
         self.removed_from.insert(client);
+    }
+
+    /// Lets go of the copies of what a surface shows, and of those of its subsurfaces, as it was taken
+    /// out of its window. smithay applies no commit of such a surface, so its client could not free
+    /// them by taking the content away. If it gets a parent again, they are made anew with the commit
+    /// of that. The surface keeps its buffer, and so a texture that is shown without a copy stays: the
+    /// content of a driver's buffer that is destroyed could not be had again.
+    ///
+    /// This is called while the objects of a client are destroyed: nothing can be sent to it.
+    pub fn taken_out(&mut self, surface: &WlSurface) {
+        let mut below = vec![surface.clone()];
+        while let Some(surface) = below.pop() {
+            below.extend(get_children(&surface));
+            let id = surface.id();
+            let was_shm = self.shm_memory.remove(&surface);
+            self.shm_freed |= was_shm;
+            if was_shm || self.images.get(&id).is_some_and(|(source, _)| source.drawn.is_some()) {
+                self.images.remove(&id);
+                self.forget_unused_copies(&id);
+            }
+        }
     }
 
     /// Measures again what was just converted or got its texture, and has the sizes that clients are
@@ -2163,6 +2187,10 @@ impl State {
 
     /// Converts the buffer of a surface into its image, unless that is what it shows.
     fn update_image(&mut self, surface: &WlSurface) {
+        // Nobody sees it, and what it takes could not be freed, see `taken_out()`.
+        if is_taken_out(surface) {
+            return;
+        }
         let was_shown = self.images.contains_key(&surface.id());
         let Self {
             images,
@@ -4485,6 +4513,11 @@ fn root_surface(surface: &WlSurface) -> WlSurface {
         root = parent;
     }
     root
+}
+
+/// Whether a surface, or one it is a subsurface of, was a subsurface and has no parent anymore.
+fn is_taken_out(surface: &WlSurface) -> bool {
+    get_role(&root_surface(surface)) == Some(SUBSURFACE_ROLE)
 }
 
 impl CompositorHandler for State {
