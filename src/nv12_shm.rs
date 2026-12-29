@@ -92,13 +92,38 @@ pub(super) fn end(len: usize, data: &BufferData) -> Option<usize> {
 /// The bits after the point in the numbers of [`Factors`].
 const SHIFT: u32 = 16;
 
-/// What makes red, green and blue of Y, Cb and Cr in limited range, as whole numbers.
+/// What [`CLAMP`] is offset by, so that no sum has a negative index into it. The sums are from
+/// -289 to 547 before they are clamped.
+const CLAMP_OFFSET: i32 = 384;
+
+/// The value of a colour from 0 to 255 for a sum of [`Factors`], without its bits after the point
+/// and offset by [`CLAMP_OFFSET`]. Looking this up is faster than clamping.
+static CLAMP: [u8; 1024] = {
+    let mut clamp = [0; 1024];
+    let mut i = 0;
+    while i < clamp.len() {
+        let value = i as i32 - CLAMP_OFFSET;
+        clamp[i] = if value < 0 {
+            0
+        } else if value > 255 {
+            255
+        } else {
+            value as u8
+        };
+        i += 1;
+    }
+    clamp
+};
+
+/// What makes red, green and blue of Y, Cb and Cr in limited range, as whole numbers: for each
+/// value of a byte, what it adds to a colour. Looking these up is faster than multiplying.
 pub struct Factors {
-    luma: i32,
-    red_cr: i32,
-    green_cb: i32,
-    green_cr: i32,
-    blue_cb: i32,
+    /// With the half that rounds the result, and [`CLAMP_OFFSET`].
+    luma: [i32; 256],
+    red_cr: [i32; 256],
+    green_cb: [i32; 256],
+    green_cr: [i32; 256],
+    blue_cb: [i32; 256],
 }
 
 impl Factors {
@@ -108,29 +133,37 @@ impl Factors {
         // wide. The results are to be 255 steps wide.
         let [red_cr, green_cb, green_cr, blue_cb] =
             matrix.coefficients().map(|coefficient| fixed(f64::from(coefficient) * 255.0 / 224.0));
-        Self { luma: fixed(255.0 / 219.0), red_cr, green_cb, green_cr, blue_cb }
+        // The largest of these products is below 2^25, so they and their sums fit.
+        let table =
+            |factor: i32, zero: i32, add: i32| std::array::from_fn(|value| factor * (value as i32 - zero) + add);
+        Self {
+            luma: table(fixed(255.0 / 219.0), 16, (CLAMP_OFFSET << SHIFT) + (1 << (SHIFT - 1))),
+            red_cr: table(red_cr, 128, 0),
+            green_cb: table(-green_cb, 128, 0),
+            green_cr: table(-green_cr, 128, 0),
+            blue_cb: table(blue_cb, 128, 0),
+        }
     }
 
     /// What Cb and Cr add to red, green and blue.
     #[inline(always)]
-    fn colour(&self, cb: u8, cr: u8) -> [i32; 3] {
-        let (cb, cr) = (i32::from(cb) - 128, i32::from(cr) - 128);
-        [self.red_cr * cr, -(self.green_cb * cb + self.green_cr * cr), self.blue_cb * cb]
+    fn colour(&self, [cb, cr]: [u8; 2]) -> [i32; 3] {
+        let (cb, cr) = (usize::from(cb), usize::from(cr));
+        [self.red_cr[cr], self.green_cb[cb] + self.green_cr[cr], self.blue_cb[cb]]
     }
 
-    /// The largest of these products is below 2^25, so their sums fit.
     #[inline(always)]
     fn pixel(&self, y: u8, colour: [i32; 3]) -> Rgba8Pixel {
-        // With the half that rounds the result.
-        let y = self.luma * (i32::from(y) - 16) + (1 << (SHIFT - 1));
-        let [r, g, b] = colour.map(|colour| ((y + colour) >> SHIFT).clamp(0, 255) as u8);
+        let y = self.luma[usize::from(y)];
+        // The sums are within the table, the mask only tells the compiler so.
+        let [r, g, b] = colour.map(|colour| CLAMP[((y + colour) >> SHIFT) as usize % CLAMP.len()]);
         Rgba8Pixel { r, g, b, a: 255 }
     }
 
     /// Red, green and blue of one pixel.
     #[cfg(test)]
     pub fn rgb(&self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
-        let Rgba8Pixel { r, g, b, .. } = self.pixel(y, self.colour(cb, cr));
+        let Rgba8Pixel { r, g, b, .. } = self.pixel(y, self.colour([cb, cr]));
         [r, g, b]
     }
 }
@@ -138,17 +171,22 @@ impl Factors {
 /// Converts a row, or a part of one. `chroma` begins with the Cb and Cr of the first pixel, which
 /// that shares with the pixel before it if it is `odd`.
 fn convert_row(out: &mut [Rgba8Pixel], luma: &[u8], chroma: &[u8], odd: bool, factors: &Factors) {
-    let (mut out, mut luma, mut chroma) = (out, luma, chroma);
+    let (mut out, mut luma, mut chroma) = (out, luma, chroma.as_chunks::<2>().0);
     if odd {
         let ((first, rest), (y, others)) = (out.split_first_mut().unwrap(), luma.split_first().unwrap());
-        *first = factors.pixel(*y, factors.colour(chroma[0], chroma[1]));
-        (out, luma, chroma) = (rest, others, &chroma[2..]);
+        *first = factors.pixel(*y, factors.colour(chroma[0]));
+        (out, luma, chroma) = (rest, others, &chroma[1..]);
     }
-    for ((out, luma), chroma) in out.chunks_mut(2).zip(luma.chunks(2)).zip(chroma.as_chunks::<2>().0) {
-        let colour = factors.colour(chroma[0], chroma[1]);
-        for (out, y) in out.iter_mut().zip(luma) {
-            *out = factors.pixel(*y, colour);
-        }
+    // Two pixels at a time, which have their Cb and Cr in common. Chunks of a fixed size are not
+    // checked against the bounds of the slices for each pixel.
+    let ((out, last_out), (luma, last_luma)) = (out.as_chunks_mut::<2>(), luma.as_chunks::<2>());
+    for ((out, luma), chroma) in out.iter_mut().zip(luma).zip(chroma) {
+        let colour = factors.colour(*chroma);
+        *out = [factors.pixel(luma[0], colour), factors.pixel(luma[1], colour)];
+    }
+    // A last pixel that has no other one with it.
+    if let ([out], [y]) = (last_out, last_luma) {
+        *out = factors.pixel(*y, factors.colour(chroma[luma.len()]));
     }
 }
 
