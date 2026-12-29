@@ -10,6 +10,9 @@
 
 slint::include_modules!();
 
+mod more_windows;
+mod on_screen_keyboard;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -710,7 +713,7 @@ fn main() {
     let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
     let mut failed = Vec::new();
     let mut count = 0;
-    for (name, test) in TESTS {
+    for (name, test) in TESTS.iter().chain(more_windows::TESTS).chain(on_screen_keyboard::TESTS) {
         if !filter.is_empty() && !filter.iter().any(|part| name.contains(part.as_str())) {
             continue;
         }
