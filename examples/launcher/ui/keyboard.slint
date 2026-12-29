@@ -237,11 +237,15 @@ export component Keyboard inherits Rectangle {
 
     // Clients that go from one text field to another do not always say that there is none in
     // between, and then all there is to notice is that the text cursor is somewhere else. A press
-    // in the window that moves it once is a tap on a text field, which wants the keyboard. When
-    // the page is scrolled, the cursor moves many times. A press that opens a popup, as on a combo
-    // box, is no tap on a text field: Qt then tells the cursor of the popup. Nor is one that closes
-    // such a list, after which the cursor is in the row it was in before.
+    // in the window that moves it once is a tap on a text field, which wants the keyboard. GTK 4
+    // moves it twice: with the press to where it was when that text field was in use last, and with
+    // the release to where the tap was. When the page is scrolled, the cursor moves many times. A
+    // press that opens a popup, as on a combo box, is no tap on a text field: Qt then tells the
+    // cursor of the popup. Nor is one that closes such a list, after which the cursor is in the row
+    // it was in before.
     property <bool> tapping;
+    // The cursor has moved twice: see whether it moves on.
+    property <bool> moved-twice;
     property <bool> pressed-with-popup;
     property <bool> pressed-with-list;
     property <length> pressed-row;
@@ -285,6 +289,7 @@ export component Keyboard inherits Rectangle {
             root.pressed-with-list = !root.text-field;
             root.pressed-row = root.cursor-row;
             root.tapping = true;
+            root.moved-twice = false;
             tap.restart();
         }
     }
@@ -292,8 +297,13 @@ export component Keyboard inherits Rectangle {
         interval: 300ms;
         running: root.tapping;
         triggered => {
+            if root.cursor-moves == 2 && !root.moved-twice {
+                root.moved-twice = true;
+                return;
+            }
             root.tapping = false;
-            if root.put-away && root.text-field && root.cursor-moves == 1 && (root.pressed-with-popup || !root.popup-open)
+            if root.put-away && root.text-field && root.cursor-moves == (root.moved-twice ? 2 : 1)
+                && (root.pressed-with-popup || !root.popup-open)
                 && !(root.pressed-with-list && root.cursor-row == root.pressed-row) {
                 root.bring-back();
             }

@@ -644,6 +644,30 @@ fn tap_on_another_text_field_ends_hiding() {
     assert!(fixture.shown(), "no keyboard after a tap on a text field");
 }
 
+/// GTK 4 tells the cursor of a text field with text in it twice: with the press where it was when the text
+/// field was in use last, and with the release where the tap was, which can be in another row.
+fn tap_on_a_text_field_that_tells_its_cursor_twice_ends_hiding() {
+    for (x, y) in [(120.0, 140.0), (60.0, 174.0)] {
+        let fixture = put_away();
+        fixture.tap_window(1);
+        fixture.move_cursor(140.0);
+        fixture.wait(Duration::from_millis(60));
+        fixture.set_cursor(x, y, 16.0);
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "no keyboard after a tap on a text field, cursor at {x}, {y}");
+    }
+
+    // The page is scrolled so slowly that the cursor has moved no more than twice at first.
+    let fixture = put_away();
+    fixture.tap_window(1);
+    for step in 1..=5 {
+        fixture.wait(Duration::from_millis(120));
+        fixture.move_cursor(140.0 - 5.0 * step as f32);
+    }
+    fixture.wait(A_WHILE);
+    assert!(!fixture.shown(), "the page was scrolled");
+}
+
 /// With text-input-v1 there is never no text field in between, but for a moment nothing is known about
 /// the cursor of the new one. That is no movement: two of them would count as scrolling.
 fn tap_on_a_text_field_without_a_cursor_yet_ends_hiding() {
@@ -2711,6 +2735,10 @@ const TESTS: &[(&str, fn())] = &[
     ("hide_and_back", hide_and_back),
     ("new_text_field_ends_hiding", new_text_field_ends_hiding),
     ("tap_on_another_text_field_ends_hiding", tap_on_another_text_field_ends_hiding),
+    (
+        "tap_on_a_text_field_that_tells_its_cursor_twice_ends_hiding",
+        tap_on_a_text_field_that_tells_its_cursor_twice_ends_hiding,
+    ),
     ("tap_on_a_text_field_without_a_cursor_yet_ends_hiding", tap_on_a_text_field_without_a_cursor_yet_ends_hiding),
     ("other_changes_do_not_end_hiding", other_changes_do_not_end_hiding),
     ("list_of_a_combo_box_does_not_end_hiding", list_of_a_combo_box_does_not_end_hiding),
