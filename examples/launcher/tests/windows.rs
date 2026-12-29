@@ -27,8 +27,11 @@ use std::time::Duration;
 
 use i_slint_backend_testing::mock_elapsed_time;
 use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::input::TouchPhase;
 use i_slint_core::item_tree::ItemRc;
-use i_slint_core::items::ImageItem;
+use i_slint_core::items::{AccessibleRole, ImageItem};
+use i_slint_core::lengths::LogicalPoint;
+use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{
@@ -2171,6 +2174,465 @@ fn quick_client_goes_back_to_the_size_it_had() {
     }
 }
 
+/// What a client is told about the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Told {
+    Moved(f32, f32),
+    Button(i32, bool),
+    Scrolled(f32, f32),
+    Left,
+}
+
+const LEFT_CLICK: [Told; 2] = [Told::Button(272, true), Told::Button(272, false)];
+const RIGHT_CLICK: [Told; 2] = [Told::Button(273, true), Told::Button(273, false)];
+
+/// Windows, in either mode, whose clients are told about fingers.
+struct Finger {
+    fixture: Fixture,
+    /// What was not taken yet, whichever client it was for.
+    told: Rc<RefCell<Vec<Told>>>,
+}
+
+impl Finger {
+    fn new(fill: bool) -> Self {
+        Self::on(Fixture::new(&[1]), fill)
+    }
+
+    fn on(fixture: Fixture, fill: bool) -> Self {
+        if fill {
+            fixture.click("Full screen");
+            fixture.change(1, |toplevel| toplevel.fullscreen = true);
+        }
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let global = fixture.ui.global::<WaylandCompositor>();
+        let push = told.clone();
+        global.on_pointer_moved(move |_, x, y| push.borrow_mut().push(Told::Moved(x, y)));
+        let push = told.clone();
+        global.on_pointer_button(move |button, pressed| push.borrow_mut().push(Told::Button(button, pressed)));
+        let push = told.clone();
+        global.on_pointer_scrolled(move |x, y| push.borrow_mut().push(Told::Scrolled(x, y)));
+        let push = told.clone();
+        global.on_pointer_left(move || push.borrow_mut().push(Told::Left));
+        fixture.settle();
+        told.take();
+        Self { fixture, told }
+    }
+
+    fn touch_at(&self, finger: i32, phase: TouchPhase, position: LogicalPosition) {
+        self.fixture.send(WindowEvent::internal(InternalEvent::Touch {
+            id: finger,
+            position: LogicalPoint::new(position.x, position.y),
+            phase,
+            event_time: None,
+            history: Default::default(),
+        }));
+        mock_elapsed_time(Duration::from_millis(20));
+    }
+
+    /// At a place in the first window.
+    fn touch(&self, finger: i32, phase: TouchPhase, x: f32, y: f32) {
+        self.touch_at(finger, phase, self.fixture.at(1, x, y));
+    }
+
+    fn take(&self) -> Vec<Told> {
+        self.fixture.settle();
+        self.told.take()
+    }
+
+    /// Lands at 100, 300 and goes up by 120 in steps.
+    fn drag(&self) -> Vec<Told> {
+        self.drag_in(1)
+    }
+
+    /// The same in another window than the first.
+    fn drag_in(&self, id: i32) -> Vec<Told> {
+        let at = |y| self.fixture.at(id, 100.0, y);
+        self.touch_at(0, TouchPhase::Started, at(300.0));
+        for step in 1..=12 {
+            self.touch_at(0, TouchPhase::Moved, at(300.0 - 10.0 * step as f32));
+        }
+        self.touch_at(0, TouchPhase::Ended, at(180.0));
+        self.take()
+    }
+
+    /// Lands and shakes a little, as fingers do.
+    fn tap(&self) -> Vec<Told> {
+        self.touch(0, TouchPhase::Started, 100.0, 300.0);
+        assert_eq!(self.scrolled(), (0.0, 0.0));
+        self.touch(0, TouchPhase::Moved, 103.0, 298.0);
+        self.touch(0, TouchPhase::Ended, 103.0, 298.0);
+        self.take()
+    }
+
+    /// The sum of the scrolling that was told and not taken yet.
+    fn scrolled(&self) -> (f32, f32) {
+        self.told.borrow().iter().fold((0.0, 0.0), |sum, told| match told {
+            Told::Scrolled(x, y) => (sum.0 + x, sum.1 + y),
+            _ => sum,
+        })
+    }
+
+    /// Taps one of the two keys, which is told to no client.
+    fn choose(&self, key: &str) {
+        self.take();
+        let position = self.fixture.find(key).unwrap_or_else(|| panic!("no \"{key}\" is to be seen"));
+        self.touch_at(0, TouchPhase::Started, position);
+        self.touch_at(0, TouchPhase::Ended, position);
+        assert_eq!(self.take().iter().find(|told| **told != Told::Left), None, "{key}");
+    }
+}
+
+fn buttons(told: &[Told]) -> Vec<Told> {
+    told.iter().copied().filter(|told| matches!(told, Told::Button(..))).collect()
+}
+
+/// What a tap at 100, 300 does while one of the keys is on.
+fn click(buttons: [Told; 2]) -> Vec<Told> {
+    vec![Told::Moved(100.0, 300.0), buttons[0], buttons[1], Told::Left]
+}
+
+/// Without the keys a finger is the left button, which goes down as soon as it lands.
+fn finger_is_the_left_button() {
+    for fill in [false, true] {
+        let finger = Finger::new(fill);
+        for used in [false, true] {
+            if used {
+                // Nothing of what the keys do is left once they are off again.
+                for key in ["Scroll", "Right click", "Right click", "Scroll"] {
+                    finger.choose(key);
+                }
+            }
+            finger.touch(0, TouchPhase::Started, 100.0, 300.0);
+            let told = finger.take();
+            assert_eq!(told.last(), Some(&Told::Button(272, true)), "{told:?}");
+            assert!(told[..told.len() - 1].iter().all(|told| *told == Told::Moved(100.0, 300.0)), "{told:?}");
+            for y in [297.0, 250.0, 180.0] {
+                finger.touch(0, TouchPhase::Moved, 100.0, y);
+                assert_eq!(finger.take(), [Told::Moved(100.0, y)]);
+            }
+            finger.touch(0, TouchPhase::Ended, 100.0, 180.0);
+            let told = finger.take();
+            assert_eq!(buttons(&told), [Told::Button(272, false)]);
+            assert_eq!(told.last(), Some(&Told::Left));
+        }
+    }
+}
+
+fn finger_scrolls() {
+    for fill in [false, true] {
+        let finger = Finger::new(fill);
+        finger.choose("Scroll");
+        // All of it goes to where the finger landed, and nothing before it is known to be a drag.
+        finger.touch(0, TouchPhase::Started, 100.0, 300.0);
+        finger.touch(0, TouchPhase::Moved, 100.0, 295.0);
+        assert_eq!(finger.take(), []);
+        finger.touch(0, TouchPhase::Moved, 90.0, 280.0);
+        finger.touch(0, TouchPhase::Moved, 90.0, 310.0);
+        finger.touch(0, TouchPhase::Ended, 90.0, 310.0);
+        let scrolls = [Told::Moved(100.0, 300.0), Told::Scrolled(-10.0, -20.0), Told::Scrolled(0.0, 30.0), Told::Left];
+        assert_eq!(finger.take(), scrolls, "fill {fill}");
+        // A tap is still a click, where the finger landed.
+        assert_eq!(finger.tap(), click(LEFT_CLICK), "fill {fill}");
+        finger.fixture.assert_keys_go_to_a_window();
+        finger.take();
+
+        // Slint releases the button when another finger lands. That is no tap.
+        finger.touch(0, TouchPhase::Started, 100.0, 300.0);
+        finger.touch(1, TouchPhase::Started, 200.0, 300.0);
+        finger.touch(1, TouchPhase::Ended, 200.0, 300.0);
+        finger.touch(0, TouchPhase::Ended, 100.0, 300.0);
+        assert_eq!(buttons(&finger.take()), [], "fill {fill}");
+
+        finger.choose("Scroll");
+        let told = finger.drag();
+        assert_eq!(buttons(&told), LEFT_CLICK);
+        assert!(!told.iter().any(|told| matches!(told, Told::Scrolled(..))), "{told:?}");
+    }
+}
+
+/// "Right click" is for one tap, whatever a drag does.
+fn finger_clicks_with_the_right_button() {
+    for (fill, scrolls) in [(false, false), (true, false), (false, true), (true, true)] {
+        let finger = Finger::new(fill);
+        if scrolls {
+            finger.choose("Scroll");
+        }
+        finger.choose("Right click");
+        // One that slips off what it was meant for does nothing, and there is another try.
+        assert_eq!(finger.drag(), []);
+        // What comes after it is what the item tells of every finger that is lifted.
+        assert!(finger.tap().starts_with(&click(RIGHT_CLICK)));
+        assert_eq!(buttons(&finger.tap()), LEFT_CLICK);
+        // A second tap on the key takes it back.
+        finger.choose("Right click");
+        finger.choose("Right click");
+        assert_eq!(buttons(&finger.tap()), LEFT_CLICK);
+    }
+}
+
+/// A tap goes to the window below the finger, which comes to the front like with a press on it.
+fn finger_that_scrolls_activates_with_a_tap() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.click("Scroll");
+    // The second window covers all of the first but its left and top edges.
+    let corner = fixture.at(1, 5.0, 5.0);
+    fixture.click_at(corner);
+    assert_eq!(fixture.take(), [Activate(1), PointerMoved(1), PointerButton(true), PointerButton(false)]);
+    fixture.assert_on_top(1);
+}
+
+/// An entry of a menu is chosen with a tap, also beside its window, and the keys leave the menu open.
+fn finger_that_scrolls_uses_a_menu() {
+    for fill in [false, true] {
+        let finger = Finger::new(fill);
+        open_menu(&finger.fixture, 1, -30.0);
+        // Both keep every button from the client, which would close the menu.
+        finger.choose("Right click");
+        finger.choose("Right click");
+        finger.choose("Scroll");
+        finger.touch(0, TouchPhase::Started, 50.0, -15.0);
+        finger.touch(0, TouchPhase::Ended, 50.0, -15.0);
+        let told = [Told::Moved(50.0, -15.0), LEFT_CLICK[0], LEFT_CLICK[1], Told::Left];
+        assert_eq!(finger.take(), told, "fill {fill}");
+        // A press on the launcher still closes it.
+        finger.fixture.click_at(BACKGROUND);
+        assert_eq!(buttons(&finger.take()), LEFT_CLICK, "fill {fill}");
+    }
+}
+
+/// The content that is moved for the next part of a window has the finger's place moved with it.
+fn finger_scrolls_the_part_that_is_shown() {
+    let (fixture, _) = cut_off_window(150.0, 0.0);
+    let finger = Finger::on(fixture, false);
+    finger.choose("Scroll");
+    for column in [0.0, 150.0] {
+        let position = LogicalPosition::new(500.0, 400.0);
+        let start = finger.fixture.at(2, 0.0, 0.0);
+        assert_eq!(start.x, 378.0 - column);
+        finger.touch_at(0, TouchPhase::Started, position);
+        finger.touch_at(0, TouchPhase::Moved, LogicalPosition::new(500.0, 350.0));
+        finger.touch_at(0, TouchPhase::Ended, LogicalPosition::new(500.0, 350.0));
+        let told = [Told::Moved(500.0 - start.x, 400.0 - start.y), Told::Scrolled(0.0, -50.0), Told::Left];
+        assert_eq!(finger.take(), told);
+        finger.fixture.click(&title(2));
+        finger.take();
+    }
+}
+
+/// The keys of an input method are pressed when a finger lands, and "Right click" waits for a window
+/// that has a use for it.
+fn finger_types_with_an_input_method() {
+    let fixture = Fixture::new(&[2]);
+    fixture.open(input_method(1));
+    let finger = Finger::on(fixture, false);
+    finger.choose("Scroll");
+    finger.choose("Right click");
+    finger.touch(0, TouchPhase::Started, 100.0, 300.0);
+    assert_eq!(finger.take().last(), Some(&LEFT_CLICK[0]));
+    finger.touch(0, TouchPhase::Ended, 100.0, 300.0);
+    assert_eq!(buttons(&finger.take()), [LEFT_CLICK[1]]);
+    let position = finger.fixture.at(2, 5.0, 5.0);
+    finger.touch_at(0, TouchPhase::Started, position);
+    finger.touch_at(0, TouchPhase::Ended, position);
+    assert_eq!(buttons(&finger.take()), RIGHT_CLICK);
+}
+
+/// A wide window of an input method opens over the two keys, and what it has there can be typed on.
+fn finger_types_where_the_keys_are() {
+    for (width, height) in [(480.0, 800.0), (1280.0, 720.0)] {
+        for (fill, opened_first) in [(false, false), (true, false), (false, true), (true, true)] {
+            let screen = format!("{width}x{height}, fill {fill}, opened first {opened_first}");
+            let fixture = Fixture::new(&[]);
+            fixture.ui.window().set_size(LogicalSize::new(width, height));
+            fixture.ui.global::<WaylandCompositor>().set_input_method_connected(true);
+            let mut window = WaylandToplevel { server_decorated: false, ..input_method(2) };
+            resize(&mut window, (width, 200.0));
+            if opened_first {
+                fixture.open(window.clone());
+            }
+            fixture.open(toplevel(1));
+            fixture.activate(1);
+            if !opened_first {
+                fixture.open(window);
+            }
+            let finger = Finger::on(fixture, fill);
+            let keys = ["Scroll", "Right click"].map(|key| finger.fixture.find(key).unwrap());
+            let tap = |position| {
+                finger.touch_at(0, TouchPhase::Started, position);
+                finger.touch_at(0, TouchPhase::Ended, position);
+                finger.take()
+            };
+            let origin = finger.fixture.at(2, 0.0, 0.0);
+            assert_eq!((origin.x, origin.y), (0.0, height - 200.0), "{screen}");
+            for key in keys {
+                let told = tap(key);
+                assert_eq!(told.first(), Some(&Told::Moved(key.x, key.y - origin.y)), "{screen}");
+                assert_eq!(buttons(&told), LEFT_CLICK, "{screen}");
+            }
+            // Another window that comes to the front changes nothing about that, and once the one of the
+            // input method is out of the way, the keys are there again.
+            finger.fixture.open(toplevel(3));
+            finger.fixture.activate(3);
+            finger.take();
+            assert_eq!(buttons(&tap(keys[0])), LEFT_CLICK, "{screen}");
+            finger.fixture.minimize(2);
+            finger.choose("Scroll");
+            assert_eq!(buttons(&finger.drag_in(3)), [], "{screen}");
+        }
+    }
+}
+
+/// A client drags something with the first finger when a second one taps a key. Slint tells of the
+/// second only if the first is lifted before it, which is no drop then, as with any other key.
+fn finger_goes_on_with_a_drag() {
+    for first_lifts in [false, true] {
+        let finger = Finger::new(false);
+        let key = finger.fixture.find("Scroll").unwrap();
+        finger.touch(0, TouchPhase::Started, 100.0, 300.0);
+        finger.touch(0, TouchPhase::Moved, 100.0, 200.0);
+        drag_to(&finger.fixture, finger.fixture.at(1, 100.0, 200.0));
+        finger.take();
+        finger.touch_at(1, TouchPhase::Started, key);
+        if first_lifts {
+            finger.touch(0, TouchPhase::Ended, 100.0, 200.0);
+            finger.touch_at(1, TouchPhase::Ended, key);
+            let told = finger.take();
+            let button = told.iter().position(|told| *told == LEFT_CLICK[1]).expect("the button is down");
+            assert_eq!(told[button - 1], Told::Left, "{told:?}");
+            end_drag(&finger.fixture);
+            assert_eq!(buttons(&finger.drag()), [], "the key was not tapped");
+            continue;
+        }
+        finger.touch_at(1, TouchPhase::Ended, key);
+        // The drag goes on where it is, and ends with a drop.
+        finger.touch(0, TouchPhase::Moved, 100.0, 100.0);
+        assert_eq!(finger.told.borrow().last(), Some(&Told::Moved(100.0, 100.0)));
+        finger.touch(0, TouchPhase::Ended, 100.0, 100.0);
+        let told = finger.take();
+        assert_eq!(buttons(&told), [LEFT_CLICK[1]]);
+        assert!(!told.iter().any(|told| matches!(told, Told::Scrolled(..))), "{told:?}");
+        end_drag(&finger.fixture);
+        assert_eq!(buttons(&finger.drag()), LEFT_CLICK);
+    }
+    // One that goes on while a key is on is told by the item, for it to be dropped.
+    let finger = Finger::new(false);
+    finger.choose("Scroll");
+    drag_to(&finger.fixture, finger.fixture.at(1, 100.0, 300.0));
+    finger.take();
+    assert_eq!(buttons(&finger.drag()), LEFT_CLICK);
+}
+
+/// The window goes while a finger scrolls in it. What that finger still does is told to nobody.
+fn finger_scrolls_a_window_that_goes() {
+    for fill in [false, true] {
+        for closes in [false, true] {
+            let finger = Finger::on(Fixture::new(&[2, 1]), fill);
+            finger.choose("Scroll");
+            let place = finger.fixture.at(1, 100.0, 300.0);
+            let at = |y| LogicalPosition::new(place.x, place.y + y);
+            finger.touch_at(0, TouchPhase::Started, place);
+            finger.touch_at(0, TouchPhase::Moved, at(-50.0));
+            assert_eq!(finger.scrolled(), (0.0, -50.0));
+            if closes {
+                finger.fixture.remove(1);
+            } else {
+                finger.fixture.minimize(1);
+            }
+            finger.fixture.activate(2);
+            finger.take();
+            finger.touch_at(0, TouchPhase::Moved, at(-80.0));
+            finger.touch_at(0, TouchPhase::Ended, at(-80.0));
+            let told = finger.take();
+            assert!(!told.iter().any(|told| matches!(told, Told::Scrolled(..) | Told::Button(..))), "{told:?}");
+            // The next one scrolls the window that is left.
+            let place = finger.fixture.at(2, 100.0, 300.0);
+            finger.touch_at(0, TouchPhase::Started, place);
+            finger.touch_at(0, TouchPhase::Moved, LogicalPosition::new(place.x, place.y - 50.0));
+            assert_eq!(finger.scrolled(), (0.0, -50.0), "fill {fill}, closes {closes}");
+            finger.touch_at(0, TouchPhase::Ended, place);
+        }
+    }
+    // With the last window the keys go, and are off when there is another.
+    let finger = Finger::new(false);
+    finger.choose("Scroll");
+    finger.choose("Right click");
+    finger.fixture.remove(1);
+    assert!(finger.fixture.find("Scroll").is_none() && finger.fixture.find("Right click").is_none());
+    finger.fixture.open(toplevel(1));
+    finger.fixture.activate(1);
+    assert_eq!(buttons(&finger.drag()), LEFT_CLICK);
+}
+
+/// Both keys are to be seen and large enough on all screens, with the launcher's keyboard and without.
+fn finger_reaches_the_keys_on_small_screens() {
+    let area = |fixture: &Fixture, label: &str| {
+        let items = fixture.visible_items();
+        let is_it = |item: &&ItemRc| {
+            item.accessible_role() == AccessibleRole::Button
+                && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+        };
+        let item = items.iter().find(is_it).unwrap_or_else(|| panic!("no \"{label}\" is to be seen"));
+        let size = item.geometry().size;
+        let middle = item.map_to_window(item.geometry().center());
+        let (x, y) = (middle.x - size.width / 2.0, middle.y - size.height / 2.0);
+        (x, y, x + size.width, y + size.height)
+    };
+    // The second is 1280x720 at a scale factor of 1.5, the last 480x800 at that.
+    for (width, height) in [(1280.0, 720.0), (853.0, 480.0), (800.0, 480.0), (480.0, 800.0), (320.0, 533.0)] {
+        for fill in [false, true] {
+            let fixture = Fixture::new(&[]);
+            fixture.ui.window().set_size(LogicalSize::new(width, height));
+            fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+            fixture.activate(1);
+            let finger = Finger::on(fixture, fill);
+            for keyboard in [false, true] {
+                let screen = format!("{width}x{height}, fill {fill}, keyboard {keyboard}");
+                if keyboard {
+                    finger.fixture.click("Keyboard");
+                }
+                let keys = ["Scroll", "Right click"].map(|key| area(&finger.fixture, key));
+                for key in keys {
+                    assert!(key.0 >= 0.0 && key.1 >= 0.0 && key.2 <= width && key.3 <= height, "{screen}: {key:?}");
+                    assert!(key.2 - key.0 >= 48.0 && key.3 - key.1 >= 48.0, "{screen}: {key:?}");
+                }
+                assert!(keys[0].2 <= keys[1].0, "{screen}: {keys:?}");
+                if keyboard {
+                    let (left, top) = (area(&finger.fixture, "Esc").0, area(&finger.fixture, "Esc").1);
+                    assert!(keys[1].2 <= left || keys[1].3 <= top, "{screen}: {keys:?} on the keyboard");
+                } else {
+                    assert!(area(&finger.fixture, "Keyboard").2 <= keys[0].0, "{screen}: {keys:?}");
+                }
+                // Nothing is above them, up to their edges.
+                for (key, label) in keys.iter().zip(["Scroll", "Right click"]) {
+                    for x in [key.0 + 1.0, key.2 - 1.0] {
+                        for y in [key.1 + 1.0, key.3 - 1.0] {
+                            let position = LogicalPosition::new(x, y);
+                            finger.take();
+                            finger.touch_at(0, TouchPhase::Started, position);
+                            finger.touch_at(0, TouchPhase::Ended, position);
+                            assert_eq!(buttons(&finger.take()), [], "{screen}: {label} at {position:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Above the keyboard on a narrow screen, the keys would cover what is typed into a window over the list.
+fn finger_keys_are_below_the_windows() {
+    let fixture = Fixture::new(&[1]);
+    fixture.ui.window().set_size(LogicalSize::new(480.0, 800.0));
+    fixture.change(1, |toplevel| toplevel.maximized = true);
+    let (_, height) = size_asked_for(&fixture.click("Keyboard"), 1);
+    let bottom = fixture.at(1, 0.0, height).y;
+    let keys = fixture.find("Scroll").unwrap().y - 24.0;
+    assert!(
+        bottom <= keys && fixture.find("Esc").unwrap().y > keys,
+        "the window ends at {bottom}, the keys begin at {keys}"
+    );
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("slow_client_keeps_its_size_when_maximized", slow_client_keeps_its_size_when_maximized),
     (
@@ -2181,6 +2643,18 @@ const TESTS: &[(&str, fn())] = &[
     ("client_that_rounds_its_size_keeps_its_floating_one", client_that_rounds_its_size_keeps_its_floating_one),
     ("size_of_a_resize_by_the_user_is_kept", size_of_a_resize_by_the_user_is_kept),
     ("quick_client_goes_back_to_the_size_it_had", quick_client_goes_back_to_the_size_it_had),
+    ("finger_is_the_left_button", finger_is_the_left_button),
+    ("finger_scrolls", finger_scrolls),
+    ("finger_clicks_with_the_right_button", finger_clicks_with_the_right_button),
+    ("finger_that_scrolls_activates_with_a_tap", finger_that_scrolls_activates_with_a_tap),
+    ("finger_that_scrolls_uses_a_menu", finger_that_scrolls_uses_a_menu),
+    ("finger_scrolls_the_part_that_is_shown", finger_scrolls_the_part_that_is_shown),
+    ("finger_types_with_an_input_method", finger_types_with_an_input_method),
+    ("finger_types_where_the_keys_are", finger_types_where_the_keys_are),
+    ("finger_goes_on_with_a_drag", finger_goes_on_with_a_drag),
+    ("finger_scrolls_a_window_that_goes", finger_scrolls_a_window_that_goes),
+    ("finger_keys_are_below_the_windows", finger_keys_are_below_the_windows),
+    ("finger_reaches_the_keys_on_small_screens", finger_reaches_the_keys_on_small_screens),
     ("new_window_is_activated", new_window_is_activated),
     ("new_minimized_window_is_not_activated", new_minimized_window_is_not_activated),
     ("press_activates_and_raises", press_activates_and_raises),
