@@ -756,6 +756,13 @@ component ClientWindow inherits Rectangle {
             root.show-part-with-cursor();
         }
     }
+    // The last part begins lower in a window that its client made higher, which can be below the cursor.
+    property <length> content-height: surface.height;
+    changed content-height => {
+        if root.liftable {
+            root.show-part-with-cursor();
+        }
+    }
     property <length> cursor-x: WaylandCompositor.text-input-x;
     property <length> cursor-y: WaylandCompositor.text-input-y;
     property <length> cursor-height: WaylandCompositor.text-input-height;
@@ -937,6 +944,8 @@ component ClientWindow inherits Rectangle {
     }
     changed cursor-height => {
         root.reveal-cursor();
+        // Clients can tell where the cursor is after they told that there is one.
+        root.show-part-with-cursor();
     }
     // Where the user drags the window is where it stays, also when the keyboard goes.
     function drag(delta-x: length, delta-y: length) {
