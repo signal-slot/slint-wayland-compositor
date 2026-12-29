@@ -2129,6 +2129,42 @@ fn slow_client_keeps_its_size_in_full_screen_mode() {
     assert_eq!(size_asked_for(&fixture.click("Windows"), 1), SIZE);
 }
 
+/// The client has not drawn in the size that fills the area when the user takes an edge of the
+/// floating window, does so during the resize, and the window fills the area again before that ends.
+fn slow_client_keeps_its_size_when_it_fills_during_a_resize() {
+    let begin =
+        |fixture: &Fixture| fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+    let end = |fixture: &Fixture| fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+
+    // By the switch of the launcher.
+    let fixture = Fixture::new(&[1]);
+    let filled = size_asked_for(&fixture.click("Full screen"), 1);
+    fixture.click("Windows");
+    begin(&fixture);
+    fixture.change(1, |toplevel| resize(toplevel, filled));
+    fixture.click("Full screen");
+    end(&fixture);
+    assert_eq!(size_asked_for(&fixture.click("Windows"), 1), SIZE, "after full screen mode, filled {filled:?}");
+
+    // By what the client asks for, in windows mode.
+    for fill in [Fill::Maximized, Fill::Fullscreen] {
+        let fixture = Fixture::new(&[1]);
+        let filled = switch(&fixture, 1, fill, true);
+        switch(&fixture, 1, fill, false);
+        begin(&fixture);
+        fixture.change(1, |toplevel| resize(toplevel, filled));
+        switch(&fixture, 1, fill, true);
+        end(&fixture);
+        assert_eq!(switch(&fixture, 1, fill, false), SIZE, "filled {filled:?}");
+
+        // A size the client has when a resize ends is the one the user chose, also that one.
+        begin(&fixture);
+        end(&fixture);
+        switch(&fixture, 1, fill, true);
+        assert_eq!(switch(&fixture, 1, fill, false), filled);
+    }
+}
+
 /// A terminal stays below what it is asked for by part of a character cell.
 fn client_that_rounds_its_size_keeps_its_floating_one() {
     let fixture = Fixture::new(&[1]);
@@ -2634,6 +2670,10 @@ fn finger_keys_are_below_the_windows() {
 }
 
 const TESTS: &[(&str, fn())] = &[
+    (
+        "slow_client_keeps_its_size_when_it_fills_during_a_resize",
+        slow_client_keeps_its_size_when_it_fills_during_a_resize,
+    ),
     ("slow_client_keeps_its_size_when_maximized", slow_client_keeps_its_size_when_maximized),
     (
         "slow_client_keeps_its_size_in_full_screen_after_maximized",
