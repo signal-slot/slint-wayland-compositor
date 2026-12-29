@@ -6,6 +6,10 @@ A Wayland server lives in the Slint event loop and hands the windows of its clie
 interface as a model. `.slint` code shows them with `ShellSurfaceItem`, wherever and however it
 likes: floating with a title bar, filling the screen, on a tab.
 
+A compositor needs these four files, and the system libraries under [Requirements](#requirements).
+`cargo run` in an X11 or Wayland session shows it as a window of that session, with a terminal inside.
+`weston-terminal` may print `could not load cursor 'dnd-move'` and the like, which is harmless.
+
 ```toml
 # Cargo.toml
 [dependencies]
@@ -17,6 +21,7 @@ slint-build = { version = "1.19", features = ["experimental-module-builds"] }
 ```
 
 ```slint
+// ui/main.slint
 import { ShellSurfaceItem, WaylandCompositor } from "@wayland_compositor";
 export { WaylandCompositor }
 
@@ -48,8 +53,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The example starts `weston-terminal` (package `weston`, on Alpine `weston-terminal`), and if that is
-not installed, `spawn_program()` returns an error and the program ends.
+The example starts `weston-terminal` (package `weston`; on Alpine install both `weston-terminal` and
+`weston`, which has the images of the window frame: without them `weston-terminal` crashes as it
+opens). If it is not installed, `spawn_program()` returns an error and the program ends with
+`Error: Os { code: 2, kind: NotFound, message: "No such file or directory" }`, which does not name
+the program.
 
 The crate and the build script of its user need the `experimental-module-builds` feature of
 `slint-build`, which is what makes `@wayland_compositor` importable. It is experimental in Slint,
@@ -137,10 +145,13 @@ The names on other distributions:
 Arch Linux and Alpine install no font by themselves: add `ttf-dejavu` on Arch Linux and `font-dejavu`
 on Alpine.
 
-With these, and the Debian packages named above, the packaged crate was built and started on Xvfb on
-Debian 13, Fedora 45, Arch Linux (20261220) and Alpine 3.25.1, x86_64, on 2026-12-24. No Wayland
-client was connected to it. It was not run in a Wayland session. The linuxkms backend was not run
-there, and it and `bind-wayland-display` were only built.
+With these, and the Debian packages named above, the packaged crate was built on Debian 13,
+Fedora 45, Arch Linux (20261220) and Alpine 3.25.1, x86_64, on 2026-12-28 (commit 6f09a93, Rust
+1.101.0), and a program made of the example above ran in a Wayland session of each distribution's
+Weston (14.0.2, 15.0.2, 16.0.93 and 16.0.0, headless), with FemtoVG on Mesa's software rasterizer:
+`weston-terminal` and `weston-simple-shm` were shown in it. On 2026-12-24 it was also started on
+Xvfb on the four. The linuxkms backend was not run there, and it and `bind-wayland-display` were only
+built, on 2026-12-24.
 
 On Alpine, and other systems with musl, turn off the static linking that Rust does by default there,
 in `.cargo/config.toml` of your project:
@@ -150,7 +161,7 @@ in `.cargo/config.toml` of your project:
 rustflags = ["-C", "target-feature=-crt-static"]
 ```
 
-Without it the build does not find `-lxkbcommon` and `-lfontconfig`. A statically linked compositor
+Without it the build does not find `-lxkbcommon`, `-lfontconfig` and `-lfreetype`. A statically linked compositor
 is no option, as it cannot load the libraries of the window system.
 
 On 32-bit targets, where a process has few addresses, the shared memory pools of one connection may
@@ -422,6 +433,8 @@ connected.
   linuxkms backend that does not exist yet.
 
 ## Tests
+
+The scripts below are only in the repository, not in the published package.
 
 ```sh
 cargo test --test protocol
