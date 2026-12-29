@@ -171,8 +171,8 @@ impl Process {
 /// status line tells.
 #[derive(Default)]
 struct Progress {
-    /// The one asked for last is at the end.
-    demos: Vec<(&'static str, Process)>,
+    /// With when they were started. The one asked for last is at the end.
+    demos: Vec<(&'static str, Process, Instant)>,
     /// An error, and until when it is shown.
     error: Option<(String, Instant)>,
 }
@@ -182,10 +182,17 @@ impl Progress {
     /// demos are still starting meanwhile.
     const ERROR_SHOWN: Duration = Duration::from_secs(5);
 
-    fn add(&mut self, title: &'static str, process: Process) {
+    /// How long a demo is waited for. One that hangs before its first window can then be
+    /// started again. Twice the slowest first buffer CLAUDE.md records: 30.5 s on a Raspberry
+    /// Pi 5 after a boot.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    fn add(&mut self, title: &'static str, process: Process, now: Instant) {
+        // Asking again for the same process does not put the end of the wait off.
+        let started = self.demos.iter().find(|&&(_, other, _)| other == process).map_or(now, |&(.., started)| started);
         // What became of an earlier start of this demo is of no interest anymore.
-        self.demos.retain(|&(other_title, other)| other_title != title && other.pid != process.pid);
-        self.demos.push((title, process));
+        self.demos.retain(|&(other_title, other, _)| other_title != title && other.pid != process.pid);
+        self.demos.push((title, process, started));
         self.error = None;
     }
 
@@ -196,26 +203,30 @@ impl Progress {
     /// Whether the process has yet to show its first window. One that had a window and closed
     /// it does not count: it may be about to end, or stay without a window for good.
     fn waits_for(&self, process: Process) -> bool {
-        self.demos.iter().any(|&(_, other)| other == process)
+        self.demos.iter().any(|&(_, other, _)| other == process)
     }
 
-    /// Forgets the demos that have a window by now, those that ended without one, which is an
-    /// error, and an error that was shown for long enough.
+    /// Forgets the demos that have a window by now, those that ended without one or showed none
+    /// for too long, which is an error, and an error that was shown for long enough.
     fn update(&mut self, now: Instant, has_window: impl Fn(Process) -> bool, is_running: impl Fn(Process) -> bool) {
         self.error.take_if(|(_, until)| *until <= now);
-        let mut ended = None;
-        self.demos.retain(|&(title, process)| {
+        let mut error = None;
+        self.demos.retain(|&(title, process, started)| {
             if has_window(process) {
                 return false;
             }
-            let running = is_running(process);
-            if !running {
-                ended = Some(title);
+            if !is_running(process) {
+                error = Some(format!("{title} ended without showing a window"));
+                return false;
             }
-            running
+            if now.duration_since(started) >= Self::PATIENCE {
+                error = Some(format!("{title} shows no window. Tap it to start it again."));
+                return false;
+            }
+            true
         });
-        if let Some(title) = ended {
-            self.fail(format!("{title} ended without showing a window"), now);
+        if let Some(error) = error {
+            self.fail(error, now);
         }
     }
 
@@ -227,7 +238,7 @@ impl Progress {
     fn status(&self) -> String {
         match (&self.error, self.demos.last()) {
             (Some((error, _)), _) => error.clone(),
-            (None, Some((title, _))) => format!("Starting {title} …"),
+            (None, Some((title, ..))) => format!("Starting {title} …"),
             (None, None) => String::new(),
         }
     }
@@ -243,7 +254,7 @@ struct Starting {
 
 impl Starting {
     fn add(self: &Rc<Self>, ui: &LauncherWindow, title: &'static str, process: Process) {
-        self.progress.borrow_mut().add(title, process);
+        self.progress.borrow_mut().add(title, process, Instant::now());
         self.watch(ui);
     }
 
@@ -577,7 +588,7 @@ mod tests {
     fn waits_only_for_the_first_window() {
         let now = Instant::now();
         let mut progress = Progress::default();
-        progress.add("Puzzle", PUZZLE);
+        progress.add("Puzzle", PUZZLE, now);
         progress.update(now, |_| false, |_| true);
         assert!(progress.waits_for(PUZZLE));
         assert_eq!(progress.status(), "Starting Puzzle …");
@@ -594,18 +605,36 @@ mod tests {
     #[test]
     fn does_not_wait_for_another_process_with_the_same_id() {
         let mut progress = Progress::default();
-        progress.add("Puzzle", PUZZLE);
+        progress.add("Puzzle", PUZZLE, Instant::now());
         assert!(!progress.waits_for(Process { started_at: Some(200), ..PUZZLE }));
     }
 
     #[test]
     fn asking_again_keeps_one_entry_and_tells_it() {
         let mut progress = Progress::default();
-        progress.add("Puzzle", PUZZLE);
-        progress.add("Carousel", CAROUSEL);
-        progress.add("Puzzle", PUZZLE);
+        let now = Instant::now();
+        progress.add("Puzzle", PUZZLE, now);
+        progress.add("Carousel", CAROUSEL, now);
+        progress.add("Puzzle", PUZZLE, now);
         assert_eq!(progress.demos.len(), 2);
         assert_eq!(progress.status(), "Starting Puzzle …");
+    }
+
+    #[test]
+    fn gives_up_on_a_demo_that_shows_no_window() {
+        let start = Instant::now();
+        let mut progress = Progress::default();
+        progress.add("Puzzle", PUZZLE, start);
+        progress.update(after(59, start), |_| false, |_| true);
+        assert!(progress.waits_for(PUZZLE));
+        // Tapped again: that does not extend the wait.
+        progress.add("Puzzle", PUZZLE, after(59, start));
+        progress.update(after(60, start), |_| false, |_| true);
+        assert!(!progress.waits_for(PUZZLE));
+        assert_eq!(progress.status(), "Puzzle shows no window. Tap it to start it again.");
+        progress.update(after(65, start), |_| false, |_| true);
+        assert_eq!(progress.status(), "");
+        assert!(progress.is_settled());
     }
 
     #[test]
@@ -615,7 +644,7 @@ mod tests {
             let start = Instant::now();
             let mut progress = Progress::default();
             for (title, process) in order {
-                progress.add(title, process);
+                progress.add(title, process, start);
             }
             let is_running = |process| process == PUZZLE;
             progress.update(start, |_| false, is_running);
@@ -646,8 +675,9 @@ mod tests {
     #[test]
     fn starting_a_demo_replaces_an_error() {
         let mut progress = Progress::default();
-        progress.fail("Failed".into(), Instant::now());
-        progress.add("Puzzle", PUZZLE);
+        let now = Instant::now();
+        progress.fail("Failed".into(), now);
+        progress.add("Puzzle", PUZZLE, now);
         assert_eq!(progress.status(), "Starting Puzzle …");
     }
 }
