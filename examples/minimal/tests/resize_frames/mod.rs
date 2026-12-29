@@ -235,6 +235,24 @@ pub fn opposite_corner_stays_in_every_frame() {
     assert_eq!(resized.window.frame(), shown_with(ITEM.0 - 14.0, ITEM.1 - 8.0, 214.0, 108.0));
 }
 
+/// The same when only one of the two directions has an edge that moves the item.
+pub fn opposite_edge_stays_in_every_frame() {
+    let (right, bottom) = (ITEM.0 + WIDTH as f32, ITEM.1 + HEIGHT as f32);
+    for edges in [ResizeEdge::Top, ResizeEdge::Left] {
+        let resized = Resized::by(edges);
+        for step in 1..=3 {
+            let by = 10.0 * step as f32;
+            let (x, y) = if edges == ResizeEdge::Top { (0.0, by) } else { (by, 0.0) };
+            resized.drag(-x, -y);
+            resized.wait_for_commit(WIDTH as f32 + x, HEIGHT as f32 + y);
+            let shown = resized.window.frame();
+            assert_eq!((shown.right, shown.bottom), (right, bottom), "{edges:?}, in the frame after step {step}");
+            resized.wait_for_size(WIDTH as f32 + x, HEIGHT as f32 + y);
+            assert_eq!(resized.window.frame(), shown_with(ITEM.0 - x, ITEM.1 - y, WIDTH as f32 + x, HEIGHT as f32 + y));
+        }
+    }
+}
+
 /// Nothing has to move for the other edges: what the client has drawn is in the frame that begins,
 /// also if the event loop did not get to read it.
 pub fn other_edges_show_the_size_at_once() {

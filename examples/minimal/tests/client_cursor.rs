@@ -99,6 +99,10 @@ struct Shared {
     grab: Mutex<Option<Grab>>,
     /// Have the window begin elsewhere on the surface after every motion.
     evasive: AtomicBool,
+    /// Do not answer when the compositor asks for a size.
+    ignores_configures: AtomicBool,
+    /// Acknowledge what it asks for and draw nothing.
+    only_acknowledges: AtomicBool,
 }
 
 struct Client {
@@ -273,7 +277,13 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            if client.shared.ignores_configures.load(SeqCst) {
+                return;
+            }
             xdg_surface.ack_configure(serial);
+            if client.shared.only_acknowledges.load(SeqCst) {
+                return;
+            }
             client.draw(qh);
             let _ = connection.flush();
             *client.shared.committed.lock().unwrap() = client.size;
@@ -599,7 +609,10 @@ const TESTS: &[(&str, fn())] = &[
         resting_pointer::client_that_moves_away_from_the_pointer_comes_to_rest,
     ),
     ("another_window_comes_after_too_many_changes", resting_pointer::another_window_comes_after_too_many_changes),
+    ("one_look_after_the_last_of_many_changes", resting_pointer::one_look_after_the_last_of_many_changes),
+    ("client_that_does_not_answer_is_waited_for", resting_pointer::client_that_does_not_answer_is_waited_for),
     ("resize_opposite_corner_stays_in_every_frame", resize_frames::opposite_corner_stays_in_every_frame),
+    ("resize_opposite_edge_stays_in_every_frame", resize_frames::opposite_edge_stays_in_every_frame),
     ("resize_other_edges_show_the_size_at_once", resize_frames::other_edges_show_the_size_at_once),
     ("resize_motion_before_the_request_counts", resize_frames::motion_before_the_request_counts),
     ("resize_ends_during_slow_frames", resize_frames::resize_ends_during_slow_frames),
