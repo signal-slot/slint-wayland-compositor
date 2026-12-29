@@ -72,6 +72,7 @@ mod popups;
 mod presentation;
 mod receive;
 mod resting_pointer;
+mod shm_thread;
 mod state;
 mod text_input;
 mod text_input_v1;
@@ -787,6 +788,9 @@ impl Compositor {
     /// and the like name none), this succeeds, says so on standard error, and clients get no
     /// keyboard. Without one no surface has the keyboard focus, so there are also no text
     /// fields to type into and no clipboard, and clients cannot hand over the focus.
+    ///
+    /// Fails if the display or the socket cannot be created, if there is no event loop, and if
+    /// the process has too few file descriptors left or can start no more threads.
     pub fn new() -> Result<Self, Error> {
         let io_error = |e: std::io::Error| Error::Display(e.to_string());
         // With `bind-wayland-display`, creating the display loads libwayland-server and lets it
@@ -808,11 +812,14 @@ impl Compositor {
         // for the two below.
         let spare: Result<Vec<_>, _> = (0..5).map(|_| display.backend().poll_fd().try_clone_to_owned()).collect();
         drop(spare.map_err(io_error)?);
+        // It panics as well if it cannot start its thread.
+        shm_thread::check().map_err(io_error)?;
         let display_ready =
             Async::new(display.backend().poll_fd().try_clone_to_owned().map_err(io_error)?).map_err(io_error)?;
         let socket_ready = Async::new(socket.as_fd().try_clone_to_owned().map_err(io_error)?).map_err(io_error)?;
 
-        let state = State::new(display.handle());
+        let mut state = State::new(display.handle());
+        shm_thread::start(&mut display, &mut state).map_err(io_error)?;
         let inner = Rc::new(Inner {
             core: RefCell::new(Core { display, state }),
             handler: RefCell::new(None),

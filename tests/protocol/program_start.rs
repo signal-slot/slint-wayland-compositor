@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use slint_wayland_compositor::Compositor;
 
-use super::Fixture;
+use super::{Fixture, RED};
 
 /// The argument that makes this program a compositor in a process of its own. What follows
 /// says which case.
@@ -47,6 +47,11 @@ pub fn starter(case: &str) {
     }
     if case.starts_with(super::hostile_files::REPLACED) {
         return super::hostile_files::run_replaced(case);
+    }
+    match case {
+        NO_THREADS => return run_no_threads(),
+        NO_THREADS_LATER => return run_no_threads_later(),
+        _ => {}
     }
     let compositor = Compositor::new().expect("a compositor");
     let file = marker(case);
@@ -110,4 +115,89 @@ pub fn ended_program_leaves_no_zombie() {
     let pid = fixture.compositor.spawn_program("true", [""; 0]).unwrap();
     let process = PathBuf::from(format!("/proc/{pid}"));
     fixture.wait("the process to be gone", || !process.exists());
+}
+
+/// The arguments for `starter()` that end up in [`run_no_threads()`] and [`run_no_threads_later()`].
+const NO_THREADS: &str = "no-threads";
+const NO_THREADS_LATER: &str = "no-threads-later";
+
+/// Keeps the process from starting threads. Returns the limit from before, or `None` if that has no
+/// effect, as for root.
+fn forbid_threads() -> Option<libc::rlimit> {
+    let mut before = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: the pointer is to a rlimit that lives for the call.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut before) }, 0);
+    set_thread_limit(&libc::rlimit { rlim_cur: 1, ..before });
+    if std::thread::Builder::new().spawn(|| {}).is_ok() {
+        println!("SKIPPED, nothing was tested: the limit on threads has no effect for this user");
+        return None;
+    }
+    Some(before)
+}
+
+fn set_thread_limit(limit: &libc::rlimit) {
+    // SAFETY: the pointer is to a rlimit that lives for the call.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, limit) }, 0);
+}
+
+fn run_no_threads() {
+    let Some(before) = forbid_threads() else { return };
+    let error = Compositor::new().expect_err("a compositor without threads").to_string();
+    assert!(error.contains("thread"), "{error}");
+    // Nothing is left of the attempt that would be in the way of the next one.
+    set_thread_limit(&before);
+    Compositor::new().expect("a compositor once there can be threads");
+}
+
+/// What the file descriptors of this process are of, without what tells those of a kind apart.
+fn descriptors() -> Vec<String> {
+    let links = std::fs::read_dir("/proc/self/fd").unwrap();
+    let targets = links.filter_map(|link| std::fs::read_link(link.unwrap().path()).ok());
+    // The directory that is being read is among them.
+    let mut kinds: Vec<_> = targets
+        .filter(|target| !target.ends_with("fd"))
+        .map(|target| target.to_string_lossy().split('[').next().unwrap().to_owned())
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+fn run_no_threads_later() {
+    // async-io keeps what it opens when it is first used, so that is left out here.
+    let without_async_io = |mut kinds: Vec<String>| {
+        kinds.retain(|kind| !kind.starts_with("anon_inode:"));
+        kinds
+    };
+    let before = without_async_io(descriptors());
+    let first = Compositor::new().expect("a compositor");
+    let with_first = descriptors();
+    drop(first);
+    assert_eq!(without_async_io(descriptors()), before, "left by the first compositor");
+
+    // Only the first one starts threads, so this has nothing more of its own.
+    let second = Compositor::new().expect("a second compositor");
+    assert_eq!(descriptors(), with_first, "the first compositor had something else open");
+    drop(second);
+
+    // The client has a thread of its own.
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    fixture.catch_up();
+    if forbid_threads().is_none() {
+        return;
+    }
+    client.run(|state, qh| state.pool(qh).destroy());
+    fixture.settle();
+    client.run(|state, qh| state.show(qh, "after the pool", 50, 50, RED));
+    fixture.wait_for_toplevel("after the pool", |toplevel| !toplevel.views.is_empty());
+    // This one needs no thread anymore.
+    Compositor::new().expect("another compositor without another thread");
+}
+
+pub fn compositor_without_threads_is_an_error() {
+    run_starter(NO_THREADS, |_| {});
+}
+
+pub fn first_pool_goes_without_another_thread() {
+    run_starter(NO_THREADS_LATER, |_| {});
 }

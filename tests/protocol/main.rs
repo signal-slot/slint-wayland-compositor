@@ -4957,6 +4957,8 @@ const TESTS: &[(&str, fn())] = &[
         program_start::program_that_cannot_be_executed_is_an_error_with_sigchld_ignored,
     ),
     ("program_of_a_shell_command_is_not_read_as_options", program_start::shell_command_is_not_read_as_options),
+    ("threads_missing_for_a_new_compositor_are_an_error", program_start::compositor_without_threads_is_an_error),
+    ("threads_missing_later_do_not_matter_to_a_pool", program_start::first_pool_goes_without_another_thread),
     ("hostile_xdg_window_geometry_without_a_size", hostile_xdg::window_geometry_without_a_size),
     ("hostile_xdg_window_geometry_of_extreme_size", hostile_xdg::window_geometry_of_extreme_size),
     ("hostile_xdg_negative_minimum_and_maximum_size", hostile_xdg::negative_minimum_and_maximum_size),
