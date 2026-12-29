@@ -886,6 +886,19 @@ fn text_field_that_moves_far_with_the_mode() {
     assert_in_sight(&fixture, 288.0, "from the bottom");
 }
 
+/// GTK 3 drops its title bar along with its shadow to fill the area, and does not say that its text field
+/// is closer to the top now. A field near the top is not moved out of the area for that.
+fn text_field_stays_in_sight_without_the_title_bar_of_its_client() {
+    let title_bar = 37.0;
+    for y in [68.0, 100.0, 180.0] {
+        let fixture = low_screen(false, 247.0, y);
+        switch_mode(&fixture, true, 428.0);
+        assert_in_sight(&fixture, y - title_bar, &format!("{y} with the title bar"));
+        // The launcher does not know whether there was one.
+        assert_in_sight(&fixture, y, &format!("{y} without a title bar"));
+    }
+}
+
 /// What the client says after the switch is all that counts.
 fn cursor_told_after_the_mode_changed() {
     let fixture = low_screen(false, 300.0, 264.0);
@@ -1545,6 +1558,42 @@ fn popup_with_a_text_field_moves_above_the_keyboard() {
             fixture.wait(A_WHILE);
             assert_eq!(fixture.place(1), place, "after the popup, {case}");
         }
+    }
+}
+
+/// The same when the keyboard had been put away: a popup with a text field does not bring it back, and is
+/// moved above it when the Keyboard button calls it up.
+fn popup_with_a_text_field_is_seen_with_a_keyboard_that_was_called_up() {
+    for fill in [false, true] {
+        let case = format!("full screen mode: {fill}");
+        let (fixture, _) = window_to_move_up(fill);
+        fixture.move_cursor(20.0);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        let place = fixture.place(1);
+        fixture.tap("Hide");
+        fixture.wait(A_WHILE);
+        fixture.tap_window(1);
+        // The keyboard for text fields has four rows.
+        let keys = top_of_keys(&fixture) + 54.0;
+        let y = keys - place.1 - 40.0;
+        open_popup_at(&fixture, y, 100.0);
+        fixture.set_cursor(0.0, y, 0.0);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "the keyboard comes back by itself, {case}");
+        assert_eq!(fixture.place(1), place, "moved without a keyboard, {case}");
+
+        fixture.tap("Keyboard");
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "the button does nothing, {case}");
+        let top = fixture.place(1).1 + y;
+        assert!(top >= 0.0 && top + 100.0 <= keys, "at {top}, the keyboard at {keys}, {case}");
+
+        fixture.close_popup(1);
+        fixture.change(1, |toplevel| toplevel.input_height = SIZE.1);
+        fixture.move_cursor(20.0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "after the popup, {case}");
     }
 }
 
@@ -2577,6 +2626,10 @@ const TESTS: &[(&str, fn())] = &[
     ("floating_window_shows_its_cursor", floating_window_shows_its_cursor),
     ("text_field_stays_in_sight_when_the_mode_changes", text_field_stays_in_sight_when_the_mode_changes),
     ("text_field_that_moves_far_with_the_mode", text_field_that_moves_far_with_the_mode),
+    (
+        "text_field_stays_in_sight_without_the_title_bar_of_its_client",
+        text_field_stays_in_sight_without_the_title_bar_of_its_client,
+    ),
     ("cursor_told_after_the_mode_changed", cursor_told_after_the_mode_changed),
     ("text_field_stays_in_sight_in_a_later_part", text_field_stays_in_sight_in_a_later_part),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
@@ -2588,6 +2641,10 @@ const TESTS: &[(&str, fn())] = &[
     ("keyboard_gives_way_to_a_menu", keyboard_gives_way_to_a_menu),
     ("popup_opened_by_keys_moves_above_the_keyboard", popup_opened_by_keys_moves_above_the_keyboard),
     ("popup_with_a_text_field_moves_above_the_keyboard", popup_with_a_text_field_moves_above_the_keyboard),
+    (
+        "popup_with_a_text_field_is_seen_with_a_keyboard_that_was_called_up",
+        popup_with_a_text_field_is_seen_with_a_keyboard_that_was_called_up,
+    ),
     ("window_with_a_popup_goes_back_for_an_input_method", window_with_a_popup_goes_back_for_an_input_method),
     ("text_field_in_a_popup_below_a_filling_window", text_field_in_a_popup_below_a_filling_window),
     ("text_field_in_a_popup_when_the_window_gets_lower", text_field_in_a_popup_when_the_window_gets_lower),

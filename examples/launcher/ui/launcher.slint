@@ -848,8 +848,10 @@ component ClientWindow inherits Rectangle {
     // The cursor is at one of these places in the window. Both are to be in sight, but the second only
     // as far as the first one stays there.
     function reveal-both(first: length, second: length) {
-        // A window that fills the area is cut off at its top: the cursor stays below that.
-        let above = root.fill ? 0px : root.float-y + root.bar-height;
+        // A window that fills the area is cut off at its top: the cursor stays below that. A client that
+        // dropped its shadow since it said where the cursor is has dropped its title bar as well, and the
+        // cursor is higher by that. How high it was is not known: 48px is enough for those of GTK.
+        let above = root.fill ? (root.cursor-y != root.said-top ? -48px : 0px) : root.float-y + root.bar-height;
         let below = (root.fill ? root.area-y : root.float-y) + root.bar-height + root.cursor-height;
         root.lift = lift-for(
             lift-for(lift-for(root.lift, above + first - 12px, below + first + 20px), above + second - 12px, below + second + 20px),
@@ -863,6 +865,13 @@ component ClientWindow inherits Rectangle {
         root.lift = lift-for(root.lift, top - 12px, bottom + 20px);
     }
     changed liftable => {
+        // The keyboard was called up over a popup with a text field, and the client does not tell where in it
+        // that is, as those of GTK 4 before the first letter. The timer that sees to such popups is only for
+        // those that a press in the window opened, and the Keyboard button was pressed since.
+        if !root.typed-by-keys && !root.window-pressed-last && root.has-text-field && root.cursor-height <= 0
+            && root.is-behind-keyboard() {
+            root.reveal-menu();
+        }
         root.reveal-cursor();
         root.reveal-sideways();
     }
