@@ -22,12 +22,14 @@ use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 #[path = "nv12_shm.rs"]
 pub mod nv12_shm;
 
-/// The shm formats that [`image_from_buffer`] understands.
+/// The shm formats that are always listed. [`image_from_buffer`] understands NV12 as well, which is
+/// listed only while dmabufs in it are offered (`crate::requests`).
 ///
 /// Do not add others without knowing what clients do with them. With Rgb565 or one of the
 /// 2101010 formats on offer, Mesa's EGL gives programs that ask for no sizes of their colors
 /// 16 or 10 bits of them. And smithay 0.7.0 disconnects a client that makes a buffer of a
-/// YUV format.
+/// YUV format: NV12 is checked before smithay sees it and gets there as another format, see
+/// [`nv12_shm`]. Any other YUV format would need the same.
 pub const SHM_FORMATS: [wl_shm::Format; 4] =
     [wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888, wl_shm::Format::Abgr8888, wl_shm::Format::Xbgr8888];
 

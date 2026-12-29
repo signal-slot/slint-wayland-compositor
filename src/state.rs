@@ -576,7 +576,7 @@ pub struct State {
     primary_selection_state: PrimarySelectionState,
     shm_state: ShmState,
     /// Whether clients may make buffers in NV12 in shared memory, see `crate::buffer::nv12_shm`.
-    /// Nothing sets it yet, as the format is not listed for them.
+    /// Stays on once dmabufs in NV12 were offered, see [`Self::note_nv12_support`].
     pub nv12_in_shm: bool,
     /// The pools of shared memory of the clients, see `crate::limits`.
     pub shm_pools: ShmPools,
@@ -2250,7 +2250,7 @@ impl State {
             self.offer_dmabufs(support.device, support.formats)?;
             Ok(support.nv12)
         });
-        self.nv12_in_dmabufs = dmabuf.clone().flatten();
+        self.note_nv12_support(dmabuf.clone().flatten());
         let dmabuf = dmabuf.map(|_| ());
         let driver = importer.bind_wayland_display(&self.display_handle);
         if let Some(message) = self.note_gpu_support(dmabuf, driver) {
@@ -2258,6 +2258,15 @@ impl State {
         }
         importer.set_memory_limit(self.gpu_memory_limit);
         self.importer = Some(importer);
+    }
+
+    /// Notes whether clients are offered dmabufs in NV12. While they are, `wl_shm` lists the format as
+    /// well (`crate::requests`). Buffers of it in shared memory are taken for good from then on: a client
+    /// that was told of the format may use it also after the dmabufs were withdrawn, and would be
+    /// disconnected for it.
+    pub fn note_nv12_support(&mut self, offered: Result<(), String>) {
+        self.nv12_in_shm |= offered.is_ok();
+        self.nv12_in_dmabufs = offered;
     }
 
     /// Notes whether clients can hand over buffers on the GPU in one of the two ways. Returns what is

@@ -1,6 +1,6 @@
 //! Buffers in NV12 in shared memory, from the requests of a client to the pixels of the image. The
-//! client is a real one on a thread of its own. Nothing lists the format yet, so the tests switch
-//! it on in the `State`.
+//! client is a real one on a thread of its own. Also tests when the format is
+//! listed. Most tests offer dmabufs in NV12 without a GPU that could show them.
 
 use std::fs::File;
 use std::io::Write as _;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use slint::Rgba8Pixel;
+use smithay::backend::allocator::{Format, Fourcc, Modifier};
 use smithay::reexports::wayland_server::Display;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::wl_output::Transform as WlTransform;
@@ -130,6 +131,11 @@ impl Client {
         buffer
     }
 
+    /// The formats of `wl_shm` it was told, in their order.
+    fn formats(&self) -> Vec<wl_shm::Format> {
+        self.told.formats.iter().map(|format| format.into_result().expect("a known format")).collect()
+    }
+
     /// The interface and the code of the error the client is ended with, if it is.
     fn error(&mut self) -> Option<(String, u32)> {
         self.queue.roundtrip(&mut self.told).err()?;
@@ -184,6 +190,19 @@ fn reference(y: u8, cb: u8, cr: u8, is_high_definition: bool) -> [f64; 3] {
 /// How far a colour may be from the one in floating point, of 255.
 const TOLERANCE: f64 = 1.0;
 
+/// Offers dmabufs in NV12, as `State::rendering_setup()` does where they can be shown.
+fn offer_nv12(state: &mut State) {
+    state.offer_dmabufs(None, vec![Format { code: Fourcc::Nv12, modifier: Modifier::Linear }]).unwrap();
+    state.note_nv12_support(Ok(()));
+}
+
+/// A new client, and how the compositor has it.
+fn connect(display: &mut Display<State>, state: &mut State) -> (Client, smithay::reexports::wayland_server::Client) {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let peer = display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+    (serve(display, state, std::thread::spawn(move || Client::new(theirs))), peer)
+}
+
 struct Fixture {
     state: State,
     display: Display<State>,
@@ -193,7 +212,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A compositor that takes NV12 in shared memory, and a client with a surface.
+    /// A compositor that offers NV12, and a client with a surface.
     fn new() -> Self {
         Self::with(true)
     }
@@ -201,11 +220,16 @@ impl Fixture {
     fn with(nv12: bool) -> Self {
         let mut display = Display::<State>::new().unwrap();
         let mut state = State::new(display.handle());
-        state.nv12_in_shm = nv12;
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        let peer = display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
-        let client = serve(&mut display, &mut state, std::thread::spawn(move || Client::new(theirs)));
+        if nv12 {
+            offer_nv12(&mut state);
+        }
+        let (client, peer) = connect(&mut display, &mut state);
         Self { state, display, client: Some(client), peer }
+    }
+
+    /// The formats a client is told that binds `wl_shm` now, in their order.
+    fn listed(&mut self) -> Vec<wl_shm::Format> {
+        connect(&mut self.display, &mut self.state).0.formats()
     }
 
     /// Has the client do something, and answers it meanwhile.
@@ -572,7 +596,7 @@ fn sums_that_overflow_are_refused() {
 
 /// As before there was any of this: smithay refuses it for its stride.
 #[test]
-fn nv12_is_refused_unless_it_is_switched_on() {
+fn nv12_is_refused_where_it_was_never_offered() {
     assert_eq!(refusal(false, wl_shm::Format::Nv12, (0, 8, 6, 8), 4096), invalid_stride());
     assert_eq!(refusal(false, wl_shm::Format::Nv12, (0, 8, 6, 32), 4096), invalid_stride());
 }
@@ -589,17 +613,71 @@ fn no_client_makes_a_buffer_in_the_format_that_stands_in() {
     assert_eq!(refusal(true, wl_shm::Format::Xrgb8888, (0, 8, 6, 32), 4096), None);
 }
 
+/// What clients are told with and without NV12. The format that stands in for it is never there.
+fn formats(nv12: bool) -> Vec<wl_shm::Format> {
+    use wl_shm::Format::{Abgr8888, Argb8888, Nv12, Xbgr8888, Xrgb8888};
+    let mut formats = vec![Argb8888, Xrgb8888, Abgr8888, Xbgr8888];
+    formats.extend(nv12.then_some(Nv12));
+    assert!(!formats.contains(&wl_shm::Format::R8));
+    formats
+}
+
 #[test]
-fn clients_are_told_the_formats_they_were_told_before() {
-    for nv12 in [false, true] {
-        let fixture = Fixture::with(nv12);
-        let mut told: Vec<u32> =
-            fixture.client.as_ref().unwrap().told.formats.iter().map(|format| (*format).into()).collect();
-        told.sort_unstable();
-        let mut expected = crate::buffer::SHM_FORMATS.map(|format| format as u32);
-        expected.sort_unstable();
-        assert_eq!(told, expected);
+fn nv12_is_listed_while_dmabufs_in_it_are_offered() {
+    let mut fixture = Fixture::with(false);
+    assert_eq!(fixture.client.as_ref().unwrap().formats(), formats(false));
+    // Dmabufs in RGB alone change nothing.
+    let rgb = Format { code: Fourcc::Xrgb8888, modifier: Modifier::Linear };
+    fixture.state.offer_dmabufs(None, vec![rgb]).unwrap();
+    fixture.state.note_nv12_support(Err("no NV12".into()));
+    assert_eq!(fixture.listed(), formats(false));
+    assert!(!fixture.state.nv12_in_shm);
+
+    // Twice, as when a compositor is bound to one window after another.
+    for _ in 0..2 {
+        fixture.state.rendering_teardown();
+        assert_eq!(fixture.listed(), formats(false));
+        offer_nv12(&mut fixture.state);
+        assert_eq!(fixture.listed(), formats(true));
     }
+    fixture.state.rendering_teardown();
+    assert_eq!(fixture.listed(), formats(false));
+
+    // Who was there before is not told later.
+    let told = fixture.run(|client| {
+        client.queue.roundtrip(&mut client.told).unwrap();
+        client.formats()
+    });
+    assert_eq!(told, formats(false));
+}
+
+/// With what the OpenGL ES context of the machine can do, which is NV12 only where dmabufs can be
+/// made and imported.
+#[test]
+fn the_list_follows_what_rendering_offers() {
+    use smithay::backend::egl::ffi::egl;
+    let Some(_context) = crate::gpu_pass::tests::Context::new() else { return };
+    let mut fixture = Fixture::with(false);
+    // SAFETY: the context is current, and these are its functions.
+    unsafe { fixture.state.rendering_setup(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+    let offered = fixture.state.nv12_in_dmabufs.clone();
+    println!("NV12 in dmabufs: {offered:?}");
+    assert_eq!(fixture.state.nv12_in_shm, offered.is_ok());
+    assert_eq!(fixture.listed(), formats(offered.is_ok()));
+    fixture.state.rendering_teardown();
+    assert_eq!(fixture.listed(), formats(false));
+}
+
+#[test]
+fn a_client_that_was_told_of_nv12_may_use_it_when_the_dmabufs_are_gone() {
+    let mut fixture = Fixture::new();
+    assert_eq!(fixture.client.as_ref().unwrap().formats(), formats(true));
+    fixture.show_whole(Picture::tight(8, 6));
+    fixture.state.rendering_teardown();
+    assert!(fixture.state.dmabuf_global.is_none() && fixture.state.nv12_in_dmabufs.is_err());
+    // A new pool and a new buffer, which are shown.
+    fixture.show_whole(Picture::tight(6, 4));
+    assert_eq!(fixture.run(|client| client.error()), None);
 }
 
 #[test]
