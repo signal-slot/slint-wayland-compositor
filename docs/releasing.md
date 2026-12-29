@@ -1,8 +1,9 @@
 # Publishing 0.1.0
 
-The owner's list. On 2026-12-28 the warnings of `cargo package` and the lock file commands were
-run at commit `6f09a93` with Rust 1.100.1, and the known faults of section 3 were compared with its
-code, as far as reading it can tell (none was reproduced). A statement with an older commit or date was not checked again.
+The owner's list. On 2026-12-29 `cargo package --no-verify` and the lock file commands were run at
+commit `5695d84` with Rust 1.100.1. The known faults of section 3 were compared with the code of
+`6f09a93` on 2026-12-28, as far as reading it can tell (none was reproduced). A statement with an
+older commit or date was not checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
 Run the commands of section 1 only when section 2 is done: its decisions can change the code.
@@ -44,7 +45,7 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`6f09a93`, clean checkout):
+are all the warnings it prints (`5695d84`, clean checkout, in no fixed order):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -64,7 +65,7 @@ The choice is yours, and no agent updates the lock file:
   `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
   each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
 
-Run in a scratch clone at `6f09a93`, the commands left `cargo package` without a warning. The
+Run in a scratch clone at `5695d84`, the commands left `cargo package` without a warning. The
 checks below passed after them at `20f27f8`, and were not repeated for this list. Run them in this
 order:
 
@@ -97,10 +98,13 @@ cargo build --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --lib
+cargo test --lib --features bind-wayland-display
 cargo test --test protocol                     # takes five to eight minutes
 cargo test --test protocol --features bind-wayland-display   # as CI does
 cargo test -p minimal
+cargo test -p minimal --example nv12-window
 cargo test -p launcher
+cargo test --test second_window
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
 cargo package -p slint-wayland-compositor      # no "warning:" lines if you updated the lock file
 scripts/check-package.sh
@@ -214,6 +218,10 @@ that with `default-features = false` one chooses a backend and a renderer onesel
   `ui::DragIcon` is there instead, as Slint generates such a type only for the last exported
   component. Exporting another one after `DragIcon` would change that again
   ([Q5](api-review.md#q5-the-module-ui)).
+- **Changed under the same names:** `ShellSurfaceItem` sends the back and forward buttons of a
+  mouse as `BTN_SIDE` and `BTN_EXTRA` (275 and 276), no longer as `BTN_BACK` and `BTN_FORWARD`
+  (278 and 277), and `ShellSurfaceItem.activate()` leaves the keyboard where it is for the window
+  of an input method.
 
 ### Decide: the Slint requirement
 
@@ -310,7 +318,6 @@ It does not have these:
 
 - `ci.yml` as it is now has not been seen to run on GitHub, with its cache or without (section 2,
   "push and see GitHub pass").
-- No run in a Wayland session on a distribution other than Ubuntu.
 - Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate without a font on Slint's
   linuxkms backend.
 
@@ -325,8 +332,6 @@ It does not have these:
 
 - `ci.yml` could have `permissions: contents: read` and `persist-credentials: false`, as
   `slint-latest.yml` has.
-- CI compiles the unit tests of `src/gpu.rs` with clippy but does not run them, which would take
-  `cargo test --lib --features bind-wayland-display`.
 - CI runs the protocol tests with `bind-wayland-display`, but not in a release build. By hand at
   `18f8187` (2026-12-25, rustc 1.100.1): `cargo test --release --test protocol`, three runs, 756
   passed each; `cargo test --lib --features bind-wayland-display`, 148 passed;
@@ -338,6 +343,9 @@ It does not have these:
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
   advisory, a yanked version or a higher minimum Rust version.
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
+- The end of `cursor_follows_the_client` (`examples/minimal/tests/client_cursor.rs`) waits only
+  100 ms before it checks that the cursor did not change. *Holds up: no* (on a stalled machine it
+  can pass wrongly, but it does not fail wrongly).
 - Stopping `scripts/smoke-test.sh` alone while it builds leaves `cargo` running.
 - CI builds with stable Rust only, so nothing checks `rust-version` (1.96).
 - Mutation runs found changes to the library that no test notices.
@@ -354,7 +362,9 @@ It does not have these:
 - The cost of an event grows with the number of windows, at most about 35 microseconds with twenty.
 - With Slint's software renderers, `gpu_buffers_unavailable_reason()` says "Slint has not started
   to render" also while it renders (the text is in `src/state.rs`).
-- A second window got no dmabufs on Mesa's software renderer; nobody looked why.
+- With Mesa older than 26.2.4, a bound window gets no dmabufs if another window was created before
+  it had rendered. *Holds up: no* (the fault is Mesa's, and clients use shared memory). Tried with
+  the software renderer only, which offers no dmabufs anyway.
 - `WaylandCompositor.pointer-button` passes a negative button on as a large number, as documented
   ([Q14](api-review.md#q14-raw-input-in-the-global)).
 - The examples in the crate's documentation are marked `ignore`, so doc tests check nothing.
@@ -365,6 +375,9 @@ It does not have these:
   compositor.
 
 ### Upstream
+
+[upstream-reports.md](upstream-reports.md) has faults of other projects with programs that show
+them. It was written later than what follows and does not repeat it.
 
 Drafts of issue texts for smithay and Slint were written by an agent. They are in the report of
 that agent's task, not in this repository. smithay asks people not to use generative AI for the
