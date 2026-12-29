@@ -663,6 +663,63 @@ fn the_planes_of_a_dmabuf_from_before_a_teardown_are_imported_again() {
     assert_eq!(f.importer().counted(), (0, 0));
 }
 
+/// Why a dmabuf is refused is said, and no more lines come with more buffers. No dmabuf is needed for this:
+/// memfds pass the checks of the planes, and EGL imports neither an offset beyond what it takes nor a modifier
+/// that nobody has.
+#[test]
+fn refused_dmabufs_are_told_once_for_each_reason() {
+    const FAR: u32 = 1 << 31;
+    let Some(mut f) = Fixture::new() else { return };
+    let memory = |bytes| OwnedFd::from(crate::gpu::memory_tests::memory(bytes));
+    let dmabuf = |format, modifier, planes: Vec<(OwnedFd, u32, u32)>| {
+        let mut builder = Dmabuf::builder((64, 32), format, modifier, DmabufFlags::empty());
+        for (number, (file, offset, stride)) in (0..).zip(planes) {
+            builder.add_plane(file, number, offset, stride);
+        }
+        builder.build().unwrap()
+    };
+    let nv12 = |planes: &[(u32, u32)], bytes| {
+        let planes = planes.iter().map(|&(offset, stride)| (memory(bytes), offset, stride)).collect();
+        dmabuf(Fourcc::Nv12, Modifier::Linear, planes)
+    };
+    let rgb = |bytes, modifier| dmabuf(Fourcc::Xrgb8888, modifier, vec![(memory(bytes), 0, 256)]);
+    let nobodys = Modifier::Unrecognized(0x7f00_0000_0000_0001);
+    let cases = [
+        (nv12(&[(0, 64)], 4096), "it does not have two planes"),
+        (nv12(&[(0, 63), (0, 64)], 4096), "the stride of a plane is too small for its width"),
+        (nv12(&[(0, 64), (1, 64)], 4096), "the offset or stride of its chroma plane is odd"),
+        (nv12(&[(0, 64), (0, 64)], 2047), "there is less memory behind a plane than it needs"),
+        // What EGL or `egl_planes` says, which depends on the EGL there is.
+        (nv12(&[(FAR, 64), (0, 64)], u64::from(FAR) + 4096), "EGL"),
+        (rgb(8191, Modifier::Linear), "there is less memory than its size needs"),
+        (rgb(8192, nobodys), "EGL cannot import it: "),
+    ];
+    let mut messages = Vec::new();
+    for _ in 0..50 {
+        for (dmabuf, reason) in &cases {
+            let (result, message) = f.importer().check_dmabuf_with_message(dmabuf);
+            assert!(matches!(result, Err(None)), "{reason}");
+            messages.extend(
+                message.map(|message| (smithay::backend::allocator::Buffer::format(dmabuf).code, message, *reason)),
+            );
+        }
+    }
+    assert_eq!(messages.len(), cases.len(), "{messages:#?}");
+    for (format, message, reason) in &messages {
+        assert_eq!(message.contains("NV12"), *format == Fourcc::Nv12, "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
+
+    // Numbers of the client do not make another reason.
+    let other = nv12(&[(0, 32), (0, 64)], 4096);
+    assert_eq!(f.importer().check_dmabuf_with_message(&other).1, None);
+    // A limit is for the UI to tell.
+    f.state.importer.as_mut().unwrap().set_memory_limit(0);
+    let (result, message) = f.importer().check_dmabuf_with_message(&rgb(8192, Modifier::Linear));
+    assert!(matches!(result, Err(Some(crate::RefusalReason::MemoryLimit))));
+    assert_eq!(message, None);
+}
+
 /// An image EGL makes of an ordinary texture is as good as that of a plane of a dmabuf. The texture can
 /// go then.
 pub(super) fn egl_image_of(texture: NonZeroU32, gl: &gl::Gles2) -> crate::gpu::EglImage {

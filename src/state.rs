@@ -659,12 +659,12 @@ pub struct State {
     /// What clients are told about the dmabufs that are taken. It outlives the global, as those
     /// who have bound that may still ask. Nobody can ask where the device is unknown.
     pub dmabuf_feedback: Option<DmabufFeedback>,
-    /// It was printed why there are no dmabufs.
-    dmabufs_reported: bool,
+    /// What was printed last about why there are no dmabufs.
+    dmabufs_reported: Option<String>,
     /// Whether clients are offered dmabufs in NV12, or why not.
     pub nv12_in_dmabufs: Result<(), String>,
-    /// It was printed why only NV12 is missing.
-    nv12_reported: bool,
+    /// What was printed last about why only NV12 is missing.
+    nv12_reported: Option<String>,
     /// Present while Slint renders in a way that can show buffers on the GPU.
     importer: Option<GpuImporter>,
     /// Why clients cannot hand over buffers on the GPU.
@@ -927,9 +927,9 @@ impl State {
             withdrawn_globals: Vec::new(),
             dmabuf_is_immediate: false,
             dmabuf_feedback: None,
-            dmabufs_reported: false,
+            dmabufs_reported: None,
             nv12_in_dmabufs: Err("Slint has not started to render".into()),
-            nv12_reported: false,
+            nv12_reported: None,
             importer: None,
             gpu_unavailable: Some("Slint has not started to render".into()),
             rendering: false,
@@ -2434,7 +2434,7 @@ impl State {
     }
 
     /// Notes whether clients can hand over buffers on the GPU in one of the two ways. Returns what is
-    /// to be printed, once: `gpu_unavailable` tells only if they can in neither, and nothing else tells
+    /// to be printed, unless that was the last to be printed about the same: `gpu_unavailable` tells only if they can in neither, and nothing else tells
     /// of what is missing beside something that works. [`Self::nv12_in_dmabufs`] has to be known before.
     ///
     /// Where NV12 is all that is offered and the driver has no protocol, this counts as buffers on the
@@ -2444,21 +2444,25 @@ impl State {
             (Err(dmabuf), Err(driver)) => {
                 (Some(format!("no dmabufs ({dmabuf}), no protocol of the driver ({driver})")), None)
             }
-            (Err(dmabuf), Ok(())) if !self.dmabufs_reported => {
-                self.dmabufs_reported = true;
-                (None, Some(format!("clients cannot use linux-dmabuf, only the protocol of the driver: {dmabuf}")))
+            (Err(dmabuf), Ok(())) => {
+                let message = format!("clients cannot use linux-dmabuf, only the protocol of the driver: {dmabuf}");
+                (None, news(&mut self.dmabufs_reported, message))
             }
             (Ok(()), _) => {
-                let missing = self.nv12_in_dmabufs.as_ref().err().filter(|_| !self.nv12_reported);
+                let missing = self.nv12_in_dmabufs.as_ref().err();
                 let message =
                     missing.map(|reason| format!("clients cannot use linux-dmabuf for video (NV12): {reason}"));
-                self.nv12_reported |= message.is_some();
-                (None, message)
+                (None, message.and_then(|message| news(&mut self.nv12_reported, message)))
             }
-            (Err(_), Ok(())) => (None, None),
         };
         self.gpu_unavailable = unavailable;
         message
+    }
+
+    /// What to print about NV12 that is refused before smithay gets its planes, see
+    /// [`GpuImporter::unshowable_nv12`].
+    pub fn unshowable_nv12(&self, flags: u32) -> Option<String> {
+        self.importer.as_ref()?.unshowable_nv12(flags)
     }
 
     /// Creates the global of linux-dmabuf. Without a device that is version 3, the last that does not
@@ -4389,6 +4393,11 @@ impl State {
     fn id_of(&self, toplevel: &ToplevelSurface) -> Option<u32> {
         self.toplevels.iter().find(|t| t.toplevel() == toplevel).map(|t| t.id)
     }
+}
+
+/// The message, unless it is the one that was `last` printed.
+fn news(last: &mut Option<String>, message: String) -> Option<String> {
+    (last.as_ref() != Some(&message)).then(|| last.insert(message).clone())
 }
 
 /// Whether the client of a toplevel committed a minimum and a maximum size that allow one size only.

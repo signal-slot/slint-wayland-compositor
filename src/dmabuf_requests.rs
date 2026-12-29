@@ -219,6 +219,9 @@ fn pass_on_planes(
     let planes = HELD.with_borrow_mut(|held| held.take(data));
     let modifiers = planes.iter().map(|plane| plane.modifier.into());
     if format == Fourcc::Nv12 as u32 && !nv12::can_be_shown(flags.into(), modifiers) {
+        if let Some(message) = state.unshowable_nv12(flags.into()) {
+            report!("slint-wayland-compositor: {message}");
+        }
         return false;
     }
     for Plane { fd, number, offset, stride, modifier } in planes {
@@ -390,6 +393,7 @@ pub mod tests {
     use std::time::{Duration, Instant};
 
     use smithay::backend::allocator::{dmabuf::DmabufFlags, Format, Fourcc, Modifier};
+    use smithay::backend::egl::ffi::egl;
     use smithay::reexports::wayland_server::Display;
 
     use super::*;
@@ -978,6 +982,49 @@ pub mod tests {
         state.nv12_in_dmabufs = Ok(());
         state.rendering_teardown();
         assert!(state.nv12_in_dmabufs.is_err());
+    }
+
+    #[test]
+    fn another_reason_for_what_is_missing_is_told() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let no = |reason: &str| Err::<(), _>(reason.to_string());
+        // Why NV12 is missing, and what else there is to say about dmabufs.
+        for only_nv12 in [true, false] {
+            let mut told = |reason: &str| {
+                state.nv12_in_dmabufs = no(reason);
+                let dmabuf = if only_nv12 { Ok(()) } else { no(reason) };
+                state.note_gpu_support(dmabuf, Ok(()))
+            };
+            // As when Slint renders in software, and then in another window that lacks something.
+            for reason in ["Slint renders in software", "EGL has no modifiers"] {
+                let message = told(reason).unwrap();
+                assert!(message.ends_with(&format!(": {reason}")), "{message}");
+                assert_eq!(told(reason), None);
+            }
+        }
+    }
+
+    /// NV12 that smithay never gets the planes of is said to be refused, once for each reason.
+    #[test]
+    fn nv12_that_is_not_passed_on_is_told() {
+        let Some(_context) = crate::gpu_pass::tests::Context::new() else { return };
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let mut server = Server::new();
+        // SAFETY: the context is current until the server is gone, and these are its functions.
+        unsafe { server.state.rendering_setup(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+        // Which withdrew what was offered.
+        server.offer(Some(0));
+        let interlaced = DmabufFlags::INTERLACED.bits();
+        let mut client = server.connect_with_version(4);
+        client.add_numbered_plane(0, 0, 64, Modifier::Linear);
+        client.add_numbered_plane(1, 64 * 64, 64, Modifier::Linear);
+        client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::INTERLACED, false);
+        assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])]);
+        assert_eq!(server.state.unshowable_nv12(interlaced), None, "it was said");
+        let message = server.state.unshowable_nv12(0).unwrap();
+        assert!(message.contains("NV12") && message.ends_with(": it is not linear"), "{message}");
+        assert_eq!(server.state.unshowable_nv12(0), None);
     }
 
     #[test]
