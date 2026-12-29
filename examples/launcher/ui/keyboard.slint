@@ -168,7 +168,10 @@ export component Keyboard inherits Rectangle {
     // The order matters for what it costs: `entry-marked` comes first, so that popups are only asked
     // about where there can be a list. Asked first, and of `popup-open`, they had cached layers drawn
     // again with every frame of a client that has a text field, see `popup-there`.
-    property <bool> text-field: root.told && !(TextFields.entry-marked && root.popup-there);
+    property <bool> text-field: root.told && !root.terminal && !(TextFields.entry-marked && root.popup-there);
+    // It is that of a terminal: text alone is not enough there, whose programs need Ctrl, Esc, Tab and
+    // the arrows. The keyboard comes by itself like for a text field, and is the one that sends keys.
+    property <bool> terminal: root.told && WaylandCompositor.text-input-purpose == "terminal";
     // The same as `popup-open`, but set only when that changes. `popup-open` is worked out from the
     // rows of the clients' windows, which their commits set anew: what reads it is worked out again
     // every time, although the value stays the same, and a cached layer that hangs on that is drawn
@@ -180,7 +183,7 @@ export component Keyboard inherits Rectangle {
     property <int> called-for;
     // Not for a list that opens later in the window, but for one it was called up over.
     property <bool> called-over-list;
-    out property <bool> by-keys: !root.text-field && (!root.told || root.called-over-list) && root.called-for != 0 && root.called-for == root.active-toplevel && !WaylandCompositor.input-method-connected;
+    out property <bool> by-keys: root.terminal || (!root.text-field && (!root.told || root.called-over-list) && root.called-for != 0 && root.called-for == root.active-toplevel && !WaylandCompositor.input-method-connected);
 
     // There is something to type into. What was typed into a text field must not end up in
     // whatever has the focus after it.
@@ -216,7 +219,27 @@ export component Keyboard inherits Rectangle {
         }
     }
 
+    // The keys are there for the active window, which may take the place of the tabs for that. A terminal
+    // tells of no text field while it has a menu open: that menu is not to move, so this lasts as long as
+    // it, and for the moment until the keyboard is back.
+    property <bool> keys-there: root.by-keys && (root.shown || root.making-room);
+    property <bool> keys-were-there;
+    out property <bool> keeps-low: root.keys-there || (root.keys-were-there && root.toplevel == root.active-toplevel);
+    changed keys-there => {
+        if root.keys-there {
+            root.keys-were-there = true;
+        }
+    }
+    Timer {
+        interval: 400ms;
+        running: root.keys-were-there && !root.keys-there && !root.popup-open;
+        triggered => {
+            root.keys-were-there = false;
+        }
+    }
+
     function put-away-now() {
+        root.keys-were-there = false;
         root.let-go();
         root.dismissed = root.told;
         root.called-for = 0;
@@ -227,7 +250,7 @@ export component Keyboard inherits Rectangle {
         root.window-pressed-last = false;
         root.making-room = false;
         root.dismissed = false;
-        if !root.text-field {
+        if !root.text-field && !root.terminal {
             root.called-for = root.active-toplevel;
             root.called-over-list = root.told;
         }
@@ -344,11 +367,13 @@ export component Keyboard inherits Rectangle {
             return;
         }
         root.by-keys-shown = root.by-keys;
-        let toplevel = root.by-keys ? root.called-for : WaylandCompositor.text-input-toplevel;
+        let toplevel = root.by-keys && !root.terminal ? root.called-for : WaylandCompositor.text-input-toplevel;
         if root.toplevel != toplevel {
             root.let-go();
             root.toplevel = toplevel;
             root.dismissed = false;
+            // Not for a key in another window, which can be a terminal as well.
+            root.control = false;
         }
         let purpose = root.by-keys ? "normal" : WaylandCompositor.text-input-purpose;
         if root.purpose != purpose {
@@ -400,7 +425,8 @@ export component Keyboard inherits Rectangle {
 
     function type(text: string) {
         root.window-pressed-last = false;
-        if root.text-field {
+        if root.text-field || (root.terminal && !root.control) {
+            // Also what the keymap has no key for.
             WaylandCompositor.commit-text(text);
         } else {
             root.press(text);
@@ -430,6 +456,10 @@ export component Keyboard inherits Rectangle {
             if root.control {
                 WaylandCompositor.key(Key.Control, false);
             }
+        }
+        // Shift was for this key as well, also for one that has no capital.
+        if root.control && root.page == "letters" {
+            root.shift = false;
         }
         root.control = false;
     }

@@ -528,7 +528,7 @@ component ClientWindow inherits Rectangle {
     changed client-height => {
         root.note-drawn();
         // Not while the user drags an edge, which is not to move away from the finger.
-        if !root.being-resized && !root.typed-by-keys {
+        if !root.being-resized && (!root.typed-by-keys || root.follows-cursor) {
             root.reveal-cursor();
         }
     }
@@ -788,7 +788,7 @@ component ClientWindow inherits Rectangle {
             if !root.held-by-menu {
                 root.slide = 0;
             }
-        } else if !root.typed-by-keys && !root.being-resized && root.has-text-field && root.cursor-height > 0 {
+        } else if (!root.typed-by-keys || root.follows-cursor) && !root.being-resized && root.has-text-field && root.cursor-height > 0 {
             let x = clamp(root.cursor-x, toplevel.input-x, toplevel.input-x + toplevel.input-width);
             if !root.is-in-sight-sideways(x, root.slide) {
                 // Back to where the user had it if that will do, and else with the cursor in the
@@ -813,6 +813,10 @@ component ClientWindow inherits Rectangle {
         }
     }
 
+    // Terminals tell where their text cursor is, although keys are sent to them. One that fills the area
+    // is asked to be as low as that is, but may have a minimum size.
+    property <bool> follows-cursor: !root.menu-open && root.has-text-field && root.cursor-height > 0;
+
     // Moves the window no more than it takes, so that it stays where it is while the user goes
     // from one text field to the next.
     function reveal-cursor() {
@@ -827,7 +831,7 @@ component ClientWindow inherits Rectangle {
             if root.is-behind-keyboard() {
                 root.make-room();
             }
-        } else if root.typed-by-keys {
+        } else if root.typed-by-keys && !root.follows-cursor {
             // All of a floating window, or its upper part. One that fills the area is asked
             // to be as low as that is.
             if !root.fill {
@@ -894,6 +898,7 @@ component ClientWindow inherits Rectangle {
             root.apply-mode();
         }
         root.reveal-cursor();
+        root.reveal-sideways();
     }
     // Typing brings back a text field that was dragged below the keyboard.
     changed drawn-x => {
@@ -1807,7 +1812,7 @@ export component LauncherWindow inherits Window {
     // to: weston-terminal draws 200px at least. What does not fit is behind the keyboard, and in
     // a terminal that is full it is the prompt.
     // Also while the keyboard makes room for a menu, which is not to move.
-    property <bool> tabs-covered: root.fill-mode && keyboard.by-keys && (keyboard.shown || keyboard.making-room)
+    property <bool> tabs-covered: root.fill-mode && keyboard.keeps-low
         && keyboard.y - root.tab-height < 200px;
 
     init => {
