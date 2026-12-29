@@ -90,6 +90,20 @@ like a terminal to have its prompt above the keyboard. Hide brings the tabs back
 Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the
 other keys, and an arrow or Backspace after Ctrl, type once.
 
+To its clients a finger is the left button of a mouse, with which most programs neither scroll nor open
+a context menu. Two keys at the bottom left change that. While Scroll is on, a drag over a window
+scrolls what is below the finger, and a tap is still a click. Right click makes the next tap a click
+with the right button; a drag before that does nothing. A second tap on either key turns it off, and both
+go off with the last window. They leave an open menu and the text field in use alone. While Scroll is on,
+a drag does nothing else: no text is selected, sliders and scroll bars do not follow the finger, nothing
+is dragged from one program to another, and windows are not moved or resized by a title bar or border
+that the client draws. The title bars of the launcher work as ever. A client is told about a tap only when
+the finger is lifted, so holding a button of it does not repeat. The windows of input methods take fingers
+as before, for their keys to be typed on. The keys are right of the Keyboard button. Where the keyboard
+leaves too little room beside it, they move while it is there: to the place of that button, or, on a
+screen like 480x800, above the keyboard, and floating windows then end above them. On screens less than
+about 300 pixels wide, after the scale factor, they are too narrow for a finger.
+
 A window of an input method client floats above the others, also in full screen mode. It
 appears at the bottom, beside the list if it fits there, and gets no keys. It is moved by its
 title bar, which the launcher draws unless the client draws its own decoration. Minimized, it
