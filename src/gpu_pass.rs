@@ -63,12 +63,14 @@ void main() {
 ";
 
 /// `bounds` and `chroma_bounds` are those of [`FRAGMENT_SHADER`] for the two planes, and only there
-/// with [`NV12_CROPPED`] before this. `conversion` and `offset` are
-/// [`Matrix::conversion`] and [`Matrix::OFFSET`].
+/// with [`NV12_CROPPED`] before this. `conversion` is [`Matrix::conversion`], and `offset` is
+/// [`Matrix::OFFSET`].
 ///
-/// Only the points need high precision: medium is at least 1/1024 for a colour, and most of the
-/// time this takes is saved by it on the GPUs that have both. What is above one or below zero
-/// is cut off when it is written.
+/// The points need high precision, as those of [`FRAGMENT_SHADER`] do, and are read at as they come
+/// from the vertex shader. For the colours medium precision will do: on a Vivante GPU they were off
+/// by one at the most, and the time that saves decided whether video in 1920x1080 was shown at its
+/// full rate. Do not fold `offset` into one that is added after the matrix: that was no faster and
+/// rounded even colours differently. What is above one or below zero is cut off when it is written.
 const NV12_FRAGMENT_SHADER: &CStr = c"
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 #define POINT highp
