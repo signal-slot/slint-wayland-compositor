@@ -640,13 +640,18 @@ export component ShellSurfaceItem {
         }
     }
 
-    // Tells that a button went up, unless that was told already.
-    function release-button(button: PointerEventButton) {
-        let down = (button == PointerEventButton.left && ButtonsDown.left)
+    // Whether the button was told to be down.
+    function is-down(button: PointerEventButton) -> bool {
+        return (button == PointerEventButton.left && ButtonsDown.left)
             || (button == PointerEventButton.right && ButtonsDown.right)
             || (button == PointerEventButton.middle && ButtonsDown.middle)
             || (button == PointerEventButton.back && ButtonsDown.back)
             || (button == PointerEventButton.forward && ButtonsDown.forward);
+    }
+
+    // Tells that a button went up, unless that was told already.
+    function release-button(button: PointerEventButton) {
+        let down = root.is-down(button);
         if button == PointerEventButton.left {
             ButtonsDown.left = false;
             // Nothing is held back anymore, whichever event this is for.
@@ -677,6 +682,24 @@ export component ShellSurfaceItem {
         root.release-button(PointerEventButton.middle);
         root.release-button(PointerEventButton.back);
         root.release-button(PointerEventButton.forward);
+    }
+
+    // Releases the buttons whose release reached no item, as the item with the press is gone: its
+    // window closed, or its row was removed or moved. Slint follows the pointer for that item until a
+    // button goes up, so nothing that moves or presses comes to another one before, unless that item is
+    // gone. The button can still be down then: what is dragged is not released by a motion.
+    // To be called before `followed` and `adrift` are set for a press.
+    function release-lost-buttons(kind: PointerEventKind, button: PointerEventButton) {
+        // The end of a press that is held back is up to others.
+        if HeldPress.toplevel == 0 {
+            if kind == PointerEventKind.down && root.is-down(button) {
+                // It went up meanwhile, whatever else goes on.
+                root.release-all-buttons();
+            } else if (kind == PointerEventKind.down || kind == PointerEventKind.move) && !root.followed && !ButtonsDown.adrift && !WaylandCompositor.drag-active {
+                // This tells nothing if no button is down.
+                root.release-all-buttons();
+            }
+        }
     }
 
     // Tells the client about the release that was held back, whichever toplevel it is for.
@@ -901,6 +924,7 @@ export component ShellSurfaceItem {
                 root.pointer-window-x = root.window-x;
                 root.pointer-window-y = root.window-y;
             }
+            root.release-lost-buttons(event.kind, event.button);
             if event.kind == PointerEventKind.down {
                 root.followed = true;
                 ButtonsDown.adrift = false;

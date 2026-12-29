@@ -1047,6 +1047,138 @@ fn drag_from_a_closed_toplevel_goes_on() {
     assert_eq!(fixture.take()[0], PointerButton(LEFT, false));
 }
 
+/// The item with the press goes, as when its window closes or a model that sorts the toplevels moves
+/// its row, and the release reaches no item: the next event of the pointer brings it, and no click is
+/// lost.
+fn press_of_an_item_that_goes() {
+    // Another item for the toplevel comes, or none.
+    for stays in [false, true] {
+        for (button, code) in [(PointerEventButton::Left, LEFT), (PointerEventButton::Right, RIGHT)] {
+            let press_goes = || {
+                let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+                fixture.press(FIRST, 30.0, 40.0, button);
+                let row = fixture.toplevels.remove(0);
+                if stays {
+                    fixture.toplevels.push(row);
+                }
+                fixture.take();
+                fixture
+            };
+            // The second toplevel is in the first place by now.
+            let click = [press_calls(2, 5.0, 6.0, code), vec![PointerButton(code, false), PointerMoved(2, 5.0, 6.0)]];
+            let clicks = |fixture: &Fixture| {
+                fixture.press(FIRST, 5.0, 6.0, button);
+                fixture.release(FIRST, 5.0, 6.0, button);
+            };
+
+            let fixture = press_goes();
+            fixture.release(FIRST, 30.0, 300.0, button);
+            assert_eq!(fixture.take(), []);
+            fixture.move_to(FIRST, 5.0, 6.0);
+            assert_eq!(fixture.take(), [PointerButton(code, false), PointerMoved(2, 5.0, 6.0)], "stays: {stays}");
+            clicks(&fixture);
+            assert_eq!(fixture.take(), click.concat(), "stays: {stays}");
+
+            // A press without a motion before it, as that of a finger.
+            let fixture = press_goes();
+            fixture.release(FIRST, 30.0, 300.0, button);
+            clicks(&fixture);
+            let calls = fixture.take();
+            assert_eq!(calls[0], PointerButton(code, false), "stays: {stays}");
+            assert_eq!(calls[1..], click.concat(), "stays: {stays}");
+
+            // The button is still down when the pointer gets there: it is told to be up once.
+            let fixture = press_goes();
+            fixture.move_to(FIRST, 5.0, 6.0);
+            fixture.release(FIRST, 5.0, 6.0, button);
+            assert_eq!(buttons(fixture.take()), [PointerButton(code, false)], "stays: {stays}");
+        }
+    }
+}
+
+/// The same for the item the toplevel gets in the place of the one that is gone: the press was not its
+/// own, although it is that of its toplevel.
+fn press_of_an_item_that_is_made_anew() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    let row = fixture.toplevels.remove(0);
+    fixture.toplevels.push(row);
+    fixture.release(FIRST, 30.0, 300.0, PointerEventButton::Left);
+    fixture.take();
+    fixture.move_to(SECOND, 5.0, 6.0);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 5.0, 6.0)]);
+}
+
+/// Of two buttons one went up, and the item with the presses goes. The other one is released with its
+/// own release, or when it goes down again.
+fn second_button_of_an_item_that_goes() {
+    let press_goes = || {
+        let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Right);
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.toplevels.remove(0);
+        fixture.take();
+        fixture
+    };
+    let fixture = press_goes();
+    fixture.move_to(FIRST, 5.0, 6.0);
+    assert_eq!(buttons(fixture.take()), []);
+    fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Right);
+    assert_eq!(buttons(fixture.take()), [PointerButton(RIGHT, false)]);
+
+    let fixture = press_goes();
+    fixture.release(FIRST, 30.0, 300.0, PointerEventButton::Right);
+    fixture.press(FIRST, 5.0, 6.0, PointerEventButton::Right);
+    fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Right);
+    let [up, down] = [false, true].map(|pressed| PointerButton(RIGHT, pressed));
+    assert_eq!(buttons(fixture.take()), [up.clone(), down, up]);
+}
+
+/// The window something is dragged out of closes: no motion drops it, nor does another button. If the
+/// button went up where no item is, its next press ends the drag, and that drops nothing either.
+fn drag_from_a_closed_toplevel_is_not_dropped() {
+    let drag = || {
+        let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+        fixture.press(SECOND, 30.0, 40.0, PointerEventButton::Left);
+        fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
+        fixture.toplevels.remove(1);
+        fixture.take();
+        fixture.move_to(FIRST, 5.0, 6.0);
+        assert_eq!(fixture.take(), [PointerMoved(1, 5.0, 6.0)]);
+        fixture
+    };
+    let fixture = drag();
+    fixture.press(FIRST, 5.0, 6.0, PointerEventButton::Right);
+    fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Right);
+    fixture.move_to(FIRST, 7.0, 8.0);
+    assert_eq!(buttons(fixture.take()), [PointerButton(RIGHT, true), PointerButton(RIGHT, false)]);
+
+    let fixture = drag();
+    fixture.move_to(FIRST, 5.0, 300.0);
+    fixture.release(FIRST, 5.0, 300.0, PointerEventButton::Left);
+    fixture.move_to(FIRST, 5.0, 6.0);
+    assert_eq!(buttons(fixture.take()), []);
+    fixture.press(FIRST, 5.0, 6.0, PointerEventButton::Left);
+    let calls = fixture.take();
+    assert_eq!(calls[..2], [PointerLeft, PointerButton(LEFT, false)]);
+    assert_eq!(calls[2..], press_calls(1, 5.0, 6.0, LEFT));
+}
+
+/// A press on something of the UI that is no `ShellSurfaceItem` releases nothing and is not told.
+fn press_beside_the_items() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.ui.set_panel(true);
+    // On what takes the pointer, and where nothing does.
+    for y in [40.0, 300.0] {
+        fixture.press(FIRST, 30.0, y, PointerEventButton::Left);
+        fixture.move_to(FIRST, 150.0, 40.0);
+        fixture.release(FIRST, 150.0, 40.0, PointerEventButton::Left);
+        fixture.move_to(FIRST, 151.0, 40.0);
+        assert_eq!(buttons(fixture.take()), [], "pressed at {y}");
+    }
+}
+
 /// Another button goes down while the window is resized: the pointer still counts from the first
 /// press.
 fn another_button_during_a_resize() {
@@ -1340,6 +1472,11 @@ const TESTS: &[(&str, fn())] = &[
     ("cancelled_drag_drops_nothing", cancelled_drag_drops_nothing),
     ("second_button_goes_up_elsewhere", second_button_goes_up_elsewhere),
     ("drag_from_a_closed_toplevel_goes_on", drag_from_a_closed_toplevel_goes_on),
+    ("press_of_an_item_that_goes", press_of_an_item_that_goes),
+    ("press_of_an_item_that_is_made_anew", press_of_an_item_that_is_made_anew),
+    ("second_button_of_an_item_that_goes", second_button_of_an_item_that_goes),
+    ("drag_from_a_closed_toplevel_is_not_dropped", drag_from_a_closed_toplevel_is_not_dropped),
+    ("press_beside_the_items", press_beside_the_items),
     ("another_button_during_a_resize", another_button_during_a_resize),
     ("another_button_during_a_move", another_button_during_a_move),
     ("wheel_over_a_window_that_just_came", wheel_over_a_window_that_just_came),
