@@ -112,6 +112,15 @@ global Drags {
         root.covered-x = WaylandCompositor.drag-x;
         root.covered-y = WaylandCompositor.drag-y;
     }
+    // Where it was when there was something of a window that takes it. A title bar of the launcher covers
+    // what is behind it and takes nothing: the compositor looks for the next window there.
+    property <length> taken-x;
+    property <length> taken-y;
+    out property <bool> taken: WaylandCompositor.drag-x == root.taken-x && WaylandCompositor.drag-y == root.taken-y;
+    public function take() {
+        root.taken-x = WaylandCompositor.drag-x;
+        root.taken-y = WaylandCompositor.drag-y;
+    }
 }
 
 // Tells whether something that is dragged is in this area. Draws nothing and takes no input.
@@ -173,7 +182,7 @@ component DragLimit inherits Rectangle {
         root.movements += 1;
     }
     changed movements => {
-        if root.active && !Drags.covered {
+        if root.active && !Drags.taken {
             WaylandCompositor.pointer-left();
         }
     }
@@ -1516,6 +1525,18 @@ component ClientWindow inherits Rectangle {
         height: root.height;
     }
 
+    // The client's part of it, which takes what is dragged.
+    DragCover {
+        enabled: root.visible;
+        x: 0;
+        y: root.bar-height;
+        width: root.width;
+        height: root.height - self.y;
+        covers => {
+            Drags.take();
+        }
+    }
+
     // The menus that reach out of the window.
     DragCover {
         enabled: root.visible && root.menu-reaches-out;
@@ -1525,9 +1546,21 @@ component ClientWindow inherits Rectangle {
         height: toplevel.input-height;
     }
 
+    // Each of them by itself: between a menu and its window nothing takes what is dragged.
+    for view in root.menu-reaches-out ? toplevel.views : []: DragCover {
+        enabled: root.visible && view.popup;
+        x: surface.x + view.x;
+        y: surface.y + view.y;
+        width: view.width;
+        height: view.height;
+        covers => {
+            Drags.take();
+        }
+    }
+
     // The parts of the window that are under the list and the tabs.
     DragLimit {
-        enabled: root.visible && root.fill-mode && (root.pan-x > 0px || root.content-lift > 0px);
+        enabled: root.visible && root.fill && (root.pan-x > 0px || root.content-lift > 0px);
         width: 0;
         height: 0;
     }

@@ -2203,6 +2203,70 @@ fn drags_do_not_reach_what_the_keyboard_moved_under_the_tabs() {
     assert_eq!(rest(&fixture, REST), [Activate(1)]);
 }
 
+/// The client of a low, active window has a text field near the lower end, which moves it up.
+fn move_up_for_a_text_field(fixture: &Fixture, id: i32) {
+    let global = fixture.ui.global::<WaylandCompositor>();
+    let place = fixture.at(id, 0.0, 0.0).y;
+    global.set_text_input_toplevel(id);
+    global.set_text_input_y(SIZE.1 - 30.0);
+    global.set_text_input_height(20.0);
+    global.set_text_input_active(true);
+    fixture.settle();
+    assert!(fixture.at(id, 0.0, 0.0).y < place, "not moved up");
+}
+
+/// A list of completions that reaches over the list is cut off there while the window is moved up.
+fn drags_do_not_reach_a_popup_of_a_maximized_window_under_the_list() {
+    let fixture = Fixture::new(&[1]);
+    fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+    record_pointer_left(&fixture);
+    fixture.change(1, |toplevel| toplevel.maximized = true);
+    let popup = WaylandView { x: -200.0, y: 200.0, width: 300.0, height: 100.0, popup: true, ..Default::default() };
+    let views = fixture.toplevels.row_data(0).unwrap().views;
+    views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().push(popup);
+    fixture.change(1, |toplevel| (toplevel.input_x, toplevel.input_width) = (-200.0, SIZE.0 + 200.0));
+    move_up_for_a_text_field(&fixture, 1);
+    let in_popup = fixture.at(1, -100.0, 220.0);
+    assert!(is_kept_off(&fixture, in_popup));
+    assert!(!is_kept_off(&fixture, fixture.at(1, 50.0, 220.0)), "in the window");
+}
+
+/// What the compositor finds below a title bar of the launcher is the content of another window.
+fn drags_do_not_go_through_the_title_bar_of_an_input_method() {
+    let fixture = Fixture::new(&[1]);
+    fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+    record_pointer_left(&fixture);
+    fixture.click("Full screen");
+    move_up_for_a_text_field(&fixture, 1);
+    fixture.open(WaylandToplevel { server_decorated: true, ..input_method(3) });
+    let corner = fixture.at(3, 0.0, 0.0);
+    let to = LogicalPosition::new(450.0, 48.0);
+    move_window(&fixture, 3, LogicalPosition::new(to.x, to.y));
+    let corner = LogicalPosition::new(corner.x.max(to.x), fixture.at(3, 0.0, 0.0).y);
+    assert!(is_kept_off(&fixture, LogicalPosition::new(corner.x + 20.0, corner.y - 24.0)), "on the title bar");
+    assert!(!is_kept_off(&fixture, LogicalPosition::new(corner.x + 20.0, corner.y + 10.0)), "in the window");
+}
+
+/// The area a window takes input in is one rectangle around it and its menu.
+fn drags_do_not_go_between_an_input_method_and_its_menu() {
+    let fixture = Fixture::new(&[1]);
+    fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+    record_pointer_left(&fixture);
+    fixture.click("Full screen");
+    move_up_for_a_text_field(&fixture, 1);
+    let mut window = WaylandToplevel { server_decorated: false, ..input_method(3) };
+    resize(&mut window, (150.0, 200.0));
+    fixture.open(window);
+    move_window(&fixture, 3, LogicalPosition::new(400.0, 10.0));
+    let menu = WaylandView { x: 250.0, y: 100.0, width: 100.0, height: 100.0, popup: true, ..Default::default() };
+    let views = fixture.toplevels.row_data(fixture.row(3)).unwrap().views;
+    views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().push(menu);
+    fixture.change(3, |toplevel| toplevel.input_width = 350.0);
+    assert!(is_kept_off(&fixture, fixture.at(3, 200.0, 10.0)), "between them, over the tabs");
+    assert!(!is_kept_off(&fixture, fixture.at(3, 50.0, 10.0)), "in the window");
+    assert!(!is_kept_off(&fixture, fixture.at(3, 300.0, 150.0)), "in the menu");
+}
+
 /// A state a window can fill the area in.
 #[derive(Clone, Copy)]
 enum Fill {
@@ -3013,6 +3077,15 @@ const TESTS: &[(&str, fn())] = &[
         "drags_do_not_reach_what_the_keyboard_moved_under_the_tabs",
         drags_do_not_reach_what_the_keyboard_moved_under_the_tabs,
     ),
+    (
+        "drags_do_not_reach_a_popup_of_a_maximized_window_under_the_list",
+        drags_do_not_reach_a_popup_of_a_maximized_window_under_the_list,
+    ),
+    (
+        "drags_do_not_go_through_the_title_bar_of_an_input_method",
+        drags_do_not_go_through_the_title_bar_of_an_input_method,
+    ),
+    ("drags_do_not_go_between_an_input_method_and_its_menu", drags_do_not_go_between_an_input_method_and_its_menu),
 ];
 
 fn main() {
