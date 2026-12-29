@@ -930,10 +930,13 @@ component ClientWindow inherits Rectangle {
             return;
         }
         if root.being-resized {
-            // Who drags an edge of a window chooses its size, whatever it was before.
-            root.filled = [];
             root.settling = false;
-        } else if root.lift == 0px {
+            return;
+        }
+        // Who drags an edge of a window chooses its size, whatever it was before. Until that is
+        // over, a slow client may still draw in a size of filling the area.
+        root.filled = [];
+        if root.lift == 0px {
             root.keep-in-reach();
         } else {
             // Moved up for its text field, it can be above the screen, and comes back down with the
