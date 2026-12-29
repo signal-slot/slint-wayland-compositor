@@ -7,12 +7,13 @@
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::Proxy as _;
+use wayland_client::{Connection, Dispatch, Proxy as _, QueueHandle};
 use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 
-use crate::client::{Client, PointerEvent};
+use crate::client::{Client, PointerEvent, State};
 use crate::{Fixture, Toplevel, BLUE, BTN_LEFT, KEY_A, RED};
 
 const TYPED: [(u32, bool); 2] = [(KEY_A, true), (KEY_A, false)];
@@ -177,8 +178,9 @@ impl Menus {
         self.fixture.wait_for_toplevel(&title, |_| true);
     }
 
-    /// Types a letter and looks who gets it. Smithay moves the keyboard from a submenu that was
-    /// closed to its menu only with the next key, so the focus alone does not tell.
+    /// Types a letter and looks who gets it, and on which surface: the last one the keyboard came
+    /// to. That is also right after the client has closed menus, as the compositor moves the
+    /// keyboard then, and does not leave it to smithay, which would with the next key only.
     fn expect_keys_go_to(&self, place: Place) {
         for client in [&self.first, &self.second] {
             client.log.lock().unwrap().keys.clear();
@@ -278,6 +280,84 @@ pub fn closed_before_a_press_elsewhere_closes_its_menu() {
         menus.expect_closed_by_compositor(1);
         menus.expect_keys_go_to(active);
         menus.close(1);
+        menus.expect_keys_go_to(active);
+    });
+}
+
+/// The surface that had the keyboard when a `wl_display.sync` was answered, once it was.
+type AtSync = Arc<Mutex<Option<Option<u32>>>>;
+
+impl Dispatch<WlCallback, AtSync> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlCallback,
+        _: wl_callback::Event,
+        at_sync: &AtSync,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let log = state.log.lock().unwrap();
+        let focus = log.keyboard_entered.last().copied().filter(|_| log.keyboard_focus);
+        *at_sync.lock().unwrap() = Some(focus);
+    }
+}
+
+impl Menus {
+    /// Closes the last menu and opens others in one go, in what is left, the way Qt does: it asks for a
+    /// `wl_display.sync` right after, and goes by who has the keyboard when the answer comes. Tells
+    /// which surface that is.
+    fn close_as_qt(&mut self, opened: usize) -> Option<u32> {
+        let at_sync = AtSync::default();
+        let (popups, connection, answer) = (self.popups.clone(), self.first.connection.clone(), at_sync.clone());
+        let serial = self.serial;
+        // As for Qt, a surface that is destroyed has no keyboard, whether the client is told or not.
+        self.first.log.lock().unwrap().keyboard_focus = false;
+        self.fixture.run_at_once(&self.first, move |state, qh| {
+            let mut popups = popups.lock().unwrap();
+            let (old, xdg_surface, popup) = popups.pop().expect("an open menu");
+            popup.destroy();
+            xdg_surface.destroy();
+            connection.display().sync(qh, answer);
+            old.destroy();
+            for _ in 0..opened {
+                let (surface, xdg_surface) = state.new_xdg_surface(qh);
+                let popup = state.make_popup(qh, &xdg_surface, popups.last().map(|(_, parent, _)| parent));
+                state.grab_with(&popup, serial);
+                surface.commit();
+                popups.push((surface, xdg_surface, popup));
+            }
+        });
+        self.fixture.wait("the answer", || at_sync.lock().unwrap().is_some());
+        self.sync();
+        self.surfaces.truncate(1);
+        self.surfaces.extend(self.popups.lock().unwrap().iter().map(|(surface, ..)| surface.id().protocol_id()));
+        let focus = at_sync.lock().unwrap().unwrap();
+        focus
+    }
+}
+
+/// Qt 5 closes the menu as well if that has not got the keyboard by the answer. No key is needed for it.
+pub fn closed_by_its_client_gives_the_keyboard_back_at_once() {
+    for_all(|mut menus, _| {
+        let menu = menus.surfaces[1];
+        assert_eq!(menus.close_as_qt(0), Some(menu), "the menu has the keyboard");
+        menus.expect_keys_go_to(Menu);
+        menus.expect_closed_by_compositor(0);
+    });
+}
+
+/// As when the pointer moves on to the next entry of a menu bar.
+pub fn menu_replaced_by_the_next_gives_the_keyboard_back_in_between() {
+    for_all(|mut menus, active| {
+        menus.close(1);
+        let window = menus.surfaces[0];
+        for _ in 0..3 {
+            let expected = (active == Window).then_some(window);
+            assert_eq!(menus.close_as_qt(1), expected, "the window has the keyboard, if it is the active one");
+            menus.expect_keys_go_to(Menu);
+        }
+        menus.expect_closed_by_compositor(0);
+        assert_eq!(menus.close_as_qt(0), (active == Window).then_some(window), "after the last menu");
         menus.expect_keys_go_to(active);
     });
 }

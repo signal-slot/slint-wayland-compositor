@@ -4323,6 +4323,14 @@ const TESTS: &[(&str, fn())] = &[
         "submenu_closed_for_a_press_in_its_window_leaves_the_keys_to_the_menu",
         submenu::closed_for_a_press_in_its_window_leaves_the_keys_to_the_menu,
     ),
+    (
+        "submenu_closed_by_its_client_gives_the_keyboard_back_at_once",
+        submenu::closed_by_its_client_gives_the_keyboard_back_at_once,
+    ),
+    (
+        "submenu_menu_replaced_by_the_next_gives_the_keyboard_back_in_between",
+        submenu::menu_replaced_by_the_next_gives_the_keyboard_back_in_between,
+    ),
     ("submenu_closed_with_its_menu_by_a_press_elsewhere", submenu::closed_with_its_menu_by_a_press_elsewhere),
     (
         "submenu_closed_before_a_press_elsewhere_closes_its_menu",

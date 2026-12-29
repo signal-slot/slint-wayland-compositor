@@ -135,11 +135,18 @@ impl Dispatch<XdgSurface, XdgSurfaceUserData> for State {
         }
         let makes_role =
             matches!(request, xdg_surface::Request::GetToplevel { .. } | xdg_surface::Request::GetPopup { .. });
+        let is_gone = matches!(request, xdg_surface::Request::Destroy);
         <XdgShellState as Dispatch<_, _, Self>>::request(state, client, surface, request, data, display, data_init);
         // Not before, as smithay is what initializes the object. Where it makes none, it has ended the
         // client.
         if makes_role {
             objects::count_role(display, client, surface.id());
+        }
+        if is_gone {
+            // Its popup went before it. Not from `refresh()`, which comes after the answers to the
+            // other requests that were read along with this one, and not from `destroyed()`, as the
+            // client may be going away then.
+            state.return_keyboard_from_popup();
         }
     }
 
