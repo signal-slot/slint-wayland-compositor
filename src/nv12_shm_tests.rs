@@ -357,6 +357,91 @@ fn the_matrices_differ() {
     assert_ne!(sd.rgb(100, 60, 200), hd.rgb(100, 60, 200));
 }
 
+/// The tables give, for every Y, Cb and Cr there is, exactly what multiplying whole numbers with 16
+/// bits after the point, rounding and clamping gives: not only something close to it.
+#[test]
+fn the_tables_give_what_multiplying_and_clamping_gives() {
+    // What Y is multiplied by, then what Cr adds to red, Cb and Cr take from green and Cb adds to
+    // blue.
+    for (matrix, red_cr, green_cb, green_cr, blue_cb) in
+        [(Matrix::Bt601, 104_597, 25_675, 53_279, 132_201), (Matrix::Bt709, 117_489, 13_975, 34_925, 138_438)]
+    {
+        let factors = Factors::of(matrix);
+        for cb in 0..=255u8 {
+            for cr in 0..=255u8 {
+                let (b, r) = (i32::from(cb) - 128, i32::from(cr) - 128);
+                let colour = [red_cr * r, -(green_cb * b + green_cr * r), blue_cb * b];
+                for y in 0..=255u8 {
+                    let luma = 76_309 * (i32::from(y) - 16) + 32_768;
+                    let expected = colour.map(|colour| ((luma + colour) >> 16).clamp(0, 255) as u8);
+                    assert_eq!(factors.rgb(y, cb, cr), expected, "{matrix:?}: {y} {cb} {cr}");
+                }
+            }
+        }
+    }
+}
+
+/// Every fifth value of Y, Cb and Cr, from the first one to the last, in every combination, and by both matrices,
+/// shown of a part of a picture that begins at an odd pixel and has odd sizes.
+#[test]
+fn a_part_of_a_picture_with_every_colour_is_shown() {
+    const VALUES: usize = 52;
+    let value = |index: usize| (index * 5) as u8;
+    let (height, source) = (575usize, (1usize, 1usize));
+    // The wider one is converted by BT.709, the other one by BT.601.
+    for width in [1281, 1279] {
+        let stride = width + 1;
+        let (shown_width, shown_height) = (width - 2, height - 2);
+        let mut bytes = vec![0; stride * (height + height.div_ceil(2))];
+        let mut seen = vec![false; VALUES * VALUES * VALUES];
+        for y in 0..height {
+            for x in 0..width {
+                // Every two by two pixels have the next Cb and Cr, and after all of them the four
+                // have the next four Y.
+                let block = y / 2 * width.div_ceil(2) + x / 2;
+                let colour = block % (VALUES * VALUES);
+                let luma = (block / (VALUES * VALUES) * 4 + y % 2 * 2 + x % 2) % VALUES;
+                bytes[y * stride + x] = value(luma);
+                let pair = (height + y / 2) * stride + x / 2 * 2;
+                bytes[pair..pair + 2].copy_from_slice(&[value(colour / VALUES), value(colour % VALUES)]);
+                if (source.0..source.0 + shown_width).contains(&x) && (source.1..source.1 + shown_height).contains(&y) {
+                    seen[colour * VALUES + luma] = true;
+                }
+            }
+        }
+        assert!(seen.iter().all(|seen| *seen), "the part does not have every colour");
+
+        let picture = Arc::new(Picture { width, height, stride, offset: 0, bytes });
+        let shown = picture.clone();
+        let mut fixture = Fixture::new();
+        fixture.run(move |client| {
+            client.viewport.set_source(source.0 as f64, source.1 as f64, shown_width as f64, shown_height as f64);
+            client.show("nv12-shm-test", &shown)
+        });
+        fixture.assert_shows(&picture, (shown_width as u32, shown_height as u32), |x, y| (source.0 + x, source.1 + y));
+    }
+}
+
+/// Rows that begin in either column of a pair of Cb and Cr and end in either, from a single pixel
+/// on.
+#[test]
+fn a_part_of_any_width_from_any_column_is_shown() {
+    let mut fixture = Fixture::new();
+    let picture = Arc::new(Picture::new(9, 7, 12, 3));
+    let shown = picture.clone();
+    let buffer = fixture.run(move |client| client.show("nv12-shm-test", &shown));
+    for left in 0..4 {
+        for width in 1..=5 {
+            let buffer = buffer.clone();
+            fixture.run(move |client| {
+                client.viewport.set_source(left as f64, 1.0, width as f64, 3.0);
+                client.commit(&buffer);
+            });
+            fixture.assert_shows(&picture, (width as u32, 3), |x, y| (left + x, 1 + y));
+        }
+    }
+}
+
 #[test]
 fn a_small_picture_is_shown_by_bt601() {
     Fixture::new().show_whole(Picture::tight(8, 6));
@@ -851,31 +936,35 @@ fn a_buffer_of_a_pool_without_memory_is_not_read() {
     assert!(!is_small_enough(&buffer));
 }
 
-/// Prints how long a picture of 1280 by 720 takes to convert: run it in a release build, with
-/// `cargo test --release --lib -- --ignored --nocapture nv12_shm_tests::how_long`.
+/// Prints how long pictures of 1280 by 720 and 1920 by 1080 take to convert: run it in a release
+/// build, with `cargo test --release --lib -- --ignored --nocapture nv12_shm_tests::how_long`.
 #[test]
 #[ignore = "measures, and tests nothing"]
-fn how_long_a_picture_of_1280_by_720_takes() {
-    let mut fixture = Fixture::new();
-    let nv12 = fixture.run(|client| client.show("nv12-shm-test", &Picture::tight(1280, 720)));
-    println!("NV12: {:?}", median_of_conversions(&mut fixture));
-    for transform in [WlTransform::_180, WlTransform::_90] {
-        let buffer = nv12.clone();
+fn how_long_a_picture_takes() {
+    for (width, height) in [(1280, 720), (1920, 1080)] {
+        let mut fixture = Fixture::new();
+        let nv12 = fixture.run(move |client| client.show("nv12-shm-test", &Picture::tight(width, height)));
+        println!("{width}x{height} NV12: {:?}", median_of_conversions(&mut fixture));
+        for transform in [WlTransform::_180, WlTransform::_90] {
+            let buffer = nv12.clone();
+            fixture.run(move |client| {
+                client.surface.set_buffer_transform(transform);
+                client.commit(&buffer);
+            });
+            println!("{width}x{height} NV12, {transform:?}: {:?}", median_of_conversions(&mut fixture));
+        }
+
+        // The same for four bytes per pixel, to compare.
         fixture.run(move |client| {
-            client.surface.set_buffer_transform(transform);
+            let (_, pool) = client.pool("nv12-shm-test", &vec![90; width * height * 4]);
+            let (width, height) = (width as i32, height as i32);
+            let qh = client.queue.handle();
+            let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, &qh, ());
+            client.surface.set_buffer_transform(WlTransform::Normal);
             client.commit(&buffer);
         });
-        println!("NV12, {transform:?}: {:?}", median_of_conversions(&mut fixture));
+        println!("{width}x{height} XRGB8888: {:?}", median_of_conversions(&mut fixture));
     }
-
-    // The same for four bytes per pixel, to compare.
-    fixture.run(|client| {
-        let (_, pool) = client.pool("nv12-shm-test", &vec![90; 1280 * 720 * 4]);
-        let buffer = pool.create_buffer(0, 1280, 720, 1280 * 4, wl_shm::Format::Xrgb8888, &client.queue.handle(), ());
-        client.surface.set_buffer_transform(WlTransform::Normal);
-        client.commit(&buffer);
-    });
-    println!("XRGB8888: {:?}", median_of_conversions(&mut fixture));
 }
 
 /// How long it takes to make the image of what the surface shows, all of it.
