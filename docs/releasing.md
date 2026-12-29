@@ -358,8 +358,11 @@ It does not have these:
 - `WaylandCompositor.pointer-button` passes a negative button on as a large number, as documented
   ([Q14](api-review.md#q14-raw-input-in-the-global)).
 - The examples in the crate's documentation are marked `ignore`, so doc tests check nothing.
-- An application that installs a `SIGBUS` handler after a client's first buffer removes smithay's
-  protection against shrunk pools.
+- An application that installs a `SIGBUS` handler after a client's first shared memory buffer
+  removes smithay's protection against shrunk pools. So does a handler that was installed before and
+  repairs a fault of the application's own (measured): at such a fault after that first buffer,
+  smithay 0.7.0 puts the handler back for good, and the next client that shrinks its pool ends the
+  compositor.
 
 ### Upstream
 

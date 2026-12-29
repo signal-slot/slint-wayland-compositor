@@ -72,6 +72,11 @@ on `slint-wayland-compositor` itself, under that name:
 - A dependency through another crate of yours is not enough for the import. A package that only
   uses what that crate compiled needs no dependency of its own: the crate can
   `pub use slint_wayland_compositor;` for it.
+- If that crate is itself a Slint library (it has a `links` key and is compiled with `as_library()`)
+  whose `.slint` file imports `@wayland_compositor`, depend on both it and
+  `slint-wayland-compositor`, and import `WaylandCompositor` from `@wayland_compositor` in your own
+  `.slint` file, not through the library. With Slint 1.19 a global that a library passes on does not
+  compile (`unresolved import` of `InnerWaylandCompositor`).
 - Do not rename the dependency. The code Slint generates refers to `slint_wayland_compositor`, so it
   does not compile. If you have to rename it, say to `compositor`, add
   `extern crate compositor as slint_wayland_compositor;` to your crate root.
@@ -173,12 +178,16 @@ makes `@wayland_compositor` importable, is experimental: **it may break with any
 release**. If it does, stay on the last version that worked: keep your `Cargo.lock`, or require
 that version exactly in your own `Cargo.toml` (`slint = "=1.19.1"` and `slint-build = "=1.19.1"`).
 
-A [weekly job](.github/workflows/slint-latest.yml) builds the workspace and runs the protocol tests
-with the newest published Slint to notice such a break. It runs
-[`scripts/test-latest-slint.sh`](scripts/test-latest-slint.sh), which you can run yourself; it
-leaves `Cargo.lock` as it was.
+A [weekly job](https://github.com/signal-slot/slint-wayland-compositor/blob/main/.github/workflows/slint-latest.yml)
+builds the workspace and runs the protocol tests with the newest published Slint to notice such a
+break. It runs
+[`scripts/test-latest-slint.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/test-latest-slint.sh),
+which you can run yourself; it leaves `Cargo.lock` as it was.
 
 ## Try it
+
+Run these in a clone of the repository, as the published package does not have the examples or the
+scripts:
 
 ```sh
 cargo run -p minimal -- weston-terminal     # a small desktop with floating windows
@@ -187,9 +196,10 @@ scripts/slint-demos.sh                      # fetches Slint and builds its demos
 PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 ```
 
-[`examples/minimal`](examples/minimal) shows a small on-screen keyboard while a text field of a client
-has the focus: [`keyboard.slint`](examples/minimal/ui/keyboard.slint) is all there is to it. It stays
-away while an input method client is connected, which is expected to bring a keyboard of its own:
+[`examples/minimal`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/minimal)
+shows a small on-screen keyboard while a text field of a client has the focus:
+[`keyboard.slint`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/examples/minimal/ui/keyboard.slint)
+is all there is to it. It stays away while an input method client is connected, which is expected to bring a keyboard of its own:
 `--input-method <command>` starts one.
 
 It is a small example. The windows it decorates cannot be resized by their borders, its task bar
@@ -198,8 +208,8 @@ keyboard can also appear over SDL programs, which turn text input on. A window w
 of the example, such as one that draws its own decoration, cannot be closed or minimized by the
 example.
 
-[`examples/launcher`](examples/launcher) is the demo launcher of Slint turned into a compositor:
-the demos it starts are Wayland clients that show up inside it. Its on-screen keyboard can be put
+[`examples/launcher`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/launcher)
+is the demo launcher of Slint turned into a compositor: the demos it starts are Wayland clients that show up inside it. Its on-screen keyboard can be put
 away, types into programs without text fields of their own when its button calls it up, and repeats
 Backspace and the arrows while they are held. The launcher also runs without a windowing system on
 Slint's linuxkms backend, see its README.
@@ -340,7 +350,7 @@ connected.
 - The user interface is not told the minimum or maximum size of a window. A request of its to
   maximize a window that allows one size only is ignored. It can still maximize one whose maximum
   size is smaller than the room there is, and the client may keep to that size. See
-  [docs/api-review.md](docs/api-review.md).
+  [docs/api-review.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/api-review.md).
 - Popups, like menus, are kept within the window of the user interface when they open or their client
   places them again, if the client allows it and the user interface tells where the windows are, as
   `ShellSurfaceItem` does. They do not follow a window that moves, and they are not kept within what
@@ -352,7 +362,7 @@ connected.
 - Which window a dialog belongs to (`xdg_toplevel.set_parent`) is not told to the user interface, so
   the dialog is neither placed over that window nor kept above it.
   The examples place it like any new window, and one that was opened before its main window ends up
-  behind it (seen with VLC). See [docs/api-review.md](docs/api-review.md).
+  behind it (seen with VLC). See [docs/api-review.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/api-review.md).
 - There is no window menu: `xdg_toplevel.show_window_menu` does nothing, and clients are told that
   there is none (`wm_capabilities`).
 - There is no pointer-constraints or relative-pointer: the pointer cannot be locked, and browsers
@@ -431,10 +441,10 @@ scripts/smoke-test.sh
 
 The first runs the compositor against a real Wayland client, without a screen, GPU or Wayland
 session, the second the unit tests of the library.
-[`scripts/check-package.sh`](scripts/check-package.sh) packages the library and builds and starts a
-crate outside of the workspace that uses it, and
-[`scripts/smoke-test.sh`](scripts/smoke-test.sh) checks that `examples/minimal` shows the window of
-a client. Both use an Xvfb of their own; each names what it needs at its top.
+[`scripts/check-package.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/check-package.sh)
+packages the library and builds and starts a crate outside of the workspace that uses it, and
+[`scripts/smoke-test.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/smoke-test.sh)
+checks that `examples/minimal` shows the window of a client. Both use an Xvfb of their own; each names what it needs at its top.
 
 ## License
 
