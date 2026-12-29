@@ -73,6 +73,10 @@ before 0.1.0.
 Q10, come from a compositor written with `set_event_handler()` alone; they were checked against the
 sources at commit `317acd8`. Q23 is to be decided before 0.1.0, unless Q1 is done. Q24 can wait.
 
+[Q25](#q25-whether-an-item-is-shown) was added at commit `631b827`, from a change that was made and tested on commit
+`cecc425` and is not in the repository. It adds names and changes none. Its method and callback can
+wait, but its property on `ShellSurfaceItem` is safe only before 0.1.0.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
@@ -169,6 +173,7 @@ an `Image`, and not `Compositor`, can go to another thread.
 | `resize_drag()` | Q3, Q7 |
 | `set_item_position()` | Q3, Q7, Q13 |
 | `set_item_stacking()` | Q3, Q7, Q9 |
+| `set_item_shown()` (missing) | Q25 |
 | `set_stacking_order()` | Q3 |
 | `pointer_motion()` | Q3, Q7 |
 | `pointer_leave()`, `pointer_axis()`, `release_keys()` | Q7 |
@@ -229,6 +234,7 @@ read them.
 | `pointer-moved`, `pointer-left`, `pointer-scrolled` | Q7; being in this global: Q14 |
 | `pointer-button`, `key` | Q14 |
 | `item-moved`, `item-stacked`, `keys-released`, `resize-dragged` | Q7; being in this global: Q14 |
+| `item-shown` (missing) | Q25 |
 | `commit-text`, `set-preedit-text`, `delete-surrounding-text` | keep |
 
 ### `.slint`: components
@@ -239,6 +245,7 @@ read them.
 | `ShellSurfaceItem.toplevel`, `move-enabled`, `has-focus` | keep |
 | `ShellSurfaceItem.focus-on-create` | keep; note that by default every new window takes the focus, while xdg-activation makes other windows earn it with a token |
 | `ShellSurfaceItem.stacking` | Q9 |
+| `ShellSurfaceItem.shown` (missing) | Q25 |
 | `ShellSurfaceItem.pressed()` | Q15 |
 | `ShellSurfaceItem.dragged()` | keep |
 | `ShellSurfaceItem.activate()` | keep |
@@ -924,16 +931,116 @@ notifier. A renderer that never calls a notifier gains nothing.
 
 **Breaks.** Nothing in `examples/` or the tests; both examples use `bind()`. Not tried.
 
+### Q25: whether an item is shown
+
+Names and behaviour in this section are those of commit `631b827`.
+
+**Problem.** A UI cannot say that it does not show a window, unless the window is minimized.
+`begin_frame()` (`src/state.rs`) counts every announced toplevel that is not minimized as part of
+the frame, so its client is asked to draw with every frame. That holds for a window behind a tab,
+like those of the launcher's full screen mode that are not in front, for one that is completely
+covered and for one outside of the output. A demo in a background tab commits as often as the one in
+front. Such a client also keeps the screen on if it inhibits idling, and is told that its commits
+were presented.
+
+**Proposal.** `ShellSurfaceItem` gets a property, `true` by default:
+
+```slint
+in property <bool> shown: true;
+```
+
+with `callback item-shown(id: int, shown: bool);` in `WaylandCompositor` and
+`pub fn set_item_shown(&self, id: u32, shown: bool);` on `Compositor`. Clients of toplevels that are
+not shown draw about once per second, as those of minimized ones do. An id that is not that of a
+toplevel is ignored.
+
+**The change**, which no file of the repository has:
+
+- `src/state.rs`: `ToplevelEntry` gets a flag `hidden`, false for a new toplevel, and a method that
+  says whether it is minimized or hidden, called `out_of_sight()` here. `State::set_item_shown()`
+  sets the flag and, if that changed it, marks the toplevel dirty, so that `refresh()` converts what
+  was held back and tells the UI. `refresh()` clears the flag of a toplevel that it takes out of the
+  UI (`Event::ToplevelRemoved`), which is new to the UI if it comes back.
+- What treats a hidden toplevel like a minimized one, its popups and subsurfaces included:
+  - frame callbacks: `begin_frame()` leaves it out of the frame, and `send_frames()` and
+    `frames_waiting()` serve it from the timer after `WHILE_MINIMIZED` (a second),
+  - fifo-v1 barriers: `frame_of()`, which `clear_barriers()` and `frames_waiting()` ask,
+  - presentation feedback: `note_shown_commits()` leaves it out, so its commits are discarded,
+  - shared memory: `hold_back_minimized()` converts its pictures once per `WHILE_MINIMIZED`,
+  - idle inhibition: `is_visible()` is false for its surfaces.
+- What does not, and goes on looking at `minimized` only: `set_minimized()` and what it calls,
+  `activate_toplevel()` and `activate_next()` (focus and the order of activation), the refusal of a
+  popup grab in `grab()` (menus), and `toplevel_at()`, `pointer_motion()` and `follow_pointer()`
+  (pointer and drags). The client gets no configure.
+- `src/lib.rs`: `Compositor::set_item_shown()`, and `bind()` connects `item-shown` to it.
+- `ui/wayland-compositor.slint`: the property and the callback. The item calls
+  `item-shown(id, true)` in `init`. A private property `settled` becomes true by a `Timer` of 100 ms,
+  and `changed` of a private property `hidden: root.settled && !root.shown` calls
+  `item-shown(id, !root.hidden)`. The reason is that Slint does not run `changed` for a value that
+  changes before it was first looked at: an item that said "not shown" at once and was made to be
+  shown right after could leave its window slow for good.
+- `examples/launcher/ui/launcher.slint`: one line, `shown: root.visible;` on the item in
+  `ClientWindow`.
+
+**Tried** at `cecc425`, with the tests the change adds (frame callbacks, focus, the last picture, idle
+inhibition and barriers in `tests/protocol`, the item in `examples/minimal`, the launcher's tabs):
+they passed, as did the others. On a task machine with a software rasterizer, on a private Xvfb, with
+`energy-monitor` made to redraw all the time and the launcher in full screen mode, a client in a
+background tab went from 62 commits per second and 62 to 68 % of a core to 1 commit per second and
+1 %. The window in front made as many commits as before, and the launcher's CPU time changed by less
+than it varied from run to run. A client that came to the front committed again 7 to 18 ms after the
+configure that activated it, against 8 to 18 ms without the change. These are figures of that
+machine, not of a board.
+
+Three other ways were tried or read. A launcher that minimizes its background tabs (tried) has an
+empty area when the front window closes, as `activate_next()` passes over minimized windows, can no
+longer tell them from those the user minimized, and closes their menus. The `xdg_toplevel` state
+`suspended` is ignored by winit 0.30 (read), and somebody would still have to know which window is
+hidden. The library cannot find out by itself what the UI shows: it knows where items are, but not
+`visible`, `opacity`, clipping or what is drawn over them (read).
+
+**What it costs.** Three public names to keep, a flag per toplevel, a timer per item, and "or not
+shown" wherever the documentation says what a minimized window gets. A window that comes back shows
+its last picture at once, which can be about a second old.
+
+**What speaks against it.**
+
+- It goes by toplevel, not by item: with two items for one toplevel, such as a window and a
+  thumbnail, the one that told last counts.
+- An item that starts as not shown says so only after 100 ms, because of Slint's `changed`
+  callbacks. Until then its client draws at the full rate.
+- A UI that forgets to set it back leaves a window slow, and nothing reports that. So does an item
+  that is removed while not shown, until another is made for the toplevel or the UI says otherwise
+  (read: the item is not told that it goes).
+- A client that does not wait for frame callbacks draws as often as before, like a minimized one.
+- It does nothing for covered windows unless the UI works out what covers what. The launcher's one
+  line does not do that in windows mode.
+
+A window that is not shown keeps the keyboard and its menus, which is meant: the property is about
+how often the client draws.
+
+**Before 0.1.0?** Not for the method and the callback: like those of Q16, they can be added at any
+time. The property is another matter. It is on `ShellSurfaceItem`, where an addition breaks a UI that
+declared the same name on the item or in a component that inherits it, so adding it after 0.1.0 can
+break such a UI, as Q18 says of a new property there. No field or variant of a Rust type is added, so
+Q1 changes nothing here.
+
+**Breaks.** Nothing in `examples/`, none of which declares `shown` on the item (read at `631b827`).
+By default every window counts as shown, as now.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
   connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
   `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2),
-  the area for popups (Q21), `frame_begins()` and `frame_rendered()` (Q24).
+  the area for popups (Q21), `frame_begins()` and `frame_rendered()` (Q24), `set_item_shown()`
+  (Q25).
 - A component for the client's cursor, if a UI has to put it in to change anything (Q18).
 - Derived traits: `PartialEq` and `Hash`, see the table of trait implementations.
 - Another constructor with options: the name of the socket, the keyboard layout.
-- `.slint`: fields of the structs, properties and callbacks of the global, return values.
+- `.slint`: fields of the structs, properties and callbacks of the global, return values, among
+  them `item-shown` (Q25). The property `shown` of Q25 is not in this list: it is on
+  `ShellSurfaceItem`.
 - Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
 
 ## Documentation that is wrong or missing
@@ -991,5 +1098,8 @@ commits `31e13dd` to `fc4b244`, and not repeated. The rest of it is read from th
 
 Nothing of Q23 or Q24 was tried. The callback rates of Q24, the line count of Q2 and the pixels of
 Q10 are those of a trial program at `3667c2a`, and were not measured again.
+
+Q25 was tried at `cecc425` by another check of the crate, which its section reports; it was not
+built or run again for this text.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
