@@ -1183,7 +1183,8 @@ impl GpuImporter {
                 if !std::mem::replace(&mut self.failure_reported, true) {
                     report!(
                         "slint-wayland-compositor: buffers on the GPU are shown whole and the way they are, also \
-                         where clients crop, rotate or flip them: {error}"
+                         where clients crop, rotate or flip them, and those without alpha may be shown translucent, \
+                         as no copy of them can be drawn: {error}"
                     );
                 }
                 Err(None)

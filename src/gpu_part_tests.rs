@@ -675,15 +675,30 @@ fn the_image_of_a_dmabuf_tells_its_top_and_whether_its_alpha_counts() {
             // SAFETY: nothing draws the image.
             let builder =
                 unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(texture, [WIDTH, HEIGHT].into()) };
-            assert!(f.state.images[&f.surface.id()].1 == builder.origin(origin).build(), "{format:?}, {flags:?}");
             let mut alpha = 0;
             // SAFETY: the context is current.
-            unsafe {
+            let error = unsafe {
+                assert_eq!(f.context.gl.GetError(), gl::NO_ERROR);
                 f.context.gl.BindTexture(gl::TEXTURE_2D, texture.get());
                 f.context.gl.GetTexParameteriv(gl::TEXTURE_2D, gl::TEXTURE_SWIZZLE_A, &mut alpha);
+                let error = f.context.gl.GetError();
                 f.context.gl.BindTexture(gl::TEXTURE_2D, 0);
-            }
-            assert_eq!(alpha as u32, if opaque { gl::ONE } else { gl::ALPHA }, "{format:?}");
+                error
+            };
+            // OpenGL ES 2.0 does not know the swizzle: a surface without alpha shows a copy there, and only
+            // the image of the buffer is that of its texture.
+            let shown = if error == gl::INVALID_ENUM {
+                if opaque {
+                    f.importer().image(&buffer.id()).unwrap()
+                } else {
+                    f.state.images[&f.surface.id()].1.clone()
+                }
+            } else {
+                assert_eq!(error, gl::NO_ERROR);
+                assert_eq!(alpha as u32, if opaque { gl::ONE } else { gl::ALPHA }, "{format:?}");
+                f.state.images[&f.surface.id()].1.clone()
+            };
+            assert!(shown == builder.origin(origin).build(), "{format:?}, {flags:?}");
 
             f.state.buffer_destroyed(&buffer);
             f.commit(|attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
