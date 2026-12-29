@@ -228,7 +228,7 @@ pub fn feedback_is_told_once() {
     window.after(|_, _, outer, _| outer.role.set_desync());
     window.fixture.settle();
     assert_eq!(told(), [], "the commit is the last one and can still be shown");
-    run_event_loop_for(Duration::from_millis(1200));
+    window.fixture.wait("feedback that no frame took", || !told().is_empty());
     assert_eq!(told(), [(1, false)]);
 
     window.after(|_, _, outer, _| {
