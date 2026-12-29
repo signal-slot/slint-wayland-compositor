@@ -1024,6 +1024,10 @@ component ClientWindow inherits Rectangle {
             // It may have appeared filling the area, larger than it can float.
             root.float-width = min(root.float-width, root.screen-width);
             root.float-height = min(root.float-height, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
+            // It may be narrower than when it was dragged beyond the left edge.
+            root.float-x = max(root.float-x, root.least-x());
+            // The end of a resize by the top edge does not look after a window that fills the area by then.
+            root.float-y = max(root.float-y, 0px);
             WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
         }
     }
@@ -1086,6 +1090,10 @@ component ClientWindow inherits Rectangle {
         running: root.settling;
         triggered => {
             root.settling = false;
+            // The client may have stayed narrower than it was asked to be.
+            if !root.fill {
+                root.float-x = max(root.float-x, root.least-x());
+            }
         }
     }
     // In full screen mode, the window that was the last to cover the area. It stays below the one
