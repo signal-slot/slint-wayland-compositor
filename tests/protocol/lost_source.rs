@@ -1,6 +1,9 @@
 //! Drags and selections whose source is gone: destroyed by its client, which is how Qt cancels a
 //! drag, or with it.
 
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
+
 use super::*;
 
 /// Drags with an icon from the first of two windows, which are next to each other.
@@ -15,12 +18,18 @@ impl DragOverTarget {
     /// The target has said by then that it takes what is dragged, so that the end is a drop unless
     /// something keeps it from being one.
     fn new() -> Self {
+        Self::with_actions(DndAction::Copy)
+    }
+
+    /// The same with these actions to choose from.
+    fn with_actions(actions: DndAction) -> Self {
         let fixture = Fixture::new();
         let (source, one) = fixture.client_with_window("one", 200, 100, RED);
         let (target, two) = fixture.client_with_window("two", 200, 100, BLUE);
         let compositor = &fixture.compositor;
         compositor.set_item_position(one.id, 0.0, 0.0);
         compositor.set_item_position(two.id, 300.0, 0.0);
+        source.run(move |state, _| state.drag_actions = actions);
         drag_with_icon(&fixture, &source, &one);
         compositor.pointer_motion(one.id, 350.0, 60.0);
         fixture.wait("the drag over the target", || target.log(|log| !log.drag.is_empty()));
@@ -132,6 +141,134 @@ pub fn drop_arrives_when_the_source_is_destroyed_after_it() {
     let drag = fixture.drag.borrow().clone();
     assert!(!drag.active && drag.icon.is_none());
     assert!(source.is_connected() && target.is_connected());
+}
+
+/// Has the target get a drop without finishing by itself, and then ask for something. Returns the
+/// code of the protocol error that ends it, if any.
+///
+/// It has chosen to copy, and what is dragged can be moved as well.
+fn after_drop(drag: &DragOverTarget, ask: fn(&WlDataOffer)) -> Option<u32> {
+    let offer = keep_drag_offer(drag);
+    drag.fixture.compositor.pointer_button(BTN_LEFT, false);
+    drag.fixture.wait("the drop", || drag.target.log(|log| log.drag == ["enter 50 60", "drop", "leave"]));
+    drag.fixture.wait("the source to know", || told_to_source(drag).last().unwrap() == "drop performed");
+    error_of(drag, offer, ask)
+}
+
+/// Takes the offer from the target, which then does nothing about a drop.
+fn keep_drag_offer(drag: &DragOverTarget) -> WlDataOffer {
+    let (send, offers) = channel();
+    drag.target.run(move |state, _| send.send(state.drag_offer.take().unwrap()).unwrap());
+    drag.fixture.settle();
+    offers.try_recv().expect("an offer")
+}
+
+fn error_of(drag: &DragOverTarget, offer: WlDataOffer, ask: fn(&WlDataOffer)) -> Option<u32> {
+    let (send, errors) = channel();
+    let connection = drag.target.connection.clone();
+    drag.target.run(move |_, _| {
+        ask(&offer);
+        let _ = connection.roundtrip();
+        send.send(connection.protocol_error().map(|error| error.code)).unwrap();
+    });
+    let error = RefCell::new(None);
+    drag.fixture.wait("the answer", || errors.try_recv().map(|answer| *error.borrow_mut() = answer).is_ok());
+    drag.fixture.settle();
+    error.into_inner()
+}
+
+fn drag_that_can_be_moved() -> DragOverTarget {
+    DragOverTarget::with_actions(DndAction::Copy | DndAction::Move)
+}
+
+fn told_to_source(drag: &DragOverTarget) -> Vec<String> {
+    drag.source.log(|log| log.source.clone())
+}
+
+/// Lets go of the target as well, after which nothing more is to come, and compares what the source
+/// was told all in all.
+fn expect_told(drag: DragOverTarget, expected: &[&str]) {
+    let DragOverTarget { fixture, source, target, .. } = drag;
+    if target.is_connected() {
+        fixture.disconnect(target);
+    }
+    fixture.settle();
+    assert_eq!(source.log(|log| log.source.clone()), expected);
+    assert!(source.is_connected());
+}
+
+const INVALID_FINISH: Option<u32> = Some(wl_data_offer::Error::InvalidFinish as u32);
+
+/// Or the source would wait for good, and keep what it offers.
+pub fn source_hears_of_a_target_that_finishes_without_a_type() {
+    let drag = drag_that_can_be_moved();
+    let error = after_drop(&drag, |offer| {
+        offer.accept(0, None);
+        offer.finish();
+    });
+    assert_eq!(error, INVALID_FINISH);
+    expect_told(drag, &["action 1", "drop performed", "cancelled"]);
+}
+
+pub fn source_hears_of_a_target_that_finishes_without_an_action() {
+    let drag = drag_that_can_be_moved();
+    let error = after_drop(&drag, |offer| {
+        offer.set_actions(DndAction::empty(), DndAction::empty());
+        offer.finish();
+    });
+    assert_eq!(error, INVALID_FINISH);
+    expect_told(drag, &["action 1", "drop performed", "action 0", "cancelled"]);
+}
+
+/// An error in another request ends the target just the same.
+pub fn source_hears_of_a_target_that_prefers_two_actions() {
+    let drag = drag_that_can_be_moved();
+    let both = |offer: &WlDataOffer| offer.set_actions(DndAction::all(), DndAction::Copy | DndAction::Move);
+    assert_eq!(after_drop(&drag, both), Some(wl_data_offer::Error::InvalidAction as u32));
+    expect_told(drag, &["action 1", "drop performed", "cancelled"]);
+}
+
+pub fn source_hears_of_a_target_that_goes_without_finishing() {
+    let drag = drag_that_can_be_moved();
+    assert_eq!(after_drop(&drag, |_| ()), None);
+    expect_told(drag, &["action 1", "drop performed", "cancelled"]);
+}
+
+/// The first time counts.
+pub fn source_hears_nothing_more_of_a_target_that_finishes_twice() {
+    let drag = drag_that_can_be_moved();
+    let error = after_drop(&drag, |offer| {
+        offer.finish();
+        offer.finish();
+    });
+    assert_eq!(error, INVALID_FINISH);
+    expect_told(drag, &["action 1", "drop performed", "finished"]);
+}
+
+/// The target may accept something else until it finishes, but nothing after it.
+pub fn source_hears_nothing_more_of_a_target_that_goes_on_after_it_finished() {
+    let drag = drag_that_can_be_moved();
+    let error = after_drop(&drag, |offer| {
+        offer.accept(0, None);
+        offer.accept(0, Some("text/plain;charset=utf-8".into()));
+        offer.finish();
+        offer.set_actions(DndAction::Move, DndAction::Move);
+        offer.accept(0, None);
+        offer.destroy();
+    });
+    assert_eq!(error, None);
+    expect_told(drag, &["action 1", "drop performed", "finished"]);
+}
+
+/// The drag goes on without that target, and ends over nothing.
+pub fn source_hears_once_of_a_target_that_finishes_before_the_drop() {
+    let drag = drag_that_can_be_moved();
+    let offer = keep_drag_offer(&drag);
+    assert_eq!(error_of(&drag, offer, |offer| offer.finish()), INVALID_FINISH);
+    assert_eq!(told_to_source(&drag), ["action 1"]);
+    drag.fixture.compositor.pointer_button(BTN_LEFT, false);
+    drag.fixture.wait("the end", || told_to_source(&drag).len() > 1);
+    expect_told(drag, &["action 1", "cancelled"]);
 }
 
 /// The two kinds of selection.

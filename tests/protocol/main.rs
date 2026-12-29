@@ -4155,6 +4155,34 @@ const TESTS: &[(&str, fn())] = &[
         lost_source::drop_arrives_when_the_source_is_destroyed_after_it,
     ),
     (
+        "lost_source_source_hears_of_a_target_that_finishes_without_a_type",
+        lost_source::source_hears_of_a_target_that_finishes_without_a_type,
+    ),
+    (
+        "lost_source_source_hears_of_a_target_that_finishes_without_an_action",
+        lost_source::source_hears_of_a_target_that_finishes_without_an_action,
+    ),
+    (
+        "lost_source_source_hears_of_a_target_that_prefers_two_actions",
+        lost_source::source_hears_of_a_target_that_prefers_two_actions,
+    ),
+    (
+        "lost_source_source_hears_of_a_target_that_goes_without_finishing",
+        lost_source::source_hears_of_a_target_that_goes_without_finishing,
+    ),
+    (
+        "lost_source_source_hears_nothing_more_of_a_target_that_finishes_twice",
+        lost_source::source_hears_nothing_more_of_a_target_that_finishes_twice,
+    ),
+    (
+        "lost_source_source_hears_nothing_more_of_a_target_that_goes_on_after_it_finished",
+        lost_source::source_hears_nothing_more_of_a_target_that_goes_on_after_it_finished,
+    ),
+    (
+        "lost_source_source_hears_once_of_a_target_that_finishes_before_the_drop",
+        lost_source::source_hears_once_of_a_target_that_finishes_before_the_drop,
+    ),
+    (
         "lost_source_clipboard_is_empty_when_its_source_is_destroyed",
         lost_source::clipboard_is_empty_when_its_source_is_destroyed,
     ),
