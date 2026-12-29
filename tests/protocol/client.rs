@@ -1001,6 +1001,7 @@ impl State {
             assert!(fd >= 0, "memfd_create failed");
             OwnedFd::from_raw_fd(fd)
         };
+        // SAFETY: `size` is the length of `pixels`, which lives for the call.
         let written = unsafe { libc::write(std::os::fd::AsRawFd::as_raw_fd(&fd), pixels.as_ptr().cast(), size) };
         assert_eq!(written, size as isize, "writing the buffer failed");
 

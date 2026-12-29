@@ -483,7 +483,8 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
             nv12_shm::end(len, &data)?;
             // SAFETY: smithay keeps the pool mapped for the duration of the callback. The buffer
             // was just found to end within `len`, and it has at least one byte, so the pool has
-            // memory: the pointer is not null and `len` bytes can be read from it.
+            // memory: the pointer is not null and `len` bytes can be read from it. The client can
+            // write to them meanwhile, see below.
             let src = unsafe { std::slice::from_raw_parts(ptr, len) };
             return nv12_shm::image(src, &data, part, layout.transform);
         }
@@ -493,7 +494,9 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
             return None;
         }
         // SAFETY: smithay keeps the pool mapped for the duration of the callback and the
-        // range was checked against `len` by `extent()`.
+        // range was checked against `len` by `extent()`. The client can write to the memory at any
+        // time, which a slice does not allow for. Nothing goes by the values that are read, no
+        // index, length or branch, so a pixel can only have a wrong color.
         let src = unsafe { std::slice::from_raw_parts(ptr, len) };
         Some(Image::from_rgba8_premultiplied(converted(src, &extent, part, layout.transform, previous)))
     })
