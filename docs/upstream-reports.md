@@ -10,6 +10,9 @@ this workspace; pin the dependencies it names to those versions. Slint warns tha
 `#[edition]`. "1.19.1" was the newest released Slint, "master" is `eb7a6e9a14` (2026-12-28). Line
 numbers in Slint and wayland-rs are of 1.19.0 and 0.3.17 unless another is named.
 
+Entries 10 to 14 were added later the same day, with the same Slint and rustc. For them "master" is
+`8f3b324291` (2026-12-29).
+
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
 Their entries here have facts and programs only: **write the text yourself**, and do not paste what
@@ -36,6 +39,11 @@ open. None of the faults named for this file is one of smithay's.
 | 7 | Slint | Model adapters: two faults and one wish | low |
 | 8 | Slint | FemtoVG on X11: opaque gradient background drawn wrong | low |
 | 9 | Slint | A hidden item gets the pointer at one point | low |
+| 10 | Slint | A screen reader's Focus on a button moves the keyboard elsewhere | medium (screen readers) |
+| 11 | Slint | FemtoVG: a layer stays cut to the size its clip had | low to medium |
+| 12 | Slint | Qt backend: one notch of the wheel is 120, with winit 60 | low (Qt backend) |
+| 13 | Slint | Qt backend: `Window` tells a logical size and scale 1 | low (Qt backend) |
+| 14 | Slint | Qt backend: a `FocusScope` does not get letters composed with dead keys | low (Qt backend) |
 
 ## 1. wayland-rs: panic over a client of another PID namespace
 
@@ -99,7 +107,7 @@ open. No wayland-rs issue or pull request was found (searched on 2026-12-28).
 **Hint for a fix.** Reading `SO_PEERCRED` with `libc` instead of rustix worked when an earlier task
 tried it.
 
-**This crate.** Affected at commit `317acd8`: `src/state.rs` calls `get_credentials()` for every new
+**This crate.** Affected at commit `316e111`: `src/state.rs` calls `get_credentials()` for every new
 toplevel of a client it did not start as an input method. The crate itself was not run in this set-up.
 The planned fix (item `pid-namespace`) is to read the credentials with `libc`; catching the panic is
 not one.
@@ -246,8 +254,9 @@ resumption, which `TouchArea` does not click for, as with `is_activation_click` 
 [#14876](https://github.com/slint-ui/slint/issues/14876) is about touches the system cancels,
 [#834](https://github.com/slint-ui/slint/issues/834) asks for multi touch.
 
-**This crate.** Nothing for this case, at commit `317acd8`: from reading, `ShellSurfaceItem` passes the
-new press on to the client. Not run with the crate.
+**This crate.** Nothing for this case, at commit `316e111`, also after the changes to how
+`ShellSurfaceItem` treats a second finger (commit `b5eca6f`): from reading, it passes the new press on
+to the client. Not run with the crate.
 
 **Importance: medium.** A click in a client program cannot be taken back; only touch screens have it.
 
@@ -317,9 +326,10 @@ when it is empty, and clear it on `Exit`.
 [#15630](https://github.com/slint-ui/slint/pull/15630) fixed this only where the winit backend forwards
 events for popups.
 
-**This crate.** The items share which buttons are down (`ButtonsDown`), so from reading, a release
-that lands on another `ShellSurfaceItem` is still passed on, and the button stays down only if it
-lands on none. Work on two buttons is under way (item `chord-button`).
+**This crate.** Worked around since commit `b5eca6f` (item `chord-button`): the items share which
+buttons are down (`ButtonsDown`), a release that lands on another `ShellSurfaceItem` is passed on, and
+the buttons that are still down are released when the pointer leaves for a place without an item.
+From reading; not run again for this file.
 
 **Importance: medium.** A client keeps a button down, for example goes on selecting text.
 
@@ -600,8 +610,9 @@ run).
 [wayland-rs#994](https://github.com/Smithay/wayland-rs/issues/994), a client that floods requests, is a
 different fault.
 
-**This crate.** It cannot fix this. What else makes leaving slow is being looked at (item
-`leave-cost`).
+**This crate.** It cannot fix this. An earlier task looked at what else makes leaving slow (item
+`leave-cost`) and changed nothing: it found most of it in smithay and in this crate, not in
+wayland-backend. A change to this crate is planned (item `surface-lists`).
 
 **Importance: low to medium.** It takes a hostile client, and it delays the others without ending
 anything.
@@ -877,3 +888,447 @@ position pass unless it is beyond the size (`>`), so the point 0,0 of a clip of 
 them.
 
 **Importance: low.** One point, in the corner of the parent.
+
+## 10. Slint: the accessibility action Focus on a button moves the keyboard to another item
+
+**Versions.** 1.19.0 and 1.19.1 (winit, X11, AccessKit 0.25.2, AT-SPI 2.52). Master could not be run:
+its winit backend builds without AccessKit for now (`enable_accesskit` is `false` in its `build.rs`);
+the code named below is still there.
+
+**What happens.** A screen reader or another accessibility client asks for the focus on an element that
+takes no keyboard focus, here a `Rectangle` with `accessible-role: button`. Slint offers the action
+(the call returns true), takes the focus from the item that had it and gives it to the next item that
+takes it. The program prints:
+
+```text
+first got a
+first lost the focus
+second got b
+```
+
+**Expected.** The keyboard stays where it is: `first got a`, `first got b`. Or the action is not
+offered for such an element.
+
+**Program** (`slint` with default features):
+
+```rust
+//! Type `a`, have an accessibility client call `grabFocus()` on "Tool", type `b`.
+slint::slint! {
+    export component App inherits Window {
+        width: 300px;
+        height: 170px;
+        title: "focus-repro";
+        forward-focus: first;
+        first := FocusScope {
+            y: 0;
+            height: 50px;
+            key-pressed(e) => {
+                debug("first got " + e.text);
+                accept
+            }
+            focus-lost => { debug("first lost the focus"); }
+        }
+        Rectangle {
+            y: 60px;
+            height: 40px;
+            background: gray;
+            accessible-role: button;
+            accessible-label: "Tool";
+            accessible-action-default => { }
+        }
+        second := FocusScope {
+            y: 120px;
+            height: 50px;
+            key-pressed(e) => {
+                debug("second got " + e.text);
+                accept
+            }
+        }
+    }
+}
+
+fn main() {
+    App::new().unwrap().run().unwrap();
+}
+```
+
+**The client**, `grab.py` (Debian and Ubuntu: `python3-pyatspi`):
+
+```python
+import sys, time, pyatspi
+def find(node, name, depth=0):
+    if node is None: return None
+    if node.name == name: return node
+    for child in node:
+        found = find(child, name, depth + 1)
+        if found: return found
+for i in range(100):
+    tool = find(pyatspi.Registry.getDesktop(0), "Tool")
+    if tool: break
+    time.sleep(0.1)
+print("found:", tool.getRoleName(), tool.name, flush=True)
+print("grabFocus:", tool.queryComponent().grabFocus(), flush=True)
+```
+
+Run both on a display of their own, with a session bus on which accessibility is switched on and a
+runtime directory of their own, or the accessibility bus of a desktop gets in the way (also needed:
+`at-spi2-core`, `dbus`, `xdotool`):
+
+```sh
+Xvfb :97 -screen 0 800x600x24 &
+env -u WAYLAND_DISPLAY DISPLAY=:97 XDG_RUNTIME_DIR="$(mktemp -d)" dbus-run-session -- sh -c '
+  /usr/libexec/at-spi-bus-launcher --launch-immediately & sleep 1
+  gdbus call --session -d org.a11y.Bus -o /org/a11y/bus -m org.freedesktop.DBus.Properties.Set \
+      org.a11y.Status IsEnabled "<true>"
+  ./focus & sleep 3
+  xdotool search --name focus-repro windowfocus --sync
+  xdotool key a; sleep 1
+  python3 grab.py; sleep 1
+  xdotool key b; sleep 1
+  kill $!'
+```
+
+**Cause.** The AccessKit code adds `Action::Focus` by role, `Button` among them, whether or not the
+element takes the focus (`internal/backends/winit/accesskit.rs`, line 823; master
+`internal/core/accessibility/accesskit_tree.rs`). The request calls `set_focus_item()`, and
+`move_focus()` in `internal/core/window.rs` walks on from an item that refuses until one accepts,
+after the old item has lost the focus.
+
+**Possible changes, neither tried.** Offer the action only where the item takes the focus; or leave the
+focus where it is when the item asked for refuses it.
+
+**Known upstream?** Not found (searched on 2026-12-29).
+[#15340](https://github.com/slint-ui/slint/issues/15340), closed, is about the list of roles that get
+the action: a role missing from it.
+
+**This crate.** Its API cannot prevent this. In `examples/launcher`, focusing the "Keyboard" button
+this way took the keys from the client until it was clicked again (seen by an earlier task at commit
+`cecc425`, not run again). Giving more controls of the examples a role, as is planned (item
+`item-accessible`), would give them this too.
+
+**Importance: medium.** Only for users of screen readers and other accessibility tools, who then type
+into nothing or into the wrong place.
+
+## 11. Slint: FemtoVG draws a layer with the size its clip had when it was first drawn
+
+**Versions.** 1.19.0, 1.19.1 and master (winit, X11, Mesa's software renderer on Xvfb; no GPU). Master
+shows the first case below and not the second.
+
+**What happens.** An element that Slint draws through a layer of its own, here a translucent one, is
+inside a `clip: true` element that grows. The layer keeps the size the clip had: of the 300 px wide red
+rectangle only 20 px show, for good. It also happens when the clip has round corners and is itself
+translucent (1.19). The width need not be animated.
+
+| Run as | 1.19.0 | 1.19.1 | master |
+|---|---|---|---|
+| `layer` | 20 px | 20 px | 20 px |
+| `layer rounded` | 20 px | 20 px | 300 px |
+| `layer opaque` | 300 px | 300 px | 300 px |
+
+With `SLINT_BACKEND=winit-software`, 1.19.0 drew 300 px in all three.
+
+**Expected.** 300 px of red, 4 s after the start and later.
+
+**Program** (`slint` with default features):
+
+```rust
+//! A clip grows from 20px to 300px after 1s. The red rectangle in it is 300px wide all along.
+//! `layer`: the element around the red one is translucent and 20px wide.
+//! `layer rounded`: the clip has round corners and is translucent itself.
+//! `layer opaque`: nothing is translucent.
+slint::slint! {
+    export component App inherits Window {
+        width: 340px;
+        height: 240px;
+        background: black;
+        in property <float> clip-alpha: 1.0;
+        in property <length> radius: 0px;
+        in property <float> inner-alpha: 0.9;
+        in property <length> inner-width: 20px;
+        property <bool> wide;
+        Timer {
+            interval: 1s;
+            running: !root.wide;
+            triggered => { root.wide = true; }
+        }
+        Rectangle {
+            x: 20px;
+            y: 20px;
+            height: 200px;
+            width: root.wide ? 300px : 20px;
+            clip: true;
+            border-radius: root.radius;
+            opacity: root.clip-alpha;
+            Rectangle {
+                x: 0;
+                width: root.inner-width;
+                height: 200px;
+                opacity: root.inner-alpha;
+                Rectangle {
+                    x: 0;
+                    width: 300px;
+                    height: 200px;
+                    background: red;
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let ui = App::new().unwrap();
+    match std::env::args().nth(1).as_deref() {
+        Some("rounded") => {
+            ui.set_clip_alpha(0.6);
+            ui.set_radius(40.0);
+            ui.set_inner_alpha(1.0);
+            ui.set_inner_width(300.0);
+        }
+        Some("opaque") => ui.set_inner_alpha(1.0),
+        _ => {}
+    }
+    ui.run().unwrap();
+}
+```
+
+**Cause.** `render_layer()` in `internal/core/item_rendering.rs` takes the bounds of a layer from the
+item's children, cut to the current clip and the item's own size, and reads them untracked. The layer
+is drawn again only when something read while drawing its content changes, which the size of a clip
+around it is not. A change in the content, like another colour of the red rectangle, draws it right
+(seen with `layer rounded` in a variant of the program). Master's FemtoVG clips round corners without a
+layer (commit [`1b43aba34`](https://github.com/slint-ui/slint/commit/1b43aba34), for
+[#15025](https://github.com/slint-ui/slint/issues/15025)), which removes the second case only.
+
+**Possible change, not tried.** Keep the bounds a layer was drawn with, and draw it again when they
+differ.
+
+**Known upstream?** Not found (searched on 2026-12-29).
+
+**This crate.** The library clips nothing and makes nothing translucent. An earlier task put a
+`ShellSurfaceItem` into a translucent `Rectangle` with `clip: true`, `border-radius` and an animated
+width, and only a part of the window was drawn until the pointer moved (commit `317acd8`, not run
+again). That this is the second case is an inference: that task also saw it go away with the item in
+an `if`, which changed nothing in a variant of the program here.
+
+**Importance: low to medium.** Part of a window stays invisible until something in it changes.
+
+## 12. Slint: the Qt backend passes 120 for a notch of the wheel, winit 60
+
+**Versions.** 1.19.0, 1.19.1 and master; Qt 6.4.2, X11 (Xvfb, the wheel made with `xdotool`; no real
+wheel).
+
+**What happens.** One `xdotool click 5` with the program below:
+
+| Backend | `scroll-event` | `Flickable` moves by |
+|---|---|---|
+| Qt | once, `delta-y` -120 | 120 px |
+| winit (`SLINT_BACKEND=winit-femtovg`) | twice, `delta-y` -60 | 120 px |
+
+winit 0.30.13 reports a notch made with XTEST twice
+([winit#4823](https://github.com/rust-windowing/winit/pull/4823)), so a notch is 60 there and 120 with
+Qt, which reports the XTEST notch once.
+
+**Expected.** The same delta for a notch with every backend.
+
+**Program** (`slint` with `features = ["backend-qt"]`, and Qt's development files to build):
+
+```rust
+//! Prints what a TouchArea gets for the wheel, and how far a Flickable scrolled.
+slint::slint! {
+    export component App inherits Window {
+        width: 300px;
+        height: 300px;
+        title: "wheel-repro";
+        TouchArea {
+            x: 0;
+            width: 150px;
+            scroll-event(e) => {
+                debug("scroll-event delta-y", e.delta-y / 1px);
+                accept
+            }
+        }
+        Flickable {
+            x: 150px;
+            width: 150px;
+            content-height: 3000px;
+            changed content-y => { debug("Flickable content-y", self.content-y / 1px); }
+            Rectangle { height: 3000px; background: gray; }
+        }
+    }
+}
+
+fn main() {
+    App::new().unwrap().run().unwrap();
+}
+```
+
+```sh
+Xvfb :97 -screen 0 800x600x24 &
+export DISPLAY=:97; unset WAYLAND_DISPLAY
+./wheel & sleep 3
+xdotool mousemove 75 150; sleep 1; xdotool click 5; sleep 2     # the TouchArea
+xdotool mousemove 225 150; sleep 1; xdotool click 5; sleep 2    # the Flickable
+```
+
+**Cause.** `wheelEvent()` in `internal/backends/qt/qt_window.rs` (line 263) takes `pixelDelta()` and,
+where that is empty, passes `angleDelta()` on as it is. That is in eighths of a degree, 120 for a notch,
+not in pixels. The winit backend makes 60 px of a line (`winitwindowadapter.rs`, line 1712; master
+1895).
+
+**Possible change, not tried.** Halve `angleDelta()`.
+
+**Known upstream?** Not found (searched on 2026-12-29).
+
+**This crate.** `ShellSurfaceItem` passes the delta on, and the compositor takes 60 for a notch, so a
+client gets two notches for one. It cannot tell which backend it has.
+
+**Importance: low.** Only with the Qt backend, which Slint builds only with `backend-qt`.
+
+## 13. Slint: with the Qt backend, `Window` tells a logical size and a scale factor of 1
+
+**Versions.** 1.19.0, 1.19.1 and master; Qt 6.4.2, X11 (Xvfb).
+
+**What happens.** A window of 300x200 logical pixels with `QT_SCALE_FACTOR=1.5` is 450x300 on the
+screen (`xdotool getwindowgeometry`), and the program prints:
+
+```text
+Window::size() 300x200 physical, scale_factor() 1, width x height in .slint 300x200
+```
+
+With winit and `SLINT_SCALE_FACTOR=1.5` it prints `450x300 physical, scale_factor() 1.5`, on a window
+of 450x300. With Qt, `SLINT_SCALE_FACTOR` changes nothing.
+
+**Expected.** `Window::size()` is documented as "in physical screen coordinates": 450x300, and a scale
+factor of 1.5.
+
+**Program** (`slint` with `features = ["backend-qt"]`):
+
+```rust
+//! Prints what `Window` says about a window of 300x200 logical pixels.
+use slint::ComponentHandle;
+
+slint::slint! {
+    export component App inherits Window {
+        preferred-width: 300px;
+        preferred-height: 200px;
+        title: "scale-repro";
+        out property <length> w: self.width;
+        out property <length> h: self.height;
+    }
+}
+
+fn main() {
+    let ui = App::new().unwrap();
+    let weak = ui.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_secs(6), move || {
+        let ui = weak.unwrap();
+        let size = ui.window().size();
+        println!(
+            "Window::size() {}x{} physical, scale_factor() {}, width x height in .slint {}x{}",
+            size.width,
+            size.height,
+            ui.window().scale_factor(),
+            ui.get_w(),
+            ui.get_h(),
+        );
+        slint::quit_event_loop().unwrap();
+    });
+    ui.run().unwrap();
+}
+```
+
+```sh
+Xvfb :97 -screen 0 800x600x24 &
+export DISPLAY=:97; unset WAYLAND_DISPLAY
+QT_SCALE_FACTOR=1.5 ./scale & sleep 3
+xdotool search --name scale-repro getwindowgeometry
+wait
+```
+
+**Cause.** `size()` in `internal/backends/qt/qt_window.rs` (line 2684; master 2734) returns
+`QWidget::size()`, which Qt gives in device independent pixels, as a `PhysicalSize`. No
+`ScaleFactorChanged` was found to be dispatched there, so the factor of `Window` stays 1.
+
+**Known upstream?** Partly: [#671](https://github.com/slint-ui/slint/issues/671), open, says that the
+factor is always 1 with Qt and that setting it has no effect. It does not say that `size()` is not
+physical.
+
+**This crate.** `bind()` takes the output's size and scale for clients from `Window`, so they are told
+the logical size at scale 1, draw without scaling and are enlarged by Qt: they look blurry (seen by an
+earlier task with `examples/minimal`, not run again).
+
+**Importance: low.** Only with the Qt backend and a scale factor other than 1.
+
+## 14. Slint: with the Qt backend, a `FocusScope` does not get letters composed with dead keys
+
+**Versions.** 1.19.0, 1.19.1 and master; Qt 6.4.2, X11 (Xvfb), German layout, `LANG=C.UTF-8`.
+
+**What happens.** The dead acute accent, then `e`:
+
+| Focus on | Qt | winit (1.19.0) |
+|---|---|---|
+| `FocusScope` | a key with the text `""`, then `"e"` | `"é"` |
+| `TextInput` | `é` | `é` |
+
+**Expected.** The `FocusScope` gets `é`, as with winit.
+
+**Program** (`slint` with `features = ["backend-qt"]`; `dead` for the `FocusScope`, `dead textinput` for
+the `TextInput`):
+
+```rust
+//! Prints the keys a FocusScope gets. With the argument `textinput`, a TextInput has the focus and
+//! its text is printed.
+slint::slint! {
+    export component App inherits Window {
+        width: 300px;
+        height: 100px;
+        title: "dead-repro";
+        in property <bool> in-text-input;
+        callback got(string, string);
+        if !root.in-text-input: FocusScope {
+            init => { self.focus(); }
+            key-pressed(e) => {
+                root.got("FocusScope got", e.text);
+                accept
+            }
+        }
+        if root.in-text-input: TextInput {
+            init => { self.focus(); }
+            edited => { root.got("TextInput has", self.text); }
+        }
+    }
+}
+
+fn main() {
+    let ui = App::new().unwrap();
+    ui.set_in_text_input(std::env::args().any(|a| a == "textinput"));
+    ui.on_got(|what, text| println!("{what} {:?}", text.as_str()));
+    ui.run().unwrap();
+}
+```
+
+The layout has to be set on every device once the program runs, or the keys `xdotool` presses stay
+US keys (also needed: `xinput`, `x11-xkb-utils`):
+
+```sh
+Xvfb :97 -screen 0 800x600x24 &
+export DISPLAY=:97 LANG=C.UTF-8; unset WAYLAND_DISPLAY
+./dead & sleep 3
+for id in $(xinput list --id-only); do setxkbmap -device $id -layout de; done; sleep 1
+xdotool search --name dead-repro windowfocus --sync
+xdotool key dead_acute; sleep 1; xdotool key e; sleep 1
+kill $!
+```
+
+**Cause, partly inferred.** The Qt backend sets `WA_InputMethodEnabled` only while a text input has the
+focus (`input_method_request()` in `internal/backends/qt/qt_window.rs`). That Qt composes only for
+widgets that have it fits what was seen; Qt's code was not read.
+
+**Known upstream?** Not found (searched on 2026-12-29).
+[#10891](https://github.com/slint-ui/slint/pull/10891), an open draft, is about dead keys in shortcuts
+on several backends.
+
+**This crate.** `ShellSurfaceItem` takes keys with a `FocusScope`, so with the Qt backend a client gets
+`e` without the accent (seen by an earlier task with `examples/minimal`, not run again).
+
+**Importance: low.** Only with the Qt backend; accented letters are lost there.
