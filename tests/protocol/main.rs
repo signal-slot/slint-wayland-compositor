@@ -14,6 +14,7 @@ mod bounds;
 mod brackets;
 mod client;
 mod client_size;
+mod commit_cost;
 mod cursor_scale;
 mod damage_limit;
 mod drag_escape;
@@ -4592,6 +4593,10 @@ const TESTS: &[(&str, fn())] = &[
     ("subsurface_moves_popup_moves_back_without_one", subsurface_moves::popup_moves_back_without_one),
     ("subsurface_moves_smaller_window_is_asked_for", subsurface_moves::smaller_window_is_asked_for),
     ("subsurface_moves_pointer_follows_the_smaller_window", subsurface_moves::pointer_follows_the_smaller_window),
+    ("commit_cost_size_as_a_window_is_maximized", commit_cost::size_as_a_window_is_maximized),
+    ("commit_cost_size_as_a_resize_begins", commit_cost::size_as_a_resize_begins),
+    ("commit_cost_size_as_a_subsurface_goes", commit_cost::size_as_a_subsurface_goes),
+    ("commit_cost_size_of_what_is_behind_a_minimized_window", commit_cost::size_of_what_is_behind_a_minimized_window),
     ("pointer_order_subsurface_below_its_parent", pointer_order::subsurface_below_its_parent),
     ("pointer_order_subsurface_above_its_parent", pointer_order::subsurface_above_its_parent),
     ("look_under_pointer_when_the_role_is_destroyed", look_under::when_the_role_is_destroyed),

@@ -36,9 +36,9 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial, Size, Transform, SERIAL_COUNTER};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    add_pre_commit_hook, get_parent, is_sync_subsurface, send_surface_state, with_states, with_surface_tree_upward,
-    Cacheable, CompositorClientState, CompositorHandler, CompositorState, RectangleKind, SurfaceAttributes,
-    SurfaceData, TraversalAction,
+    add_pre_commit_hook, get_parent, get_role, is_sync_subsurface, send_surface_state, with_states,
+    with_surface_tree_upward, Cacheable, CompositorClientState, CompositorHandler, CompositorState, RectangleKind,
+    SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
@@ -56,8 +56,9 @@ use smithay::wayland::selection::primary_selection::{
 use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ShellClient, SurfaceCachedState, ToplevelSurface, XdgShellHandler, XdgShellState,
-    XdgToplevelSurfaceData, XdgToplevelSurfaceRoleAttributes,
+    PopupSurface, PositionerState, ShellClient, SurfaceCachedState, ToplevelSurface, XdgPopupSurfaceData,
+    XdgPopupSurfaceRoleAttributes, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
+    XdgToplevelSurfaceRoleAttributes, XDG_POPUP_ROLE,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
@@ -800,9 +801,14 @@ pub struct State {
     /// The toplevels with surfaces that may count differently now for the size of their window, see
     /// [`State::measure_again`].
     to_measure: HashSet<u32>,
-    /// The clients that have destroyed a surface or taken one out of its window, see
-    /// [`State::measure_after_removal`].
+    /// The toplevels in which subsurfaces have committed since they were measured, see
+    /// [`State::measure_noted`].
+    unmeasured: HashSet<u32>,
+    /// The same for the clients that have destroyed a surface or taken one out of its window.
     removed_from: HashSet<ClientId>,
+    /// How many subsurfaces were looked at to measure windows.
+    #[cfg(test)]
+    looked_at: std::cell::Cell<usize>,
     /// There is more room for shm buffers than there was.
     shm_freed: bool,
     /// How much memory the buffers on the GPU may take, at four bytes per pixel.
@@ -966,7 +972,10 @@ impl State {
             refused: HashMap::new(),
             unshown: HashSet::new(),
             to_measure: HashSet::new(),
+            unmeasured: HashSet::new(),
             removed_from: HashSet::new(),
+            #[cfg(test)]
+            looked_at: Default::default(),
             shm_freed: false,
             gpu_memory_limit: crate::gpu::DEFAULT_GPU_MEMORY_LIMIT,
             gpu_freed: false,
@@ -1009,14 +1018,75 @@ impl State {
         self.toplevels.iter().find(|t| *t.surface() == root).map(|t| t.id)
     }
 
-    /// Measures the window a surface is in anew, if that is a toplevel. Without a window geometry it
-    /// is as large as all of its surfaces, and desynchronized ones move and change without a commit of
-    /// the window. Those that are not shown are left out, see [`State::counts`].
+    /// The same for what is asked with every commit and for every surface that is converted:
+    /// `PopupManager::find_popup()` copies the list of all popups of all clients. This also finds the
+    /// toplevel of a popup that was closed and that its client has not destroyed yet.
+    fn toplevel_around(&self, surface: &WlSurface) -> Option<u32> {
+        let mut root = root_surface(surface);
+        // This ends: `popups::check_new()` lets no popup be in itself.
+        while get_role(&root) == Some(XDG_POPUP_ROLE) {
+            // One that is destroyed has none.
+            root = with_popup_data(&root, |popup| popup.parent.clone()).flatten()?;
+        }
+        self.toplevels.iter().find(|t| *t.surface() == root).map(|t| t.id)
+    }
+
+    /// Has the window a surface is in measured anew, if that is a toplevel. Without a window geometry
+    /// it is as large as all of its surfaces, and desynchronized ones move and change without a commit
+    /// of the window. Those that are not shown are left out, see [`State::counts`].
+    ///
+    /// For the window itself this is done at once, as `keep_size()` goes by the size. A subsurface only
+    /// has it noted: all surfaces are looked at, and all of them can commit in one turn.
+    /// [`State::measure_noted`] has to come before anything else asks for the size.
     pub fn update_bounds(&mut self, surface: &WlSurface) {
         let root = root_surface(surface);
         let Some(index) = self.toplevels.iter().position(|t| *t.surface() == root) else { return };
-        let bounds = crate::popup_order::counted_bounds(&root, |surface, states| self.counts(surface, states));
+        if root == *surface {
+            self.measure(index);
+        } else {
+            self.unmeasured.insert(self.toplevels[index].id);
+        }
+    }
+
+    fn measure(&mut self, index: usize) {
+        let entry = &self.toplevels[index];
+        self.unmeasured.remove(&entry.id);
+        let bounds = crate::popup_order::counted_bounds(entry.surface(), |surface, states| {
+            #[cfg(test)]
+            self.looked_at.set(self.looked_at.get() + 1);
+            self.counts(surface, states)
+        });
         self.toplevels[index].window.set_bounds(bounds);
+    }
+
+    /// Measures the windows once each in which subsurfaces have committed since, and those of the
+    /// clients that have destroyed a surface or a subsurface. Which window that was in cannot be told
+    /// anymore. The client has changed the size itself, so unlike in `measure_again()` it is left to
+    /// `keep_size()` to see that with the next commit of the window.
+    ///
+    /// `refresh()` and `before_rendering()` do this before they look at anything. A request handler
+    /// that goes by the size or the place of a window has to call it, too.
+    #[allow(clippy::mutable_key_type)] // neither the hash nor `==` of an id read what can change
+    fn measure_noted(&mut self) {
+        let (noted, clients) = (std::mem::take(&mut self.unmeasured), std::mem::take(&mut self.removed_from));
+        if noted.is_empty() && clients.is_empty() {
+            return;
+        }
+        for index in 0..self.toplevels.len() {
+            let entry = &self.toplevels[index];
+            let id = entry.id;
+            let is_of_them = || entry.surface().client().is_some_and(|client| clients.contains(&client.id()));
+            if !noted.contains(&id) && !is_of_them() {
+                continue;
+            }
+            let before = entry.window.geometry();
+            self.measure(index);
+            if self.toplevels[index].window.geometry() != before {
+                self.dirty.insert(id);
+                // The pointer is told relative to where the window begins.
+                self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
+            }
+        }
     }
 
     /// Whether a subsurface counts for the size of its window or popup, and for where that begins:
@@ -1084,28 +1154,6 @@ impl State {
     /// one of its windows smaller without a commit.
     pub fn surface_removed(&mut self, client: ClientId) {
         self.removed_from.insert(client);
-    }
-
-    /// Measures the windows of the clients that have destroyed a surface or a subsurface. Which
-    /// window that was in cannot be told anymore. The client has changed the size itself, so unlike
-    /// in `measure_again()` it is left to `keep_size()` to see that with the next commit.
-    #[allow(clippy::mutable_key_type)] // neither the hash nor `==` of an id read what can change
-    fn measure_after_removal(&mut self) {
-        let clients = std::mem::take(&mut self.removed_from);
-        if clients.is_empty() {
-            return;
-        }
-        let is_of_them = |surface: &WlSurface| surface.client().is_some_and(|client| clients.contains(&client.id()));
-        let windows = self.toplevels.iter().filter(|entry| is_of_them(entry.surface()));
-        let windows: Vec<_> = windows.map(|t| (t.id, t.surface().clone(), t.window.geometry())).collect();
-        for (id, surface, before) in windows {
-            self.update_bounds(&surface);
-            if self.entry(id).is_some_and(|entry| entry.window.geometry() != before) {
-                self.dirty.insert(id);
-                // The pointer is told relative to where the window begins.
-                self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
-            }
-        }
     }
 
     /// Measures again what was just converted or got its texture, and has the sizes that clients are
@@ -1317,7 +1365,8 @@ impl State {
     fn send_scale(&self, surface: &WlSurface) {
         let scale = self.scale;
         // A surface that lost its role can still be committed, but is not on the output.
-        let on_output = self.toplevel_of(surface).is_some() || self.is_cursor(surface) || self.is_drag_icon(surface);
+        let on_output =
+            self.toplevel_around(surface).is_some() || self.is_cursor(surface) || self.is_drag_icon(surface);
         // SDL 2 takes a window that enters before it has content for one that is full screen
         // already, and does not ask for that. GTK 3 then drops a size it was about to take and
         // opens at 200x200; going by traces, it takes the early enter for a configure.
@@ -1446,6 +1495,7 @@ impl State {
     pub fn refresh(&mut self) {
         // Before anything looks at what the surfaces show.
         self.apply_released();
+        self.measure_noted();
         // Before anything else asks for the pointer.
         self.end_what_lost_its_source();
         self.popups.cleanup();
@@ -1974,8 +2024,6 @@ impl State {
     /// Converts the buffers of the surfaces that were committed into images. smithay releases
     /// a buffer when a commit replaces it, so those that are converted are still held.
     fn convert_committed(&mut self) {
-        // As with a commit, before it is known what comes of the buffers.
-        self.measure_after_removal();
         let (surfaces, known) = &mut self.committed;
         let mut surfaces = std::mem::take(surfaces);
         surfaces.retain(|surface| known.remove(&surface.id()));
@@ -2010,7 +2058,7 @@ impl State {
         let (mut due, mut served) = (Vec::new(), HashSet::new());
         for surface in surfaces {
             let newer = self.newer_picture(&surface);
-            let id = self.toplevel_of(&surface).filter(|_| newer.is_some());
+            let id = self.toplevel_around(&surface).filter(|_| newer.is_some());
             let Some(entry) = self.toplevels.iter_mut().find(|t| t.minimized && Some(t.id) == id) else {
                 due.push(surface);
                 continue;
@@ -2251,7 +2299,7 @@ impl State {
             return;
         }
         // Also if it was not shown before either: it may have counted until now.
-        let toplevel = self.toplevel_of(surface);
+        let toplevel = self.toplevel_around(surface);
         self.to_measure.extend(toplevel);
         if was_shown != is_shown {
             self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| toplevel == Some(over));
@@ -2353,6 +2401,7 @@ impl State {
         // What clients have drawn just now belongs into the frame, and decides which textures
         // of buffers that are gone are still needed.
         self.apply_released();
+        self.measure_noted();
         self.convert_committed();
         // Including those the clients destroyed just now, which make room for new ones. Their
         // textures only go after the frame: the images that are replaced below still borrow
@@ -3979,6 +4028,8 @@ impl State {
     /// A drag that began with the press goes on, and needs its release.
     fn end_pointer_use(&mut self, id: u32) {
         let Some(pointer) = self.seat.get_pointer() else { return };
+        // What is behind the toplevel may be looked up, which goes by the sizes of windows.
+        self.measure_noted();
         // A press where the toplevel takes no input was given to nobody, but its item got it all the same.
         let is_untold = self.pressed_toplevel.is_none()
             && self.pointer_over.is_some_and(|(over, ..)| over == id)
@@ -4063,6 +4114,7 @@ impl State {
     /// could go out with, it is sent here: the client asked for what is the case already, or it
     /// asked for a change (`waiting`) and the UI takes that back.
     fn set_toplevel_state(&mut self, id: u32, which: xdg_toplevel::State, on: bool, send: bool) {
+        self.measure_noted();
         let output_size = self.output_size;
         let Some(entry) = self.toplevels.iter_mut().find(|t| t.id == id) else { return };
         let told = |entry: &ToplevelEntry| (entry.maximized, entry.fullscreen, entry.told_size());
@@ -4299,6 +4351,11 @@ fn send_configure(toplevel: &ToplevelSurface, output_size: (i32, i32)) {
     });
 }
 
+/// What smithay knows about a surface as a popup, if it is one or was.
+fn with_popup_data<T>(surface: &WlSurface, f: impl FnOnce(&XdgPopupSurfaceRoleAttributes) -> T) -> Option<T> {
+    with_states(surface, |states| states.data_map.get::<XdgPopupSurfaceData>().map(|data| f(&data.lock().unwrap())))
+}
+
 fn root_surface(surface: &WlSurface) -> WlSurface {
     let mut root = surface.clone();
     while let Some(parent) = get_parent(&root) {
@@ -4372,15 +4429,15 @@ impl CompositorHandler for State {
                 entry.follow_settling(self.start.elapsed());
                 entry.keep_size();
             }
-        } else if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
-            if !popup.is_initial_configure_sent() {
+        } else if with_popup_data(surface, |popup| popup.initial_configure_sent) == Some(false) {
+            if let Some(PopupKind::Xdg(popup)) = self.popups.find_popup(surface) {
                 // Fails only if the popup is gone already.
                 let _ = popup.send_configure();
                 limit_configures(&self.display_handle, surface);
             }
         }
 
-        if let Some(id) = self.toplevel_of(surface) {
+        if let Some(id) = self.toplevel_around(surface) {
             self.dirty.insert(id);
             // Subsurfaces, the window geometry or input regions may be different now.
             self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| over == id);
@@ -4655,6 +4712,7 @@ impl XdgShellHandler for State {
         if !self.has_press(&surface) || edges == 0 || self.resize.is_some() {
             return;
         }
+        self.measure_noted();
         let Some(entry) = self.toplevels.iter_mut().find(|t| *t.toplevel() == surface) else { return };
         entry.resize_edges = edges;
         entry.resize_settling = None;
@@ -4853,6 +4911,11 @@ mod gpu_part_tests;
 #[cfg(test)]
 #[path = "nv12_shm_tests.rs"]
 mod nv12_shm_tests;
+
+/// How much work it is to measure windows.
+#[cfg(test)]
+#[path = "measure_tests.rs"]
+mod measure_tests;
 
 /// What only shows in here: no client and no UI can tell that the image of a surface that is gone
 /// is kept, as it does not count towards the memory limit anymore.
