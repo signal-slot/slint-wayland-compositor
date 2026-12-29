@@ -996,6 +996,11 @@ impl GpuImporter {
         let stands_in = *id != buffer.id();
 
         if let Some(dmabuf) = get_dmabuf(buffer).ok().filter(|_| !stands_in) {
+            if !self.dmabuf_images.contains_key(id) {
+                // Made for another importer: the images went with that when Slint stopped to render.
+                let images = self.check_dmabuf(dmabuf).ok()?;
+                self.register_dmabuf(id.clone(), images, dmabuf);
+            }
             let (size, y_inverted) = (dmabuf.size(), dmabuf.y_inverted());
             let images = *self.dmabuf_images.get(id)?;
             return match images {

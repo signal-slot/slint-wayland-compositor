@@ -235,8 +235,9 @@ pub enum Event {
     /// A toplevel with this id is gone: it was closed, or it has nothing to show anymore,
     /// because the client took its content away, its buffer is refused, or Slint stopped
     /// rendering and what its window showed was on the GPU. In the latter cases it can appear
-    /// again, with the same id. One whose content was taken away or refused is not the active one
-    /// anymore: the one used before it is, if there is one.
+    /// again, with the same id, after Slint stopped rendering also without its client doing
+    /// anything. It is not the active one anymore, also when it appears again: the one used
+    /// before it is, if there is one.
     ToplevelRemoved(u32),
     /// The pointer is to look different while it is over a toplevel. While a client drags
     /// something with a data source, this tells whether it can be dropped where it is: the
@@ -1739,8 +1740,9 @@ impl Compositor {
     /// all toplevels there are. The component bound before shows none from then on, and the
     /// other properties of its global stay what they were.
     ///
-    /// Buffers on the GPU belong to one window: after a call for another one, clients can hand
-    /// them over again once Slint has rendered that. With Mesa before 26.2.4 they may have to
+    /// Buffers on the GPU belong to one window: after a call for another one, toplevels that show
+    /// one are gone until Slint renders that, which is also when clients can hand over new ones.
+    /// They are not active when they come back. With Mesa before 26.2.4 clients may have to
     /// use shared memory if another window of the application was created before the first one
     /// that is bound has rendered, as Mesa then does not tell which GPU it is.
     ///
