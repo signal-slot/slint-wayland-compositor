@@ -700,11 +700,14 @@ fn add_client(state: &mut State, stream: UnixStream, data: ClientState) -> std::
     let connection = stream.as_raw_fd();
     state.add_client(stream, data).inspect_err(|error| {
         // SAFETY: this takes any number. The descriptor is still open: libwayland-server does
-        // not close it, and the Rust backend keeps the stream.
+        // not close it, and the Rust backend keeps the stream until it dispatches again.
         unsafe { libc::shutdown(connection, libc::SHUT_RDWR) };
-        // Only libwayland-server fails for want of descriptors, so nothing else closes this one.
-        if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
-            // SAFETY: as above, it is open and nothing owns it.
+        // Another crate can have the backend use libwayland-server without our feature. Only
+        // that fails for want of descriptors, so such an error tells as well.
+        if cfg!(feature = "bind-wayland-display") || matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) {
+            // SAFETY: this is libwayland-server, see above, for which wayland-backend 0.3.17 gave
+            // up the stream. `wl_client_create()` closes only its own duplicate, whatever it
+            // fails for, so the descriptor is open and nothing owns it.
             unsafe { libc::close(connection) };
         }
     })
@@ -1040,7 +1043,9 @@ impl Compositor {
         command.args(arguments).env("WAYLAND_SOCKET", fd.to_string());
         // The descriptor is closed when a program is started, like all others. Changing that
         // in the new process keeps it from programs that are started at the same time.
-        // SAFETY: fcntl() is among what may be called between fork and exec.
+        // SAFETY: fcntl() is among what may be called between fork and exec, and the closure
+        // allocates nothing. The descriptor is that of `theirs`, which is open until this
+        // function returns, and the command runs before that.
         unsafe {
             command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
                 -1 => Err(std::io::Error::last_os_error()),
@@ -1804,7 +1809,8 @@ impl Compositor {
             if is_setup {
                 inner.needs_setup.set(false);
                 if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
-                    // SAFETY: Slint invokes the notifier with its context being current.
+                    // SAFETY: Slint's context is current here and in `BeforeRendering`, and the
+                    // function it passes resolves the functions of that context.
                     inner.with_deferred(|state| unsafe { state.rendering_setup(get_proc_address) });
                 }
             }
@@ -2023,7 +2029,62 @@ impl Compositor {
 
 #[cfg(test)]
 mod tests {
-    use super::CursorNudge;
+    #[cfg(feature = "bind-wayland-display")]
+    use std::fs::File;
+    #[cfg(feature = "bind-wayland-display")]
+    use std::io::Read as _;
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    use smithay::reexports::wayland_server::Display;
+
+    use super::{add_client, ClientState, CursorNudge, State};
+
+    /// How many descriptors of this process are for the memfd of a name.
+    fn open_descriptors(name: &str) -> usize {
+        let files = std::fs::read_dir("/proc/self/fd").unwrap();
+        let links = files.filter_map(|file| std::fs::read_link(file.ok()?.path()).ok());
+        links.filter(|link| link.to_string_lossy().contains(name)).count()
+    }
+
+    /// epoll takes no memfd, and fails the same way for a socket when the user may not watch any
+    /// more. The error is another one, but none that is about a lack of descriptors either.
+    #[test]
+    fn refused_connection_is_closed_once() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        // SAFETY: the name is a C string, and the descriptor is owned right away.
+        let file = unsafe {
+            let file = libc::memfd_create(c"refused-connection".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(file >= 0, "memfd_create failed");
+            OwnedFd::from_raw_fd(file)
+        };
+        let error = add_client(&mut state, UnixStream::from(file), ClientState::default()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        // The Rust backend still owns the stream, and it is not ours to close.
+        let owned = if cfg!(feature = "bind-wayland-display") { 0 } else { 1 };
+        assert_eq!(open_descriptors("refused-connection"), owned);
+        drop((state, display));
+        assert_eq!(open_descriptors("refused-connection"), 0);
+    }
+
+    /// libwayland-server watches a pipe, and fails when it asks who is at the other end.
+    #[cfg(feature = "bind-wayland-display")]
+    #[test]
+    fn connection_refused_after_it_was_watched_is_closed() {
+        let display = Display::<State>::new().unwrap();
+        let mut state = State::new(display.handle());
+        let mut ends = [0; 2];
+        // SAFETY: the pointer is to two ints that live for the call.
+        assert_eq!(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }, 0);
+        // SAFETY: both were just made, and nothing else owns them.
+        let [mut read, write] = ends.map(|end| File::from(unsafe { OwnedFd::from_raw_fd(end) }));
+        let stream = UnixStream::from(OwnedFd::from(write));
+        let error = add_client(&mut state, stream, ClientState::default()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTSOCK));
+        // The end of the file, which comes once nobody has the other end. Before, it would block.
+        assert_eq!(read.read(&mut [0]).unwrap(), 0);
+    }
 
     #[test]
     fn motion_that_panics_is_over() {
