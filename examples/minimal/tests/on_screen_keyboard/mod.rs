@@ -295,9 +295,8 @@ fn overlapping_taps() {
     }
 }
 
-/// Nothing tells the keyboard that the fingers are gone, and the next one has the same id. One
-/// tap on the very key of the first finger is taken for it and types nothing. That is left as it
-/// is: what would end it types a letter twice for fingers that rest (`overlapping_taps()`).
+/// The next finger has the same id, and is on the key beside the first one. More cases are in
+/// `quick_tap_after_cancelled_touches()`.
 fn tap_after_cancelled_touches() {
     let typing = Typing::new();
     let touch = |finger, phase, key| typing.fixture.touch(finger, phase, typing.key(key));
@@ -312,6 +311,143 @@ fn tap_after_cancelled_touches() {
     assert_eq!(typing.calls.take(), text("s"));
 }
 
+/// Where the second finger is while the first one is on a key: on the next key, on one far from it, on a window
+/// and beside the windows.
+fn second_places(typing: &Typing) -> [(&'static str, (f32, f32)); 4] {
+    [("s", typing.key("s")), ("l", typing.key("l")), ("a window", (300.0, 300.0)), ("the background", (1270.0, 10.0))]
+}
+
+/// How far the second finger moves. Slint takes the larger ones for a gesture.
+const SLIPS: [(f32, f32); 4] = [(0.0, 0.0), (15.0, 0.0), (30.0, 0.0), (0.0, 30.0)];
+
+/// A finger that rests on its key while another one comes, slips and goes acts once, however long that takes.
+fn resting_finger_acts_once() {
+    let typing = Typing::new();
+    let fixture = &typing.fixture;
+    let mut wrong = Vec::new();
+    for (what, (x, y)) in second_places(&typing) {
+        for slip in SLIPS {
+            for rest in [Duration::from_millis(100), Duration::from_secs(10)] {
+                // Up to the next row, to the gap below that key, or not at all.
+                for slide in [0.0, 23.0, 46.0] {
+                    for (label, expected) in
+                        [("a", text("a")), ("Shift", vec![]), ("Backspace", pressed_key(Key::Backspace))]
+                    {
+                        let first = typing.key(label);
+                        let slid = (first.0, first.1 - slide);
+                        fixture.touch(0, Started, first);
+                        fixture.touch(0, Moved, slid);
+                        fixture.touch(1, Started, (x, y));
+                        fixture.touch(1, Moved, (x + slip.0, y + slip.1));
+                        mock_elapsed_time(rest);
+                        fixture.touch(1, Ended, (x + slip.0, y + slip.1));
+                        mock_elapsed_time(rest);
+                        fixture.touch(0, Ended, slid);
+                        // What the second finger does to the window is not for this test.
+                        let mut calls = typing.calls.take();
+                        calls.retain(|call| !matches!(call, Call::PointerButton | Call::Activate(_)));
+                        let shifted = typing.rows()[0][0] == "Q";
+                        if calls != expected || shifted != (label == "Shift") {
+                            wrong.push(format!(
+                                "{label}, slid {slide}, second finger on {what}, slip {slip:?}, {rest:?}: {calls:?}, shifted: {shifted}"
+                            ));
+                        }
+                        if shifted {
+                            typing.tap("Shift");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The system takes touches away, as from a palm. Slint only has the pointer leave then, and the next finger has
+/// the same id. Its tap counts, however soon it comes.
+fn quick_tap_after_cancelled_touches() {
+    let typing = Typing::new();
+    let fixture = &typing.fixture;
+    let edge = (typing.key("a").0 + typing.key("s").0) / 2.0;
+    let mut wrong = Vec::new();
+    for (what, (x, y)) in second_places(&typing) {
+        for slip in SLIPS {
+            // A finger that is not taken away is lifted afterwards.
+            for cancelled in [&[0, 1][..], &[1, 0], &[0], &[1]] {
+                for pause in [0, 500, 2000] {
+                    let lose = |first: (f32, f32)| {
+                        let places = [first, (x + slip.0, y + slip.1)];
+                        fixture.touch(0, Started, first);
+                        fixture.touch(1, Started, (x, y));
+                        fixture.touch(1, Moved, places[1]);
+                        for finger in cancelled {
+                            fixture.touch(*finger, Cancelled, places[*finger as usize]);
+                        }
+                        for finger in [0, 1].iter().filter(|finger| !cancelled.contains(finger)) {
+                            fixture.touch(*finger, Ended, places[*finger as usize]);
+                        }
+                        mock_elapsed_time(Duration::from_millis(pause));
+                        typing.calls.take()
+                    };
+                    let tap = |place: (f32, f32)| {
+                        fixture.touch(0, Started, place);
+                        fixture.touch(0, Ended, place);
+                        typing.calls.take()
+                    };
+                    let mut check = |key: &str, right: bool| {
+                        if !right {
+                            wrong.push(format!(
+                                "{key}, second finger on {what}, slip {slip:?}, {cancelled:?} cancelled, {pause} ms"
+                            ));
+                        }
+                    };
+                    for (label, expected) in [("a", text("a")), ("Backspace", pressed_key(Key::Backspace))] {
+                        let key = typing.key(label);
+                        check(&format!("{label} itself"), lose(key) == expected);
+                        check(label, tap(key) == expected);
+                    }
+                    // Close to where the finger was, but on the next key.
+                    let y = typing.key("a").1;
+                    lose((edge - 10.0, y));
+                    check("s after a", tap((edge + 10.0, y)) == text("s"));
+                    // The second tap takes Shift back.
+                    lose(typing.key("Shift"));
+                    check("Shift itself", typing.rows()[0][0] == "Q");
+                    tap(typing.key("Shift"));
+                    check("Shift", typing.rows()[0][0] == "q");
+                    if typing.rows()[0][0] == "Q" {
+                        tap(typing.key("Shift"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Two fingers that slip, one on a key and one on a window: Slint can move the pointer to between them when that
+/// is over, as a mouse would. The window hears nothing of it, and gets the next tap whole.
+fn slipping_fingers_move_no_pointer() {
+    let typing = Typing::new();
+    let fixture = &typing.fixture;
+    let (key, window, slipped) = (typing.key("a"), (300.0, 300.0), (300.0, 330.0));
+    for (phase, cancelled) in [(Ended, false), (Cancelled, true)] {
+        fixture.pointed.borrow_mut().clear();
+        fixture.touch(0, Started, key);
+        fixture.touch(1, Started, window);
+        fixture.touch(1, Moved, slipped);
+        fixture.touch(1, phase, slipped);
+        fixture.touch(0, Ended, key);
+        assert_eq!(*fixture.pointed.borrow(), [], "cancelled: {cancelled}");
+        assert_eq!(typing.calls.take(), text("a"), "cancelled: {cancelled}");
+        fixture.touch(0, Started, window);
+        fixture.touch(0, Ended, window);
+        assert_eq!(fixture.pointed.borrow().last(), Some(&1), "cancelled: {cancelled}");
+        let buttons = typing.calls.take().into_iter().filter(|call| *call == Call::PointerButton).count();
+        assert_eq!(buttons, 2, "cancelled: {cancelled}");
+    }
+}
+
 pub const TESTS: &[(&str, fn())] = &[
     ("keyboard_comes_with_a_text_field", comes_with_a_text_field),
     ("keyboard_page_goes_by_the_purpose", page_goes_by_the_purpose),
@@ -319,6 +455,9 @@ pub const TESTS: &[(&str, fn())] = &[
     ("keyboard_shift_is_for_one_letter", shift_is_for_one_letter),
     ("keyboard_keys_act_when_they_are_pressed", keys_act_when_they_are_pressed),
     ("keyboard_taps_do_not_reach_the_windows", taps_do_not_reach_the_windows),
+    ("keyboard_resting_finger_acts_once", resting_finger_acts_once),
+    ("keyboard_quick_tap_after_cancelled_touches", quick_tap_after_cancelled_touches),
+    ("keyboard_slipping_fingers_move_no_pointer", slipping_fingers_move_no_pointer),
     ("keyboard_overlapping_taps", overlapping_taps),
     ("keyboard_tap_after_cancelled_touches", tap_after_cancelled_touches),
 ];

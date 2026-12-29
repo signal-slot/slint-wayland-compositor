@@ -21,6 +21,7 @@ export global Fingers {
         // another key, is a new one.
         let known = root.held != 0 && finger == root.held && abs(x - root.held-x) < 40px && abs(y - root.held-y) < 40px;
         root.held = 0;
+        root.gesture = false;
         root.down = finger;
         return !known;
     }
@@ -34,6 +35,48 @@ export global Fingers {
     public function forget() {
         root.held = 0;
     }
+
+    // Two fingers slip, for Slint a gesture, which takes the hover from the keys. Until the next press,
+    // which Slint makes up when one of the two is lifted.
+    property <bool> gesture;
+    public function gesture-started() {
+        root.gesture = true;
+    }
+    // When the system takes touches away, as from a palm, Slint only has the pointer leave. What was held is
+    // no finger anymore, or its next tap would be taken for the one from before.
+    public function hover-lost() {
+        if !root.gesture {
+            root.forget();
+        }
+    }
+}
+
+// Tells Fingers about gestures, which nothing else here uses. Goes above everything else in the window, draws
+// nothing and lets everything else through.
+export component GestureWatch inherits Rectangle {
+    property <bool> over;
+
+    ScaleRotateGestureHandler {
+        started => {
+            Fingers.gesture-started();
+        }
+        ended => {
+            root.over = true;
+        }
+        cancelled => {
+            root.over = true;
+            Fingers.forget();
+        }
+    }
+
+    // After such a gesture Slint 1.19 moves the pointer to between the fingers, as a mouse would. This takes
+    // that one event, which is not for a window there.
+    TouchArea {
+        enabled: root.over;
+        pointer-event => {
+            root.over = false;
+        }
+    }
 }
 
 // Tells Fingers what happens to it, wherever that is on the keyboard.
@@ -41,6 +84,12 @@ component KeyArea inherits TouchArea {
     // A new finger, or the mouse, is on it.
     callback tapped;
 
+    changed has-hover => {
+        // Not when the finger slid off before the second one came: it is still down then.
+        if !self.has-hover && self.mouse-x >= 0 && self.mouse-x < self.width && self.mouse-y >= 0 && self.mouse-y < self.height {
+            Fingers.hover-lost();
+        }
+    }
     pointer-event(event) => {
         if event.button != PointerEventButton.left {
             return;
