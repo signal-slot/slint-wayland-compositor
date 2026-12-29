@@ -10,11 +10,12 @@
 //! the signal ends the compositor, so pools for which that would fail are refused.
 
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
 
-/// Whether no client can keep the compositor waiting with this file. Nothing here asks the
-/// filesystem, as `fstat()`, `fstatfs()` and `lseek()` do. A number that is not open is not safe.
+/// Whether no client can keep the compositor waiting with this file. Nothing here asks a
+/// filesystem in user space, as `fstat()`, `fstatfs()` and `lseek()` do. A number that is not open
+/// is not safe.
 pub fn is_safe(file: impl AsRawFd) -> bool {
     // Only files in memory have seals: those of `memfd_create()`, and those in a tmpfs.
     // SAFETY: a plain system call that changes nothing, and fails for a descriptor that is closed.
@@ -22,19 +23,128 @@ pub fn is_safe(file: impl AsRawFd) -> bool {
         return true;
     }
     let fdinfo = std::fs::read(format!("/proc/self/fdinfo/{}", file.as_raw_fd()));
-    let mountinfo = std::fs::read("/proc/self/mountinfo");
-    let (Ok(fdinfo), Ok(mountinfo)) = (fdinfo, mountinfo) else { return false };
-    is_on_safe_mount(&String::from_utf8_lossy(&fdinfo), &String::from_utf8_lossy(&mountinfo))
+    let mountinfo = match std::fs::read("/proc/self/mountinfo") {
+        Ok(mountinfo) => mountinfo,
+        Err(error) => {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                report!(
+                    "slint-wayland-compositor: cannot read /proc/self/mountinfo ({error}), so clients that have \
+                     their shared memory in files on a disk are disconnected"
+                );
+            });
+            return false;
+        }
+    };
+    let Ok(fdinfo) = fdinfo else { return false };
+    let mountinfo = String::from_utf8_lossy(&mountinfo);
+    // A mount that is not listed was made in another namespace, as that of a container or a
+    // sandbox, where users may put anything on top of their FUSE.
+    is_on_safe_mount(&String::from_utf8_lossy(&fdinfo), &mountinfo)
+        .unwrap_or_else(|| is_on_safe_device(file.as_raw_fd(), &mountinfo))
 }
 
-/// Takes what /proc says about a descriptor and about the mounts. A mount that is not among them
-/// was made in another namespace, where users may put anything on top of their FUSE.
-fn is_on_safe_mount(fdinfo: &str, mountinfo: &str) -> bool {
-    let Some(id) = fdinfo.lines().find_map(|line| line.strip_prefix("mnt_id:")).map(str::trim) else { return false };
-    let mount = mountinfo.lines().find(|line| line.split(' ').next() == Some(id));
-    let kind = mount.and_then(|line| line.split_once(" - ")).and_then(|(_, rest)| rest.split(' ').next());
-    // Also `fuseblk` and those with a name of their own, like `fuse.sshfs`.
-    kind.is_some_and(|kind| !kind.starts_with("fuse"))
+/// Whether a filesystem of this kind is one in user space: also `fuseblk` and those with a name of
+/// their own, like `fuse.sshfs`.
+fn is_in_user_space(kind: &str) -> bool {
+    kind.starts_with("fuse")
+}
+
+/// Takes what /proc says about a descriptor and about the mounts. `None` for a mount that is not
+/// among them.
+fn is_on_safe_mount(fdinfo: &str, mountinfo: &str) -> Option<bool> {
+    let Some(id) = fdinfo.lines().find_map(|line| line.strip_prefix("mnt_id:")).map(str::trim) else {
+        return Some(false);
+    };
+    let mount = mountinfo.lines().find(|line| line.split(' ').next() == Some(id))?;
+    let kind = mount.split_once(" - ").and_then(|(_, rest)| rest.split(' ').next());
+    Some(kind.is_some_and(|kind| !is_in_user_space(kind)))
+}
+
+/// `OVERLAYFS_SUPER_MAGIC`
+const OVERLAY: u32 = 0x794c_7630;
+
+/// The oldest kernel on which a file of a mount that is not listed is looked at, as (major, minor).
+///
+/// What [`is_on_safe_device()`] relies on is older, but was not looked up release by release: FUSE
+/// answers `statx()` with `AT_STATX_DONT_SYNC` from what the kernel has since 4.20 and asked its
+/// server before, and an overlay tells a device number of its own for all of its files since 5.7,
+/// where it told that of the filesystem of its upper layer before.
+const DEVICES_SINCE: (u32, u32) = (5, 10);
+
+/// For a regular file of a mount of another namespace: whether the filesystem it is on is mounted
+/// here as well, and is none in user space.
+///
+/// It is found by its device number. The file is open, so the number is taken while this runs: of
+/// the filesystem itself, of a subvolume of btrfs or of a layer of an overlay. The latter two are
+/// numbers that no mount has, here or elsewhere, so such files stay refused, like those of an
+/// overlay that is not mounted here, whatever its layers are.
+fn is_on_safe_device(file: RawFd, mountinfo: &str) -> bool {
+    if !kernel_has(DEVICES_SINCE) {
+        return false;
+    }
+    // SAFETY: all of `statx` are integers.
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    // With `AT_STATX_DONT_SYNC`, and nothing asked for, FUSE answers with what the kernel has and
+    // does not ask its server, also below an overlay, which passes the flag on.
+    let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
+    // SAFETY: the path is a string with its terminator, and `stat` has room for the answer.
+    if unsafe { libc::statx(file, c"".as_ptr(), flags, 0, &raw mut stat) } != 0 {
+        return false;
+    }
+    // Nothing but files: a device, for one, is not where its node is.
+    let is_file = stat.stx_mask & libc::STATX_TYPE != 0 && u32::from(stat.stx_mode) & libc::S_IFMT == libc::S_IFREG;
+    let device = format!("{}:{}", stat.stx_dev_major, stat.stx_dev_minor);
+    let Some(kinds) = kinds_of_device(&device, mountinfo).filter(|_| is_file) else { return false };
+    if kinds.iter().any(|kind| is_in_user_space(kind)) {
+        return false;
+    }
+    // The filesystem is one of this namespace now, and is asked like for a file of a listed mount.
+    // An overlay that told the device of another filesystem, as before 5.7, is refused: a file
+    // that was opened before it was copied to the upper layer still reads the lower one.
+    // SAFETY: a structure of plain numbers, which the call fills in. It lives for the call.
+    let is_overlay = unsafe {
+        let mut about: libc::statfs64 = std::mem::zeroed();
+        if libc::fstatfs64(file, &raw mut about) != 0 {
+            return false;
+        }
+        // The type of the field depends on the target.
+        about.f_type as u32 == OVERLAY
+    };
+    kinds.iter().all(|kind| (*kind == "overlay") == is_overlay)
+}
+
+/// The kinds of the filesystems that are mounted from a device (`major:minor`), one for each of
+/// its mounts, or `None` if it has none or a line cannot be read.
+fn kinds_of_device<'a>(device: &str, mountinfo: &'a str) -> Option<Vec<&'a str>> {
+    let mounts = mountinfo.lines().filter(|line| line.split(' ').nth(2) == Some(device));
+    let kinds: Option<Vec<_>> = mounts.map(|line| line.split_once(" - ")?.1.split(' ').next()).collect();
+    kinds.filter(|kinds| !kinds.is_empty())
+}
+
+/// Whether the kernel is at least of this release.
+fn kernel_has(release: (u32, u32)) -> bool {
+    static RUNNING: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    let running = RUNNING.get_or_init(|| {
+        // SAFETY: all of `utsname` are arrays of characters, which the call fills with strings
+        // that have their terminators.
+        let name = unsafe {
+            let mut name: libc::utsname = std::mem::zeroed();
+            if libc::uname(&raw mut name) != 0 {
+                return None;
+            }
+            std::ffi::CStr::from_ptr(name.release.as_ptr()).to_string_lossy().into_owned()
+        };
+        release_of(&name)
+    });
+    running.is_some_and(|running| running >= release)
+}
+
+/// The first two numbers of the release a kernel names, like `6.8.0-31-generic` or `6.12-rc1`.
+fn release_of(name: &str) -> Option<(u32, u32)> {
+    let number = |part: &str| part[..part.find(|c: char| !c.is_ascii_digit()).unwrap_or(part.len())].parse().ok();
+    let (major, rest) = name.split_once('.')?;
+    Some((major.parse().ok()?, number(rest)?))
 }
 
 /// Whether smithay could put memory in the place of a pool of this size. Only for a file that
@@ -135,10 +245,73 @@ mod tests {
                       41 22 0:36 / /mnt/c rw - fuse c rw\n\
                       42 22 8:2 / /mnt/d rw shared:3 master:1 - fuseblk /dev/sda2 rw\n";
         let is_safe = |id: &str| is_on_safe_mount(&format!("pos:\t0\nflags:\t02\nmnt_id:\t{id}\nino:\t5\n"), mounts);
-        assert!(is_safe("22"));
-        assert!(!is_safe("40") && !is_safe("41") && !is_safe("42"));
+        assert_eq!(is_safe("22"), Some(true));
+        assert!(is_safe("40") == Some(false) && is_safe("41") == Some(false) && is_safe("42") == Some(false));
         // Not among the mounts, also when it is the beginning of another.
-        assert!(!is_safe("2") && !is_safe("99") && !is_on_safe_mount("pos:\t0\n", mounts));
+        assert!(is_safe("2").is_none() && is_safe("99").is_none());
+        // Nothing is known of its mount, which is not the same.
+        assert_eq!(is_on_safe_mount("pos:\t0\n", mounts), Some(false));
+    }
+
+    #[test]
+    fn devices_are_told_apart() {
+        let mounts = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                      23 22 8:1 /var /mnt/var rw - ext4 /dev/sda1 rw\n\
+                      40 22 0:35 / /mnt/a\\040-\\040b rw - fuse.sshfs host: rw\n\
+                      42 22 8:2 / /mnt/d rw shared:3 master:1 - fuseblk /dev/sda2 rw\n\
+                      43 22 0:50 / /mnt/e rw\n";
+        assert_eq!(kinds_of_device("8:1", mounts), Some(vec!["ext4", "ext4"]));
+        assert_eq!(kinds_of_device("0:35", mounts), Some(vec!["fuse.sshfs"]));
+        assert_eq!(kinds_of_device("8:2", mounts), Some(vec!["fuseblk"]));
+        // Not mounted, also when it is the beginning or the id of another, and one whose line is cut off.
+        assert_eq!(kinds_of_device("8:10", mounts), None);
+        assert_eq!(kinds_of_device("8:", mounts), None);
+        assert_eq!(kinds_of_device("22", mounts), None);
+        assert_eq!(kinds_of_device("0:50", mounts), None);
+    }
+
+    #[test]
+    fn releases_of_kernels_are_read() {
+        assert_eq!(release_of("6.8.0-147-generic"), Some((6, 8)));
+        assert_eq!(release_of("5.10.0"), Some((5, 10)));
+        assert_eq!(release_of("6.12-rc1"), Some((6, 12)));
+        assert_eq!(release_of("4.19"), Some((4, 19)));
+        assert_eq!(release_of("6"), None);
+        assert_eq!(release_of("x.1"), None);
+        assert_eq!(release_of("6.x"), None);
+        // Numbers, not digits.
+        assert!(release_of("5.9.16") < release_of("5.10.0") && release_of("5.10.0") < release_of("10.0.0"));
+    }
+
+    /// The same question as for a file of another namespace, asked of files of this one.
+    #[test]
+    fn files_are_found_by_their_device() {
+        use std::os::unix::fs::MetadataExt;
+
+        if !kernel_has(DEVICES_SINCE) {
+            return println!("SKIPPED, nothing was tested: the kernel is older than {DEVICES_SINCE:?}");
+        }
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let path = std::env::current_exe().unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let device = file.metadata().unwrap().dev();
+        let device = format!("{}:{}", libc::major(device), libc::minor(device));
+        // Not so on btrfs, whose files have the number of their subvolume.
+        let is_mounted = kinds_of_device(&device, &mountinfo).is_some();
+        assert_eq!(is_on_safe_device(file.as_raw_fd(), &mountinfo), is_mounted, "{device}");
+        if !is_mounted {
+            println!("SKIPPED, half was tested: the device of {path:?} is not that of a mount");
+        }
+        // No mount is left to find it by.
+        assert!(!is_on_safe_device(file.as_raw_fd(), ""));
+        // What is no file: its node may be on a disk.
+        let directory = std::fs::File::open(path.parent().unwrap()).unwrap();
+        assert!(!is_on_safe_device(directory.as_raw_fd(), &mountinfo));
+        if let Ok(device) = std::fs::File::open("/dev/null") {
+            assert!(!is_on_safe_device(device.as_raw_fd(), &mountinfo));
+        }
+        assert!(!is_on_safe_device(std::io::pipe().unwrap().0.as_raw_fd(), &mountinfo));
+        assert!(!is_on_safe_device(-1, &mountinfo));
     }
 
     #[test]

@@ -4599,6 +4599,19 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_files_checks_let_files_on_a_disk_be_shown", hostile_files::checks_let_files_on_a_disk_be_shown),
     ("hostile_files_checks_let_files_in_a_tmpfs_be_shown", hostile_files::checks_let_files_in_a_tmpfs_be_shown),
     ("hostile_files_of_huge_pages_end_only_the_client", hostile_files::of_huge_pages_end_only_the_client),
+    ("hostile_files_of_a_mount_elsewhere_end_only_the_client", hostile_files::of_a_mount_elsewhere_end_only_the_client),
+    (
+        "hostile_files_that_are_mounted_elsewhere_end_only_the_client",
+        hostile_files::that_are_mounted_elsewhere_end_only_the_client,
+    ),
+    (
+        "hostile_files_below_an_overlay_elsewhere_end_only_the_client",
+        hostile_files::below_an_overlay_elsewhere_end_only_the_client,
+    ),
+    (
+        "hostile_files_checks_let_files_of_a_mount_elsewhere_be_shown",
+        hostile_files::checks_let_files_of_a_mount_elsewhere_be_shown,
+    ),
     (
         "hostile_files_that_cannot_be_replaced_end_only_the_client",
         hostile_files::that_cannot_be_replaced_end_only_the_client,
