@@ -30,7 +30,7 @@ enum Fault {
 const FAULTS: [Fault; 3] = [Fault::Planes, Fault::Conversion, Fault::Rgb];
 
 impl Fixture {
-    fn nv12(&mut self, size: (u32, u32), number: usize) -> WlBuffer {
+    pub(super) fn nv12(&mut self, size: (u32, u32), number: usize) -> WlBuffer {
         let buffer = self.nv12_without_textures(size);
         self.make_nv12_textures(&buffer, &picture_of(size, number), false);
         buffer
@@ -60,7 +60,7 @@ impl Fixture {
 
 impl Window {
     /// Another window of the client, which shows a buffer.
-    fn another_window(&mut self) -> WlSurface {
+    pub(super) fn another_window(&mut self) -> WlSurface {
         let qh = self.queue.handle();
         let compositor: wl_compositor::WlCompositor = self.globals.bind(&qh, 1..=1, ()).unwrap();
         let shell: xdg_wm_base::XdgWmBase = self.globals.bind(&qh, 1..=1, ()).unwrap();
@@ -75,19 +75,19 @@ impl Window {
         server
     }
 
-    fn id_of(&self, surface: &WlSurface) -> u32 {
+    pub(super) fn id_of(&self, surface: &WlSurface) -> u32 {
         self.f.state.toplevels.iter().find(|t| t.surface() == surface).unwrap().id
     }
 
-    fn is_active(&self, surface: &WlSurface) -> bool {
+    pub(super) fn is_active(&self, surface: &WlSurface) -> bool {
         self.f.state.is_active_toplevel(self.id_of(surface))
     }
 
-    fn keyboard_focus(&self) -> Option<WlSurface> {
+    pub(super) fn keyboard_focus(&self) -> Option<WlSurface> {
         self.f.state.seat.get_keyboard().unwrap().current_focus()
     }
 
-    fn size(&self) -> (i32, i32) {
+    pub(super) fn size(&self) -> (i32, i32) {
         let size = self.f.state.toplevels[0].window.geometry().size;
         (size.w, size.h)
     }

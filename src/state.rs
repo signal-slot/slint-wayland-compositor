@@ -346,6 +346,10 @@ const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
 const RESIZE_SETTLE_LIMIT: Duration = Duration::from_secs(5);
 /// How many [`Event::BufferRefused`] are kept while there is no handler.
 const MAX_KEPT_REFUSALS: usize = 64;
+/// How long a global stays at least that was withdrawn, for the clients that have not read that yet.
+const KEEP_WITHDRAWN_GLOBALS: Duration = Duration::from_secs(5);
+/// How many of them there are at the most, for a UI that goes from window to window faster than that.
+const MAX_WITHDRAWN_GLOBALS: usize = 8;
 /// How many names of presses are kept whose releases are still to come.
 const MAX_GONE_PRESSES: usize = 64;
 
@@ -602,6 +606,9 @@ pub struct State {
 
     dmabuf_state: DmabufState,
     dmabuf_global: Option<DmabufGlobal>,
+    /// Those from before, the oldest first, and when they were withdrawn. A client may bind one that it
+    /// has not read the end of, and would be disconnected if it did not exist anymore.
+    withdrawn_globals: Vec<(DmabufGlobal, Duration)>,
     /// What clients are told about the dmabufs that are taken. It outlives the global, as those
     /// who have bound that may still ask. Nobody can ask where the device is unknown.
     pub dmabuf_feedback: Option<DmabufFeedback>,
@@ -859,6 +866,7 @@ impl State {
             resize: None,
             dmabuf_state: DmabufState::new(),
             dmabuf_global: None,
+            withdrawn_globals: Vec::new(),
             dmabuf_feedback: None,
             dmabufs_reported: false,
             nv12_in_dmabufs: Err("Slint has not started to render".into()),
@@ -2360,11 +2368,12 @@ impl State {
         self.follows_rendering = false;
         self.nv12_in_dmabufs = Err("Slint has stopped to render".into());
         if let Some(global) = self.dmabuf_global.take() {
-            self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
+            self.withdraw_global(global);
         }
         if self.importer.is_some() {
             // The textures go, and with them what the images refer to.
             self.drop_importer();
+            self.drop_outdated_images();
             self.mark_all_dirty();
             self.look_under_pointer = true;
             self.cursor_changed = true;
@@ -2378,6 +2387,32 @@ impl State {
         // Also for those that waited.
         self.to_measure.extend(self.toplevels.iter().map(|t| t.id));
         self.measure_again(false);
+    }
+
+    /// Drops the images from before of the surfaces whose buffer was to get its texture with the next
+    /// frame. Like others whose buffer is not shown, they come back with another commit.
+    fn drop_outdated_images(&mut self) {
+        // One that got another buffer since may still be in `pending_imports`.
+        for surface in self.pending_imports.iter().filter(|surface| self.gpu_buffers.contains_key(&surface.id())) {
+            if self.images.remove(&surface.id()).is_some() {
+                self.shm_freed |= self.shm_memory.remove(surface);
+                self.unshown.insert(surface.id());
+            }
+        }
+    }
+
+    /// Takes a global of linux-dmabuf back. It is destroyed when another one is withdrawn later: until
+    /// then it costs next to nothing, and no timer has to run for it.
+    fn withdraw_global(&mut self, global: DmabufGlobal) {
+        self.dmabuf_state.disable_global::<State>(&self.display_handle, &global);
+        let now = self.start.elapsed();
+        self.withdrawn_globals.push((global, now));
+        let is_old = |(_, since): &(_, Duration)| now.saturating_sub(*since) >= KEEP_WITHDRAWN_GLOBALS;
+        let old = self.withdrawn_globals.iter().take_while(|withdrawn| is_old(withdrawn)).count();
+        let too_many = self.withdrawn_globals.len().saturating_sub(MAX_WITHDRAWN_GLOBALS);
+        for (global, _) in self.withdrawn_globals.drain(..old.max(too_many)) {
+            self.dmabuf_state.destroy_global::<State>(&self.display_handle, global);
+        }
     }
 
     /// Slint begins to render a frame, which shows the toplevels the UI knows by now. One
@@ -4328,7 +4363,11 @@ impl DmabufHandler for State {
         &mut self.dmabuf_state
     }
 
-    fn dmabuf_imported(&mut self, _global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+    fn dmabuf_imported(&mut self, global: &DmabufGlobal, dmabuf: Dmabuf, notifier: ImportNotifier) {
+        // What a global that was withdrawn has offered says nothing about the importer there is now.
+        if self.dmabuf_global.as_ref() != Some(global) {
+            return notifier.failed();
+        }
         let Some(importer) = &mut self.importer else { return notifier.failed() };
         let image = match importer.check_dmabuf(&dmabuf) {
             Ok(image) => image,

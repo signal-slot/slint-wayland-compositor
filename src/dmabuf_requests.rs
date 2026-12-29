@@ -376,7 +376,7 @@ delegate_dispatch!(State: [ZwpLinuxDmabufFeedbackV1: DmabufFeedbackData] => Dmab
 /// A client that writes to its connection by hand, and the state it is served by. No GPU is
 /// involved: what is tested comes before a dmabuf is imported, and nothing is imported here.
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::cell::Cell;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
