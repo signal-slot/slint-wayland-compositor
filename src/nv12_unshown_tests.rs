@@ -4,9 +4,10 @@
 
 use std::time::Duration;
 
+use super::nv12_tests::upright;
 use super::*;
 use crate::gpu::DmabufImages;
-use crate::gpu_pass::tests::Nv12Picture;
+use crate::gpu_pass::tests::{Nv12Picture, Part as Shown};
 use crate::gpu_pass::Matrix;
 
 const SIZE: (u32, u32) = (WIDTH, HEIGHT);
@@ -360,6 +361,29 @@ fn a_minimized_picture_that_is_turned_is_held_back() {
     w.f.commit_to(&main, |attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
     w.f.state.refresh();
     assert!(!w.holds_pictures() && w.f.source().is_none());
+}
+
+/// Nor is one drawn at once because the scale of the output is another, for which copies of video have
+/// another size.
+#[test]
+fn a_minimized_picture_is_held_back_when_the_scale_changes() {
+    let Some(mut w) = Window::minimized_video() else { return };
+    let main = w.main.server.clone();
+    let next = w.f.nv12(SIZE, 1);
+    w.put(&main, &next);
+    w.f.state.refresh();
+    w.f.frame();
+    let before = w.f.copies()[0];
+    w.f.state.set_output_scale(0.5);
+    w.f.state.refresh();
+    w.f.frame();
+    assert!(w.holds_pictures() && w.f.copies()[0] == before);
+    w.let_time_pass();
+    w.f.state.refresh();
+    w.f.frame();
+    assert!(!w.holds_pictures());
+    let (whole, size) = (Shown::whole(SIZE), (WIDTH / 2, HEIGHT / 2));
+    w.f.assert_shows_nv12(&picture_of(SIZE, 1), whole, upright(), size);
 }
 
 /// The buffer that was held back before it is not needed anymore then.
