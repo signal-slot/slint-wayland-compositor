@@ -64,6 +64,8 @@ pub struct OldTextInputs {
     typed: Vec<Typed>,
     /// Its surface is gone, which it is still to be told.
     left: Option<ZwpTextInputV1>,
+    /// The active one was told `enter` and has sent no `reset` since.
+    entered: bool,
 }
 
 impl OldTextInputs {
@@ -205,7 +207,12 @@ impl TextInputs {
         self.old.tell_left();
         object.enter(surface);
         self.old.forget_pending();
-        self.start(TextInputObject::V1(object));
+        let object = TextInputObject::V1(object);
+        // Qt answers this with its state and a `reset`, which is not for another text field, nor what
+        // was asked for before.
+        self.old.entered = true;
+        self.take_question(&object);
+        self.start(object);
         self.update(Pending {
             // What the protocol wants to be assumed as long as the client says nothing.
             content_type: Some((
@@ -315,10 +322,22 @@ impl TextInputs {
             Request::CommitState { .. } => self.apply_old(),
             // Also between two text fields of one window, which Qt does not tell otherwise.
             Request::Reset => {
+                let mut asked = self.take_question(&TextInputObject::V1(object.clone()));
+                if let Some(asked) = asked.take_if(|asked| asked.is_same_field(self.old.pending.as_ref())) {
+                    let said = self.old.pending.take().unwrap_or_default();
+                    return self.take_answer(asked, said);
+                }
                 // It was typed into the text field as it was before.
                 self.old.forget_typed();
                 self.apply_old();
                 self.restart();
+                match asked {
+                    Some(asked) => {
+                        self.end_preedit(&asked);
+                        self.take_answer(asked, Pending::default());
+                    }
+                    None => self.doubt.is_new = !std::mem::take(&mut self.old.entered) && data.is_qt.load(Relaxed),
+                }
             }
             // Whether there is a keyboard to be seen is up to the UI, which goes by whether
             // there is a text field.

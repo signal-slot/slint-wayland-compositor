@@ -70,7 +70,7 @@ fn activate(client: &Client, object: &ZwpTextInputV1) {
 }
 
 /// Sends requests of a text input from the thread of its client, in one go.
-fn say(
+pub fn say(
     fixture: &Fixture,
     client: &Client,
     object: &ZwpTextInputV1,
@@ -83,7 +83,7 @@ fn say(
 
 /// A client with an active window and a text input that is activated for it, and what follows
 /// the `enter` in its log.
-fn client_with_old_field(fixture: &Fixture) -> (Client, Toplevel, ZwpTextInputV1) {
+pub fn client_with_old_field(fixture: &Fixture) -> (Client, Toplevel, ZwpTextInputV1) {
     let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
     let object = add_old(fixture, &client, 1).remove(0);
     fixture.compositor.activate(toplevel.id);
@@ -439,7 +439,7 @@ pub fn reset_voids_what_is_being_typed() {
 }
 
 /// Gets something out of the thread of a client.
-fn ask<T: Send + 'static>(fixture: &Fixture, client: &Client, get: impl FnOnce(&State) -> T + Send + 'static) -> T {
+pub fn ask<T: Send + 'static>(fixture: &Fixture, client: &Client, get: impl FnOnce(&State) -> T + Send + 'static) -> T {
     let (sender, receiver) = std::sync::mpsc::channel();
     client.run(move |state, _| sender.send(get(state)).unwrap());
     let got = std::cell::OnceCell::new();
@@ -450,7 +450,11 @@ fn ask<T: Send + 'static>(fixture: &Fixture, client: &Client, get: impl FnOnce(&
 /// Has the compositor read in one turn what an input method types and, after that, what the client
 /// of the text field says: both are sent before it looks. The threads of the clients are kept from
 /// sending anything of their own, which would decide who is read first.
-fn in_one_turn(fixture: &Fixture, (typist, typed): (&Client, impl FnOnce()), (client, said): (&Client, impl FnOnce())) {
+pub fn in_one_turn(
+    fixture: &Fixture,
+    (typist, typed): (&Client, impl FnOnce()),
+    (client, said): (&Client, impl FnOnce()),
+) {
     fixture.settle();
     let held = [fixture.keep_busy(typist), fixture.keep_busy(client)];
     // Whatever they sent before.
