@@ -1041,6 +1041,13 @@ fn draw_large(fixture: &Fixture, height: f32) {
     });
 }
 
+fn go_to_the_last_part(fixture: &Fixture) {
+    for _ in 0..3 {
+        fixture.click_at(fixture.find_as(AccessibleRole::Text, "Large").expect("no tab"));
+        fixture.wait(A_WHILE);
+    }
+}
+
 /// The text cursor is as far from the left and the top of the window, and to be seen.
 fn assert_part_shown(fixture: &Fixture, x: f32, y: f32) {
     assert_in_sight(fixture, y, "from the top");
@@ -1095,6 +1102,31 @@ fn full_screen_mode_does_not_remember_a_part_of_the_floating_window() {
     draw(&fixture, 900.0, 0.0);
     fixture.wait(A_WHILE);
     assert_eq!(fixture.place(1).1, 52.0);
+}
+
+fn text_field_stays_in_sight_when_the_client_makes_its_window_higher() {
+    let fixture = window_in_parts();
+    go_to_the_last_part(&fixture);
+    enter_field_in_part(&fixture, 700.0, 290.0);
+    fixture.wait(A_WHILE);
+    assert_part_shown(&fixture, 700.0, 290.0);
+    draw_large(&fixture, 850.0);
+    fixture.wait(A_WHILE);
+    assert_part_shown(&fixture, 700.0, 290.0);
+}
+
+/// With text-input-v1 the cursor is told after the text field. The input method keeps the keyboard away.
+fn cursor_told_late_shows_its_part() {
+    let fixture = window_in_parts();
+    fixture.compositor().set_input_method_connected(true);
+    fixture.go_to(1, Some("normal"));
+    fixture.set_cursor(0.0, 0.0, 0.0);
+    fixture.wait(A_MOMENT);
+    go_to_the_last_part(&fixture);
+    assert!(fixture.place(1).0 < 378.0, "the first part");
+    fixture.set_cursor(0.0, 30.0, 16.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1).0, 378.0);
 }
 
 /// A screen that is narrower than the windows of the tests.
@@ -3231,6 +3263,11 @@ const TESTS: &[(&str, fn())] = &[
         "full_screen_mode_does_not_remember_a_part_of_the_floating_window",
         full_screen_mode_does_not_remember_a_part_of_the_floating_window,
     ),
+    (
+        "text_field_stays_in_sight_when_the_client_makes_its_window_higher",
+        text_field_stays_in_sight_when_the_client_makes_its_window_higher,
+    ),
+    ("cursor_told_late_shows_its_part", cursor_told_late_shows_its_part),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),
