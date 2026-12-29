@@ -62,6 +62,7 @@ mod scale;
 mod shm_formats;
 mod submenu;
 mod subsurface_moves;
+mod text_input_again;
 mod text_input_old;
 mod transforms;
 mod uncommitted;
@@ -3739,6 +3740,17 @@ const TESTS: &[(&str, fn())] = &[
         text_input_old::reset_voids_what_was_typed_in_the_same_turn,
     ),
     ("text_input_old_makes_way_for_version_3", text_input_old::makes_way_for_version_3),
+    ("text_input_is_asked_where_the_cursor_is", text_input_again::is_asked_where_the_cursor_is),
+    ("text_input_is_asked_with_the_old_protocol", text_input_again::is_asked_with_the_old_protocol),
+    ("text_input_is_asked_while_an_input_method_types", text_input_again::is_asked_while_an_input_method_types),
+    (
+        "text_input_is_asked_while_an_input_method_types_into_an_old_one",
+        text_input_again::is_asked_while_an_input_method_types_into_an_old_one,
+    ),
+    ("text_input_is_asked_while_the_ui_types", text_input_again::is_asked_while_the_ui_types),
+    ("text_input_preedit_text_is_not_left_behind", text_input_again::preedit_text_is_not_left_behind),
+    ("text_input_question_without_an_answer", text_input_again::question_without_an_answer),
+    ("text_input_is_not_asked_forever", text_input_again::is_not_asked_forever),
     ("text_input_old_follows_a_menu", text_input_old::follows_a_menu),
     ("text_input_old_surface_is_destroyed", text_input_old::surface_is_destroyed),
     ("text_input_old_hostile_values", text_input_old::hostile_values),

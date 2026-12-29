@@ -8,6 +8,8 @@
 //! smithay has this protocol too, but only as a companion of its input-method-v2: it ignores
 //! what clients say while no input method client runs, while here the UI types as well.
 
+use std::time::{Duration, Instant};
+
 use smithay::reexports::wayland_protocols::wp::text_input::zv1::server::zwp_text_input_v1::ZwpTextInputV1;
 use smithay::reexports::wayland_protocols::wp::text_input::zv3::server::{
     zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
@@ -291,6 +293,9 @@ impl SurroundingText {
     }
 }
 
+/// Position relative to the surface, width and height.
+type Rectangle = (Point<i32, Logical>, i32, i32);
+
 /// What a client has requested and not committed yet.
 #[derive(Default)]
 pub struct Pending {
@@ -299,7 +304,7 @@ pub struct Pending {
     pub surrounding: Option<Option<SurroundingText>>,
     pub cause: Option<ChangeCause>,
     pub content_type: Option<(ContentHint, ContentPurpose)>,
-    pub rectangle: Option<(Point<i32, Logical>, i32, i32)>,
+    pub rectangle: Option<Rectangle>,
 }
 
 /// A `zwp_text_input_v3` of a client.
@@ -328,11 +333,16 @@ pub struct ActiveTextInput {
     cause: ChangeCause,
     pub hint: ContentHint,
     pub purpose: ContentPurpose,
-    /// Position relative to the surface, width and height.
-    rectangle: Option<(Point<i32, Logical>, i32, i32)>,
+    /// Where the text cursor is.
+    rectangle: Option<Rectangle>,
 }
 
 impl ActiveTextInput {
+    fn set_rectangle(&mut self, rectangle: Rectangle) {
+        // An empty area is what the protocol has for a client that does not know.
+        self.rectangle = Some(rectangle).filter(|(_, width, height)| (*width, *height) != (0, 0));
+    }
+
     /// The client is going to tell how the text looks now. Until it does, this is what the
     /// next change refers to: a key can be faster than the client.
     fn expect(&mut self, edit: &Edit) {
@@ -369,6 +379,62 @@ impl Edit<'_> {
     }
 }
 
+/// How often in a row clients are asked where the cursor is, see [`Doubt`].
+const MAX_ASKED: u32 = 8;
+/// What comes after a pause of this length is not in a row with what was before.
+const ASK_PAUSE: Duration = Duration::from_secs(1);
+
+/// Whether what a client says about the place of its cursor is to be believed.
+///
+/// Qt says where the cursor of a text field is before it knows where the field is: when another field
+/// of a window gets the focus, the cursor is told as if that field were where the one before is. It
+/// says so again only with the next letter, or when it is asked, for which there is only `leave` and
+/// `enter`. Seen with Qt 6.4 and 6.12.
+///
+/// A client is therefore asked when the cursor of a new text field is in the row it was in before,
+/// once for each text field. A client that takes the `enter` for a reason to go on to yet another
+/// text field would be asked forever, hence [`MAX_ASKED`].
+#[derive(Default)]
+pub struct Doubt {
+    /// Top and height of the cursor when it was told last, on the same surface.
+    row: Option<(i32, i32)>,
+    /// The text field is another one since the end of the last turn.
+    pub is_new: bool,
+    /// The client that was asked has not answered yet.
+    asked: Option<Asked>,
+    /// The text input that is asked, disabled by its client. That is the first half of the answer if
+    /// it is enabled again by the end of the turn.
+    disabled: Option<ActiveTextInput>,
+    /// How many questions there were in a row, and when the last one was due.
+    count: u32,
+    last: Option<Instant>,
+}
+
+/// What was known about a text field when its client was asked where the cursor is.
+pub struct Asked {
+    object: TextInputObject,
+    surrounding: Option<SurroundingText>,
+    content_type: (ContentHint, ContentPurpose),
+    /// It counts if the client does not name another place: Slint only tells of places that are new.
+    rectangle: Option<Rectangle>,
+    /// Preedit text was sent since.
+    composing: bool,
+}
+
+impl Asked {
+    /// Whether what a client says is about the text field it was asked about, as far as one can tell:
+    /// yet another one looks the same if it has the same text and purpose. What the client leaves out
+    /// is as it was, also with version 3: Qt 6.12 says only what is new to itself. What was typed
+    /// since does not matter, as the client answers before it reads that.
+    pub fn is_same_field(&self, said: Option<&Pending>) -> bool {
+        const SECRET: ContentHint = ContentHint::HiddenText.union(ContentHint::SensitiveData);
+        let Some(said) = said else { return true };
+        let (hint, purpose) = self.content_type;
+        said.surrounding.as_ref().is_none_or(|surrounding| *surrounding == self.surrounding)
+            && said.content_type.is_none_or(|(now, of)| of == purpose && now & SECRET == hint & SECRET)
+    }
+}
+
 /// The text inputs of all clients, of which at most one is active.
 pub struct TextInputs {
     /// The surface with the keyboard focus.
@@ -379,6 +445,8 @@ pub struct TextInputs {
     pub old: OldTextInputs,
     /// How many text inputs have been active so far.
     sessions: u64,
+    /// Whether the client has to be asked where the cursor is.
+    pub doubt: Doubt,
     /// What the UI knows.
     told: TextInput,
     /// The client that types, next to the UI. Whatever changes `active` tells it.
@@ -398,6 +466,7 @@ impl TextInputs {
             active: None,
             old: OldTextInputs::default(),
             sessions: 0,
+            doubt: Doubt::default(),
             told: TextInput::default(),
             input_method: InputMethod::default(),
         }
@@ -409,6 +478,7 @@ impl TextInputs {
             return;
         }
         self.deactivate();
+        self.doubt = Doubt::default();
         // A surface that is gone cannot be named in an event.
         if let Some(old) = self.focus.take().filter(|surface| surface.is_alive()) {
             for instance in self.instances.iter().filter(|i| i.object.id().same_client_as(&old.id())) {
@@ -446,10 +516,126 @@ impl TextInputs {
 
     /// The same without a word to the client of the text input, whose objects may be about to go.
     pub fn end(&mut self) {
+        self.note_row();
+        self.doubt.disabled = None;
         self.active = None;
         self.old.forget_pending();
         self.old.forget_typed();
         self.input_method.update(None, false);
+    }
+
+    /// Keeps where the cursor is, to compare it with that of the text field that comes next.
+    fn note_row(&mut self) {
+        if let Some((position, _, height)) = self.active.as_ref().and_then(|active| active.rectangle) {
+            self.doubt.row = Some((position.y, height));
+        }
+    }
+
+    /// Does what is left to be done about [`Doubt`] at the end of a turn. Not before, as most clients
+    /// say by themselves where the cursor really is when the text field was pressed.
+    fn settle_doubt(&mut self) {
+        // It was no answer, the text field is gone.
+        if self.doubt.disabled.take().is_some() {
+            self.input_method.update(self.active.as_ref(), false);
+        }
+        if std::mem::take(&mut self.doubt.is_new) && self.is_in_doubt() {
+            self.ask_for_cursor();
+        }
+        self.note_row();
+    }
+
+    /// Whether the cursor is in the row it was in with the text field before.
+    fn is_in_doubt(&self) -> bool {
+        let now = self.active.as_ref().and_then(|active| active.rectangle);
+        now.zip(self.doubt.row).is_some_and(|((position, _, height), (top, height_before))| {
+            position.y < top.saturating_add(height_before) && top < position.y.saturating_add(height)
+        })
+    }
+
+    /// Has the client of the active text input say again where the cursor is. The text input stays the
+    /// active one: what is typed meanwhile comes after the `enter`, by which clients take text again.
+    fn ask_for_cursor(&mut self) {
+        let Some(focus) = self.focus.as_ref().filter(|focus| focus.is_alive()) else { return };
+        let Some(active) = &mut self.active else { return };
+        let now = Instant::now();
+        if self.doubt.last.replace(now).is_none_or(|last| now.duration_since(last) > ASK_PAUSE) {
+            self.doubt.count = 0;
+        }
+        if self.doubt.count >= MAX_ASKED {
+            return;
+        }
+        self.doubt.count += 1;
+        match &active.object {
+            TextInputObject::V3(object) => {
+                object.leave(focus);
+                object.enter(focus);
+            }
+            TextInputObject::V1(object) => {
+                object.leave();
+                object.enter(focus);
+            }
+        }
+        self.doubt.asked = Some(Asked {
+            object: active.object.clone(),
+            surrounding: active.surrounding.clone(),
+            content_type: (active.hint, active.purpose),
+            // The UI is told no place that is in doubt, or the cursor would seem to move twice.
+            rectangle: active.rectangle.take(),
+            composing: false,
+        });
+    }
+
+    /// The question that a text input answers by starting anew, if it was asked.
+    pub fn take_question(&mut self, object: &TextInputObject) -> Option<Asked> {
+        self.doubt.asked.take().filter(|asked| asked.object == *object)
+    }
+
+    /// Takes the answer of a text field that is still the same. An input method hears nothing of it,
+    /// as each `done` would void what it is about to commit. Hints that are new, which Qt 6.12 may
+    /// leave out before it is asked, it learns with the next change.
+    pub fn take_answer(&mut self, asked: Asked, said: Pending) {
+        let Some(active) = &mut self.active else { return };
+        if let Some((hint, _)) = said.content_type {
+            active.hint = hint;
+        }
+        match said.rectangle {
+            Some(rectangle) => active.set_rectangle(rectangle),
+            None => active.rectangle = active.rectangle.or(asked.rectangle),
+        }
+    }
+
+    /// The client that was asked has another text field, or changed the text itself. An input method
+    /// starts anew there, so nobody would take back the preedit text it has sent since.
+    pub fn end_preedit(&mut self, asked: &Asked) {
+        if asked.composing {
+            self.edit(Edit::default());
+        }
+    }
+
+    /// A text input of version 3 is enabled, for the first time or because it was asked.
+    fn enable(&mut self, object: TextInputObject, pending: Pending) {
+        self.note_row();
+        let asked = self.take_question(&object);
+        let disabled = self.doubt.disabled.take();
+        if self.active.is_none() && asked.is_some() {
+            self.active = disabled;
+        }
+        match asked {
+            Some(asked) if self.active.is_some() && asked.is_same_field(Some(&pending)) => {
+                self.take_answer(asked, pending);
+            }
+            Some(asked) => {
+                let known = self.active.as_ref().and_then(|active| active.rectangle).or(asked.rectangle);
+                self.start(object);
+                self.update(Pending { rectangle: pending.rectangle.or(known), ..pending });
+                self.end_preedit(&asked);
+            }
+            None => {
+                self.start(object);
+                self.doubt.is_new = true;
+                self.update(pending);
+            }
+        }
     }
 
     /// Makes a text input the active one, about which nothing is known yet.
@@ -494,6 +680,7 @@ impl TextInputs {
     /// toplevel the active text input is in and the position of its surface relative to it.
     pub fn changes(&mut self, place: Option<(u32, Point<i32, Logical>)>) -> Option<TextInput> {
         self.settle_old();
+        self.settle_doubt();
         let now = match (&self.active, place) {
             (Some(active), Some((toplevel, origin))) => TextInput {
                 enabled: true,
@@ -519,6 +706,9 @@ impl TextInputs {
     /// Changes the text of the active text input. Without one, this does nothing.
     pub fn edit(&mut self, edit: Edit) {
         let Some(active) = &mut self.active else { return };
+        if let Some(asked) = &mut self.doubt.asked {
+            asked.composing = edit.preedit.as_ref().is_some_and(|preedit| !preedit.text.is_empty());
+        }
         let object = match &active.object {
             TextInputObject::V3(object) => object,
             TextInputObject::V1(object) => {
@@ -672,11 +862,15 @@ impl TextInputs {
             _ => {}
         }
         match pending.enable {
-            Some(true) => self.start(TextInputObject::V3(object.clone())),
+            Some(true) => self.enable(TextInputObject::V3(object.clone()), pending),
+            // An answer begins like that, too.
+            Some(false) if self.doubt.asked.is_some() && self.active.is_some() => {
+                self.note_row();
+                self.doubt.disabled = self.active.take();
+            }
             Some(false) => self.deactivate(),
-            None => {}
+            None => self.update(pending),
         }
-        self.update(pending);
     }
 
     /// Takes what the client of the active text input says about it now.
@@ -690,8 +884,7 @@ impl TextInputs {
             (active.hint, active.purpose) = (hint, purpose);
         }
         if let Some(rectangle) = pending.rectangle {
-            // An empty area is what the protocol has for a client that does not know.
-            active.rectangle = Some(rectangle).filter(|(_, width, height)| (*width, *height) != (0, 0));
+            active.set_rectangle(rectangle);
         }
         let interrupted = active.cause != ChangeCause::InputMethod;
         self.input_method.update(self.active.as_ref(), interrupted);
