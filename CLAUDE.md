@@ -15,7 +15,7 @@ cargo fmt --check                                                      # clean; 
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor   # clean; every public item is documented
 
 cargo test --lib                         # unit tests of the library
-cargo test --lib --features bind-wayland-display   # also those for drivers' own buffers
+cargo test --lib --features bind-wayland-display   # also those for drivers' own buffers; needs libwayland-dev to link
 cargo test --test protocol               # the compositor against a real Wayland client, no screen needed
 cargo test --test protocol -- pointer    # only the tests whose name contains "pointer"
 cargo test -p minimal --test shell_surface_item   # the logic of ShellSurfaceItem, no screen needed
@@ -108,7 +108,7 @@ A release build runs the protocol tests too (`cargo test --release --test protoc
 - A test that counts the requests of a source that does not read calls `answer_pings()` (`tests/protocol/hostile_receive.rs`) first, or what that client was sent after a ping still counts.
 - A unit test of something that has an age runs it in a loop like `while_young()` in `src/activation.rs`, which repeats until it was over before the lifetime was, however long the machine stood still.
 
-`random_requests.rs` has clients send random requests. By itself it runs a few fixed seeds. A search runs one seed after the other for as long as it is told, and a seed that fails can be run again by itself (with `RANDOM_REQUESTS_REDUCE=1` as well, it looks for a shorter list of operations that still fails):
+`random_requests.rs` has clients send random requests of every global, with extreme values and to objects that are gone, while the UI does what it can, to find what ends or stalls the compositor. A new global has to be added to `globals()` there, or the test fails. By itself it runs a few fixed seeds. A search runs one seed after the other for as long as it is told, and a seed that fails can be run again by itself (with `RANDOM_REQUESTS_REDUCE=1` as well, it looks for a shorter list of operations that still fails):
 
 ```sh
 RANDOM_REQUESTS_SECONDS=600 RANDOM_REQUESTS_SEED=1000 cargo test --test protocol -- random_requests
