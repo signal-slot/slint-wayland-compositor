@@ -102,8 +102,9 @@ pub struct ClientState {
     pub unread: Mutex<crate::receive::Unread>,
     /// The application lets this client be an input method, see `crate::input_method`.
     input_method: bool,
-    /// The process, where asking the connection for it would not tell.
-    pid: Option<u32>,
+    /// The process, zero if it is not known. Whoever wants to know has to ask this and never
+    /// `Client::get_credentials()`, see [`pid_of_peer`].
+    pid: u32,
     /// How much shared memory it has, see `crate::limits`.
     pub shm_pools: Arc<PoolSums>,
     /// The planes of its dmabufs, see `crate::dmabuf_requests`.
@@ -121,12 +122,14 @@ pub struct ClientState {
 impl ClientState {
     /// For a client by our end of the connection to it, which has to go to the display next.
     pub fn new(stream: &UnixStream) -> Self {
-        Self { backlog: Backlog::new(stream), ..Self::default() }
+        Self { backlog: Backlog::new(stream), pid: pid_of_peer(stream), ..Self::default() }
     }
 
-    /// For a client that may be an input method, and its process if that is known.
+    /// For a client that may be an input method, and its process if the connection would name
+    /// another one.
     pub fn for_input_method(stream: &UnixStream, pid: Option<u32>) -> Self {
-        Self { input_method: true, pid, ..Self::new(stream) }
+        let data = Self::new(stream);
+        Self { input_method: true, pid: pid.unwrap_or(data.pid), ..data }
     }
 
     pub fn is_input_method(client: &Client) -> bool {
@@ -139,6 +142,35 @@ impl ClientData for ClientState {
     fn disconnected(&self, _client_id: ClientId, reason: DisconnectReason) {
         self.backlog.disconnected(&reason);
     }
+}
+
+/// The process that made the connection to a client, or zero if that is not known.
+///
+/// The kernel says zero for a process this one cannot see, as it is in another PID namespace: that
+/// of a client outside of the container the compositor runs in, for instance. The Rust
+/// implementation of wayland-backend 0.3.17 must not be asked for the credentials of such a client:
+/// rustix has a type for the process that cannot be zero, so what happens then is undefined
+/// (<https://github.com/bytecodealliance/rustix/issues/1698>), and a panic is what was seen.
+fn pid_of_peer(stream: &UnixStream) -> u32 {
+    use std::os::fd::AsRawFd as _;
+
+    let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut length = std::mem::size_of_val(&peer) as libc::socklen_t;
+    // SAFETY: the stream is borrowed, so its descriptor is open. The option is a `ucred`, whose
+    // fields can have any value, and the size of one is passed.
+    let result = unsafe {
+        libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &mut length)
+    };
+    if result == 0 {
+        known_pid(peer.pid)
+    } else {
+        0
+    }
+}
+
+/// The number of a process as [`Toplevel::pid`] has it, where zero means that it is not known.
+fn known_pid(pid: libc::pid_t) -> u32 {
+    u32::try_from(pid).unwrap_or(0)
 }
 
 /// What the image of a surface was made of.
@@ -4425,12 +4457,7 @@ impl XdgShellHandler for State {
             crate::receive::note_shell(client, surface.client());
         }
         let input_method = client.as_ref().is_some_and(ClientState::is_input_method);
-        let told_pid = client.as_ref().and_then(|client| client.get_data::<ClientState>()?.pid);
-        let pid = told_pid.unwrap_or_else(|| {
-            client
-                .and_then(|client| client.get_credentials(&self.display_handle).ok())
-                .map_or(0, |credentials| credentials.pid.max(0) as u32)
-        });
+        let pid = client.as_ref().and_then(|client| client.get_data::<ClientState>()).map_or(0, |data| data.pid);
         self.toplevels.push(ToplevelEntry {
             id,
             pid,
@@ -4893,5 +4920,30 @@ mod tests {
         });
         let _queue = serve(&mut display, &mut state, client);
         assert!(state.images.is_empty());
+    }
+
+    #[test]
+    fn the_process_of_a_client_is_the_one_that_connected() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        assert_eq!(ClientState::new(&ours).pid, std::process::id());
+        assert_eq!(ClientState::for_input_method(&ours, None).pid, std::process::id());
+        // A program that was given its end of the connection is not the one that made it.
+        assert_eq!(ClientState::for_input_method(&ours, Some(7)).pid, 7);
+    }
+
+    #[test]
+    fn a_process_the_kernel_does_not_name_is_not_known() {
+        assert_eq!([0, -1, libc::pid_t::MIN].map(known_pid), [0, 0, 0]);
+        assert_eq!([1, libc::pid_t::MAX].map(known_pid), [1, libc::pid_t::MAX as u32]);
+
+        // For a socket without a peer the kernel says zero, as for a peer in another PID namespace.
+        // SAFETY: this takes any numbers.
+        let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(socket >= 0, "socket failed");
+        // SAFETY: the descriptor was just made, and nothing else owns it.
+        assert_eq!(pid_of_peer(&unsafe { UnixStream::from_raw_fd(socket) }), 0);
+        // What is no socket cannot be asked.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(pid_of_peer(&UnixStream::from(OwnedFd::from(file))), 0);
     }
 }
