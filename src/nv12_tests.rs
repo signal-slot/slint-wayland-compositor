@@ -608,7 +608,7 @@ fn the_planes_of_a_dmabuf_are_imported() {
 
 /// An image EGL makes of an ordinary texture is as good as that of a plane of a dmabuf. The texture can
 /// go then.
-fn egl_image_of(texture: NonZeroU32, gl: &gl::Gles2) -> crate::gpu::EglImage {
+pub(super) fn egl_image_of(texture: NonZeroU32, gl: &gl::Gles2) -> crate::gpu::EglImage {
     const EGL_GL_TEXTURE_2D: u32 = 0x30b1;
     // SAFETY: the context is current, and the texture is one of it.
     unsafe {

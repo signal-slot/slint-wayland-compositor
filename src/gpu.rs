@@ -2188,6 +2188,19 @@ mod count_tests {
         assert_eq!(dead, [buffer]);
     }
 
+    /// The memory limit does not bound how many small buffers there are, of which each has a texture.
+    #[test]
+    fn no_more_buffers_are_taken_than_there_may_be() {
+        let ids: [ObjectId; MAX_GPU_BUFFERS] = ids();
+        let (last, others) = ids.split_last().unwrap();
+        let mut count = count_of(&others.iter().collect::<Vec<_>>(), usize::MAX);
+        assert_eq!(count.admit(1, 1), Ok(()));
+        count.pixels.insert(last.clone(), 1);
+        assert_eq!(count.admit(1, 1), Err(RefusalReason::MemoryLimit));
+        count.pixels.remove(last);
+        assert_eq!(count.admit(1, 1), Ok(()));
+    }
+
     /// Every surface of a client shows a buffer the client has destroyed, one more each frame.
     #[test]
     fn destroying_what_is_shown_does_not_get_around_the_limit() {

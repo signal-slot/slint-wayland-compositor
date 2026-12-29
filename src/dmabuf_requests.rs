@@ -861,6 +861,44 @@ pub mod tests {
     }
 
     #[test]
+    fn plane_that_is_one_too_many_ends_the_client() {
+        ANY_FILE_IS_A_DMABUF.set(true);
+        let mut server = Server::new();
+        let mut client = server.connect();
+        // As if it had other parameters with all planes but one.
+        let others = ObjectId::null();
+        client.planes(|planes| (1..MAX_PLANES as u32).for_each(|plane| planes.add(others.clone(), plane).unwrap()));
+        client.add_plane(0, 256);
+        assert_eq!(server.dispatch(&mut client), []);
+        client.add_numbered_plane(1, 0, 256, Modifier::Linear);
+        // `wl_display.no_memory`.
+        assert_eq!(error(&server.dispatch(&mut client)).map(|(_, code)| code), Some(2));
+    }
+
+    /// Clients can take all descriptors, and one could then have smithay ask a file of its own for the
+    /// size. The limit is that of the process, so this runs in one of its own.
+    #[test]
+    fn no_file_passes_for_a_dmabuf_without_a_free_descriptor() {
+        const CHILD: &str = "DMABUF_DESCRIPTOR_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            let output = child.args([&name, "--exact", "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let file = memory();
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: the pointers are those of a structure of the right type.
+        let set = |limit| assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) }, 0);
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        set(&libc::rlimit { rlim_cur: 0, ..limit });
+        let passes = is_dmabuf(&file);
+        set(&limit);
+        assert!(!passes);
+    }
+
+    #[test]
     fn destroyed_parameters_are_forgotten() {
         let mut server = Server::new();
         let mut client = server.connect();
@@ -1102,6 +1140,24 @@ pub mod tests {
             let answer = server.dispatch(&mut client);
             assert_eq!(answer.last(), Some(&(next - 1, 0, vec![])));
         }
+    }
+
+    /// Mesa asks for the feedback of a surface, which is the same here.
+    #[test]
+    fn feedback_for_a_surface_is_that_for_all() {
+        let mut server = Server::new();
+        let mut client = server.connect();
+        let mut next = NEXT;
+        let surface = make_surface(&mut server, &mut client, &mut next);
+        let (default, of_surface) = (next, next + 1);
+        client.send(DMABUF, 2, &[default], None);
+        client.send(DMABUF, 3, &[of_surface, surface], None);
+        let events = server.dispatch(&mut client);
+        let told = |object| -> Vec<_> {
+            events.iter().filter(|(of, ..)| *of == object).map(|(_, opcode, args)| (opcode, args)).collect()
+        };
+        assert!(told(default).len() > 1, "{events:?}");
+        assert_eq!(told(of_surface), told(default));
     }
 
     /// Adds two planes for 64x64 in NV12 with these halves of their modifier.
