@@ -90,6 +90,8 @@ impl Fixture {
     /// A window that shows the toplevels, with the calls made so far still to be taken.
     fn created(toplevels: Vec<WaylandToplevel>, set_up: impl FnOnce(&TestWindow)) -> Self {
         let ui = TestWindow::new().unwrap();
+        // Slint has the modifiers in common for all windows, and a test may have left one down.
+        WindowInner::from_pub(ui.window()).release_modifiers_not_held(Default::default());
         let toplevels = Rc::new(VecModel::from(toplevels));
         let calls = Rc::new(RefCell::new(Vec::new()));
         let record = |calls: &Rc<RefCell<Vec<Call>>>| {
@@ -460,6 +462,145 @@ fn modifiers_and_the_next_focus() {
     fixture.key(&control, false);
     fixture.move_to(FIRST, 31.0, 40.0);
     assert_eq!(fixture.take(), [PointerMoved(1, 31.0, 40.0)]);
+}
+
+/// The keyboard goes from the first toplevel to the second without a click: because the first closes, or
+/// because the second is activated.
+fn keyboard_moves_on(fixture: &Fixture, closed: bool) {
+    // What went to the first one.
+    fixture.take();
+    if closed {
+        fixture.toplevels.remove(0);
+        fixture.settle();
+    } else {
+        fixture.change(0, |toplevel| toplevel.activated = false);
+    }
+    fixture.change(if closed { 0 } else { 1 }, |toplevel| toplevel.activated = true);
+    let calls = fixture.take();
+    assert!(!calls.iter().any(|call| matches!(call, Key(..))), "{calls:?}");
+}
+
+/// The keyboard comes to a window without a click while a modifier is held: the next key comes after it,
+/// and so does the next button. It is told once, and goes up once, whichever of the two keys it is.
+fn modifiers_go_along_without_a_click() {
+    for (left, right) in modifiers() {
+        for (held, closed) in [(&left, false), (&left, true), (&right, false), (&right, true)] {
+            let context = format!("{held:?}, closed: {closed}");
+            let released = |calls: Vec<Call>| {
+                let count = calls.iter().filter(|call| **call == Key(left.to_string(), false)).count();
+                assert_eq!(count, 1, "{context}: {calls:?}");
+                assert!(!calls.iter().any(|call| matches!(call, Key(_, true))), "{context}: {calls:?}");
+            };
+            let told = Key(left.to_string(), true);
+
+            let fixture = first_has_the_keyboard();
+            fixture.key(held, true);
+            keyboard_moves_on(&fixture, closed);
+            fixture.key("w", true);
+            fixture.key("w", false);
+            let w = [Key("w".into(), true), Key("w".into(), false)];
+            assert_eq!(fixture.take(), [told.clone(), w[0].clone(), w[1].clone()], "{context}");
+            fixture.key("w", true);
+            fixture.key("w", false);
+            assert_eq!(fixture.take(), w, "{context}");
+            fixture.key(held, false);
+            released(fixture.take());
+            fixture.key("w", true);
+            assert_eq!(fixture.take(), w[..1], "{context}");
+
+            // The item of the second toplevel has the focus before the click, which moves nothing.
+            let fixture = first_has_the_keyboard();
+            fixture.key(held, true);
+            keyboard_moves_on(&fixture, closed);
+            let position = if closed { FIRST } else { SECOND };
+            fixture.press(position, 5.0, 6.0, PointerEventButton::Left);
+            let mut calls = press_calls(2, 5.0, 6.0, LEFT);
+            calls.insert(1, told);
+            assert_eq!(fixture.take(), calls, "{context}");
+            fixture.key(held, false);
+            released(fixture.take());
+        }
+    }
+}
+
+/// A key that is held while the keyboard moves on is not for the next window, however often Slint
+/// repeats it there: only once it was let go and pressed again.
+fn held_key_does_not_go_along() {
+    let control: SharedString = KeyName::Control.into();
+    for closed in [false, true] {
+        let fixture = first_has_the_keyboard();
+        fixture.key(&control, true);
+        fixture.key("w", true);
+        keyboard_moves_on(&fixture, closed);
+        for _ in 0..3 {
+            fixture.send(WindowEvent::KeyPressRepeated { text: "w".into() });
+        }
+        assert_eq!(fixture.take(), [], "closed: {closed}");
+        fixture.key("w", false);
+        fixture.take();
+        fixture.key("w", true);
+        assert_eq!(fixture.take(), [Key(control.to_string(), true), Key("w".into(), true)], "closed: {closed}");
+    }
+}
+
+/// Modifiers that are held when the keyboard moves on and one that goes down afterwards: each is told
+/// once, and nothing about those that went up before the next key.
+fn more_modifiers_without_a_click() {
+    let (control, shift): (SharedString, SharedString) = (KeyName::Control.into(), KeyName::Shift.into());
+    let key = |name: &str, pressed| Key(name.to_string(), pressed);
+    let fixture = first_has_the_keyboard();
+    fixture.key(&control, true);
+    keyboard_moves_on(&fixture, true);
+    fixture.key(&shift, true);
+    fixture.key("W", true);
+    assert_eq!(fixture.take(), [key(&control, true), key(&shift, true), key("W", true)]);
+
+    let fixture = first_has_the_keyboard();
+    fixture.key(&control, true);
+    keyboard_moves_on(&fixture, true);
+    fixture.key(&control, false);
+    fixture.take();
+    fixture.key("w", true);
+    assert_eq!(fixture.take(), [key("w", true)]);
+
+    // Of two keys of one modifier, one goes up again: the other still holds it.
+    let right: SharedString = KeyName::ControlR.into();
+    let fixture = first_has_the_keyboard();
+    fixture.key(&control, true);
+    keyboard_moves_on(&fixture, true);
+    fixture.key(&right, true);
+    fixture.key(&right, false);
+    fixture.take();
+    fixture.key("w", true);
+    assert_eq!(fixture.take(), [key(&control, true), key("w", true)]);
+}
+
+/// The window of an input method gets no modifiers when it is activated, clicked or typed at, nor does
+/// the one that keeps the keyboard get them again.
+fn modifiers_and_input_methods() {
+    let control: SharedString = KeyName::Control.into();
+    let mut keyboard = toplevel(2);
+    keyboard.input_method = true;
+    let fixture = Fixture::new(vec![toplevel(1), keyboard]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.key(&control, true);
+    fixture.move_to(SECOND, 5.0, 6.0);
+    fixture.take();
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take(), press_calls(2, 5.0, 6.0, LEFT));
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.take();
+    fixture.key("w", true);
+    assert_eq!(fixture.take(), [Key("w".into(), true)]);
+
+    // Nobody has the keyboard once the first is gone.
+    fixture.toplevels.remove(0);
+    fixture.take();
+    fixture.key("x", true);
+    fixture.press(FIRST, 5.0, 6.0, PointerEventButton::Left);
+    let calls = fixture.take();
+    assert!(!calls.iter().any(|call| matches!(call, Key(..))), "{calls:?}");
 }
 
 /// Nothing is told about modifiers where the focus stays: in the window that has it, and with a
@@ -1039,6 +1180,10 @@ const TESTS: &[(&str, fn())] = &[
     ("both_keys_of_a_modifier", both_keys_of_a_modifier),
     ("modifiers_that_go_without_a_release", modifiers_that_go_without_a_release),
     ("modifiers_and_the_next_focus", modifiers_and_the_next_focus),
+    ("modifiers_go_along_without_a_click", modifiers_go_along_without_a_click),
+    ("held_key_does_not_go_along", held_key_does_not_go_along),
+    ("more_modifiers_without_a_click", more_modifiers_without_a_click),
+    ("modifiers_and_input_methods", modifiers_and_input_methods),
     ("modifiers_where_the_focus_stays", modifiers_where_the_focus_stays),
     ("position_and_stacking", position_and_stacking),
     ("moving", moving),

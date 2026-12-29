@@ -261,12 +261,22 @@ global ButtonsDown {
     in-out property <bool> forward;
 }
 
-// The modifiers a client was told are down when it got the keyboard by a click with them held.
+// The modifiers a client was told are down because they were held when it got the keyboard.
 //
-// Slint tells with the click which modifiers are held, but not whether with the left key or the
-// right one: the client is told about the left one. That goes up when Slint says that the modifier
-// is not held anymore, whichever key that was.
+// Slint tells which modifiers are held with the next key or click, but not whether with the left key
+// or the right one: the client is told about the left one. That goes up when Slint says that the
+// modifier is not held anymore, whichever key that was.
 global StandIn {
+    in-out property <bool> control;
+    in-out property <bool> shift;
+    in-out property <bool> alt;
+    in-out property <bool> meta;
+}
+
+// The modifiers the client with the keyboard knows from the press of their own key: nothing has to
+// stand in for those. With both keys of one down, the first that goes up ends this. The one that is
+// left then gets a stand-in as well, which changes nothing for the client if it knows that key.
+global OwnKey {
     in-out property <bool> control;
     in-out property <bool> shift;
     in-out property <bool> alt;
@@ -506,21 +516,23 @@ export component ShellSurfaceItem {
         WaylandCompositor.activate(root.toplevel.id);
     }
 
-    // Presses the modifiers that are held for the client that just got the keyboard.
+    // Presses the modifiers that are held and that the client does not know about, as they went down
+    // before it got the keyboard. Slint does not say which are held when the focus moves, so this is
+    // for the first event that tells and that the client gets.
     function press-modifiers(held: KeyboardModifiers) {
-        if held.control {
+        if held.control && !StandIn.control && !OwnKey.control {
             StandIn.control = true;
             WaylandCompositor.key(Key.Control, true);
         }
-        if held.shift {
+        if held.shift && !StandIn.shift && !OwnKey.shift {
             StandIn.shift = true;
             WaylandCompositor.key(Key.Shift, true);
         }
-        if held.alt {
+        if held.alt && !StandIn.alt && !OwnKey.alt {
             StandIn.alt = true;
             WaylandCompositor.key(Key.Alt, true);
         }
-        if held.meta {
+        if held.meta && !StandIn.meta && !OwnKey.meta {
             StandIn.meta = true;
             WaylandCompositor.key(Key.Meta, true);
         }
@@ -529,6 +541,10 @@ export component ShellSurfaceItem {
     // Releases those that are not held anymore. Every event tells which are: the release of the
     // key does not always arrive under its name, or at all.
     function release-modifiers(held: KeyboardModifiers) {
+        OwnKey.control = OwnKey.control && held.control;
+        OwnKey.shift = OwnKey.shift && held.shift;
+        OwnKey.alt = OwnKey.alt && held.alt;
+        OwnKey.meta = OwnKey.meta && held.meta;
         if StandIn.control && !held.control {
             StandIn.control = false;
             WaylandCompositor.key(Key.Control, false);
@@ -545,6 +561,31 @@ export component ShellSurfaceItem {
             StandIn.meta = false;
             WaylandCompositor.key(Key.Meta, false);
         }
+    }
+
+    // Notes that the client is told about the press or the release of a key, if it is a modifier.
+    function note-own-key(key: string, pressed: bool) {
+        if key == Key.Control || key == Key.ControlR {
+            OwnKey.control = pressed;
+        } else if key == Key.Shift || key == Key.ShiftR {
+            OwnKey.shift = pressed;
+        } else if key == Key.Alt {
+            OwnKey.alt = pressed;
+        } else if key == Key.Meta || key == Key.MetaR {
+            OwnKey.meta = pressed;
+        }
+    }
+
+    // For another client, or none, that has the keyboard from now on.
+    function forget-modifiers() {
+        StandIn.control = false;
+        StandIn.shift = false;
+        StandIn.alt = false;
+        StandIn.meta = false;
+        OwnKey.control = false;
+        OwnKey.shift = false;
+        OwnKey.alt = false;
+        OwnKey.meta = false;
     }
 
     // Whether release-modifiers() takes care of this key.
@@ -788,15 +829,24 @@ export component ShellSurfaceItem {
     }
 
     scope := FocusScope {
+        // The item that had the focus before may be gone, and has not said that it lost it.
+        focus-gained => {
+            root.forget-modifiers();
+        }
         key-pressed(event) => {
             root.release-modifiers(event.modifiers);
-            // Clients repeat keys on their own.
+            // Clients repeat keys on their own. A key that is held while the keyboard goes to another
+            // window goes on repeating here, in the item of that one: its client must not get it, or
+            // the Ctrl+W that closed one window would close the next.
             if !event.repeat {
+                root.note-own-key(event.text, true);
+                root.press-modifiers(event.modifiers);
                 WaylandCompositor.key(event.text, true);
             }
             return accept;
         }
         key-released(event) => {
+            root.note-own-key(event.text, false);
             if !root.stands-in(event.text) {
                 WaylandCompositor.key(event.text, false);
             }
@@ -807,10 +857,7 @@ export component ShellSurfaceItem {
         // would run too late: after the press that moves the focus to another item, which presses
         // the modifiers for its client.
         focus-lost => {
-            StandIn.control = false;
-            StandIn.shift = false;
-            StandIn.alt = false;
-            StandIn.meta = false;
+            root.forget-modifiers();
             WaylandCompositor.keys-released();
         }
     }
@@ -881,10 +928,9 @@ export component ShellSurfaceItem {
                     root.press-window-x = root.pointer-window-x + root.pointer-x;
                     root.press-window-y = root.pointer-window-y + root.pointer-y;
                 }
-                let had-focus = scope.has-focus;
                 root.activate();
                 // Before the button: clients look at the modifiers when it goes down.
-                if scope.has-focus && !had-focus {
+                if scope.has-focus {
                     root.press-modifiers(event.modifiers);
                 }
                 root.pressed();
