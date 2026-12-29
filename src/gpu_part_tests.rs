@@ -563,6 +563,27 @@ fn a_copy_without_room_is_refused_until_there_is_some() {
     assert_eq!(f.importer().counted(), (0, 0));
 }
 
+/// Not only a higher limit makes room.
+#[test]
+fn a_copy_without_room_is_drawn_once_another_buffer_is_gone() {
+    let Some(mut f) = Fixture::new() else { return };
+    let (buffer, other) = (f.buffer(1, false), f.buffer(2, false));
+    f.state.set_gpu_memory_limit(4 * PIXELS * 4 - 1);
+    f.commit(|attributes, _| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        attributes.buffer_transform = WlTransform::_180;
+    });
+    // What is refused is tried once more before that waits for room.
+    f.frame();
+    f.frame();
+    assert!(f.state.refused.contains_key(&f.surface.id()) && f.state.pending_imports.is_empty());
+    f.state.buffer_destroyed(&other);
+    f.frame();
+    assert_eq!(f.state.pending_imports, [f.surface.clone()], "tried again with the next frame");
+    f.frame();
+    f.assert_shows((WIDTH, HEIGHT), |x, y| color(1, WIDTH - 1 - x, HEIGHT - 1 - y));
+}
+
 #[test]
 fn a_buffer_is_shown_as_it_is_when_it_cannot_be_drawn() {
     let Some(mut f) = Fixture::new() else { return };
@@ -576,6 +597,172 @@ fn a_buffer_is_shown_as_it_is_when_it_cannot_be_drawn() {
     assert!(f.shows_whole(&buffer));
     assert!(f.state.refused.is_empty());
     assert_eq!(f.importer().counted(), (0, PIXELS));
+}
+
+/// From what EGL made of a dmabuf to what Slint gets. No dmabuf is needed for this.
+#[test]
+fn the_image_of_a_dmabuf_tells_its_top_and_whether_its_alpha_counts() {
+    use slint::{BorrowedOpenGLTextureBuilder, BorrowedOpenGLTextureOrigin as Origin};
+    let Some(mut f) = Fixture::new() else { return };
+    for (format, opaque) in
+        [(Fourcc::Argb8888, false), (Fourcc::Xrgb8888, true), (Fourcc::Abgr8888, false), (Fourcc::Xbgr8888, true)]
+    {
+        for (flags, origin) in [(DmabufFlags::empty(), Origin::TopLeft), (DmabufFlags::Y_INVERT, Origin::BottomLeft)] {
+            let mut dmabuf = Dmabuf::builder((WIDTH as i32, HEIGHT as i32), format, Modifier::Invalid, flags);
+            dmabuf.add_plane(File::open("/dev/null").unwrap().into(), 0, 0, WIDTH * 4);
+            let dmabuf = dmabuf.build().unwrap();
+            let buffer = f.wl_buffer(dmabuf.clone());
+            // The fourth byte is what V3D's Vulkan leaves there.
+            let texture = f.context.texture(gl::RGBA, (WIDTH, HEIGHT), &[50, 60, 70, 0].repeat(PIXELS));
+            let image = crate::gpu::DmabufImages::Rgb(nv12_tests::egl_image_of(texture, &f.context.gl));
+            f.state.importer.as_mut().unwrap().register_dmabuf(buffer.id(), image, &dmabuf);
+            f.attach(&buffer);
+            f.frame();
+
+            let texture = (1..1000).filter_map(NonZeroU32::new).find(|texture| f.exists(*texture)).unwrap();
+            // SAFETY: nothing draws the image.
+            let builder =
+                unsafe { BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(texture, [WIDTH, HEIGHT].into()) };
+            assert!(f.state.images[&f.surface.id()].1 == builder.origin(origin).build(), "{format:?}, {flags:?}");
+            let mut alpha = 0;
+            // SAFETY: the context is current.
+            unsafe {
+                f.context.gl.BindTexture(gl::TEXTURE_2D, texture.get());
+                f.context.gl.GetTexParameteriv(gl::TEXTURE_2D, gl::TEXTURE_SWIZZLE_A, &mut alpha);
+                f.context.gl.BindTexture(gl::TEXTURE_2D, 0);
+            }
+            assert_eq!(alpha as u32, if opaque { gl::ONE } else { gl::ALPHA }, "{format:?}");
+
+            f.state.buffer_destroyed(&buffer);
+            f.commit(|attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
+            f.frame();
+            assert!(!f.exists(texture));
+        }
+    }
+}
+
+/// Those of a window that was bound before: in the context of another one, which is current when that
+/// is set up, their names are those of something else.
+#[test]
+fn copies_and_what_draws_them_are_left_alone_in_another_context() {
+    let Some(mut f) = Fixture::new() else { return };
+    let buffer = f.buffer(1, false);
+    f.commit(|attributes, _| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        attributes.buffer_transform = WlTransform::_180;
+    });
+    f.frame();
+    let copies = f.copies();
+    // SAFETY: this only asks for the state of the thread.
+    let (display, context) = unsafe { (egl::GetCurrentDisplay(), egl::GetCurrentContext()) };
+
+    let other = Context::new().unwrap();
+    let theirs: Vec<NonZeroU32> = (0..5).map(|_| other.texture(gl::RGBA, (1, 1), &[0; 4])).collect();
+    let (mut buffers, mut framebuffers) = ([0; 5], [0; 5]);
+    // SAFETY: the context of these is current. They exist once they were bound.
+    unsafe {
+        other.gl.GenBuffers(5, buffers.as_mut_ptr());
+        other.gl.GenFramebuffers(5, framebuffers.as_mut_ptr());
+        buffers.iter().for_each(|buffer| other.gl.BindBuffer(gl::ARRAY_BUFFER, *buffer));
+        framebuffers.iter().for_each(|framebuffer| other.gl.BindFramebuffer(gl::FRAMEBUFFER, *framebuffer));
+    }
+    f.state.rendering_teardown();
+    // SAFETY: as above.
+    unsafe {
+        assert!(theirs.iter().all(|texture| other.gl.IsTexture(texture.get()) == gl::TRUE));
+        assert!(buffers.iter().all(|buffer| other.gl.IsBuffer(*buffer) == gl::TRUE));
+        assert!(framebuffers.iter().all(|framebuffer| other.gl.IsFramebuffer(*framebuffer) == gl::TRUE));
+    }
+    drop(other);
+    // SAFETY: the context is that of the fixture, which still exists.
+    unsafe { assert_eq!(egl::MakeCurrent(display, egl::NO_SURFACE, egl::NO_SURFACE, context), egl::TRUE) };
+    assert!(copies.iter().all(|copy| f.exists(*copy)), "they go with their context");
+}
+
+/// That of a window that was bound before can end at any time.
+#[test]
+fn the_end_of_another_context_leaves_the_pictures() {
+    let Some(mut f) = Fixture::new() else { return };
+    let buffer = f.buffer(1, false);
+    f.attach(&buffer);
+    f.frame();
+    // SAFETY: this only asks for the state of the thread.
+    let (display, context) = unsafe { (egl::GetCurrentDisplay(), egl::GetCurrentContext()) };
+    let other = Context::new().unwrap();
+    f.state.context_ends();
+    assert!(f.state.importer.is_some() && f.shows_whole(&buffer));
+    drop(other);
+    // SAFETY: the context is that of the fixture, which still exists.
+    unsafe { assert_eq!(egl::MakeCurrent(display, egl::NO_SURFACE, egl::NO_SURFACE, context), egl::TRUE) };
+    f.state.context_ends();
+    assert!(f.state.importer.is_none() && f.source().is_none());
+}
+
+/// An application sets the limit when it starts, and each window that is bound has an importer of its
+/// own.
+#[test]
+fn the_memory_limit_outlives_the_importer() {
+    let Some(mut f) = Fixture::new() else { return };
+    f.state.set_gpu_memory_limit(3 * PIXELS * 4 - 1);
+    // SAFETY: the context is current, and these are its functions.
+    unsafe { f.state.rendering_setup(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+    let buffer = f.buffer(1, false);
+    f.commit(|attributes, _| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        attributes.buffer_transform = WlTransform::_180;
+    });
+    f.frame();
+    assert_eq!(f.state.refused.get(&f.surface.id()).map(|(_, reason)| *reason), Some(RefusalReason::MemoryLimit));
+}
+
+/// Only a frame frees what is kept for a buffer. Slint has to be asked for one when the client destroys
+/// the buffer, and again when the surface that still showed it shows something else or goes.
+#[test]
+fn a_frame_is_asked_for_when_a_destroyed_buffer_can_be_freed() {
+    for surface_goes in [false, true] {
+        let Some(mut f) = Fixture::new() else { return };
+        let buffer = f.buffer(1, false);
+        f.attach(&buffer);
+        f.frame();
+        assert!(!f.state.needs_redraw);
+        f.state.buffer_destroyed(&buffer);
+        assert!(f.state.needs_redraw, "destroyed");
+        f.frame();
+        assert!(f.shows_whole(&buffer) && !f.state.needs_redraw);
+        if surface_goes {
+            CompositorHandler::destroyed(&mut f.state, &f.surface);
+        } else {
+            f.commit(|attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
+        }
+        assert!(f.state.needs_redraw, "not shown anymore, the surface goes: {surface_goes}");
+    }
+}
+
+/// Nothing else tells the UI: the client committed them before.
+#[test]
+fn a_cursor_and_the_icon_of_a_drag_are_told_with_their_texture() {
+    for is_cursor in [true, false] {
+        let Some(mut f) = Fixture::new() else { return };
+        f.state.has_handler = true;
+        if is_cursor {
+            f.state.cursor = CursorImageStatus::Surface(f.surface.clone());
+        } else {
+            f.state.dragging = true;
+            f.state.drag_icon = Some((f.surface.clone(), Point::default()));
+        }
+        let buffer = f.buffer_without_texture();
+        f.attach(&buffer);
+        f.state.events.clear();
+        f.make_texture(&buffer, 1, false);
+        f.frame();
+        let expected = f.importer().image(&buffer.id()).unwrap();
+        let is_told = f.state.events.iter().any(|queued| match &queued.event {
+            Event::CursorChanged(Cursor::Image { image, .. }) => is_cursor && *image == expected,
+            Event::DragChanged { icon: Some(icon), .. } => !is_cursor && icon.image == expected,
+            _ => false,
+        });
+        assert!(is_told, "is a cursor: {is_cursor}");
+    }
 }
 
 delegate_noop!(Picture: wl_subcompositor::WlSubcompositor);
