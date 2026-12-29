@@ -1716,13 +1716,30 @@ export component LauncherWindow inherits Window {
         }
     }
     // As many pixels as the id of the window in use says, as Slint cannot search a model either.
-    active-window := VerticalLayout {
+    // In two parts, as a length is a float that has no whole number for each id above 16777216:
+    // how many times 65536 goes into it, and the rest. `floor` and `mod` take such a float as well,
+    // which can make the first one too large by one near the next multiple, and `mod` is no use.
+    pure function id-high(id: int) -> int {
+        let high = floor(id / 65536);
+        return id - high * 65536 < 0 ? high - 1 : high;
+    }
+    active-window-high := VerticalLayout {
         width: 0;
         height: 0;
         alignment: start;
 
         for toplevel in WaylandCompositor.toplevels: Rectangle {
-            height: toplevel.activated && !toplevel.minimized && !toplevel.input-method ? toplevel.id * 1px : 0px;
+            height: toplevel.activated && !toplevel.minimized && !toplevel.input-method ? root.id-high(toplevel.id) * 1px : 0px;
+        }
+    }
+    active-window-low := VerticalLayout {
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.activated && !toplevel.minimized && !toplevel.input-method
+                ? (toplevel.id - root.id-high(toplevel.id) * 65536) * 1px : 0px;
         }
     }
     // A pixel for every window with a menu.
@@ -2055,7 +2072,8 @@ export component LauncherWindow inherits Window {
         y: root.height - self.height;
         // Over the list where the space beside it is narrow, but not beyond a narrow screen.
         width: min(root.width, max(560px, root.width - root.area-x));
-        active-toplevel: round(active-window.preferred-height / 1px);
+        active-toplevel: round(active-window-high.preferred-height / 1px) * 65536
+            + round(active-window-low.preferred-height / 1px);
         popup-open: root.menu-open;
 
         DragShield {
