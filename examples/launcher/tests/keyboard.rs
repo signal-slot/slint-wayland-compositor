@@ -1138,6 +1138,23 @@ fn cursor_told_late_shows_its_part() {
     assert_eq!(fixture.place(1).0, 378.0);
 }
 
+/// The compositor puts it where there is room with the window where it is.
+fn menu_does_not_move_a_filling_window() {
+    let fixture = Fixture::new();
+    fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
+    fixture.full_screen();
+    draw(&fixture, 428.0, 0.0);
+    fixture.go_to(1, Some("normal"));
+    fixture.move_cursor(410.0);
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    assert!(place.1 < 0.0, "not moved up: {place:?}");
+    open_popup_at(&fixture, -place.1, 470.0);
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place);
+}
+
 /// A screen that is narrower than the windows of the tests.
 const NARROW: (f32, f32) = (480.0, 800.0);
 
@@ -3278,6 +3295,7 @@ const TESTS: &[(&str, fn())] = &[
         text_field_stays_in_sight_when_the_client_makes_its_window_higher,
     ),
     ("cursor_told_late_shows_its_part", cursor_told_late_shows_its_part),
+    ("menu_does_not_move_a_filling_window", menu_does_not_move_a_filling_window),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),

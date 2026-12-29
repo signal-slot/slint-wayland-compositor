@@ -545,8 +545,11 @@ component ClientWindow inherits Rectangle {
     in property <length> full-height;
     property <length> fill-limit: 440px;
     property <length> fill-height: root.typed-by-keys ? root.area-height : max(root.area-height, min(root.full-height, root.fill-limit));
-    // Where the content ends, with a popup that can have the text field and hang below the window.
-    property <length> content-bottom: root.menu-open ? max(surface.height, toplevel.input-y + toplevel.input-height) : surface.height;
+    // Where the content ends, with a popup that has the text field, or was moved above the keyboard, and
+    // hangs below the window. Not with any other: the window would move up with a menu that opens.
+    property <length> content-bottom: root.menu-open
+        && (root.lifted-for-menu || (root.has-text-field && root.cursor-y + root.cursor-height > surface.height))
+        ? max(surface.height, toplevel.input-y + toplevel.input-height) : surface.height;
     property <length> wanted-fill-lift: root.fill ? max(0px, min(root.lift, root.content-bottom + root.bar-height - root.area-height)) : 0px;
     property <length> fill-lift: !root.fill ? 0px : root.held-by-menu ? root.lift-below-menu : root.wanted-fill-lift;
     // A menu of the client is open, or another popup: they are above everything else of a window.
