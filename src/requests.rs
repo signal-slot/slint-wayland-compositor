@@ -303,6 +303,13 @@ impl Dispatch<WlShm, ()> for State {
                 if let Err(message) = state.shm_pools.add_pool(sums, pool, fd.as_fd(), size) {
                     return end_client(display, shm, message);
                 }
+                // After the above, which waits for pools that are about to be unmapped. smithay
+                // refuses a size that is not positive.
+                if size > 0 && !pool_files::is_replaceable(fd.as_fd(), size as usize) {
+                    pool_files::close(fd);
+                    return shm
+                        .post_error(wl_shm::Error::InvalidFd, "wl_shm cannot use this many bytes, or huge pages");
+                }
                 Request::CreatePool { id, fd, size }
             }
             other => other,
@@ -334,6 +341,9 @@ impl Dispatch<WlShmPool, ShmPoolUserData> for State {
             Request::Resize { size } => {
                 if let Err(message) = state.shm_pools.resize_pool(&pool.id(), size) {
                     return end_client(display, pool, message);
+                }
+                if !pool_files::is_mappable(size as usize) {
+                    return pool.post_error(wl_shm::Error::InvalidFd, "wl_shm_pool cannot have this many bytes");
                 }
                 Request::Resize { size }
             }

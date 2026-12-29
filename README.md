@@ -363,7 +363,10 @@ connected.
 - Shared memory has to be in memory, as with `memfd_create()` or a tmpfs, or in a file on a mount
   that the compositor sees and that is not FUSE. A client that makes a pool of a file on a FUSE
   filesystem, or of another mount namespace, is disconnected: such a filesystem could stop the
-  compositor for good.
+  compositor for good. So is a client whose pool is in huge pages (`memfd_create()` with
+  `MFD_HUGETLB`, or a file on hugetlbfs), or that makes or resizes one to more memory than the kernel
+  would grant the compositor at that moment (`RLIMIT_DATA` counts, too): if the client then made the
+  file smaller, smithay could not put other memory in its place, which would end the compositor.
 - A cursor that a client draws itself is part of its `ShellSurfaceItem`, so what the user interface
   puts above that window covers it.
 - With Slint's linuxkms backend, every cursor a client asks for by name, like that of a text field,
