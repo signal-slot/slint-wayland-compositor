@@ -357,6 +357,55 @@ impl Windows {
         ui.global::<Launcher>().invoke_give_keys(last);
         true
     }
+
+    /// Notes the windows the compositor activates by itself, too: after one is closed, or when a
+    /// client asks for it.
+    fn note_activations(self: &Rc<Self>, ui: &LauncherWindow) {
+        let (used, weak) = (self.clone(), ui.as_weak());
+        ui.global::<Launcher>().on_activated(move |id| {
+            used.forget_closed(&weak.unwrap());
+            used.record(id);
+        });
+    }
+}
+
+/// What a tap on an entry of the list does: it brings up the demo, or starts it.
+struct Launching {
+    windows: Rc<Windows>,
+    starting: Rc<Starting>,
+    /// The process each entry was started as, to switch to it instead of starting another.
+    running: RefCell<HashMap<&'static str, Process>>,
+    client_backend: String,
+}
+
+impl Launching {
+    fn launch(&self, ui: &LauncherWindow, entry: &CatalogEntry, path: &std::path::Path) {
+        let started = self.running.borrow().get(entry.binary).copied();
+        if let Some(process) = started.filter(|process| process.is_running()) {
+            if self.windows.raise(ui, process.pid) {
+                return;
+            }
+            if self.starting.waits_for(process) {
+                self.starting.add(ui, entry.title, process);
+                return;
+            }
+            // It closed its window and may never open another: start the demo anew.
+        }
+        // `env` sets the backend of the client, without a shell in between.
+        let mut arguments = vec![std::ffi::OsString::from(format!("SLINT_BACKEND={}", self.client_backend))];
+        arguments.push(path.into());
+        arguments.extend(entry.args.iter().map(std::ffi::OsString::from));
+        match self.windows.compositor.spawn_program("env", arguments) {
+            Ok(pid) => {
+                let process = Process::new(pid);
+                self.running.borrow_mut().insert(entry.binary, process);
+                self.starting.add(ui, entry.title, process);
+            }
+            Err(error) => {
+                self.starting.fail(ui, format!("Failed to start {}: {error}", entry.binary));
+            }
+        }
+    }
 }
 
 /// What an argument asks for.
@@ -473,49 +522,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         used.forget_closed(&weak.unwrap());
         used.activate(id);
     });
-    // The compositor activates windows by itself, too: after one is closed, or when a client asks
-    // for it.
-    let (used, weak) = (windows.clone(), ui.as_weak());
-    launcher.on_activated(move |id| {
-        used.forget_closed(&weak.unwrap());
-        used.record(id);
-    });
+    windows.note_activations(&ui);
 
-    // The process each entry was started as, to switch to it instead of starting another.
-    let running = RefCell::new(HashMap::<&str, Process>::new());
     let starting = Rc::new(Starting::default());
     let starting_input_method = starting.clone();
-    let launch = {
-        let ui = ui.as_weak();
-        move |entry: &CatalogEntry, path: &std::path::Path| {
-            let ui = ui.unwrap();
-            let started = running.borrow().get(entry.binary).copied();
-            if let Some(process) = started.filter(|process| process.is_running()) {
-                if windows.raise(&ui, process.pid) {
-                    return;
-                }
-                if starting.waits_for(process) {
-                    starting.add(&ui, entry.title, process);
-                    return;
-                }
-                // It closed its window and may never open another: start the demo anew.
-            }
-            // `env` sets the backend of the client, without a shell in between.
-            let mut arguments = vec![std::ffi::OsString::from(format!("SLINT_BACKEND={client_backend}"))];
-            arguments.push(path.into());
-            arguments.extend(entry.args.iter().map(std::ffi::OsString::from));
-            match compositor.spawn_program("env", arguments) {
-                Ok(pid) => {
-                    let process = Process::new(pid);
-                    running.borrow_mut().insert(entry.binary, process);
-                    starting.add(&ui, entry.title, process);
-                }
-                Err(error) => {
-                    starting.fail(&ui, format!("Failed to start {}: {error}", entry.binary));
-                }
-            }
-        }
-    };
+    let launching = Launching { windows, starting, running: Default::default(), client_backend };
 
     let mut starts = Vec::new();
     for argument in arguments {
@@ -529,9 +540,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let weak = ui.as_weak();
     launcher.on_launch(move |index| {
         if let Some((entry, path)) = installed.get(index as usize) {
-            launch(entry, path);
+            launching.launch(&weak.unwrap(), entry, path);
         }
     });
 
@@ -679,5 +691,196 @@ mod tests {
         progress.fail("Failed".into(), now);
         progress.add("Puzzle", PUZZLE, now);
         assert_eq!(progress.status(), "Starting Puzzle …");
+    }
+
+    #[test]
+    fn tells_options_from_demos() {
+        let parse = |arguments: &[&str]| parse_arguments(arguments.iter().map(|&argument| argument.into()));
+        let parsed = parse(&["--fill", "gallery", "--input-method", "keyboard --small", "todo"]);
+        assert!(matches!(
+            parsed.as_deref(),
+            Ok([Argument::Fill, Argument::Demo(first), Argument::InputMethod(command), Argument::Demo(second)])
+                if first == "gallery" && command == "keyboard --small" && second == "todo"
+        ));
+        assert_eq!(parse(&["--input-method"]).err(), Some("--input-method needs a command to start"));
+    }
+
+    /// The first directory that has the program counts, and what cannot be executed is none.
+    #[test]
+    fn finds_programs_in_the_order_of_the_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("launcher-test-{}", std::process::id()));
+        let dirs = ["directory", "text", "first", "second"].map(|name| root.join(name));
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir(dirs[0].join("demo")).unwrap();
+        for (dir, mode) in [(&dirs[1], 0o644), (&dirs[2], 0o755), (&dirs[3], 0o755)] {
+            std::fs::write(dir.join("demo"), "").unwrap();
+            std::fs::set_permissions(dir.join("demo"), PermissionsExt::from_mode(mode)).unwrap();
+        }
+        let (found, missing) = (find_binary("demo", &dirs), find_binary("other", &dirs));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some(dirs[2].join("demo")));
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn a_demo_runs_until_it_ends_and_its_id_is_not_enough() {
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let process = Process::new(child.id());
+        let running = process.is_running();
+        // The system has given the id to a program that was started at another time.
+        let successor = Process { started_at: process.started_at.map(|time| time + 1), ..process };
+        let successor_running = successor.is_running();
+        child.kill().unwrap();
+        // It is gone although nobody has waited for it yet, which is when its id is free again.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ended = !process.is_running();
+        child.wait().unwrap();
+        assert!(running && !successor_running && ended, "{running}, {successor_running}, {ended}");
+        assert!(process.started_at > Some(0), "not a time: {:?}", process.started_at);
+    }
+
+    /// All tests that need a compositor: it needs an event loop, though not that it runs, and only
+    /// one test per process can have one.
+    #[test]
+    fn with_a_compositor() {
+        i_slint_backend_testing::init_integration_test_with_mock_time();
+        // For the socket of the compositor. No other test looks at the variable.
+        let runtime_dir = std::env::temp_dir().join(format!("launcher-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
+        let compositor = slint_wayland_compositor::Compositor::new().unwrap();
+        std::fs::remove_dir_all(&runtime_dir).unwrap();
+
+        windows_of_a_demo_are_raised_in_the_order_of_their_use(&compositor);
+        windows_the_compositor_activates_are_noted_as_used(&compositor);
+        a_tap_on_a_demo_that_runs_or_starts_starts_no_other(&compositor);
+    }
+
+    /// A window of the launcher, and the model that stands for the windows of its clients.
+    fn launcher_with_toplevels() -> (LauncherWindow, Rc<VecModel<WaylandToplevel>>) {
+        let ui = LauncherWindow::new().unwrap();
+        let toplevels = Rc::new(VecModel::<WaylandToplevel>::default());
+        ui.global::<WaylandCompositor>().set_toplevels(ModelRc::from(toplevels.clone()));
+        (ui, toplevels)
+    }
+
+    /// Lets the UI run what a change of its properties calls for.
+    fn settle() {
+        (0..3).for_each(|_| i_slint_backend_testing::mock_elapsed_time(Duration::ZERO));
+    }
+
+    /// The windows of a demo come up in the order in which they were used, the last one on top and with the
+    /// keyboard, whatever order they were made in. Another process has none of them.
+    fn windows_of_a_demo_are_raised_in_the_order_of_their_use(compositor: &slint_wayland_compositor::Compositor) {
+        let windows = Windows::new(compositor.clone());
+        let ui = LauncherWindow::new().unwrap();
+        let toplevels = [(1, 10), (2, 11), (3, 10), (4, 10)];
+        let toplevels = toplevels.map(|(id, pid)| WaylandToplevel { id, pid, ..Default::default() });
+        ui.global::<WaylandCompositor>().set_toplevels(ModelRc::new(VecModel::from_iter(toplevels)));
+        let stacking = Rc::new(RefCell::new(HashMap::new()));
+        let told = stacking.clone();
+        ui.global::<WaylandCompositor>().on_item_stacked(move |id, z| {
+            told.borrow_mut().insert(id, z);
+        });
+        ui.show().unwrap();
+        settle();
+
+        // The first was never used, and the third twice.
+        for id in [3, 4, 2, 3] {
+            windows.record(id);
+        }
+        assert!(windows.raise(&ui, 10));
+        settle();
+        let mut stacked = [1, 2, 3, 4];
+        stacked.sort_by_key(|id| stacking.borrow()[id]);
+        assert_eq!(stacked, [2, 1, 4, 3]);
+        assert_eq!(ui.global::<Launcher>().get_chosen(), 3);
+        assert_eq!(*windows.used.borrow(), [2, 1, 4, 3]);
+        assert!(!windows.raise(&ui, 12));
+        ui.hide().unwrap();
+    }
+
+    /// As the launcher hears of it: a row of the model becomes the active one.
+    fn windows_the_compositor_activates_are_noted_as_used(compositor: &slint_wayland_compositor::Compositor) {
+        let windows = Rc::new(Windows::new(compositor.clone()));
+        let (ui, toplevels) = launcher_with_toplevels();
+        windows.note_activations(&ui);
+        for id in [1, 2] {
+            toplevels.push(WaylandToplevel { id, ..Default::default() });
+        }
+        ui.show().unwrap();
+        settle();
+
+        for (row, id) in [(1, 2), (0, 1)] {
+            toplevels.set_row_data(row, WaylandToplevel { id, activated: true, ..Default::default() });
+            settle();
+            toplevels.set_row_data(row, WaylandToplevel { id, ..Default::default() });
+            settle();
+        }
+        assert_eq!(*windows.used.borrow(), [2, 1]);
+        ui.hide().unwrap();
+    }
+
+    fn a_tap_on_a_demo_that_runs_or_starts_starts_no_other(compositor: &slint_wayland_compositor::Compositor) {
+        const DEMO: CatalogEntry = CatalogEntry { binary: "sleep", title: "Sleep", description: "", args: &["60"] };
+        let launching = Launching {
+            windows: Rc::new(Windows::new(compositor.clone())),
+            starting: Default::default(),
+            running: Default::default(),
+            client_backend: "winit".into(),
+        };
+        let (ui, toplevels) = launcher_with_toplevels();
+        let tap = || {
+            launching.launch(&ui, &DEMO, std::path::Path::new(DEMO.binary));
+            launching.running.borrow()[DEMO.binary]
+        };
+
+        let first = tap();
+        // It has no window yet.
+        let while_starting = tap();
+        toplevels.push(WaylandToplevel { id: 7, pid: first.pid as i32, ..Default::default() });
+        // The launcher sees the window and waits no longer.
+        launching.starting.look(&ui);
+        let waited_for = launching.starting.waits_for(first);
+        let while_running = tap();
+        for pid in [first.pid, while_starting.pid, while_running.pid] {
+            let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        }
+
+        assert_eq!(while_starting.pid, first.pid, "started again while it was starting");
+        assert!(!waited_for);
+        assert_eq!(while_running.pid, first.pid, "started again while it was running");
+        assert_eq!(ui.global::<Launcher>().get_chosen(), 7, "not raised");
+    }
+
+    /// The timer is that of the launcher, which looks every 200 ms.
+    #[test]
+    fn status_line_tells_of_a_demo_until_its_own_window_is_there() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = LauncherWindow::new().unwrap();
+        let toplevels = Rc::new(VecModel::<WaylandToplevel>::default());
+        ui.global::<WaylandCompositor>().set_toplevels(ModelRc::from(toplevels.clone()));
+        let starting = Rc::new(Starting::default());
+        let open = |pid| toplevels.push(WaylandToplevel { id: 1, pid, ..Default::default() });
+        let look = || {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(250));
+            ui.global::<Launcher>().get_status()
+        };
+        // A process that runs for as long as the test.
+        let process = Process::new(std::process::id());
+        starting.add(&ui, "Puzzle", process);
+        assert_eq!(ui.global::<Launcher>().get_status(), "Starting Puzzle …");
+        open(process.pid as i32 + 1);
+        assert_eq!(look(), "Starting Puzzle …", "after the window of another program");
+        open(process.pid as i32);
+        assert_eq!(look(), "");
+        // An idle launcher sleeps.
+        assert!(!starting.timer.running());
     }
 }
