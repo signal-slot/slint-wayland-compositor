@@ -155,3 +155,36 @@ XRGB8888, except the translucent ones below.
 
 Not tried: the reTerminal, and drivers with a buffer protocol of their own, like that of the STM32MP257F-DK,
 where the speed of the pass was not measured either.
+
+## NV12
+
+Video in NV12 goes through the same pass. It was added after all of the above, which is about RGB.
+
+- **Two textures.** The planes of a dmabuf are imported one by one, Y as R8 and Cb and Cr as GR88, with
+  the linear modifier named (`src/egl_planes.rs`), after `src/nv12.rs` has checked them. Both are ordinary
+  `GL_TEXTURE_2D`; the pass reads them on units 0 and 1, and puts both back.
+- **A second program**, with one variant for a whole picture and one for a part, which clamps the points so
+  that nothing from outside gets in. The vertex shader works out where to read the chroma plane, which is
+  half as large in each direction (rounded up), and the GPU interpolates it, taking each value for the
+  middle of its two by two pixels. The points have high precision, the colours medium precision, which on
+  the STM32MP257F-DK decided whether 1080p video was shown at its full rate.
+- **Colours.** Limited range, BT.709 for a buffer from 1280 wide or more than 576 high and BT.601 otherwise
+  (`Matrix::for_size()`), as clients cannot say. The copy is opaque RGB.
+- **Every surface with NV12** takes the pass, also one that shows its buffer whole and the way it is
+  (`GpuPart::or_whole()`), so it has two copies, which count towards the GPU memory limit. Crop, transform
+  and the rounding of a source are those of RGB.
+- **No way around it.** If the pass cannot be made or fails, nothing is shown, as Slint could not show the
+  planes. The program is part of what decides whether NV12 is offered at all.
+- **Shared memory** does not take the pass: `src/nv12_shm.rs` converts it on the CPU, with the same matrix
+  and range, but with the colour of a pair of pixels repeated, not interpolated.
+- **Tests:** `src/gpu_pass.rs` for the program, `src/nv12_tests.rs` and the files beside it from the commit
+  to the pixels, with ordinary textures in place of the planes.
+
+### On the boards
+
+- **STM32MP257F-DK** (Vivante), with video from the hardware decoder, commit bc59e82, Slint 1.19.0, ten
+  entries in the launcher's list, on Skia and FemtoVG: the test client's patches were exact and decoded
+  clips at most 2 of 255 off.
+- **Raspberry Pi 5** (V3D 7.1, Mesa 26.2.2), commit 7bced24, Slint 1.19.0, ten entries, on Skia and
+  FemtoVG: the patches were within 1 of 255, and the pass and the launcher's own drawing took 6.4 to 9.9 ms
+  of GPU time per frame for a 1920x1080 picture at 60 fps.

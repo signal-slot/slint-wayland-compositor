@@ -3,9 +3,11 @@
 //! smithay 0.7.0 posts an error for a size that is not positive, but goes on with it, and debug
 //! builds panic over what it does then. It asks the file behind a descriptor for its size, which
 //! takes as long as the client likes if that is on a filesystem of its own. So does closing it,
-//! which is therefore left to `crate::pool_files` for what is not passed on. smithay keeps the
-//! descriptors of planes without a limit, and a reference to every feedback object that was not
-//! destroyed by a request, also after its client is gone.
+//! which is therefore left to `crate::pool_files` for a descriptor that is no dmabuf or comes for
+//! parameters that were used. Planes that are dmabufs close at once, and are simply dropped where
+//! no buffer is made of them. smithay keeps the descriptors of planes without a limit, and a
+//! reference to every feedback object that was not destroyed by a request, also after its client is
+//! gone.
 //!
 //! It also numbers the planes of a buffer in the order they were added in, whatever numbers the
 //! client gave them, which can be any order. [`HeldPlanes`] therefore keeps them until a buffer is
