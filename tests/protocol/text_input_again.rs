@@ -1,16 +1,21 @@
 //! Text fields whose cursor is told where the text field before had it, as Qt does. Their client is
 //! asked again with `leave` and `enter`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
+use slint_wayland_compositor::Event;
 use wayland_protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose, ZwpTextInputV3};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+    ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3,
+};
 
 use crate::client::Client;
 use crate::text_input_old::{ask, client_with_old_field, in_one_turn, say};
 use crate::{
     client_with_text_field, input_method_client, run_event_loop_for, take_text_input, wait_for_input_method, Fixture,
-    BLUE,
+    BLUE, RED,
 };
 
 /// What a client says when another text field gets the focus, and also when it is asked.
@@ -100,6 +105,164 @@ pub fn is_asked_where_the_cursor_is() {
     say(&[15]);
     take_text_input(&fixture, &client, &[]);
     assert_eq!(top(&fixture), Some(15.0));
+}
+
+/// What Qt 6.12 says when a text field gets the focus. It leaves out the purpose while that is the same
+/// as in the text field before, except for the first one after an `enter`.
+fn enable_as_qt(field: &ZwpTextInputV3, y: i32, purpose: bool) {
+    field.enable();
+    field.set_cursor_rectangle(9, y, 10, 15);
+    if purpose {
+        field.set_content_type(ContentHint::Completion, ContentPurpose::Normal);
+    }
+    field.commit();
+}
+
+/// Qt places a text field where the widget is that had the focus before, in any of its windows. That is
+/// so for the first text field after a window got the keyboard, and for those after it.
+pub fn first_field_of_qt_is_asked_for() {
+    let fixture = Fixture::new();
+    let (client, one) = fixture.client_with_window("one", 200, 100, RED);
+    client.run(|state, qh| state.show(qh, "two", 200, 100, BLUE));
+    let two = fixture.wait_for_toplevel("two", |toplevel| !toplevel.views.is_empty());
+    client.run(|state, qh| state.add_text_input(qh));
+    fixture.compositor.activate(one.id);
+    // What the client of the tests calls every window but the one it opened last.
+    const FIRST: &str = "enter another surface";
+    take_text_input(&fixture, &client, &[FIRST]);
+    let leave = || {
+        client.run(|state, _| {
+            state.text_inputs[0].disable();
+            state.text_inputs[0].commit();
+        });
+        fixture.settle();
+    };
+    let field = |y, purpose| {
+        client.run(move |state, _| enable_as_qt(&state.text_inputs[0], y, purpose));
+        fixture.settle();
+    };
+    let answer = |y| {
+        client.run(move |state, _| {
+            state.text_inputs[0].disable();
+            state.text_inputs[0].commit();
+            enable_as_qt(&state.text_inputs[0], y, true);
+        });
+        fixture.settle();
+        take_text_input(&fixture, &client, &[]);
+        assert_eq!(top(&fixture), Some(y as f32));
+    };
+    // As if it were at the top left corner.
+    field(4, true);
+    take_text_input(&fixture, &client, &["leave", FIRST]);
+    assert!(fixture.text_input.borrow().enabled, "the text field is gone meanwhile");
+    assert_eq!(top(&fixture), None, "a place that is wrong is told");
+    answer(70);
+
+    // The next one after a button, which is in a row of its own.
+    leave();
+    field(40, false);
+    take_text_input(&fixture, &client, &["leave", FIRST]);
+    assert_eq!(top(&fixture), None);
+    answer(15);
+
+    // Another window of the program, and back. The answer can be the same.
+    for (window, enter, wrong, right) in [(two.id, "enter", 15, 40), (one.id, FIRST, 40, 70), (two.id, "enter", 40, 40)]
+    {
+        fixture.compositor.activate(window);
+        take_text_input(&fixture, &client, &["leave", enter]);
+        leave();
+        field(wrong, true);
+        take_text_input(&fixture, &client, &["leave", enter]);
+        assert_eq!(top(&fixture), None);
+        answer(right);
+    }
+
+    // Another one right after it. Where Qt believes it to be is what it said last, so it has nothing to
+    // commit. The UI does not hear that there is no text field, or its keyboard would go for a moment.
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let events = told.clone();
+    fixture.compositor.set_event_handler(move |event| {
+        if let Event::TextInputChanged(text_input) = event {
+            events.borrow_mut().push((text_input.enabled, text_input.cursor.map(|cursor| cursor.y)));
+        }
+    });
+    client.run(|state, _| {
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+        state.text_inputs[0].enable();
+    });
+    fixture.settle();
+    take_text_input(&fixture, &client, &["leave", "enter"]);
+    client.run(|state, _| {
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+        enable_as_qt(&state.text_inputs[0], 70, true);
+    });
+    fixture.settle();
+    take_text_input(&fixture, &client, &[]);
+    assert!(told.borrow().iter().all(|(enabled, _)| *enabled), "the text field is gone meanwhile: {told:?}");
+    assert_eq!(told.borrow().last(), Some(&(true, Some(70.0))));
+    fixture.compositor.commit_text("a");
+    fixture.wait("the text", || client.log(|log| log.text_input.contains(&(0, "commit a".into()))));
+}
+
+/// Nobody else is asked, wherever the cursor is.
+pub fn first_field_of_others_is_believed() {
+    // What GTK, winit (which Slint uses) and Chromium say with a text field.
+    let others: [fn(&ZwpTextInputV3, i32); 4] = [
+        |field, y| {
+            field.set_surrounding_text("one".into(), 0, 0);
+            field.set_text_change_cause(ChangeCause::Other);
+            field.set_content_type(ContentHint::None, ContentPurpose::Normal);
+            field.set_cursor_rectangle(2, y, 0, 15);
+        },
+        |field, y| {
+            field.set_content_type(ContentHint::None, ContentPurpose::Normal);
+            field.commit();
+            field.set_cursor_rectangle(2, y, 0, 15);
+        },
+        |field, y| {
+            field.set_content_type(ContentHint::None, ContentPurpose::Normal);
+            field.set_surrounding_text("one".into(), 0, 0);
+            field.set_cursor_rectangle(2, y, 0, 15);
+        },
+        // Nobody is known to do this, but it says who changed the text, as Qt does not.
+        |field, y| {
+            field.set_cursor_rectangle(2, y, 0, 15);
+            field.set_text_change_cause(ChangeCause::Other);
+            field.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        },
+    ];
+    for (index, describe) in others.into_iter().enumerate() {
+        let fixture = Fixture::new();
+        let (client, one) = fixture.client_with_window("one", 200, 100, RED);
+        client.run(|state, qh| state.add_text_input(qh));
+        fixture.compositor.activate(one.id);
+        take_text_input(&fixture, &client, &["enter"]);
+        // The first text field, and one in another row.
+        for y in [4, 40] {
+            client.run(move |state, _| {
+                let field = &state.text_inputs[0];
+                field.disable();
+                field.commit();
+                field.enable();
+                describe(field, y);
+                field.commit();
+            });
+            fixture.settle();
+            take_text_input(&fixture, &client, &[]);
+            assert_eq!(top(&fixture), Some(y as f32), "client {index}");
+        }
+        // What is not committed does not count.
+        client.run(|state, _| {
+            state.text_inputs[0].disable();
+            state.text_inputs[0].commit();
+            state.text_inputs[0].enable();
+        });
+        fixture.settle();
+        take_text_input(&fixture, &client, &[]);
+        assert!(!fixture.text_input.borrow().enabled, "client {index}");
+    }
 }
 
 pub fn is_asked_with_the_old_protocol() {

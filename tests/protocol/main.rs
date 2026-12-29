@@ -3741,6 +3741,8 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("text_input_old_makes_way_for_version_3", text_input_old::makes_way_for_version_3),
     ("text_input_is_asked_where_the_cursor_is", text_input_again::is_asked_where_the_cursor_is),
+    ("text_input_first_field_of_qt_is_asked_for", text_input_again::first_field_of_qt_is_asked_for),
+    ("text_input_first_field_of_others_is_believed", text_input_again::first_field_of_others_is_believed),
     ("text_input_is_asked_with_the_old_protocol", text_input_again::is_asked_with_the_old_protocol),
     ("text_input_is_asked_while_an_input_method_types", text_input_again::is_asked_while_an_input_method_types),
     (
