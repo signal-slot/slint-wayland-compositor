@@ -228,8 +228,8 @@ pub fn typing_reaches_a_popup_and_then_its_window() {
     typist.client.run(|state, _| state.close_popup());
     fixture.wait_for_toplevel("one", |t| t.views.len() == 1);
     fixture.wait("the keyboard to come back", || typist.heard.lock().unwrap().contains(&Told::Enter(window.surface)));
-    // As above: the popup is gone, so leaving it need not be told.
-    typist.heard.lock().unwrap().retain(|told| *told != Told::Leave(popup));
+    // As above: the popup is gone, so leaving it need not be told, and names no surface if it is.
+    typist.heard.lock().unwrap().retain(|told| ![Told::Leave(popup), Told::Leave(0)].contains(told));
     typist.expect(&fixture, &[Told::Enter(window.surface)]);
     type_a(&fixture);
     typist.expect(&fixture, &TYPED);

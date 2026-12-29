@@ -3215,6 +3215,32 @@ impl State {
         }
     }
 
+    /// Gives the keyboard back when a client has closed a popup of the menu that is open: to the
+    /// menu a submenu was in, or to the active toplevel if nothing of the menu is left. smithay
+    /// would do so with the next key only, but the popup on top has the keyboard at any time.
+    ///
+    /// Not only in `refresh()`, which comes after the answers to the other requests that were read
+    /// along: Qt asks for a `wl_display.sync` when it closes a popup, and closes every other one,
+    /// that which it opens in its place included, if it has not got the keyboard by the answer.
+    pub fn return_keyboard_from_popup(&mut self) {
+        let Some(keyboard) = self.seat.get_keyboard() else { return };
+        // Menus of input methods never have the keyboard. Nothing else grabs it.
+        if !keyboard.is_grabbed() {
+            return;
+        }
+        // Which window is active counts here, as in `grab()`.
+        self.follow_destroyed();
+        self.end_grab_without_popup();
+        if !keyboard.is_grabbed() {
+            return;
+        }
+        let Some(menu) = self.open_menu().and_then(|popup| popup.current_grab()) else { return };
+        if keyboard.current_focus().as_ref() != Some(&menu) && self.popups.find_popup(&menu).is_some() {
+            self.tell_selections(menu.client());
+            keyboard.set_focus(self, Some(menu), SERIAL_COUNTER.next_serial());
+        }
+    }
+
     /// Closes the menu that has the keyboard if this is so for the surface of its toplevel, and
     /// gives the keyboard to the active toplevel. While the menu is open, it ignores a new focus.
     ///
