@@ -1,9 +1,9 @@
 # Publishing 0.1.0
 
-The owner's list. On 2026-12-29 `cargo package --no-verify` and the lock file commands were run at
-commit `5695d84` with Rust 1.100.1. The known faults of section 3 were compared with the code of
-`6f09a93` on 2026-12-28, as far as reading it can tell (none was reproduced). A statement with an
-older commit or date was not checked again.
+The owner's list. On 2026-12-29 `cargo package` was run at commit `c334b16` and the lock file
+commands at `5695d84`, both with Rust 1.100.1. The known faults of section 3 were compared with the
+code of `6f09a93` on 2026-12-28, as far as reading it can tell (none was reproduced). A statement
+with an older commit or date was not checked again.
 
 **A published version cannot be replaced or deleted**, and a breaking change after it means 0.2.0.
 Run the commands of section 1 only when section 2 is done: its decisions can change the code.
@@ -45,7 +45,7 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`5695d84`, clean checkout, in no fixed order):
+are all the warnings it prints (`c334b16`, clean checkout, in no fixed order):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
