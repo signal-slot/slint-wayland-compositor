@@ -1056,6 +1056,12 @@ its last picture at once, which can be about a second old.
   that is removed while not shown, until another is made for the toplevel or the UI says otherwise
   (read: the item is not told that it goes).
 - A client that does not wait for frame callbacks draws as often as before, like a minimized one.
+- A window resized while not shown might come back in its old size with Qt 6.4 to 6.6. What was seen
+  is that Qt 6.4.2, under `examples/minimal` on a very busy virtual machine, kept its old size until
+  its next repaint or configure when a configure arrived while it took a shown window for hidden;
+  that the same happens to a window that is not shown, which Qt takes for hidden most of the time, is
+  a conclusion and was not tried. Sending a configure when the window is shown again might end it (an
+  option, not tried either), and "The client gets no configure" above would then no longer hold.
 - It does nothing for covered windows unless the UI works out what covers what. The launcher's one
   line does not do that in windows mode.
 
