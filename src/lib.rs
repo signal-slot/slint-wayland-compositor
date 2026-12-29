@@ -196,6 +196,7 @@ pub struct Toplevel {
     /// The same for filling the screen without decoration.
     pub fullscreen: bool,
     /// The client or the UI want the toplevel out of sight until it is activated again.
+    /// Pictures from shared memory are updated about once a second while a window is minimized.
     pub minimized: bool,
     /// The user is resizing the window at the request of the client: how far the pointer
     /// has moved since the button went down is to go to [`Compositor::resize_drag`].
