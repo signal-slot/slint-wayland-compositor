@@ -858,6 +858,51 @@ fn a_border_takes_input_with_its_texture() {
     assert_eq!(measure(&w), (window, Rectangle::new((-3, 0).into(), (width + 3, height).into())));
 }
 
+/// The next buffer of a subsurface may well be refused like the one before, so it does not make the
+/// window larger until its texture is there: neither with the commit nor while it waits.
+#[test]
+fn a_refused_subsurface_counts_once_its_texture_is_there() {
+    let Some(mut w) = Window::new() else { return };
+    let (width, height) = (WIDTH as i32, HEIGHT as i32);
+    let size = |w: &Window| w.f.state.toplevels[0].window.geometry().size;
+    let shm = with_renderer_surface_state(&w.f.surface, |state| WlBuffer::clone(state.buffer().unwrap())).unwrap();
+    w.f.state.set_shm_memory_limit(0);
+    let new = w.subsurface(&w.main.client.clone(), 3, 0);
+    w.put(&new.server, &shm);
+    w.commit();
+    w.told();
+    assert!(w.f.state.refused.contains_key(&new.server.id()));
+    assert_eq!(size(&w), (width, height).into());
+
+    let buffer = w.f.buffer_without_texture();
+    w.put(&new.server, &buffer);
+    w.commit();
+    assert_eq!(size(&w), (width, height).into(), "with the commit");
+    w.f.state.refresh();
+    assert!(w.f.state.pending_imports.contains(&new.server));
+    assert_eq!(size(&w), (width, height).into(), "while it waits");
+    w.f.state.events.clear();
+    w.f.make_texture(&buffer, 1, false);
+    w.frame();
+    assert_eq!(size(&w), (width + 3, height).into());
+}
+
+/// Nothing that is on the GPU is shown anymore once Slint has stopped to render, and no client commits
+/// anything for that.
+#[test]
+fn a_window_is_measured_again_when_its_textures_go() {
+    let Some(mut w) = Window::new() else { return };
+    let (width, height) = (WIDTH as i32, HEIGHT as i32);
+    let new = w.subsurface(&w.main.client.clone(), 3, 0);
+    let buffer = w.f.buffer(1, false);
+    w.put(&new.server, &buffer);
+    w.commit();
+    w.told();
+    assert_eq!(w.f.state.toplevels[0].window.geometry().size, (width + 3, height).into());
+    w.f.state.rendering_teardown();
+    assert_eq!(w.f.state.toplevels[0].window.geometry().size, (width, height).into());
+}
+
 /// It does not wait for a texture anymore then, and must not keep an empty row until a frame.
 #[test]
 fn the_row_goes_when_shared_memory_is_refused_instead() {

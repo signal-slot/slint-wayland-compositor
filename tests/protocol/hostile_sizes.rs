@@ -766,5 +766,6 @@ pub fn subsurface_that_is_not_shown_changes_no_size_that_is_asked_for() {
     scene.fixture.compositor.set_shm_memory_limit(50_000);
     scene.fixture.wait_for_toplevel("one", |t| size_of(t) == (100.0, 80.0));
     scene.client.run(|state, _| state.commit());
+    scene.fixture.settle();
     assert_eq!(asked(id), Some((110, 115)), "with one there is no room for");
 }
