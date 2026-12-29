@@ -1,0 +1,541 @@
+//! What clients are told about the frames Slint renders: frame callbacks, turns of commits (fifo-v1)
+//! and presentation feedback, and that nothing wakes the compositor when there is nothing to do. The
+//! frames are drawn by Slint with OpenGL ES on EGL, without a screen, and the clients are those of
+//! `tests/protocol`. Without an EGL for that this passes and says so, or fails if
+//! `REQUIRE_GPU_PASS_TESTS` is set.
+//!
+//! There is no event loop. A test says when requests are handled, when timers run and when a frame is
+//! rendered, so what a client is told can only come from what it has just let happen.
+//!
+//! A process has one Slint platform, and all of it is on one thread, so these tests have their own
+//! runner. `cargo test --test rendered_frames -- <part of a name>` runs some of them.
+
+#[allow(dead_code)] // Most of it is for the other tests.
+#[path = "protocol/client.rs"]
+mod client;
+mod headless;
+
+use std::cell::Cell;
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+use slint::{ComponentHandle, Model};
+use slint_wayland_compositor::{ui, Compositor};
+use wayland_client::protocol::{wl_callback, wl_surface::WlSurface};
+use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
+use wayland_protocols::wp::fifo::v1::client::{wp_fifo_manager_v1::WpFifoManagerV1, wp_fifo_v1::WpFifoV1};
+
+use client::{Client, PointerEvent, State};
+use headless::{Headless, Shown};
+
+const RED: u32 = 0xffff0000;
+const BLUE: u32 = 0xff0000ff;
+const BTN_LEFT: u32 = 0x110;
+/// How long a client waits for a frame before it gets its callback without one.
+const WITHOUT_FRAME: Duration = Duration::from_millis(100);
+/// How long to wait for what is to happen, which is only spent on failures.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+delegate_noop!(State: WpFifoManagerV1);
+delegate_noop!(State: WpFifoV1);
+
+/// A callback that is told from others, noted like presentation feedback that is `true`.
+struct Label(u32);
+
+impl Dispatch<wl_callback::WlCallback, Label> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        label: &Label,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.log.lock().unwrap().presentation.push((label.0, true));
+    }
+}
+
+/// Asks for a callback with the next commit of a surface.
+fn ask(qh: &QueueHandle<State>, surface: &WlSurface, label: u32) {
+    surface.frame(qh, Label(label));
+}
+
+/// A compositor bound to a window that has rendered.
+struct Screen {
+    compositor: Compositor,
+    shown: Shown,
+}
+
+impl Screen {
+    fn new() -> Self {
+        let compositor = Compositor::new().expect("a compositor");
+        let shown = Shown::new();
+        compositor.bind(&shown.component);
+        let screen = Self { compositor, shown };
+        screen.shown.render();
+        screen
+    }
+
+    fn toplevels(&self) -> Vec<ui::WaylandToplevel> {
+        self.shown.component.global::<ui::WaylandCompositor>().get_toplevels().iter().collect()
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(self.compositor.socket_name())
+    }
+
+    /// A client with a window of 50 by 50 pixels, which has had its first callback.
+    fn client_with_window(&self) -> (Client, i32) {
+        let client = self.client();
+        client.run(|state, qh| state.show(qh, "one", 50, 50, RED));
+        wait("the window", || !self.toplevels().is_empty());
+        self.shown.render();
+        wait("the first callback", || client.log(|log| log.frames) == 1);
+        let id = self.toplevels()[0].id;
+        (client, id)
+    }
+
+    /// Handles what the clients have been told to do, and lets them read what came of it. No timer
+    /// runs and nothing is rendered.
+    fn catch_up(&self) {
+        for _ in 0..2 {
+            let mut waiting = client::ask_all().0;
+            wait("the clients", || {
+                waiting.retain(|answer| answer.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty));
+                waiting.is_empty()
+            });
+        }
+    }
+
+    /// Renders a frame, and lets the clients read what they are told about it.
+    fn frame(&self) {
+        self.shown.render();
+        self.catch_up();
+    }
+
+    /// Has a client send something that the compositor has not handled when this returns.
+    fn send(&self, client: &Client, command: impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static) {
+        let (ready, is_ready) = channel();
+        let (go, may_go) = channel::<()>();
+        let (done, is_done) = channel();
+        let connection = client.connection.clone();
+        client.run(move |state, qh| {
+            ready.send(()).unwrap();
+            may_go.recv().unwrap();
+            command(state, qh);
+            connection.flush().expect("room for the requests");
+            done.send(()).unwrap();
+        });
+        wait("the client", || is_ready.try_recv().is_ok());
+        go.send(()).unwrap();
+        is_done.recv_timeout(PATIENCE).expect("the client to be done");
+    }
+
+    /// The pointer goes to the window, and the client makes it a surface.
+    fn give_cursor(&self, client: &Client, id: i32) {
+        self.compositor.pointer_motion(id as u32, 5.0, 5.0);
+        wait("the pointer", || client.log(|log| matches!(log.pointer.last(), Some(PointerEvent::Enter(..)))));
+        client.run(|state, qh| state.set_cursor(qh, Some((16, BLUE, 0))));
+        wait("the cursor", || self.global().get_cursor_width() == 16.0);
+    }
+
+    fn global(&self) -> ui::WaylandCompositor<'_> {
+        self.shown.component.global::<ui::WaylandCompositor>()
+    }
+
+    fn start_drag(&self, client: &Client, id: i32) {
+        self.compositor.pointer_motion(id as u32, 5.0, 5.0);
+        self.compositor.pointer_button(BTN_LEFT, true);
+        wait("the button", || client.log(|log| log.pointer.last() == Some(&PointerEvent::Button(BTN_LEFT, true))));
+        client.run(|state, qh| state.start_drag_with_icon(qh, "dragged", 20, 20, BLUE));
+        wait("the icon", || self.global().get_drag_icon_width() == 20.0);
+    }
+}
+
+/// Handles requests until something is the case. No timer runs.
+fn wait(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        headless::run_tasks();
+        if condition() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The same with timers.
+fn wait_with_timers(what: &str, mut condition: impl FnMut() -> bool) {
+    wait(what, || {
+        slint::platform::update_timers_and_animations();
+        condition()
+    });
+}
+
+/// What a client was told so far, sorted: labels, and whether that commit was presented.
+fn told(client: &Client) -> Vec<(u32, bool)> {
+    let mut told = client.log(|log| log.presentation.clone());
+    told.sort();
+    told
+}
+
+/// Everything that was there when the frame began gets its callback with the frame, and not before.
+/// Without a frame it gets it all the same.
+fn callbacks_come_with_the_frame() {
+    let screen = Screen::new();
+    let (client, id) = screen.client_with_window();
+    client.run(|state, qh| {
+        state.add_subsurface(qh, 0, 0, 10, 10, BLUE);
+        state.open_popup(qh, 5, 5, 20, 20, BLUE);
+    });
+    wait("the views", || screen.toplevels()[0].views.row_count() == 3);
+    screen.give_cursor(&client, id);
+    screen.frame();
+    client.run(|state, qh| {
+        for (label, surface) in [state.subsurface(), state.popup_surface(), state.cursor_surface()].iter().enumerate() {
+            ask(qh, surface, label as u32);
+            surface.commit();
+        }
+        ask(qh, state.surface(), 3);
+        state.commit();
+    });
+    screen.catch_up();
+    assert_eq!(told(&client), []);
+    screen.frame();
+    assert_eq!(told(&client), [(0, true), (1, true), (2, true), (3, true)]);
+
+    // Nor is anybody forgotten if no frame comes, whichever of them is the only one that waits.
+    for (count, label) in (5..).zip(0..4) {
+        client.run(move |state, qh| {
+            let surfaces = [state.subsurface(), state.popup_surface(), state.cursor_surface(), state.surface()];
+            ask(qh, surfaces[label], label as u32);
+            surfaces[label].commit();
+            // What a synchronized subsurface commits is applied with the window.
+            state.commit();
+        });
+        wait_with_timers(&format!("callback {label} without a frame"), || told(&client).len() == count);
+    }
+
+    screen.start_drag(&client, id);
+    screen.frame();
+    client.run(|state, qh| {
+        ask(qh, state.drag_icon_surface(), 4);
+        state.drag_icon_surface().commit();
+    });
+    screen.catch_up();
+    assert_eq!(told(&client).len(), 8);
+    screen.frame();
+    assert_eq!(told(&client).last(), Some(&(4, true)));
+}
+
+/// A commit that waits for a barrier is applied after the frame that showed the one before, for a
+/// window as for a cursor.
+fn barriers_are_cleared_with_the_frame() {
+    let screen = Screen::new();
+    let (client, id) = screen.client_with_window();
+    screen.give_cursor(&client, id);
+    screen.frame();
+    client.run(|state, qh| {
+        let manager: WpFifoManagerV1 = state.bind_again(qh, 1);
+        for (surface, first) in [(state.surface(), 0), (state.cursor_surface(), 10)] {
+            let fifo = manager.get_fifo(surface, qh, ());
+            for label in first..first + 3 {
+                ask(qh, surface, label);
+                fifo.wait_barrier();
+                fifo.set_barrier();
+                surface.commit();
+            }
+        }
+    });
+    screen.catch_up();
+    for shown in 0..3 {
+        // The callbacks of what is applied only now are for the next frame.
+        assert_eq!(told(&client).len(), 2 * shown as usize);
+        screen.frame();
+        assert!(told(&client).contains(&(shown, true)), "the window after frame {shown}");
+        assert!(told(&client).contains(&(10 + shown, true)), "the cursor after frame {shown}");
+    }
+}
+
+/// Clients wait for frames of the window that is bound, for as long as they should and not much
+/// longer. Those of a window that was bound before show no client anymore, and when the OpenGL context
+/// is gone there is nothing to wait for.
+fn only_the_bound_window_counts() {
+    let screen = Screen::new();
+    let (client, _) = screen.client_with_window();
+    let next = Cell::new(0);
+    let ask_next = || {
+        let label = next.replace(next.get() + 1);
+        let (asked, when) = channel();
+        client.run(move |state, qh| {
+            // Not every time matters.
+            let _ = asked.send(Instant::now());
+            ask(qh, state.surface(), label);
+            state.commit();
+        });
+        when
+    };
+    let is_told = || told(&client).len() == next.get() as usize;
+    // The shortest time from when the client asked until it was told, of a few.
+    let shortest = |rounds| {
+        let round = || {
+            let when = ask_next();
+            wait_with_timers("the callback", is_told);
+            when.recv().unwrap().elapsed()
+        };
+        (0..rounds).map(|_| round()).min().unwrap()
+    };
+    let while_rendering = shortest(3);
+    assert!(while_rendering >= WITHOUT_FRAME, "after {while_rendering:?}");
+    assert!(while_rendering < 5 * WITHOUT_FRAME, "after {while_rendering:?}");
+
+    let Screen { compositor, shown: old } = &screen;
+    let new = Shown::new();
+    compositor.bind(&new.component);
+    new.render();
+    screen.catch_up();
+    ask_next();
+    screen.catch_up();
+    old.render();
+    screen.catch_up();
+    assert!(!is_told(), "with a frame of the old window");
+    new.render();
+    screen.catch_up();
+    assert!(is_told(), "with a frame of the new window");
+
+    // Slint keeps a window that is shown.
+    new.component.hide().unwrap();
+    drop(new);
+    // Once is enough, however busy the machine is.
+    let without = shortest(20);
+    assert!(without < WITHOUT_FRAME, "after {without:?}");
+}
+
+/// Feedback for whatever a frame shows, with that frame.
+fn feedback_tells_what_was_presented() {
+    let screen = Screen::new();
+    let (client, id) = screen.client_with_window();
+    client.run(|state, qh| {
+        state.add_subsurface(qh, 0, 0, 10, 10, BLUE);
+        state.open_popup(qh, 5, 5, 20, 20, BLUE);
+    });
+    wait("the views", || screen.toplevels()[0].views.row_count() == 3);
+    screen.give_cursor(&client, id);
+    screen.frame();
+    client.run(|state, qh| {
+        for (label, surface) in [state.subsurface(), state.popup_surface(), state.cursor_surface()].iter().enumerate() {
+            state.ask_for_feedback_of(qh, surface, label as u32);
+            surface.commit();
+        }
+        state.ask_for_feedback(qh, 3);
+        state.commit();
+        // One that nothing shows.
+        state.commit_stray_surface(qh, 9);
+    });
+    screen.catch_up();
+    assert_eq!(told(&client), []);
+    screen.frame();
+    assert_eq!(told(&client), [(0, true), (1, true), (2, true), (3, true)]);
+
+    screen.start_drag(&client, id);
+    screen.frame();
+    client.run(|state, qh| {
+        state.ask_for_feedback_of(qh, state.drag_icon_surface(), 4);
+        state.drag_icon_surface().commit();
+    });
+    screen.catch_up();
+    screen.frame();
+    assert!(told(&client).contains(&(4, true)), "{:?}", told(&client));
+}
+
+/// What the UI hears of only while Slint renders has no element in that frame. It is presented with
+/// the one after, which has to be asked for, as nothing else may make Slint render.
+fn what_appears_during_a_frame_is_presented_with_the_next() {
+    let screen = Screen::new();
+    let (client, id) = screen.client_with_window();
+    // A view of a window that is there.
+    screen.send(&client, |state, qh| {
+        state.add_subsurface(qh, 0, 0, 10, 10, BLUE);
+        state.ask_for_feedback_of(qh, state.subsurface(), 0);
+        state.commit_subsurface(qh, None);
+        state.commit();
+    });
+    screen.shown.render();
+    assert_eq!(screen.toplevels()[0].views.row_count(), 2, "what was sent is read before the frame");
+    screen.catch_up();
+    assert_eq!(told(&client), []);
+    screen.frame();
+    assert_eq!(told(&client), [(0, true)]);
+
+    // The first image of a cursor.
+    screen.compositor.pointer_motion(id as u32, 5.0, 5.0);
+    screen.catch_up();
+    screen.send(&client, |state, qh| {
+        state.set_cursor(qh, Some((16, BLUE, 0)));
+        state.ask_for_feedback_of(qh, state.cursor_surface(), 1);
+        state.cursor_surface().commit();
+    });
+    screen.shown.render();
+    assert_eq!(screen.global().get_cursor_width(), 16.0);
+    screen.catch_up();
+    assert_eq!(told(&client).len(), 1);
+    screen.frame();
+    assert_eq!(told(&client).last(), Some(&(1, true)));
+
+    // A window.
+    let other = screen.client();
+    other.run(|state, qh| {
+        state.draw_when_configured = false;
+        state.show(qh, "two", 40, 40, BLUE);
+    });
+    screen.catch_up();
+    screen.send(&other, |state, qh| {
+        ask(qh, state.surface(), 10);
+        state.ask_for_feedback(qh, 11);
+        state.paint(qh, 40, 40, BLUE);
+    });
+    headless::run_timers();
+    screen.shown.take_redraw_request();
+    screen.shown.render();
+    assert_eq!(screen.toplevels().len(), 2);
+    screen.catch_up();
+    assert_eq!(told(&other), []);
+    assert!(!screen.shown.take_redraw_request());
+    headless::run_timers();
+    assert!(screen.shown.take_redraw_request(), "nobody asks for the frame that shows the window");
+    screen.frame();
+    assert_eq!(told(&other), [(10, true), (11, true)]);
+    // That is all there is to draw.
+    headless::run_timers();
+    assert!(!screen.shown.take_redraw_request());
+}
+
+/// What a client asks for is up to the UI to answer, which it does in a `changed` callback that may
+/// run only after a frame was rendered. However many frames there are, it takes the timer to give up on
+/// that.
+fn frames_do_not_answer_for_the_ui() {
+    let screen = Screen::new();
+    let (client, id) = screen.client_with_window();
+    client.run(|state, _| state.toplevel().set_maximized());
+    wait("the request", || screen.toplevels()[0].maximized);
+    let before = client.log(|log| log.configures.len());
+    for _ in 0..5 {
+        screen.frame();
+    }
+    assert_eq!(client.log(|log| log.configures.len()), before, "told before the UI has answered");
+    screen.compositor.resize(id as u32, 300.0, 200.0);
+    screen.catch_up();
+    assert_eq!(client.log(|log| log.configures[before..].iter().map(|c| (c.0, c.1)).collect::<Vec<_>>()), [(300, 200)]);
+}
+
+/// In how long the next timer is due, `None` if none is.
+fn next_timer() -> Option<Duration> {
+    slint::platform::duration_until_next_timer_update()
+}
+
+/// No timer runs once every client has what it asked for, whether there are frames or not, and only
+/// seldom for a minimized window.
+fn compositor_sleeps_while_nothing_is_due() {
+    let screen = Screen::new();
+    let (client, id) = screen.client_with_window();
+    let no_timer = |what| wait_with_timers(what, || next_timer().is_none());
+    no_timer("no timer after a frame");
+    client.run(|state, qh| {
+        ask(qh, state.surface(), 0);
+        state.ask_for_feedback(qh, 1);
+        state.commit();
+    });
+    wait_with_timers("the callback and the feedback", || told(&client).len() == 2);
+    no_timer("no timer after a callback without a frame");
+
+    // Nothing is due for a second for a minimized window, neither its callback nor the picture that
+    // is held back, nor the commits that wait.
+    screen.compositor.set_minimized(id as u32, true);
+    no_timer("no timer for a minimized window");
+    let long = Duration::from_millis(500);
+    client.run(|state, qh| {
+        state.paint(qh, 50, 50, BLUE);
+        state.paint(qh, 50, 50, RED);
+    });
+    screen.catch_up();
+    client.run(|state, qh| state.paint(qh, 50, 50, BLUE));
+    wait_with_timers("a long sleep", || next_timer().is_some_and(|next| next > long));
+    no_timer("no timer after the last picture");
+    client.run(|state, qh| {
+        let manager: WpFifoManagerV1 = state.bind_again(qh, 1);
+        let fifo = manager.get_fifo(state.surface(), qh, ());
+        for _ in 0..4 {
+            fifo.wait_barrier();
+            fifo.set_barrier();
+            state.commit();
+        }
+    });
+    screen.catch_up();
+    wait_with_timers("a long sleep between commits", || next_timer().is_some_and(|next| next > long));
+    no_timer("no timer after the last commit");
+
+    // The timer has slept for a second, and must not do so for a window that is seen.
+    let other = screen.client();
+    other.run(|state, qh| state.show(qh, "two", 50, 50, RED));
+    wait("the other window", || screen.toplevels().len() == 2);
+    screen.frame();
+    no_timer("no timer for the other window");
+    client.run(|state, qh| {
+        ask(qh, state.surface(), 2);
+        state.commit();
+    });
+    wait_with_timers("the callback while minimized", || told(&client).len() == 3);
+    other.run(|state, qh| {
+        ask(qh, state.surface(), 0);
+        state.commit();
+    });
+    screen.catch_up();
+    assert!(next_timer().is_some_and(|next| next <= WITHOUT_FRAME), "the next timer is due in {:?}", next_timer());
+}
+
+const TESTS: &[(&str, fn())] = &[
+    ("callbacks_come_with_the_frame", callbacks_come_with_the_frame),
+    ("barriers_are_cleared_with_the_frame", barriers_are_cleared_with_the_frame),
+    ("only_the_bound_window_counts", only_the_bound_window_counts),
+    ("feedback_tells_what_was_presented", feedback_tells_what_was_presented),
+    ("what_appears_during_a_frame_is_presented_with_the_next", what_appears_during_a_frame_is_presented_with_the_next),
+    ("frames_do_not_answer_for_the_ui", frames_do_not_answer_for_the_ui),
+    ("compositor_sleeps_while_nothing_is_due", compositor_sleeps_while_nothing_is_due),
+];
+
+fn main() {
+    if let Err(reason) = headless::Context::new() {
+        assert!(std::env::var_os("REQUIRE_GPU_PASS_TESTS").is_none(), "nothing can be drawn: {reason}");
+        return println!("SKIPPED, nothing was drawn: {reason}");
+    }
+    // Sockets of the tests do not belong next to those of a session. The path of one is limited.
+    let runtime_dir = std::env::temp_dir().join(format!("rf-{}", std::process::id()));
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    // SAFETY: no other thread is running yet.
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime_dir) };
+    slint::platform::set_platform(Box::new(Headless)).unwrap();
+
+    let filter: Vec<String> = std::env::args().skip(1).filter(|argument| !argument.starts_with('-')).collect();
+    let mut failed = Vec::new();
+    let mut count = 0;
+    for (name, test) in TESTS {
+        if !filter.is_empty() && !filter.iter().any(|part| name.contains(part.as_str())) {
+            continue;
+        }
+        count += 1;
+        match std::panic::catch_unwind(test) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(_) => {
+                println!("test {name} ... FAILED");
+                failed.push(*name);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&runtime_dir);
+    println!("\n{} passed, {} failed", count - failed.len(), failed.len());
+    if !failed.is_empty() {
+        println!("failed: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+}

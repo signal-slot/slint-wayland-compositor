@@ -87,6 +87,29 @@ pub fn slow_client_gets_the_rest() {
     assert!(client.is_connected());
 }
 
+/// The last size a client was asked for while it was behind arrives once it reads again, although it
+/// does nothing that would have the compositor look at it.
+pub fn slow_client_gets_its_last_size() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("slow", 50, 50, RED);
+    client.run(|state, _| state.ignore_configures = true);
+    // Nothing that the client is waiting for keeps the timer running.
+    fixture.settle();
+    let busy = fixture.keep_busy(&client);
+    let mut width = 100;
+    loop {
+        let before = unread(&client);
+        width += 1;
+        fixture.compositor.resize(toplevel.id, width as f32, 100.0);
+        if unread(&client) == before {
+            break;
+        }
+    }
+    let size = || client.log(|log| log.configures.last().map(|configure| (configure.0, configure.1)));
+    drop(busy);
+    fixture.wait("the last size", || size() == Some((width, 100)));
+}
+
 /// The timer sleeps for up to a second because of a minimized window. That must not keep others
 /// waiting that ask in the meantime.
 pub fn sleep_ends_early_for_another_client() {
