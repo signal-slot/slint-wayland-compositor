@@ -1,6 +1,7 @@
 //! Clients with so many objects that it would take long to remove them, and others that stay
 //! just below that. The limit is in `src/limits.rs`.
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use wayland_client::backend::protocol::Message;
@@ -11,8 +12,10 @@ use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
 use super::client::State;
+use super::hostile_devices::ALLOCATED;
 use super::hostile_limits::wait_until_handled;
 use super::hostile_requests::Scene;
+use super::Fixture;
 
 const MAX_LISTED_OBJECTS: usize = 4096;
 const MAX_UNREAD_DESCRIPTORS: usize = 128;
@@ -154,4 +157,52 @@ pub fn made_and_destroyed_all_at_once() {
         });
     }
     scene.expect_not_disturbed();
+}
+
+/// Surfaces of several clients, whose ids are the same, go in any order: one by one, some with
+/// their client, and while others are made. smithay lists them all, and what stays in a list
+/// keeps the memory of its surface.
+pub fn surfaces_of_several_clients() {
+    const CLIENTS: usize = 3;
+    const SURFACES: usize = 600;
+    /// What a surface takes at the very least, on the side of the compositor.
+    const BYTES: usize = 200;
+
+    let fixture = Fixture::new();
+    let round = || {
+        let clients: Vec<_> = (0..CLIENTS).map(|_| fixture.client()).collect();
+        for (which, client) in clients.iter().enumerate() {
+            let connection = client.connection.clone();
+            client.run(move |state, qh| {
+                let make = || state.compositor().create_surface(qh, ());
+                let mut surfaces = Vec::new();
+                repeat(&connection, SURFACES, || surfaces.push(make()));
+                match which {
+                    0 => {}
+                    1 => surfaces.reverse(),
+                    // 7 and the number of surfaces have no common divisor.
+                    _ => surfaces = (0..SURFACES).map(|i| surfaces[i * 7 % SURFACES].clone()).collect(),
+                }
+                // A third of them goes with the client.
+                let mut going = surfaces.into_iter().take(SURFACES * 2 / 3);
+                repeat(&connection, SURFACES / 3, || {
+                    going.next().unwrap().destroy();
+                    // Takes an id that was used before.
+                    make().destroy();
+                    going.next().unwrap().destroy();
+                });
+            });
+        }
+        // All of them have made their surfaces before the first one leaves.
+        fixture.catch_up();
+        clients.into_iter().rev().for_each(|client| fixture.disconnect(client));
+    };
+    // Whatever is only allocated once is there after some.
+    (0..2).for_each(|_| round());
+    let before = ALLOCATED.load(Ordering::Relaxed);
+    const ROUNDS: usize = 4;
+    (0..ROUNDS).for_each(|_| round());
+    // Half of what would stay if those that go with their client were not taken out of the lists.
+    let limit = before + ROUNDS * CLIENTS * SURFACES / 3 * BYTES / 2;
+    fixture.wait("the memory of the surfaces to be freed", || ALLOCATED.load(Ordering::Relaxed) < limit);
 }

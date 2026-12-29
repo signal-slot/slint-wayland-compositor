@@ -2,6 +2,26 @@
 
 use crate::Fixture;
 
+/// Every global is told once, also those `State::new()` has smithay make several times, and a
+/// client that comes later is told the same as the first.
+pub fn each_is_told_once() {
+    let fixture = Fixture::new();
+    let told = |title| {
+        let (client, _) = fixture.client_with_window(title, 64, 64, 0xff00_00ff);
+        let globals = client.log(|log| log.globals.clone());
+        (client, globals)
+    };
+    let (_first, globals) = told("first");
+    for interface in ["wl_compositor", "wl_subcompositor"] {
+        assert!(globals.iter().any(|global| global == interface), "{interface} is missing: {globals:?}");
+    }
+    let mut once = globals.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), globals.len(), "told more than once: {globals:?}");
+    assert_eq!(told("second").1, globals);
+}
+
 /// Toolkits set up a seat when they are told about it: what makes something for a seat has
 /// to be known by then, see `State::new()`.
 pub fn seat_comes_last() {

@@ -18,7 +18,7 @@ use smithay::reexports::wayland_server::backend::ClientId;
 use smithay::reexports::wayland_server::protocol::{
     wl_buffer::{self, WlBuffer},
     wl_callback::WlCallback,
-    wl_compositor::WlCompositor,
+    wl_compositor::{self, WlCompositor},
     wl_region::{self, WlRegion},
     wl_shm::{self, WlShm},
     wl_shm_pool::{self, WlShmPool},
@@ -104,6 +104,32 @@ fn destroy_callbacks(surface: &WlSurface) {
     }
 }
 
+impl Dispatch<WlCompositor, ()> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        compositor: &WlCompositor,
+        mut request: wl_compositor::Request,
+        data: &(),
+        display: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wl_compositor::Request;
+        if let Request::CreateSurface { id } = request {
+            let (id, surface) = identify(id, data_init);
+            state.use_list_of(&surface);
+            request = Request::CreateSurface { id };
+        }
+        <CompositorState as Dispatch<_, _, Self>>::request(
+            state, client, compositor, request, data, display, data_init,
+        );
+    }
+
+    fn destroyed(state: &mut Self, client: ClientId, compositor: &WlCompositor, data: &()) {
+        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, compositor, data);
+    }
+}
+
 impl Dispatch<WlSurface, SurfaceUserData> for State {
     fn request(
         state: &mut Self,
@@ -172,6 +198,7 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
         destroy_callbacks(surface);
         // Before smithay takes them from it.
         let subsurfaces = get_children(surface);
+        state.use_list_of(&surface.id());
         <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client.clone(), surface, data);
         subsurfaces.iter().for_each(|subsurface| state.taken_out(subsurface));
         state.surface_removed(client);
@@ -417,7 +444,6 @@ impl Dispatch<WlBuffer, ShmBufferUserData> for State {
 // The rest of `delegate_compositor!`.
 delegate_global_dispatch!(State: [WlCompositor: ()] => CompositorState);
 delegate_global_dispatch!(State: [WlSubcompositor: ()] => CompositorState);
-delegate_dispatch!(State: [WlCompositor: ()] => CompositorState);
 delegate_dispatch!(State: [WlCallback: ()] => CompositorState);
 
 /// What `delegate_shm!` leaves to smithay, which would list every format it takes: one of them

@@ -3403,6 +3403,7 @@ fn dropped_compositor_frees_its_socket() {
 const TESTS: &[(&str, fn())] = &[
     ("window_appears_with_its_content", window_appears_with_its_content),
     ("globals_of_a_seat_are_announced_before_it", globals_order::seat_comes_last),
+    ("globals_are_each_told_once", globals_order::each_is_told_once),
     ("random_requests", random_requests::random_requests),
     ("hostile_request_without_its_file", random_requests::missing_file),
     ("pid_namespace_ordinary_client_has_its_process", pid_namespace::ordinary_client_has_its_process),
@@ -5133,6 +5134,7 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_objects_keyboards_whose_keymaps_are_read", hostile_objects::keyboards_whose_keymaps_are_read),
     ("hostile_objects_made_and_destroyed_one_by_one", hostile_objects::made_and_destroyed_one_after_the_other),
     ("hostile_objects_made_and_destroyed_all_at_once", hostile_objects::made_and_destroyed_all_at_once),
+    ("hostile_objects_surfaces_of_several_clients", hostile_objects::surfaces_of_several_clients),
     ("hostile_piles_copies_of_regions", hostile_piles::copies_of_regions),
     (
         "hostile_piles_copies_of_regions_of_surfaces_that_are_gone",
