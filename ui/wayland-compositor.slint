@@ -258,6 +258,9 @@ global ButtonsDown {
     // The finger the left one went down with, zero for a mouse. The item that got the press can be
     // gone while the finger is still down.
     in-out property <int> left-finger;
+    // Something has been dragged since the left one went down. That can have been given up, and the
+    // client is then not to get another press before the button is up.
+    in-out property <bool> left-dragged;
     in-out property <bool> right;
     in-out property <bool> middle;
     in-out property <bool> back;
@@ -651,6 +654,7 @@ export component ShellSurfaceItem {
             ButtonsDown.left = true;
             ButtonsDown.left-in = root.toplevel.id;
             ButtonsDown.left-finger = finger;
+            ButtonsDown.left-dragged = false;
         } else if button == PointerEventButton.right {
             ButtonsDown.right = true;
         } else if button == PointerEventButton.middle {
@@ -824,6 +828,13 @@ export component ShellSurfaceItem {
         WaylandCompositor.pointer-left();
     }
 
+    property <bool> drag-active: WaylandCompositor.drag-active;
+    changed drag-active => {
+        if root.drag-active {
+            ButtonsDown.left-dragged = true;
+        }
+    }
+
     // Whether a press is by the finger whose release was held back, which has been down all the
     // time. Slint gives the number of a finger that was lifted to the next one: another tap can
     // have it, too, if both fingers were lifted and the second was not on a toplevel.
@@ -975,6 +986,12 @@ export component ShellSurfaceItem {
                 ButtonsDown.left-finger = event.touch-finger-id;
                 ButtonsDown.left-in = root.toplevel.id;
                 WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
+                // Or both were, and this is another tap. The application may have ended the press by
+                // then, as it does to close a menu when something beside the windows is pressed. The
+                // compositor tells the client nothing about a button that is down already.
+                if HeldPress.interrupted && !ButtonsDown.left-dragged {
+                    WaylandCompositor.pointer-button(272, true);
+                }
             } else if event.kind == PointerEventKind.down {
                 if HeldPress.toplevel != 0 {
                     if event.touch-finger-id != 0 && event.touch-finger-id != HeldPress.finger {

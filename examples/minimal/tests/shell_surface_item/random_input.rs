@@ -134,6 +134,8 @@ struct World {
     held: bool,
     /// The finger of the press, if a second one landed just before.
     first: Option<i32>,
+    /// Something was dragged since the left button went down.
+    dragged: bool,
 }
 
 /// The input area is the window with its popups.
@@ -187,6 +189,7 @@ impl World {
             let_go: false,
             held: false,
             first: None,
+            dragged: false,
         }
     }
 
@@ -301,11 +304,33 @@ impl World {
                 });
             }
             Settled if !busy => self.change_all(|toplevel| toplevel.resize_edges = 0),
-            Drag(active) if !busy && (!active || !self.down.is_empty()) => global.set_drag_active(active),
+            Drag(active) if !busy && (!active || !self.down.is_empty()) => {
+                global.set_drag_active(active);
+                self.dragged |= active;
+            }
             Time(milliseconds) => mock_elapsed_time(Duration::from_millis(milliseconds)),
             _ => return false,
         }
         true
+    }
+
+    /// Leaves out the press of a finger that is told again after a second one, as the compositor ignores
+    /// it while the button is down. After a drag it might not, so there it stays, and is an error.
+    fn without_repeated_press(&self, calls: Vec<Call>) -> Vec<Call> {
+        let mut down = self.down.contains(&LEFT);
+        let mut kept: Vec<Call> = vec![];
+        for call in calls {
+            if call == PointerButton(LEFT, true) {
+                if down && self.held && !self.dragged && matches!(kept.last(), Some(PointerMoved(..))) {
+                    continue;
+                }
+                down = true;
+            } else if call == PointerButton(LEFT, false) {
+                down = false;
+            }
+            kept.push(call);
+        }
+        kept
     }
 
     /// Takes note of what was told, and answers it as the compositor would.
@@ -329,6 +354,7 @@ impl World {
                     if !matches!(calls[..index].last(), Some(PointerMoved(..))) || !self.down.insert(button) {
                         return Err(format!("the press of {button}"));
                     }
+                    self.dragged &= button != LEFT;
                     if self.down.len() == 1 {
                         self.pressed = id;
                     }
@@ -389,7 +415,7 @@ impl World {
         {
             self.first = Some(1 - finger);
         }
-        let calls = self.fixture.take();
+        let calls = self.without_repeated_press(self.fixture.take());
         let focused = matches!(op, Activated(_)).then_some(self.focus).filter(|_| self.active != active);
         self.listen(&calls)?;
         // The one that is activated takes the focus from another.

@@ -12,7 +12,8 @@
 //! The rules (`World::broken` names them):
 //!
 //! - button: a client gets a press only when the button goes down, and one release for it, also when
-//!   a second finger lands or Slint cancels the press.
+//!   a second finger lands or Slint cancels the press. The item may tell the press that goes on after a
+//!   second finger again, which the compositor ignores (`World::is_told_again()`).
 //! - button stays down, key stays down: nothing is down once all is lifted and 700 ms went by, which
 //!   is longer than a press is held back for a finger.
 //! - pointer, wheel: they go to the toplevel under the pointer or to the one that was pressed, at the
@@ -544,6 +545,9 @@ struct World {
     released_already: HashSet<i32>,
     pressed: Option<i32>,
     drag: bool,
+    /// Something was dragged since the left button went down. If that was given up, the compositor
+    /// takes a press that is told again for a new one.
+    dragged: bool,
     keys: HashSet<String>,
     places: HashMap<i32, (f32, f32)>,
     stackings: HashMap<i32, (i32, i32)>,
@@ -648,6 +652,7 @@ impl World {
 
     fn set_drag(&mut self, drag: bool) {
         self.drag = drag;
+        self.dragged |= drag;
         self.ui.unwrap().global::<WaylandCompositor>().set_drag_active(drag);
     }
 
@@ -661,8 +666,26 @@ impl World {
         self.set_drag(false);
     }
 
+    /// The left button is told to be down although it is, for the finger that has pressed it: once a
+    /// second one was there, the item cannot tell that finger from another tap.
+    fn is_told_again(&self, call: &Call) -> bool {
+        let same = |event| match event {
+            Event::Press { finger, .. } => finger.is_some() && finger == self.pressed_finger,
+            _ => false,
+        };
+        *call == Call::PointerButton(LEFT, true)
+            && self.buttons.contains(&LEFT)
+            && self.holds_back
+            && !self.dragged
+            && !self.pointed_away
+            && self.event.is_some_and(same)
+    }
+
     /// The item tells something.
     fn call(&mut self, call: Call) {
+        if self.is_told_again(&call) {
+            return;
+        }
         self.calls.push(call.clone());
         if self.pointed_away && call != Call::PointerButton(LEFT, false) {
             self.broken("pointer", format!("{call:?} after the pointer was sent away, and no release"));
@@ -767,6 +790,7 @@ impl World {
             self.pressed = self.pointer.map(|(id, ..)| id);
         }
         self.buttons.push(button);
+        self.dragged &= button != LEFT;
         // A menu closes with a press, before the item knows that it was told.
         let mut closed = false;
         for window in &mut self.windows {
@@ -910,6 +934,7 @@ impl Fixture {
             released_already: HashSet::new(),
             pressed: None,
             drag: false,
+            dragged: false,
             keys: HashSet::new(),
             places: HashMap::new(),
             stackings: HashMap::new(),

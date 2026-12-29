@@ -1521,7 +1521,107 @@ fn pinch_with_a_finger_beside_the_window() {
     fixture.touch(1, TouchPhase::Moved, FIRST, 30.0, 330.0);
     fixture.take();
     fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 330.0);
-    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0)]);
+    // It cannot be told from another tap. The press is told again for that case.
+    assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0), PointerButton(LEFT, true)]);
+}
+
+/// What the client is told about the left button, by the rules of the compositor: only what is a change, and
+/// only while the pointer is on the window, which it does not leave while the button is down.
+fn told_of_the_button(calls: &[Call]) -> Vec<bool> {
+    let (mut on_window, mut down, mut told) = (false, false, vec![]);
+    for call in calls {
+        match *call {
+            PointerMoved(..) => on_window = true,
+            PointerLeft => on_window &= down,
+            PointerButton(LEFT, pressed) if pressed != down => {
+                down = pressed;
+                if on_window {
+                    told.push(pressed);
+                }
+            }
+            _ => {}
+        }
+    }
+    told
+}
+
+/// A finger on the window is lifted while another one is beside it, which has the application close the menu of
+/// the client: it releases the button, and presses and releases it on nothing. A tap right after that is one
+/// like any other, wherever it is, although Slint gives its finger the number of the first.
+fn tap_after_the_application_closed_a_menu() {
+    let (left, press, release) = (PointerLeft, PointerButton(LEFT, true), PointerButton(LEFT, false));
+    let three = vec![left.clone(), press.clone(), release.clone()];
+    let five = [vec![left, release], three.clone()].concat();
+    for close in [three, five] {
+        for x in [30.0, 50.0, 150.0] {
+            let fixture = Fixture::new(vec![toplevel(1)]);
+            fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+            fixture.touch(1, TouchPhase::Started, FIRST, 30.0, 300.0);
+            fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+            let global = fixture.ui.global::<WaylandCompositor>();
+            for call in &close {
+                match *call {
+                    PointerButton(button, pressed) => global.invoke_pointer_button(button, pressed),
+                    _ => global.invoke_pointer_left(),
+                }
+            }
+            fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 300.0);
+            let mut calls = fixture.take();
+            assert_eq!(told_of_the_button(&calls), [true, false], "the first tap: {calls:?}");
+            fixture.touch(0, TouchPhase::Started, FIRST, x, 40.0);
+            fixture.touch(0, TouchPhase::Ended, FIRST, x, 40.0);
+            mock_elapsed_time(Duration::from_secs(2));
+            calls.extend(fixture.take());
+            assert_eq!(told_of_the_button(&calls), [true, false, true, false], "at {x}: {calls:?}");
+        }
+    }
+}
+
+/// A second finger that comes and goes makes no click of its own, whether Slint takes the pointer from the item
+/// meanwhile or not, and a drag goes on over it. That holds also for a drag that was given up, as with Escape: the
+/// compositor takes another press for a new one then.
+fn brief_second_finger_is_no_press() {
+    for pinch in [false, true] {
+        for (drag, given_up) in [(false, false), (true, false), (true, true)] {
+            let what = format!("pinch: {pinch}, drag: {drag}, given up: {given_up}");
+            let fixture = Fixture::new(vec![toplevel(1)]);
+            let set_drag = |active| {
+                fixture.ui.global::<WaylandCompositor>().set_drag_active(active);
+                fixture.settle();
+            };
+            fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+            set_drag(drag);
+            set_drag(drag && !given_up);
+            fixture.touch(1, TouchPhase::Started, FIRST, 30.0, 300.0);
+            if pinch {
+                fixture.touch(1, TouchPhase::Moved, FIRST, 30.0, 330.0);
+            }
+            let mut calls = fixture.take();
+            fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 330.0);
+            let resumed = fixture.take();
+            if drag {
+                assert_eq!(buttons(resumed.clone()), [], "{what}");
+            }
+            calls.extend(resumed);
+            // Nothing is left that would end the press.
+            mock_elapsed_time(Duration::from_secs(2));
+            calls.extend(fixture.take());
+            assert_eq!(told_of_the_button(&calls), [true], "{what}: {calls:?}");
+            fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+            calls.extend(fixture.take());
+            assert_eq!(told_of_the_button(&calls), [true, false], "{what}: {calls:?}");
+
+            // What was dragged before does not matter to the next press.
+            set_drag(false);
+            fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+            fixture.touch(1, TouchPhase::Started, FIRST, 30.0, 300.0);
+            fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+            fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 300.0);
+            fixture.take();
+            fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+            assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, true)], "{what}");
+        }
+    }
 }
 
 const TESTS: &[(&str, fn())] = &[
@@ -1586,6 +1686,8 @@ const TESTS: &[(&str, fn())] = &[
     ("tap_after_a_second_finger_beside_the_window", tap_after_a_second_finger_beside_the_window),
     ("two_fingers_move_together", two_fingers_move_together),
     ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
+    ("tap_after_the_application_closed_a_menu", tap_after_the_application_closed_a_menu),
+    ("brief_second_finger_is_no_press", brief_second_finger_is_no_press),
     ("random_input", random_input::random_input),
 ];
 
