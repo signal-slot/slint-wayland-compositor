@@ -1104,6 +1104,15 @@ fn full_screen_mode_does_not_remember_a_part_of_the_floating_window() {
     assert_eq!(fixture.place(1).1, 52.0);
 }
 
+/// The last part begins 272 pixels below the top.
+fn text_cursor_on_the_edge_of_a_part_is_shown_whole() {
+    let fixture = window_in_parts();
+    go_to_the_last_part(&fixture);
+    enter_field_in_part(&fixture, 700.0, 266.0);
+    fixture.wait(A_WHILE);
+    assert_part_shown(&fixture, 700.0, 266.0);
+}
+
 fn text_field_stays_in_sight_when_the_client_makes_its_window_higher() {
     let fixture = window_in_parts();
     go_to_the_last_part(&fixture);
@@ -3263,6 +3272,7 @@ const TESTS: &[(&str, fn())] = &[
         "full_screen_mode_does_not_remember_a_part_of_the_floating_window",
         full_screen_mode_does_not_remember_a_part_of_the_floating_window,
     ),
+    ("text_cursor_on_the_edge_of_a_part_is_shown_whole", text_cursor_on_the_edge_of_a_part_is_shown_whole),
     (
         "text_field_stays_in_sight_when_the_client_makes_its_window_higher",
         text_field_stays_in_sight_when_the_client_makes_its_window_higher,
