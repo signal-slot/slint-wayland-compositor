@@ -70,6 +70,38 @@ monitor. It is not set from the start because the launcher does not run on a mon
 the mode. It then ends and is started again every five seconds, and the error in the journal does
 not name the mode: `Error reading DRM resource handles: Permission denied`.
 
+## Keyboard layout
+
+The keymap that clients get is US unless the environment of the launcher says otherwise, with
+`XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT` and their neighbours. They are read when the launcher
+starts, and the unit sets none. To set them, add them in a drop-in, which
+`sudo systemctl edit slint-launcher` makes, and restart the launcher, which ends the demos:
+
+```ini
+[Service]
+Environment=XKB_DEFAULT_LAYOUT=de
+Environment=XKB_DEFAULT_VARIANT=nodeadkeys
+```
+
+```sh
+sudo systemctl restart slint-launcher
+```
+
+With Slint's linuxkms backend the same variables also set the layout of a keyboard that is plugged
+in.
+
+The launcher's on-screen keyboard has Latin letters. In a text field that uses text-input, what it
+types arrives whatever the layout. Into a program without such text fields, like a terminal, it
+sends keys, and only what the keymap has a key for arrives:
+
+- With `ru` alone no Latin letter arrives. With `us,ru` they all do, and a plugged in keyboard
+  starts as US.
+- With `de`, `^` and `` ` `` do not arrive. With `de` and the variant `nodeadkeys`, as above, they
+  do.
+
+The drop-in is in `/etc/systemd/system/slint-launcher.service.d`: remove that directory along with
+the unit. Setting a layout this way was not tried on the board.
+
 ## What was tried, and what was not
 
 **Starting at boot itself was not tried**: the unit was never enabled, and the board was not
