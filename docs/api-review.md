@@ -28,7 +28,9 @@ change costs is a 0.2.0 and an edit in every application.
 Most important first. The numbers lead to the details below.
 
 1. **Mark enums and structs `#[non_exhaustive]`** ([Q1](#q1-non_exhaustive)). Without it, every new
-   event, field or error is a breaking release. Costs the examples nothing.
+   event, field or error is a breaking release. Costs the examples nothing. If it is not done,
+   decide before publishing whether `View` gets an id ([Q23](#q23-an-identity-for-view)): that field
+   too would be a break later.
 2. **Let an application use `bind()` and get events too, and let `bind()` fail**
    ([Q2](#q2-bind-and-set_event_handler)). Today it is one or the other.
 3. **A type for the id of a toplevel** ([Q3](#q3-raw-u32-ids)). Can only be introduced by breaking
@@ -67,6 +69,10 @@ before 0.1.0.
 
 [Q22](#q22-copy-on-textinput) was added at commit `e811e32`. It is to be decided before 0.1.0.
 
+[Q23](#q23-an-identity-for-view) and [Q24](#q24-frames-without-bind), and what was added to Q2 and
+Q10, come from a compositor written with `set_event_handler()` alone; they were checked against the
+sources at commit `317acd8`. Q23 is to be decided before 0.1.0, unless Q1 is done. Q24 can wait.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
@@ -88,6 +94,7 @@ What Q1 to Q15 cost, each tried alone:
 |---|---|
 | `View` | Q1 |
 | `View::x`, `y`, `width`, `height`, `image`, `popup` | keep |
+| `View`, an identity (missing) | Q23 |
 | `Toplevel` | Q1 |
 | `Toplevel::id` | Q3 |
 | `Toplevel::pid` | Q12 |
@@ -149,7 +156,7 @@ an `Image`, and not `Compositor`, can go to another thread.
 | `new()` | keep; options can come as another constructor. Without a keyboard: Q19 |
 | `socket_name()` | keep |
 | `bind()` | Q2 |
-| `set_event_handler()` | Q2 |
+| `set_event_handler()` | Q2, Q24 |
 | `spawn_program()`, `spawn_shell_command()`, `spawn_input_method()` | Q12 |
 | `add_input_method()` | keep; `UnixStream` is from the standard library |
 | `gpu_buffers_unavailable_reason()` | Q8 |
@@ -187,7 +194,7 @@ component uses it.
 
 | Item | Verdict |
 |---|---|
-| `WaylandView` with `x`, `y`, `width`, `height`, `image`, `popup` | keep |
+| `WaylandView` with `x`, `y`, `width`, `height`, `image`, `popup` | keep; an identity can be added later, Q23 |
 | `WaylandToplevel` | keep; new fields break no `.slint` code |
 | `WaylandToplevel.id` | keep as `int`, see Q3 |
 | `WaylandToplevel.pid` | keep |
@@ -263,7 +270,7 @@ So `.slint` structs and the global can grow freely. `ShellSurfaceItem` and the R
 **Problem.** All structs have public fields only, and all enums can be matched without a wildcard.
 Each addition is therefore breaking. Additions are likely: the parent of a dialog, minimum and
 maximum size, the request for a window menu, whether buffers on the GPU can be used (Q8), a reason
-of its own for a buffer that cannot be read (now part of `TooLarge`).
+of its own for a buffer that cannot be read (now part of `TooLarge`), an identity for a view (Q23).
 
 **Proposal.** `#[non_exhaustive]` on `Event`, `Error`, `RefusalReason`, `Cursor`,
 `TextInputPurpose`, `Toplevel`, `View`, `BufferRefusal`, `DragIcon`, `TextInput` and
@@ -311,6 +318,12 @@ pub enum BindError { RenderingNotifierTaken }
 /// Told in addition to the UI that bind() keeps up to date. Of what happened before, see below.
 pub fn set_event_handler(&self, handler: impl FnMut(Event) + 'static);
 ```
+
+**What an application without `bind()` has to do itself.** With events only, it has to rebuild what
+`bind()` does for the cursor, which Slint applies one pointer event late (`CursorNudge`), for the
+pointer that rests while windows change (`src/resting_pointer.rs`) and for the size and scale of the
+output, which follow the window. In a trial program that was about 60 lines. A handler next to
+`bind()` would spare most applications that.
 
 **To decide: windows that exist already.** As sketched, the handler is told "in addition" only of
 what happens from then on. Events are delivered once: a handler set after `bind()` was not told of
@@ -564,6 +577,11 @@ but nobody needs it, as both methods clamp.
 
 **Proposal.** `pub fn set_output_size(&self, width: f32, height: f32)`, and `pub(crate)` for
 `MAX_SIZE` with the number in the documentation.
+
+The `u32` also leaves the rounding to the caller, who gets a `f32` from Slint. In a trial program at
+a scale of 1.5, a length of 666.67 that was cut off to 666 had clients told 999 pixels, where
+`bind()` rounds to 667 (`src/lib.rs:1761`, line of `317acd8`) and they are told 1001. That speaks for
+`f32`, with the crate rounding as `bind()` does.
 
 **Breaks.** `examples/minimal/src/main.rs:55` and `examples/launcher/src/main.rs:401`, which cast to
 `u32`, and the calls of `set_output_size()` in eight files of `tests/protocol/` (lines of `3667c2a`,
@@ -832,12 +850,86 @@ tests nine, where they copy the value out of a `RefCell`, in `tests/protocol/mai
 `gaps_text.rs` and `text_input_old.rs` (tried at `e811e32`: `cargo check --workspace --all-targets
 --all-features`; built and run at `d999c35`).
 
+### Q23: an identity for `View`
+
+**Problem.** A `View` has a place, a size, an image and `popup`, and nothing that says which surface
+it is. An application that fills its own model from `Toplevel::views` can only match rows by index.
+When a view is added or removed below another, the row of the latter then shows another surface, and
+its element, with whatever state it has, goes along with the wrong one. `bind()` does not have the
+problem: it gets the surface of each view besides the event (`QueuedEvent::surfaces`) and inserts
+and removes rows at their place (`src/view_rows.rs`). An application cannot do the same.
+
+**Proposal.** `pub id: u32` in `View`: the same for as long as the surface exists, and no other view
+of the toplevel has it. A view that is left out for a while, like one whose buffer is refused, comes
+back with the same id.
+
+The library has no such number yet (lines of `317acd8`). `bind()` compares the `ObjectId`s of
+smithay, which are no part of this API. `ObjectId::protocol_id()` is a `u32`, but clients use the
+numbers of destroyed objects again, so a new surface could pass for the one that was just destroyed.
+A number of the crate's own would do: a counter in `State`, stored with each surface in
+`new_surface()` (`src/state.rs:3956`) and read in `collect_views()` (`src/state.rs:1602`). It would
+then be unique over all toplevels, which the documentation need not promise. A `u32` comes round
+after about four billion surfaces, which clients can make and destroy as they like; `u64` rules that
+out. With Q3 it could have a type of its own.
+
+**The `.slint` struct** has the same question: `WaylandView` has no id either. `.slint` code gets the
+rows of `bind()`, which mostly keep their surface. A row is set to another one when surfaces change
+their order, or one takes the place of another, and code that keeps state per view cannot tell. A
+field `id: int` can be added after 0.1.0: it breaks no `.slint` code, and in Rust only literals of
+`ui::WaylandView` without `..Default::default()` (Q5).
+
+**Before 0.1.0?** Yes, unless Q1 is done: a new public field breaks callers that build a `View` or
+match all its fields. With `#[non_exhaustive]` on `View` there are none, and the id can come later.
+
+**Breaks.** Nothing in `examples/` or the tests, which neither build nor take apart a `View` (read).
+The library builds it in one place, `collect_views()`. Not tried.
+
+### Q24: frames without `bind()`
+
+**Problem.** Only the rendering notifier that `bind()` sets tells the compositor what Slint renders:
+`begin_frame()` and `note_shown_commits()` before a frame, `send_frames(Occasion::Rendered)` after
+it. None of this can be reached without `bind()`, also not by an application that has a notifier of
+its own and only takes events. Then:
+
+- No commit is ever told as presented. Its presentation feedback is discarded, when the next commit
+  replaces it or after a second.
+- A client that asks for frame callbacks and draws nothing gets about 60 a second instead of 10, as
+  every tick of the timer is taken for a frame (`FrameWait::due_in()`, `src/frames.rs`; a trial
+  program counted 60 to 62, and 10 with `bind()`). Callbacks do not follow what Slint renders.
+
+**Proposal.** Two methods that the application calls from its own rendering notifier:
+
+```rust
+/// Slint begins to render a frame that shows what the events have told so far.
+pub fn frame_begins(&self);
+/// That frame has been rendered.
+pub fn frame_rendered(&self);
+```
+
+`frame_rendered()` would do what `bind()` does at `AfterRendering`, `frame_begins()` the part of
+`BeforeRendering` that notes what the frame shows. Two things need thought first:
+
+- What counts as shown is what the events have told: every toplevel announced by then that is not
+  minimized, and of its views all but those whose row would only be inserted now (Q23). An
+  application that replaces its models instead of changing the rows in place would be told of more
+  than it shows.
+- Events that either method causes reach the handler before it returns, while Slint renders, where
+  the handler must not show or hide a window (see `set_event_handler()`). `frame_begins()` would
+  have to hold them back, or say so.
+
+This does not give buffers on the GPU, which need the OpenGL context that `bind()` takes from the
+notifier. A renderer that never calls a notifier gains nothing.
+
+**Before 0.1.0?** No: new methods can be added at any time.
+
+**Breaks.** Nothing in `examples/` or the tests; both examples use `bind()`. Not tried.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
   connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
   `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2),
-  the area for popups (Q21).
+  the area for popups (Q21), `frame_begins()` and `frame_rendered()` (Q24).
 - A component for the client's cursor, if a UI has to put it in to change anything (Q18).
 - Derived traits: `PartialEq` and `Hash`, see the table of trait implementations.
 - Another constructor with options: the name of the socket, the keyboard layout.
@@ -896,5 +988,8 @@ client there: the calls of Q16 that do and do not close a menu.
 
 Of what was added at `6cbb55c`, what is marked "run" was run by other checks of the crate, at
 commits `31e13dd` to `fc4b244`, and not repeated. The rest of it is read from the sources.
+
+Nothing of Q23 or Q24 was tried. The callback rates of Q24, the line count of Q2 and the pixels of
+Q10 are those of a trial program at `3667c2a`, and were not measured again.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
