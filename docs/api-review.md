@@ -29,9 +29,10 @@ Most important first. The numbers lead to the details below.
 
 1. **Mark enums and structs `#[non_exhaustive]`** ([Q1](#q1-non_exhaustive)). Without it, every new
    event, field or error is a breaking release. Costs the examples nothing. If it is not done,
-   decide before publishing whether `View` gets an id ([Q23](#q23-an-identity-for-view)) and
-   `Toplevel` the parent of a dialog ([Q26](#q26-the-window-a-dialog-belongs-to)): those fields too
-   would be a break later. For the parent of a dialog, Q5 is needed as well.
+   decide before publishing whether `View` gets an id ([Q23](#q23-an-identity-for-view)), and
+   `Toplevel` the parent of a dialog ([Q26](#q26-the-window-a-dialog-belongs-to)) and whether its
+   size is fixed ([Q28](#q28-a-window-of-one-fixed-size)): those fields too would be a break later.
+   For the fields of a toplevel, Q5 is needed as well.
 2. **Let an application use `bind()` and get events too, and let `bind()` fail**
    ([Q2](#q2-bind-and-set_event_handler)). Today it is one or the other.
 3. **A type for the id of a toplevel** ([Q3](#q3-raw-u32-ids)). Can only be introduced by breaking
@@ -84,6 +85,11 @@ commits `18f7b46` and `5f60806` and are not in the repository. Q26 adds fields a
 before 0.1.0, unless Q1 is done and Q5 says that fields may be added to `ui::WaylandToplevel`. Q27
 adds a method and can wait.
 
+[Q28](#q28-a-window-of-one-fixed-size) and [Q29](#q29-a-window-without-a-decoration) come from
+programs that were tried in the launcher at commit `18f7b46`. Neither field named in them was
+built. Q28 adds a field and is to be decided before 0.1.0, on the same terms as Q26. Q29 proposes to
+add none; if one is wanted all the same, those terms hold for it too.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
@@ -111,7 +117,9 @@ What Q1 to Q15 cost, each tried alone:
 | `Toplevel::pid` | Q12 |
 | `Toplevel::parent`, `modal` (missing) | Q26 |
 | `Toplevel::title`, `app_id`, `width`, `height` | keep |
-| `Toplevel::activated`, `input_method`, `server_decorated`, `moving`, `minimized`, `resizing` | keep |
+| `Toplevel::activated`, `input_method`, `moving`, `minimized`, `resizing` | keep |
+| `Toplevel::server_decorated` | keep; what `false` leaves open: Q29 |
+| `Toplevel::fixed_size` (missing) | Q28 |
 | `Toplevel::maximized`, `fullscreen` | Q17 |
 | `Toplevel::resize_edges` | Q6 |
 | `Toplevel::input_x`, `input_y`, `input_width`, `input_height` | keep |
@@ -214,7 +222,9 @@ component uses it.
 | `WaylandToplevel.pid` | keep |
 | `WaylandToplevel.parent`, `modal` (missing) | Q26 |
 | `WaylandToplevel.title`, `app-id`, `width`, `height` | keep |
-| `WaylandToplevel.activated`, `input-method`, `server-decorated`, `moving`, `minimized`, `resizing` | keep |
+| `WaylandToplevel.activated`, `input-method`, `moving`, `minimized`, `resizing` | keep |
+| `WaylandToplevel.server-decorated` | keep; what `false` leaves open: Q29 |
+| `WaylandToplevel.fixed-size` (missing) | Q28 |
 | `WaylandToplevel.maximized`, `fullscreen` | Q17 |
 | `WaylandToplevel.resize-edges` | Q6 |
 | `WaylandToplevel.input-x`, `input-y`, `input-width`, `input-height` | keep |
@@ -285,9 +295,10 @@ So `.slint` structs and the global can grow freely. `ShellSurfaceItem` and the R
 ### Q1: `#[non_exhaustive]`
 
 **Problem.** All structs have public fields only, and all enums can be matched without a wildcard.
-Each addition is therefore breaking. Additions are likely: the parent of a dialog (Q26), minimum and
-maximum size, the request for a window menu, whether buffers on the GPU can be used (Q8), a reason
-of its own for a buffer that cannot be read (now part of `TooLarge`), an identity for a view (Q23).
+Each addition is therefore breaking. Additions are likely: the parent of a dialog (Q26), whether a
+size is fixed (Q28), minimum and maximum size, the request for a window menu, whether buffers on the
+GPU can be used (Q8), a reason of its own for a buffer that cannot be read (now part of
+`TooLarge`), an identity for a view (Q23).
 
 **Proposal.** `#[non_exhaustive]` on `Event`, `Error`, `RefusalReason`, `Cursor`,
 `TextInputPurpose`, `Toplevel`, `View`, `BufferRefusal`, `DragIcon`, `TextInput` and
@@ -1190,6 +1201,110 @@ with one user. Programs notice being asked: `wl-copy --paste-once` ends after th
 
 **Breaks.** Nothing, neither now nor later.
 
+### Q28: a window of one fixed size
+
+Behaviour of programs and of the launcher in this section is that of commit `18f7b46`.
+
+**Problem.** A client whose minimum and maximum size are equal cannot fill an area, and the UI is
+not told. The library knows: it has both sizes as the client committed them, and by them
+`set_maximized()` ignores such a window (`has_fixed_size()` in `src/state.rs`), so a maximize button
+of the UI does nothing there without the UI knowing why. `set_fullscreen()` and `resize()` pass
+everything on. The launcher's full screen mode therefore asks neverball (1.6.0, on SDL 2) for the
+size of its area: at 1280x720 the game drew its 800x600 at the bottom left of a 902x668 window, and
+taps landed 68 px off, beside its buttons. At 800x480 its menu was cut off.
+
+**Proposal.** A field, true while the two sizes that the client committed are equal and not zero in
+both directions:
+
+```rust
+pub fixed_size: bool,  // in Toplevel
+```
+
+```slint
+fixed-size: bool,  // in WaylandToplevel
+```
+
+A UI can then leave such a window at its size, in the middle of its area, without telling it that it
+is maximized or fullscreen, and leave out its maximize button.
+
+The other choices:
+
+- The minimum and maximum size, four numbers. They say more, for instance which edges of a window
+  can be resized (`resize_drag()` already keeps within them), and cost four names in each struct.
+- A method of `Compositor` and a `pure` callback of the global that are asked with an id. They break
+  nothing at any time, but a binding in `.slint` is not told when the answer changes.
+- The library keeps the one size while the window is fullscreen, in `State::resize()`. Tried, and
+  **not enough**: it worked when neverball was running in a window and the mode was switched, but
+  SDL 2 drops its limits once it is told of full screen, so a game started in full screen mode got
+  902x668 with the next size asked for. It also kept `testwm` of SDL 3, which can scale, from
+  filling the area. A new protocol test failed without the change and passed with it, as did all
+  1011 protocol tests. The change is not in the repository.
+- Nothing: such programs are used in windows mode.
+
+**What it costs.** A public name in Rust and one in `.slint`, and little in the library, which has
+the function already.
+
+**What speaks against it.** The field says what a client says now. SDL 2 drops its limits when told
+of full screen (read in its source; seen with neverball as above), so a UI has to look before it
+tells a window that, and to remember the answer if it matters later. Whether the field would be
+enough for neverball was not tried: neither the field nor a UI that uses it was built.
+
+**Before 0.1.0?** For the field, yes, unless Q1 is done and Q5 says that fields may be added to
+`ui::WaylandToplevel`, as for Q26. Not for the method and the callback.
+
+**Breaks.** As for any field (read, not compiled): `.slint` code nothing; Rust code with a
+`Toplevel` literal or a pattern of it without `..`, and literals of `ui::WaylandToplevel` without
+`..Default::default()`. The literals in `examples/` and their tests all have it.
+
+### Q29: a window without a decoration
+
+**Problem.** `server_decorated` is `true` if the client has agreed to leave the decoration to the
+UI, through xdg-decoration. `false` covers a client that draws its own title bar and one that draws
+none. In the launcher's windows mode, imv (4.4.0, at commit `18f7b46`) has no bar to move, minimize
+or close it by, and reached 378 px past the right edge of the screen. The UI could do all three
+itself, as it places the items and has `close()` and `set_minimized()`; it cannot tell for which
+windows it should.
+
+**What the library knows.** Only whether there is a decoration object and which mode was agreed on:
+a client that asks for client side through one can be told from a client that has none. That does
+not help with imv, which has none, nor has mousepad, a GTK 3 program. Nor does asking for client
+side promise a title bar: a client may ask for it for a window that is meant to have none. Without
+the object, **nothing in the protocols offered here says whether a client draws a title bar.** Seen
+with `WAYLAND_DEBUG=1` under `examples/minimal` at commit `7bced24`, on Xvfb:
+
+- imv 4.4.0 made its toplevel and sent a title and an app id, no window geometry and no regions.
+- mousepad 0.6.1 (GTK 3.24.41), which draws its own bar, also sent a minimum size, input and opaque
+  regions and a window geometry that leaves room for its shadows (at 26,23 in its surface).
+
+So some clients give themselves away, but only as a guess: a window with its own bar need not have
+shadows, as when it is maximized, and one without a bar may set a window geometry. The requests to
+move a window or to show its menu come only after a press, so they say nothing before the user acts.
+
+**Proposal.** No new name. Say in the documentation of `server_decorated` that `false` does not mean
+that the window has a title bar, and leave it to the UI to offer moving, minimizing and closing for
+every such window in a place that takes nothing from the client, like its list of windows.
+
+The other choices:
+
+- A field that says that the client asked for client side. Cheap, as the library has the mode, but
+  it leaves every client without the object as unknown as now.
+- With that field, also offer the decoration protocol of KDE (`org_kde_kwin_server_decoration`),
+  which GTK 3 knows (its library names it). GTK programs might then say that they draw their own
+  bar; imv would still say nothing. Not tried.
+- A field that guesses from the window geometry. It is wrong for the cases above, and a UI that
+  trusts it puts a second bar on a window or none.
+
+**What it costs.** The proposal, a sentence of documentation, and in the UI a control for windows
+that may well have their own.
+
+**Before 0.1.0?** Not for the proposal. For a field, as for Q28.
+
+**Breaks.** Nothing. A field would break what that of Q28 does.
+
+A separate matter, which is a protocol and no API and the owner's choice:
+`zwp_relative_pointer_manager_v1` is not offered, so games that need relative motion are barely
+playable by touch (with SDL 2 each new touch jumps, and SDL 3 refuses the mode).
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
@@ -1263,5 +1378,10 @@ Q10 are those of a trial program at `3667c2a`, and were not measured again.
 
 Q25 was tried at `cecc425`, Q26 at `18f7b46` and Q27 at `5f60806`, each by another check of the
 crate, which its section reports; none was built or run again for this text.
+
+The programs of Q28 and Q29 were tried at `18f7b46` by another check of the crate, in the launcher on
+a private Xvfb with shared memory, the left button of a pointer standing for a finger. That includes
+the change to `State::resize()` in Q28. What Q29 says imv and mousepad send was looked at for this
+text, at `7bced24`.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
