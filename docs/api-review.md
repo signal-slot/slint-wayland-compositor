@@ -90,6 +90,19 @@ programs that were tried in the launcher at commit `18f7b46`. Neither field name
 built. Q28 adds a field and is to be decided before 0.1.0, on the same terms as Q26. Q29 proposes to
 add none; if one is wanted all the same, those terms hold for it too.
 
+[Q30](#q30-an-item-that-only-shows) to [Q33](#q33-the-feature-bind-wayland-display), and what was added to
+Q13 and [Q25](#q25-whether-an-item-is-shown), come from later trials of `ShellSurfaceItem` (commit `317acd8`), of the backends
+(`cecc425`) and of ids that are used again. What they say of the code was read again at commit
+`a90477c`. Of these:
+
+- **Decide before publishing:** the default and the name of the feature (Q33). The name cannot be
+  changed later without a break, and taking a default away is one.
+- **Decide before publishing only if wanted in that form:** a property on `ShellSurfaceItem` for items
+  that only show (Q30; a component of its own can come later), and, of Q25, frame callbacks slowed by
+  themselves for a window no item shows, or `None` for `set_item_position()`.
+- **Can wait:** ids used again (Q13), transforms (Q31) and several windows (Q32), as long as the
+  changes add names. For Q32 the documentation should say before publishing what happens today.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
@@ -113,7 +126,7 @@ What Q1 to Q15 cost, each tried alone:
 | `View::x`, `y`, `width`, `height`, `image`, `popup` | keep |
 | `View`, an identity (missing) | Q23 |
 | `Toplevel` | Q1 |
-| `Toplevel::id` | Q3 |
+| `Toplevel::id` | Q3, Q13 |
 | `Toplevel::pid` | Q12 |
 | `Toplevel::parent`, `modal` (missing) | Q26 |
 | `Toplevel::title`, `app_id`, `width`, `height` | keep |
@@ -175,7 +188,7 @@ an `Image`, and not `Compositor`, can go to another thread.
 |---|---|
 | `new()` | keep; options can come as another constructor. Without a keyboard: Q19 |
 | `socket_name()` | keep |
-| `bind()` | Q2 |
+| `bind()` | Q2, Q32 |
 | `set_event_handler()` | Q2, Q24 |
 | `spawn_program()`, `spawn_shell_command()`, `spawn_input_method()` | Q12 |
 | `add_input_method()` | keep; `UnixStream` is from the standard library |
@@ -191,6 +204,8 @@ an `Image`, and not `Compositor`, can go to another thread.
 | `set_item_position()` | Q3, Q7, Q13 |
 | `set_item_stacking()` | Q3, Q7, Q9 |
 | `set_item_shown()` (missing) | Q25 |
+| `forget_item_position()` (missing) | Q25 |
+| `set_item_transform()` (missing) | Q31 |
 | `set_stacking_order()` | Q3 |
 | `pointer_motion()` | Q3, Q7 |
 | `pointer_leave()`, `pointer_axis()`, `release_keys()` | Q7 |
@@ -218,7 +233,7 @@ component uses it.
 |---|---|
 | `WaylandView` with `x`, `y`, `width`, `height`, `image`, `popup` | keep; an identity can be added later, Q23 |
 | `WaylandToplevel` | keep; new fields break no `.slint` code |
-| `WaylandToplevel.id` | keep as `int`, see Q3 |
+| `WaylandToplevel.id` | keep as `int`, see Q3; used again: Q13 |
 | `WaylandToplevel.pid` | keep |
 | `WaylandToplevel.parent`, `modal` (missing) | Q26 |
 | `WaylandToplevel.title`, `app-id`, `width`, `height` | keep |
@@ -253,25 +268,34 @@ read them.
 | `launch-program`, `launch-shell-command` | Q7, Q12 |
 | `pointer-moved`, `pointer-left`, `pointer-scrolled` | Q7; being in this global: Q14 |
 | `pointer-button`, `key` | Q14 |
-| `item-moved`, `item-stacked`, `keys-released`, `resize-dragged` | Q7; being in this global: Q14 |
+| `item-moved`, `item-stacked`, `keys-released`, `resize-dragged` | Q7; being in this global: Q14; `item-moved` in a transformed item: Q31 |
 | `item-shown` (missing) | Q25 |
+| `item-gone` (missing) | Q25 |
+| `item-transformed` (missing) | Q31 |
 | `commit-text`, `set-preedit-text`, `delete-surrounding-text` | keep |
 
 ### `.slint`: components
 
 | Item | Verdict |
 |---|---|
-| `ShellSurfaceItem` | Q18 |
+| `ShellSurfaceItem` | Q18, Q30, Q31, Q32 |
 | `ShellSurfaceItem.toplevel`, `move-enabled`, `has-focus` | keep |
 | `ShellSurfaceItem.focus-on-create` | keep; note that by default every new window takes the focus, while xdg-activation makes other windows earn it with a token |
 | `ShellSurfaceItem.stacking` | Q9 |
 | `ShellSurfaceItem.shown` (missing) | Q25 |
+| `ShellSurfaceItem.interactive` (missing) | Q30 |
 | `ShellSurfaceItem.pressed()` | Q15 |
 | `ShellSurfaceItem.dragged()` | keep |
 | `ShellSurfaceItem.activate()` | keep |
 | `ShellSurfaceItem.width`, `height`, `x`, `y`, built into every element | keep; the item binds its size to the toplevel's, and writes `x` and `y` itself while `move-enabled`, which ends a binding a UI had on them |
 | `ShellSurfaceItem.focus()`, `clear-focus()`, built in and forwarded to the item's `FocusScope` | keep; they move Slint's focus only, `activate()` is what moves the client's keyboard too |
 | `DragIcon` | keep; no properties, callbacks or functions of its own |
+
+### Cargo features
+
+| Feature | Verdict |
+|---|---|
+| `bind-wayland-display` | Q33 |
 
 ## What breaks whom
 
@@ -693,6 +717,28 @@ for an unknown id. The bug described above is gone, the rest stands.
 
 **Breaks.** Nothing in `examples/` or the tests.
 
+**Ids are used again. Problem.** Ids count up to `i32::MAX` and then start over at 1, passing over
+those still in use (`State::new_id()`). An application that keeps an id after `ToplevelRemoved`, or
+after the row has left `toplevels`, can later find it naming another window, and `close()` or
+`activate()` then act on that one. It takes about two billion windows, which a client can make and
+destroy as it likes; how long that takes was not measured. The documentation of `Toplevel::id` says
+so, the comment of `WaylandToplevel.id` does not. Ids also no longer tell which window is older.
+`ToplevelRemoved` alone does not say that an id is free: a window that hid itself, or whose buffer
+was refused, comes back with the same one (Q20).
+
+**Proposal.** Keep it, as `.slint` has no wider integer. Say in the comment of `WaylandToplevel.id`
+what `Toplevel::id` says, and that what an application keeps about a window should be dropped when it
+goes. An identity that is never used twice would be a field of its own, proposed name `unique_id: u64`
+in `Toplevel`.
+
+**Before 0.1.0?** No. The comment can change at any time. The field breaks nothing later once Q1 is
+done.
+
+**Breaks.** Nothing in `examples/`. They keep ids: the launcher in `Windows::used`,
+`Launcher.chosen`, `Launcher.panned`, the two `covering` properties and the keyboard's `toplevel` and
+`called-for`, and `examples/minimal` in `asked-id`. Some are never cleared, so after a wrap a new
+window could be taken for the old one (read, not run).
+
 ### Q14: raw input in the global
 
 **Problem.**
@@ -1077,6 +1123,36 @@ Q1 changes nothing here.
 **Breaks.** Nothing in `examples/`, none of which declares `shown` on the item (read at `631b827`).
 By default every window counts as shown, as now.
 
+**A window that no item shows. Problem.** A UI that creates only the item of the current tab, with
+`if`, has windows without any item. The change above does not reach them by itself, as each counts as
+shown until something says otherwise, and no item is there to say it. Today their clients draw at
+full pace: in a trial about 30 frame callbacks a second for the hidden window beside 20 for the shown
+one, against about one when minimized. The last position an item told also stays, as Slint has no
+callback for an item that goes, so something dragged can be dropped into a window nobody sees (seen
+in the same trial: at 130,60 on it).
+
+**Proposal.** The UI says both, as only it knows:
+
+- that the window is not shown, with `item-shown(id, false)` or `set_item_shown()` of above, called
+  by the UI itself;
+- that its item is gone, with `callback item-gone(id: int);` in `WaylandCompositor` and
+  `pub fn forget_item_position(&self, id: u32);` on `Compositor`, both proposed. The position is then
+  forgotten, as for a window that never had an item.
+
+Two other forms: `set_item_position()` could take an `Option` for the position, which changes its
+signature. Or a window whose position was never told, or was forgotten, could get frame callbacks
+once a second by itself, without being minimized. That would need nothing from a UI with `if`, but
+would slow the pictures of a UI that draws `toplevel.views` itself and tells no position.
+
+**Before 0.1.0?** Not for `item-gone` and `forget_item_position()`, which add names. Yes for the
+`Option`, and yes for slowing by itself, which after 0.1.0 would change what running applications
+see without telling them.
+
+**Breaks.** The two new names break nothing, before or after. The `Option` breaks every caller of
+`set_item_position()`; `examples/` have none in Rust, and the launcher calls `item-moved`, which
+would stay. `examples/` need no change for any form, as both hide their windows with `visible` and
+keep the items; the launcher's line `shown: root.visible;` above is all it would take for its tabs.
+
 ### Q26: the window a dialog belongs to
 
 Names and behaviour in this section are those of a change to commit `18f7b46`.
@@ -1311,14 +1387,127 @@ A separate matter, which is a protocol and no API and the owner's choice:
 `zwp_relative_pointer_manager_v1` is not offered, so games that need relative motion are barely
 playable by touch (with SDL 2 each new touch jumps, and SDL 3 refuses the mode).
 
+### Q30: an item that only shows
+
+**Problem.** There is no `ShellSurfaceItem` for a thumbnail. A second item of a toplevel, as in an
+overview, is a full one. The compositor holds one position per toplevel, and the item that told last
+wins, even once it is gone: in a trial the client lost the pointer after a change of its cursor, and
+menus and the icon of a drag were misplaced. Both items take the keyboard when the toplevel is
+activated, and going from one to the other tells the client that the pointer left. With
+`focus-on-create`, which is the default, each new item also activates its window.
+
+**Proposal.** A property of the item, proposed name and default:
+
+```slint
+in property <bool> interactive: true;
+```
+
+With `false` it draws the views and nothing else: it tells no position or stacking, takes no focus
+and no input, and draws no cursor. The other form is a component of its own, proposed name
+`ToplevelPicture`. Without either, an overview is made of an `Image` for each of `toplevel.views`,
+which works today. Fixes to the private parts of the `.slint` file that let two full items work, with
+no new name, have been tried and are not in the repository; they do not make an item that only shows.
+
+**Before 0.1.0?** The property, yes, if wanted: added to `ShellSurfaceItem` later, it breaks a UI
+that declared the same name on the item or in a component that inherits it. The component can be
+added at any time, if it is exported before `DragIcon` (Q5).
+
+**Breaks.** Nothing in `examples/`, which show each window in one item and declare no `interactive`
+on it.
+
+### Q31: an item that is scaled or rotated
+
+**Problem.** `item-moved` and `set_item_position()` say where the top left corner of an item is, not
+how the item is transformed. With `transform-scale` or `transform-rotation` around a
+`ShellSurfaceItem`, clicks arrive at the right place, but the compositor works out wrong where else
+the window is: dragging into or out of it does not work, menus are kept within the output by the
+wrong numbers, and the client can lose the pointer after it names another cursor. A resize by the
+left or top edge drifts, as the item reports pixels of the UI. In a `PopupWindow`, Slint's
+`absolute-position` leaves out where the popup is, with the same results.
+
+**Proposal.** Resizing and the cursor can be fixed inside the item, with no new name (tried, not in
+the repository). Drags and menus need the compositor to know the transform: proposed
+`callback item-transformed(id: int, xx: float, xy: float, yx: float, yy: float);` in
+`WaylandCompositor`, told by the item, and
+`pub fn set_item_transform(&self, id: u32, matrix: [f32; 4]);` on `Compositor`: where a step to the
+right and a step down in the item lead in the window. `toplevel_at()` and `place_popup()` in
+`src/state.rs` would use it. The alternative, more arguments of `item-moved`, or the position of the
+pointer in the window as more arguments of `pointer-moved`, changes callbacks that applications call.
+A `PopupWindow` also needs Slint to tell where the popup is.
+
+**Before 0.1.0?** No with a new callback and method. Yes if `item-moved` or `pointer-moved` are to
+get arguments. Until then the documentation can say that drags do not reach a transformed item, and
+that the transform goes on an element around the item, not on the item itself.
+
+**Breaks.** New names break nothing, neither now nor later. More arguments of `item-moved` would
+break `examples/launcher/ui/launcher.slint`, which calls it, and more of `pointer-moved` too, which
+it calls as well. No example transforms an item.
+
+### Q32: several Slint windows
+
+**Problem.** A compositor serves one Slint window, the one given to `bind()` last. In a window of
+another component, `WaylandCompositor.toplevels` is empty, with no message. With the model copied
+there, the windows are shown but no input arrives. `bind()` on the second component works there and
+empties the first. So there is no compositor for two screens, or with a second window for some of the
+clients. There is also one output and one position per toplevel. Buffers on the GPU belong to the
+OpenGL context of the bound window; showing them in another is, from reading the sources, unsafe
+(not run).
+
+**Proposal.** For 0.1.0, say in the documentation of `bind()` that `toplevels` is empty elsewhere and
+that the items of another window get no input. Several windows would later be a method of their own,
+proposed name `add_window()`, with an output per window; `bind()` keeps what it does now, moving the
+compositor. The items would have to say which window they are in, with new callbacks or methods
+rather than new arguments of `item-moved`.
+
+**Before 0.1.0?** No, beyond the documentation. A method added later breaks nothing. A change of
+what a second `bind()` does would break applications that rely on it to move to another window.
+
+**Breaks.** Nothing in `examples/`, which have one window each.
+
+### Q33: the feature `bind-wayland-display`
+
+**Problem.** The name is that of an EGL extension, which the feature serves for drivers like
+Vivante's. What it mostly does is `smithay/use_system_lib`: all clients are served by the system's
+libwayland-server instead of the Rust code of `wayland-backend`. That matters for more than drivers.
+Without the feature, which is the default, one malformed message of any client, such as a null string
+in `set_title`, ends the compositor with all its clients; with it, only that client is ended
+(tried at `cecc425`, with `wayland-backend` 0.3.17). The name tells nobody to turn it on for that.
+
+**Proposal.** To decide together:
+
+- **The default.** Make it one, `default = ["bind-wayland-display"]`. Users then need
+  `libwayland-server.so.0` at run time, and `Compositor::new()` returns an error without it.
+- **The name.** Proposed: a feature `libwayland-server` that does what `bind-wayland-display` does
+  now, with drivers' buffers included.
+
+The other choice is to leave both and tell users to turn the feature on, or to wait for a fix in
+`wayland-backend`, which can arrive with `cargo update` but has no date. Two things to look at
+with the default: it is decided along with Slint's default features (`docs/releasing.md`), as without
+winit `libwayland-server` is linked and its development package is needed to build; and with the
+library each client takes two file descriptors instead of one.
+
+**Before 0.1.0?** Yes. A feature cannot be renamed or removed later without breaking the
+`Cargo.toml` of those who name it (a second name can be added, the old one has to stay). Adding it to
+the defaults later breaks no build, but programs that ran without the library would then not start;
+taking it out of the defaults later breaks those that rely on it.
+
+**Breaks.** A default: nothing fails to compile. For users to be able to turn it off with the
+examples, `examples/minimal/Cargo.toml` and `examples/launcher/Cargo.toml` need
+`default-features = false` on the library and a default feature of their own that forwards it. A new
+name: the line that forwards it in `examples/launcher/Cargo.toml`, and the commands in
+`examples/launcher/README.md` and the three READMEs under `examples/launcher/deploy/`; with the old
+name kept, nothing has to change.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
   connection for an ordinary client, undoing `bind()`, key codes, scrolling that is not a wheel,
   `dismiss_popups()` (Q16), `has_keyboard()` (Q19), a handler next to that of `bind()` (Q2),
   the area for popups (Q21), `frame_begins()` and `frame_rendered()` (Q24), `set_item_shown()`
-  (Q25), `set_clipboard_kept()` (Q27).
-- A component for the client's cursor, if a UI has to put it in to change anything (Q18).
+  (Q25), `set_clipboard_kept()` (Q27), `forget_item_position()` (Q25), `set_item_transform()` (Q31),
+  `add_window()` (Q32).
+- A component for the client's cursor, if a UI has to put it in to change anything (Q18), or for a
+  picture of a toplevel (Q30).
 - Derived traits: `PartialEq` and `Hash`, see the table of trait implementations.
 - Another constructor with options: the name of the socket, the keyboard layout.
 - `.slint`: fields of the structs, properties and callbacks of the global, return values, among
@@ -1389,5 +1578,10 @@ The programs of Q28 and Q29 were tried at `18f7b46` by another check of the crat
 a private Xvfb with shared memory, the left button of a pointer standing for a finger. That includes
 the change to `State::resize()` in Q28. What Q29 says imv and mousepad send was looked at for this
 text, at `7bced24`.
+
+The trials behind Q30 to Q32, and what was added to Q25, were run by another check of the crate at
+commit `317acd8`, with a real compositor and real clients on a private Xvfb; those behind Q33 at
+`cecc425`, in containers and under Xvfb, with no GPU. Neither was run again for this text. What was
+added to Q13 is read from the sources at `a90477c`.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
