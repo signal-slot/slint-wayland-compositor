@@ -37,6 +37,10 @@ mod nv12_player_tests;
 #[path = "nv12_unshown_tests.rs"]
 mod nv12_unshown_tests;
 
+/// What stays when Slint's rendering ends.
+#[path = "teardown_tests.rs"]
+mod teardown_tests;
+
 const WIDTH: u32 = 8;
 const HEIGHT: u32 = 6;
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;
