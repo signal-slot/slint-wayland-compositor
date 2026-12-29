@@ -6,12 +6,35 @@ export { WaylandCompositor }
 // that in width and height still counts as it.
 struct FilledSize { width: length, height: length, slack: length }
 
-// For what can be tapped beside the keyboard, which has to know. Whatever handles `pointer-event`
-// by itself calls Fingers.forget() as well.
+// The menu of a client closes on a press beside its windows. What is pressed in this example is not
+// told to the compositor otherwise.
+global Menus {
+    // Whether there is a menu, or another popup, of any window.
+    in property <bool> open;
+    // A press with the pointer on no window.
+    public function close() {
+        if root.open {
+            WaylandCompositor.pointer-left();
+            WaylandCompositor.pointer-button(272, true);
+            WaylandCompositor.pointer-button(272, false);
+        }
+    }
+}
+
+// What every press beside the windows and the keyboard does.
+global Presses {
+    public function begin() {
+        Fingers.forget();
+        Menus.close();
+    }
+}
+
+// For what can be tapped beside the windows and the keyboard. Whatever handles `pointer-event` by
+// itself calls Presses.begin() as well.
 component TapArea inherits TouchArea {
     pointer-event(event) => {
         if event.kind == PointerEventKind.down {
-            Fingers.forget();
+            Presses.begin();
         }
     }
 }
@@ -236,7 +259,8 @@ component Frame inherits Rectangle {
             }
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down {
-                    Fingers.forget();
+                    // First, as activating leaves the menus of this window open.
+                    Presses.begin();
                     surface.activate();
                     root.raise();
                 }
@@ -329,6 +353,21 @@ export component MainWindow inherits Window {
     title: "Slint Wayland Compositor (" + WaylandCompositor.socket-name + ")";
     preferred-width: 1280px;
     preferred-height: 800px;
+
+    // Has a height while a window has a popup, which is the last of its views then.
+    menu-windows := VerticalLayout {
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.views[toplevel.views.length - 1].popup ? 1px : 0px;
+        }
+    }
+    property <bool> menu-open: menu-windows.preferred-height > 0;
+    changed menu-open => {
+        Menus.open = root.menu-open;
+    }
 
     // The background. Not that of the Window: Slint 1.19's FemtoVG renderer does not clear the
     // window first for an opaque gradient there, and draws the first frame too high at scale
