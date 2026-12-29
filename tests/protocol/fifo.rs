@@ -391,6 +391,27 @@ pub fn child_goes_on_when_its_parent_is_destroyed() {
     releases(&client, 6);
 }
 
+/// The same when nothing comes after that. A commit of the client would have the compositor look at
+/// all that waits.
+pub fn child_goes_on_by_itself_when_its_parent_is_destroyed() {
+    let (fixture, client, _) = window();
+    let (outer, _) = add_subsurface(&fixture, &client, true);
+    fixture.run_at_once(&client, move |state, qh| {
+        let (surface, role) = state.subsurface_in(qh, &outer.surface, (0, 0));
+        outer.commit();
+        // Waits with this commit of the parent.
+        surface.commit();
+        outer.commit();
+        role.set_desync();
+        state.ask_for_feedback_of(qh, &surface, 1);
+        surface.commit();
+        outer.fifo.destroy();
+        outer.surface.destroy();
+    });
+    // No frame shows the child, which it is told a while after the commit is applied.
+    fixture.wait("the feedback of the child", || client.log(|log| log.presentation == [(1, false)]));
+}
+
 /// Where a subsurface is belongs to the commit of the parent, not to what the client has said since
 /// and not to a commit of the subsurface.
 pub fn subsurface_moves_with_the_commit_that_waits() {

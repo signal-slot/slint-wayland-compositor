@@ -5015,6 +5015,10 @@ const TESTS: &[(&str, fn())] = &[
     ("fifo_wait_that_is_not_committed_is_kept", fifo::wait_that_is_not_committed_is_kept),
     ("fifo_synchronized_subsurface_waits_with_its_parent", fifo::synchronized_subsurface_waits_with_its_parent),
     ("fifo_child_goes_on_when_its_parent_is_destroyed", fifo::child_goes_on_when_its_parent_is_destroyed),
+    (
+        "fifo_child_goes_on_by_itself_when_its_parent_is_destroyed",
+        fifo::child_goes_on_by_itself_when_its_parent_is_destroyed,
+    ),
     ("fifo_subsurface_moves_with_the_commit_that_waits", fifo::subsurface_moves_with_the_commit_that_waits),
     ("fifo_damage_of_commits_that_waited", fifo::damage_of_commits_that_waited),
     ("fifo_destroyed_buffer_of_a_commit_that_waits_is_shown", fifo::destroyed_buffer_of_a_commit_that_waits_is_shown),
