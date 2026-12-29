@@ -444,7 +444,8 @@ session, the second the unit tests of the library.
 [`scripts/check-package.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/check-package.sh)
 packages the library and builds and starts a crate outside of the workspace that uses it, and
 [`scripts/smoke-test.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/smoke-test.sh)
-checks that `examples/minimal` shows the window of a client. Both use an Xvfb of their own; each names what it needs at its top.
+checks that `examples/minimal` shows the window of a client. Both use an Xvfb of their own; each
+names what it needs at its top.
 
 ## License
 
