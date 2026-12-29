@@ -70,6 +70,9 @@ back, and neither does the launcher ending by itself, after which the unit start
 running when you stopped the unit, as while it keeps failing and waits for its next start, the
 prompt stays away: `sudo systemctl start getty@tty1` brings it back.
 
+A program that ignores SIGTERM, such as one started in a terminal, is killed after ten seconds. Until
+then, a stop is not done and a launcher that ended is not started again.
+
 To remove it all:
 
 ```sh

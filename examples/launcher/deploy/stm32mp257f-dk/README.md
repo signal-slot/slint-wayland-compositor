@@ -53,9 +53,9 @@ display from each other in turns.
 
 ## When it does not start, or does not stop
 
-The unit starts a launcher that ended again after five seconds, and gives up after five starts
-within a minute. Nothing starts Weston then. Once the cause is gone:
-`systemctl reset-failed slint-launcher` and `systemctl start slint-launcher`.
+The unit starts a launcher that ended again after five seconds and never gives up: one that cannot
+start is tried every five seconds until it can, or until you stop the retries with
+`systemctl stop slint-launcher`. The journal has the error of every try.
 
 The unit stops the launcher and the demos with SIGHUP and not, as systemd does by default, with
 SIGTERM: the driver of the GPU (Vivante's libEGL) handles SIGTERM and SIGINT itself and can deadlock

@@ -8,9 +8,9 @@ After=weston-checkgpu.service
 Conflicts=weston-graphical-session.service
 After=weston-graphical-session.service
 After=psplash-drm-start.service
-# Gives up when the launcher fails again and again, rather than going on for good.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never gives up: without a keyboard nobody could start it again, and what kept it from starting,
+# such as a display that was not there, may be gone by the next try.
+StartLimitIntervalSec=0
 
 [Service]
 # The user OpenSTLinux has for Weston. The display belongs to group video, input devices to input.
