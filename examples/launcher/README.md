@@ -27,14 +27,18 @@ window at a time fills the space beside the list and the tabs above it switch be
 and close them. A minimized window comes back by its entry below the switch, or in full screen
 mode by its tab. Choosing a demo that runs brings all its windows to the front, minimized ones
 too, and gives the keyboard to the one used last. A tab gives its window the keyboard, also when
-that window is the active one already.
+that window is the active one already. Clients drop their title bar in full screen mode, except those
+that draw their own, like GTK with the name field and buttons of its file dialogs in there: these are
+maximized instead of full screen, and keep it below the tabs. Such a dialog of a fixed size stays as it is.
+Some programs remember that they were maximized, and open that way the next time.
 
-A window that would float larger than the launcher's own, when it opens or when full screen mode
-ends, is asked to be no larger, title bar included: what is below the screen cannot be dragged into
-it. A window can still be partly off the screen to a side, and is dragged by its title bar to see
-that. A client with a minimum size may draw larger all the same, or, like Slint programs, cut off its
-own content. A floating window that is typed into moves to the side by itself where its text cursor
-would be off the screen, and goes back when the keyboard goes.
+A window that would float larger than the launcher's own, when it opens or when full screen mode ends,
+is asked to be no larger, title bar included: what is below the screen cannot be dragged into it. A
+new window that is too wide for the space beside the list begins over the list, for the buttons at its
+right end to be on the screen, and is dragged by its title bar to see what it covers. A client with a
+minimum size may draw larger all the same, or, like Slint programs, cut off its own content. A
+floating window that is typed into moves to the side by itself where its text cursor would be off the
+screen, and goes back when the keyboard goes.
 
 In full screen mode a client may not get as small as the space it is to fill. On a narrow screen it
 is not asked to either: it is asked to be 340 pixels wide at least, or as wide as the screen if that
