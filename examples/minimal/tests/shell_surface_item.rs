@@ -10,6 +10,9 @@
 //! Slint follows a release, and the wheel, with a move to where the pointer is anyway. The item
 //! passes that on like any other, which is why such a move is among what the tests expect.
 
+#[path = "shell_surface_item/random_input.rs"]
+mod random_input;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -1583,6 +1586,7 @@ const TESTS: &[(&str, fn())] = &[
     ("tap_after_a_second_finger_beside_the_window", tap_after_a_second_finger_beside_the_window),
     ("two_fingers_move_together", two_fingers_move_together),
     ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
+    ("random_input", random_input::random_input),
 ];
 
 fn main() {

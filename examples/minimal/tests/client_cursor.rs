@@ -209,8 +209,11 @@ impl Client {
 
     fn draw(&self, qh: &QueueHandle<Self>) {
         let (width, height) = self.size;
-        let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("pixels");
-        let mut file = std::fs::File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        // A file of its own for each buffer, as clients can draw at the same time.
+        static BUFFERS: AtomicU32 = AtomicU32::new(0);
+        let name = format!("pixels-{}", BUFFERS.fetch_add(1, SeqCst));
+        let path = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join(name);
+        let mut file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         file.write_all(&vec![0xff; (width * height * 4) as usize]).unwrap();
         let pool = self.shm.as_ref().expect("wl_shm").create_pool(file.as_fd(), width * height * 4, qh, ());
