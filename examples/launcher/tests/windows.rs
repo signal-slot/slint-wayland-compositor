@@ -3107,6 +3107,173 @@ fn finger_keys_are_above_windows_and_below_the_list() {
     }
 }
 
+/// Presses at the first place, moves the pointer to the second and lets go there.
+fn drag_pointer(fixture: &Fixture, from: LogicalPosition, to: LogicalPosition) {
+    let button = PointerEventButton::Left;
+    fixture.send(WindowEvent::PointerMoved { position: from });
+    fixture.send(WindowEvent::PointerPressed { position: from, button });
+    fixture.send(WindowEvent::PointerMoved { position: to });
+    fixture.send(WindowEvent::PointerReleased { position: to, button });
+    fixture.settle();
+}
+
+/// Wherever a window is dragged, and also when the launcher gets smaller after that, enough of the title
+/// bar is on the screen to drag it back by: all of its height, and 120 pixels beside the buttons.
+fn title_bar_stays_on_the_screen() {
+    let assert_in_reach = |fixture: &Fixture, screen: (f32, f32), what: &str| {
+        let place = fixture.at(1, 0.0, 0.0);
+        assert!((48.0..=screen.1).contains(&place.y), "{what}: the title bar ends at {}", place.y);
+        assert!(place.x <= screen.0 - 120.0, "{what}: it begins at {}", place.x);
+        assert!(place.x + SIZE.0 - 96.0 >= 120.0, "{what}: it ends at {}", place.x + SIZE.0);
+    };
+    for (x, y) in [(3000.0, 3000.0), (-3000.0, -3000.0), (3000.0, -3000.0), (-3000.0, 3000.0)] {
+        let fixture = Fixture::new(&[]);
+        fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+        fixture.activate(1);
+        drag_pointer(&fixture, fixture.at(1, 100.0, -24.0), LogicalPosition::new(x, y));
+        assert_in_reach(&fixture, SCREEN, &format!("dragged to {x}, {y}"));
+        fixture.ui.window().set_size(LogicalSize::new(PORTRAIT.0, 500.0));
+        fixture.settle();
+        assert_in_reach(&fixture, (PORTRAIT.0, 500.0), &format!("dragged to {x}, {y}, then on a smaller screen"));
+    }
+}
+
+/// A window that fills the area while the others float has a title bar to end that with, unless it draws a
+/// control for it by itself. Dragging that title bar does not change where the window floats.
+fn restore_ends_filling() {
+    let fixture = Fixture::new(&[]);
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+    fixture.activate(1);
+    let floating = fixture.at(1, 0.0, 0.0);
+    assert_eq!(fixture.find("Restore"), None, "for a window that floats");
+    for fill in [Fill::Maximized, Fill::Fullscreen] {
+        let (width, height) = switch(&fixture, 1, fill, true);
+        fixture.settle();
+        assert_eq!(fixture.at(1, width, height), LogicalPosition::new(SCREEN.0, SCREEN.1));
+        drag_pointer(&fixture, fixture.at(1, 50.0, -24.0), LogicalPosition::new(900.0, 500.0));
+        // Neither does a client that asks to be moved.
+        move_window(&fixture, 1, LogicalPosition::new(600.0, 300.0));
+        assert_eq!(requests(fixture.click("Restore")), [SetFullscreen(1, false), SetMaximized(1, false)]);
+        assert_eq!(switch(&fixture, 1, fill, false), SIZE);
+        fixture.settle();
+        assert_eq!(fixture.at(1, 0.0, 0.0), floating);
+    }
+    fixture.change(1, |toplevel| (toplevel.server_decorated, toplevel.maximized) = (false, true));
+    assert_eq!(fixture.find("Restore"), None, "beside the decoration of the client");
+    // Full screen, a client draws no decoration. The title bar that comes with that is not on top of the
+    // height the window was asked to have.
+    let (width, height) = switch(&fixture, 1, Fill::Fullscreen, true);
+    fixture.settle();
+    assert!(fixture.find("Restore").is_some(), "no way back from full screen");
+    assert_eq!(fixture.at(1, width, height), LogicalPosition::new(SCREEN.0, SCREEN.1));
+}
+
+/// Whoever activates it, and in either direction.
+fn tab_of_the_activated_window_comes_into_sight() {
+    let fixture = Fixture::new(&[1, 2, 3, 4, 5, 6]);
+    fixture.click("Full screen");
+    fixture.ui.window().set_size(LogicalSize::new(640.0, SCREEN.1));
+    fixture.settle();
+    assert_eq!(fixture.find(&title(1)), None, "all tabs fit");
+    for id in [1, 6, 3, 5, 2] {
+        fixture.activate(id);
+        assert_tab_in_row(&fixture, id, 640.0);
+        fixture.take();
+        // Up to its right end, where the button to close the window is.
+        let mut position = fixture.find(&title(id)).unwrap();
+        let mut calls = Vec::new();
+        while calls.is_empty() || calls == [Activate(id)] {
+            position.x += 16.0;
+            assert!(position.x < 640.0, "no button to close {id}");
+            fixture.click_at(position);
+            calls = requests(fixture.take());
+        }
+        assert_eq!(calls, [Close(id)]);
+    }
+}
+
+/// However many windows are minimized, a low screen shows a demo and one of the windows at least, beside the
+/// button for the keyboard, which is there with a window that is not minimized.
+fn minimized_windows_leave_room_for_the_demos() {
+    let fixture = Fixture::new(&[1, 2, 3, 4, 5, 6, 7]);
+    for id in 1..=6 {
+        fixture.minimize(id);
+    }
+    fixture.activate(7);
+    assert!(fixture.find("Keyboard").is_some());
+    for height in [LOW_SCREEN.1, 410.0] {
+        fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, height));
+        fixture.settle();
+        assert_eq!(fixture.click(&title(1)), [Activate(1)], "at {height}");
+        assert_eq!(fixture.click("First"), [Launch(0)], "at {height}");
+    }
+}
+
+/// The marked demo is always one that can be seen, from the first to the last and back, and there is no
+/// mark once a window has the keys.
+fn marked_demo_is_in_sight() {
+    let fixture = Fixture::new(&[]);
+    let names: Vec<String> = (0..14).map(|index| format!("Demo {index}")).collect();
+    let entry = |name: &String| LauncherEntry { title: name.into(), description: "A demo".into() };
+    let entries: Vec<_> = names.iter().map(entry).collect();
+    fixture.ui.global::<Launcher>().set_entries(ModelRc::new(VecModel::from(entries)));
+    fixture.settle();
+    assert_eq!(fixture.find(&names[13]), None, "all of them fit");
+    // One step more than there are, at either end.
+    let down: Vec<usize> = (1..=13).chain([13]).collect();
+    let up: Vec<usize> = (0..13).rev().chain([0]).collect();
+    for (key, steps) in [(Key::DownArrow, down), (Key::UpArrow, up)] {
+        for index in steps {
+            assert_eq!(fixture.type_key(key), []);
+            let place = fixture.find(&names[index]).unwrap_or_else(|| panic!("{index} is out of sight"));
+            // The end of the list is above the status line.
+            assert!(place.y > 0.0 && place.y + 40.0 < SCREEN.1 - 24.0, "{index} is at {place:?}");
+            assert_eq!(fixture.type_key(Key::Return), [Launch(index as i32)]);
+        }
+    }
+    // The arrow keys go on from a demo that was tapped.
+    fixture.click(&names[3]);
+    fixture.type_key(Key::DownArrow);
+    assert_eq!(fixture.type_key(Key::Return), [Launch(4)]);
+
+    // What `main.rs` says about that is to be seen.
+    let status = "Starting Demo 4 …";
+    assert_eq!(fixture.find(status), None);
+    fixture.ui.global::<Launcher>().set_status(status.into());
+    assert!(fixture.find(status).is_some());
+
+    // Its window takes the keys, and with them the mark. When the window goes, whoever is still typing into
+    // it does not start the demo again.
+    fixture.open(toplevel(1));
+    fixture.activate(1);
+    fixture.assert_keys_go_to_a_window();
+    fixture.remove(1);
+    assert_eq!(fixture.type_key(" "), []);
+    assert_eq!(fixture.type_key(Key::Return), []);
+}
+
+/// The keyboard has moved a window up for its text field. Dragged by its title bar then, it goes with the
+/// pointer and stays where it was let go, also when the keyboard goes.
+fn window_dragged_while_moved_up_stays_where_it_is_let_go() {
+    let fixture = Fixture::new(&[]);
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+    fixture.activate(1);
+    drag_pointer(&fixture, fixture.at(1, 100.0, -24.0), LogicalPosition::new(600.0, 300.0));
+    move_up_for_a_text_field(&fixture, 1);
+    let lifted = fixture.at(1, 0.0, 0.0);
+    let from = fixture.at(1, 100.0, -24.0);
+    drag_pointer(&fixture, from, LogicalPosition::new(from.x + 60.0, from.y + 40.0));
+    let dragged = LogicalPosition::new(lifted.x + 60.0, lifted.y + 40.0);
+    assert_eq!(fixture.at(1, 0.0, 0.0), dragged, "it does not go with the pointer");
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_active(false);
+    global.set_text_input_toplevel(0);
+    global.set_text_input_height(0.0);
+    fixture.settle();
+    assert_eq!(fixture.find("Space"), None, "the keyboard is still there");
+    assert_eq!(fixture.at(1, 0.0, 0.0), dragged, "it moves when the keyboard goes");
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("keys_while_a_window_is_out_of_its_frame", keys_while_a_window_is_out_of_its_frame),
     ("pointer_while_a_window_is_out_of_its_frame", pointer_while_a_window_is_out_of_its_frame),
@@ -3262,6 +3429,12 @@ const TESTS: &[(&str, fn())] = &[
     ("finger_sees_which_key_is_on", finger_sees_which_key_is_on),
     ("finger_reaches_the_keys_on_all_widths", finger_reaches_the_keys_on_all_widths),
     ("finger_keys_are_above_windows_and_below_the_list", finger_keys_are_above_windows_and_below_the_list),
+    ("title_bar_stays_on_the_screen", title_bar_stays_on_the_screen),
+    ("restore_ends_filling", restore_ends_filling),
+    ("tab_of_the_activated_window_comes_into_sight", tab_of_the_activated_window_comes_into_sight),
+    ("minimized_windows_leave_room_for_the_demos", minimized_windows_leave_room_for_the_demos),
+    ("marked_demo_is_in_sight", marked_demo_is_in_sight),
+    ("window_dragged_while_moved_up_stays_where_it_is_let_go", window_dragged_while_moved_up_stays_where_it_is_let_go),
 ];
 
 fn main() {
