@@ -161,7 +161,8 @@ impl Dispatch<WlSurface, SurfaceUserData> for State {
     fn destroyed(state: &mut Self, client: ClientId, surface: &WlSurface, data: &SurfaceUserData) {
         objects::forget(surface, client.clone());
         destroy_callbacks(surface);
-        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, surface, data);
+        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client.clone(), surface, data);
+        state.surface_removed(client);
     }
 }
 
@@ -273,11 +274,12 @@ impl Dispatch<WlSubsurface, SubsurfaceUserData> for State {
     }
 
     fn destroyed(state: &mut Self, client: ClientId, subsurface: &WlSubsurface, data: &SubsurfaceUserData) {
-        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, subsurface, data);
+        <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client.clone(), subsurface, data);
         // The surface is gone from its parent at once, without a commit, and cannot be traced back
         // to its toplevel anymore.
         state.mark_all_dirty();
         state.subsurface_removed();
+        state.surface_removed(client);
     }
 }
 
