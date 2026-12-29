@@ -3425,6 +3425,44 @@ fn window_moved_sideways_goes_back_for_keys() {
     assert_eq!(fixture.place(1).0, place.0, "with the keyboard for keys");
 }
 
+/// What is between the keys and around them belongs to the keyboard, on every page: neither a finger there
+/// nor the wheel gets to the window below.
+fn nothing_goes_through_the_keyboard() {
+    for (purpose, first, second) in [("normal", "q", "w"), ("number", "1", "2")] {
+        let fixture = Fixture::with_keyboard();
+        fixture.enter_field(1, purpose);
+        fixture.wait(A_WHILE);
+        let scrolled = Rc::new(Cell::new(0));
+        let count = scrolled.clone();
+        fixture.compositor().on_pointer_scrolled(move |_, _| count.set(count.get() + 1));
+        let wheel = |position| fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 30.0 });
+        let (first, second) = (fixture.position_of(first), fixture.position_of(second));
+        let between = LogicalPosition::new((first.x + second.x) / 2.0, first.y);
+        // The window is there: just above the keyboard it gets both.
+        let above = LogicalPosition::new(between.x, between.y - 60.0);
+        fixture.click_at(above);
+        assert_eq!(fixture.take(), [PointerButton(true), PointerButton(false)], "{purpose}, above");
+        wheel(above);
+        assert_eq!(scrolled.replace(0), 1, "{purpose}, above");
+        fixture.click_at(between);
+        assert_eq!(fixture.take(), [], "{purpose}, between two keys");
+        wheel(between);
+        wheel(first);
+        assert_eq!(scrolled.get(), 0, "{purpose}, the wheel");
+
+        // Also when it came up under a pointer that rests on the window, which has not moved since.
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "{purpose}: the keyboard is still there");
+        fixture.send(WindowEvent::PointerMoved { position: between });
+        fixture.enter_field(1, purpose);
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "{purpose}: no keyboard");
+        wheel(between);
+        assert_eq!(scrolled.get(), 0, "{purpose}, the wheel of a pointer that rests");
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
@@ -3566,6 +3604,7 @@ const TESTS: &[(&str, fn())] = &[
         "popup_of_another_window_does_not_keep_the_keyboard_away",
         popup_of_another_window_does_not_keep_the_keyboard_away,
     ),
+    ("nothing_goes_through_the_keyboard", nothing_goes_through_the_keyboard),
 ];
 
 fn main() {
