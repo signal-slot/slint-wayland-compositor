@@ -1779,6 +1779,81 @@ fn tap_after_a_second_finger_beside_the_window() {
     assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 150.0, 60.0), PointerLeft]);
 }
 
+/// Two fingers on the window, the first of which the system takes away, and two more: the last has the
+/// number of the first one and lands elsewhere. It is another tap, and drags nothing there from where
+/// the first one was.
+fn tap_after_more_fingers_during_a_held_press() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+    fixture.touch(2, TouchPhase::Started, FIRST, 100.0, 60.0);
+    fixture.take();
+    fixture.touch(0, TouchPhase::Cancelled, FIRST, 30.0, 40.0);
+    fixture.touch(1, TouchPhase::Started, FIRST, 120.0, 20.0);
+    fixture.touch(0, TouchPhase::Started, FIRST, 180.0, 90.0);
+    fixture.touch(2, TouchPhase::Ended, FIRST, 100.0, 60.0);
+    let calls = fixture.take();
+    let released = calls.iter().position(|call| *call == PointerButton(LEFT, false));
+    let there = calls.iter().position(|call| *call == PointerMoved(1, 180.0, 90.0));
+    assert!(released.is_some() && there.is_none_or(|there| released < Some(there)), "dragged there: {calls:?}");
+}
+
+/// A press that is held back ends in the item of another toplevel, while a menu reaches out of the
+/// window with the press to the top left: the release is beyond that menu, also if it opened after the
+/// second finger had landed, and if the window is gone by then.
+fn held_press_ends_elsewhere_beside_a_menu() {
+    let with_menu = |toplevel: &mut WaylandToplevel| {
+        let views = vec![view(0.0, 0.0, 200.0, 100.0, false), view(-20.0, -40.0, 60.0, 70.0, true)];
+        toplevel.views = ModelRc::new(VecModel::from(views));
+        (toplevel.input_x, toplevel.input_y) = (-20.0, -40.0);
+        (toplevel.input_width, toplevel.input_height) = (220.0, 140.0);
+    };
+    let ended = [PointerMoved(1, -30.0, -50.0), PointerButton(LEFT, false), PointerLeft];
+    for opens_late in [false, true] {
+        let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+        if !opens_late {
+            fixture.change(0, with_menu);
+        }
+        fixture.touch(0, TouchPhase::Started, FIRST, 100.0, 60.0);
+        fixture.touch(0, TouchPhase::Moved, SECOND, 5.0, 6.0);
+        fixture.touch(1, TouchPhase::Started, SECOND, 150.0, 60.0);
+        if opens_late {
+            fixture.change(0, with_menu);
+        }
+        fixture.take();
+        fixture.touch(1, TouchPhase::Ended, SECOND, 150.0, 60.0);
+        assert_eq!(fixture.take()[..3], ended, "the menu opens late: {opens_late}");
+    }
+
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.change(0, with_menu);
+    fixture.touch(0, TouchPhase::Started, FIRST, 100.0, 60.0);
+    fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
+    fixture.toplevels.remove(0);
+    fixture.take();
+    mock_elapsed_time(Duration::from_millis(600));
+    assert_eq!(fixture.take(), ended);
+}
+
+/// A resize ends with the second of two buttons, after which Slint reports no motion. The compositor has
+/// taken the pointer from the client for the resize: it is told where that is, or the wheel would do
+/// nothing.
+fn wheel_after_a_resize_with_two_buttons() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Right);
+    fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+    fixture.take();
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    let calls = fixture.take();
+    assert!(!calls.iter().any(|call| matches!(call, PointerMoved(..))), "it goes on: {calls:?}");
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Right);
+    assert_eq!(fixture.take(), [PointerButton(RIGHT, false), PointerMoved(1, 30.0, 40.0)]);
+    fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+    let position = LogicalPosition::new(FIRST.0 + 30.0, FIRST.1 + 40.0);
+    fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+    assert_eq!(fixture.take(), [PointerScrolled(0.0, 60.0), PointerMoved(1, 30.0, 40.0)]);
+}
+
 /// Two fingers on the window move together, which is no gesture to Slint, and the second lifts: the
 /// first has been down all the time, however far it is by now.
 fn two_fingers_move_together() {
@@ -2437,6 +2512,9 @@ const TESTS: &[(&str, fn())] = &[
     ("second_finger_during_a_drag_from_a_closed_toplevel", second_finger_during_a_drag_from_a_closed_toplevel),
     ("next_finger_after_a_closed_toplevel", next_finger_after_a_closed_toplevel),
     ("tap_after_a_second_finger_beside_the_window", tap_after_a_second_finger_beside_the_window),
+    ("tap_after_more_fingers_during_a_held_press", tap_after_more_fingers_during_a_held_press),
+    ("held_press_ends_elsewhere_beside_a_menu", held_press_ends_elsewhere_beside_a_menu),
+    ("wheel_after_a_resize_with_two_buttons", wheel_after_a_resize_with_two_buttons),
     ("two_fingers_move_together", two_fingers_move_together),
     ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
     ("gesture_ends_without_a_motion", gesture_ends_without_a_motion),

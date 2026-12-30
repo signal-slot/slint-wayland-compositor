@@ -246,6 +246,10 @@ global HeldPress {
     // Where the finger was then, in the window.
     in-out property <length> window-x;
     in-out property <length> window-y;
+    // A place beyond the window and its menus, for the items of other toplevels: they do not know
+    // where those are, and the release is not to choose an entry. Kept after the toplevel is gone.
+    in-out property <length> outside-x;
+    in-out property <length> outside-y;
     // Slint has taken the pointer from the item since. Without that, no finger was pressed
     // elsewhere, nor were all lifted.
     in-out property <bool> interrupted;
@@ -784,6 +788,11 @@ export component ShellSurfaceItem {
             || (button == PointerEventButton.forward && ButtonsDown.forward);
     }
 
+    // Whether any button was told to be down.
+    function is-any-down() -> bool {
+        return ButtonsDown.left || ButtonsDown.right || ButtonsDown.middle || ButtonsDown.back || ButtonsDown.forward;
+    }
+
     // Tells that a button went up, unless that was told already.
     function release-button(button: PointerEventButton) {
         let down = root.is-down(button);
@@ -907,6 +916,24 @@ export component ShellSurfaceItem {
             || root.popup-in-eight(x, y, end - 56);
     }
 
+    // A place that is on nothing of the toplevel: beyond where the item takes the pointer, which has
+    // the popups in it.
+    property <length> outside-x: min(root.toplevel.input-x, 0px) - 10px;
+    property <length> outside-y: min(root.toplevel.input-y, 0px) - 10px;
+    // A menu can open while the press is held back.
+    changed outside-x => {
+        root.note-outside();
+    }
+    changed outside-y => {
+        root.note-outside();
+    }
+    function note-outside() {
+        if HeldPress.toplevel == root.toplevel.id {
+            HeldPress.outside-x = root.outside-x;
+            HeldPress.outside-y = root.outside-y;
+        }
+    }
+
     // Moves the pointer to the corner of the window that is the farthest from it among those
     // without a popup, or out of the window if there is none.
     function move-pointer-off-popups() {
@@ -930,8 +957,8 @@ export component ShellSurfaceItem {
         } else if !root.popup-covers(near-x, near-y) {
             WaylandCompositor.pointer-moved(root.toplevel.id, near-x, near-y);
         } else {
-            // A popup can reach out of the window: go beyond where the item takes the pointer.
-            WaylandCompositor.pointer-moved(root.toplevel.id, min(root.toplevel.input-x, 0px) - 10px, min(root.toplevel.input-y, 0px) - 10px);
+            // A popup can reach out of the window.
+            WaylandCompositor.pointer-moved(root.toplevel.id, root.outside-x, root.outside-y);
         }
     }
 
@@ -963,8 +990,9 @@ export component ShellSurfaceItem {
         if WaylandCompositor.drag-active {
             WaylandCompositor.pointer-left();
         } else if HeldPress.toplevel != root.toplevel.id {
-            // Only the item of that toplevel knows more.
-            WaylandCompositor.pointer-moved(HeldPress.toplevel, -10px, -10px);
+            // Only the item of that toplevel knows more. That the pointer left would not do: while a
+            // button is down it stays with what was pressed, where it was, and the release would click.
+            WaylandCompositor.pointer-moved(HeldPress.toplevel, HeldPress.outside-x, HeldPress.outside-y);
         } else {
             root.move-pointer-away();
         }
@@ -1245,12 +1273,20 @@ export component ShellSurfaceItem {
                 HeldPress.window-y = root.pointer-in-window-y();
                 HeldPress.interrupted = false;
                 HeldPress.toplevel = root.toplevel.id;
+                root.note-outside();
             } else if event.kind == PointerEventKind.up {
+                let was-down = root.is-down(event.button);
                 root.release-button(event.button);
+                // Slint follows only the first release of several buttons with a motion. A move or resize
+                // ends with the last one, and its client has no pointer until it is told where that is:
+                // the wheel would do nothing. The compositor keeps to itself what a client knows.
+                if was-down && !root.followed && !root.is-any-down() && Items.pointer-on == root.number {
+                    WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
+                }
             } else if event.kind == PointerEventKind.cancel {
                 // It is no click either, as when a Flickable around the item takes the press to pan. A
                 // client that is moved or resized has no pointer that could click.
-                if (ButtonsDown.left || ButtonsDown.right || ButtonsDown.middle || ButtonsDown.back || ButtonsDown.forward) && !WaylandCompositor.drag-active && !root.toplevel.moving && !root.toplevel.resizing {
+                if root.is-any-down() && !WaylandCompositor.drag-active && !root.toplevel.moving && !root.toplevel.resizing {
                     root.move-pointer-away();
                 }
                 root.release-all-buttons();
@@ -1258,7 +1294,7 @@ export component ShellSurfaceItem {
             if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
                 // The button need not be one that was told: it can have gone down where no item is.
                 if root.followed {
-                    ButtonsDown.adrift = ButtonsDown.left || ButtonsDown.right || ButtonsDown.middle || ButtonsDown.back || ButtonsDown.forward;
+                    ButtonsDown.adrift = root.is-any-down();
                 }
                 root.followed = false;
             }

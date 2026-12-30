@@ -412,9 +412,13 @@ impl World {
     fn listen(&mut self, calls: &[Call]) -> Result<(), String> {
         for (index, call) in calls.iter().enumerate() {
             match *call {
-                // A press that is held back ends away from its window, also if that is gone.
-                PointerMoved(id, -10.0, -10.0)
-                    if self.gone.contains(&id) && calls.get(index + 1) == Some(&PointerButton(LEFT, false)) => {}
+                // A press that is held back ends away from its window, also if that is gone: beyond the
+                // top left of where it took the pointer, menus included.
+                PointerMoved(id, x, y)
+                    if x < 0.0
+                        && y < 0.0
+                        && self.gone.contains(&id)
+                        && calls.get(index + 1) == Some(&PointerButton(LEFT, false)) => {}
                 PointerMoved(id, ..) | Activate(id) if !self.rows().iter().any(|toplevel| toplevel.id == id) => {
                     return Err(format!("for a toplevel that is not there: {call:?}"));
                 }
