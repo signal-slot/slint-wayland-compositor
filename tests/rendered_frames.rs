@@ -313,6 +313,41 @@ fn only_the_bound_window_counts() {
     assert!(without < WITHOUT_FRAME, "after {without:?}");
 }
 
+/// The output is what the bound window is, which is looked at before each of its frames. Those of a
+/// window that was bound before change nothing about it.
+fn output_is_as_large_as_the_bound_window() {
+    let screen = Screen::new();
+    let client = screen.client();
+    let told = || client.log(|log| log.output_sizes.last().copied());
+    wait("the output", || told() == Some((32, 32)));
+    // No timer runs here, so only the frame can find this out.
+    screen.shown.resize(64, 48);
+    screen.frame();
+    assert_eq!(told(), Some((64, 48)), "after a frame of the window that was resized");
+
+    let new = Shown::new();
+    new.resize(80, 60);
+    screen.compositor.bind(&new.component);
+    new.render();
+    screen.catch_up();
+    assert_eq!(told(), Some((80, 60)));
+    screen.frame();
+    assert_eq!(told(), Some((80, 60)), "after a frame of the window bound before");
+}
+
+/// Nothing else may make Slint draw the window again, which would go on to show what was there before.
+fn binding_again_asks_for_a_frame() {
+    let screen = Screen::new();
+    let (_client, _) = screen.client_with_window();
+    screen.frame();
+    screen.shown.take_redraw_request();
+    screen.compositor.bind(&screen.shown.component);
+    let asked = screen.shown.take_redraw_request();
+    // Until there is a frame, a timer looks at the window. It would go on into the tests after this one.
+    screen.frame();
+    assert!(asked);
+}
+
 /// Feedback for whatever a frame shows, with that frame.
 fn feedback_tells_what_was_presented() {
     let screen = Screen::new();
@@ -628,6 +663,8 @@ const TESTS: &[(&str, fn())] = &[
     ("callbacks_come_with_the_frame", callbacks_come_with_the_frame),
     ("barriers_are_cleared_with_the_frame", barriers_are_cleared_with_the_frame),
     ("only_the_bound_window_counts", only_the_bound_window_counts),
+    ("output_is_as_large_as_the_bound_window", output_is_as_large_as_the_bound_window),
+    ("binding_again_asks_for_a_frame", binding_again_asks_for_a_frame),
     ("feedback_tells_what_was_presented", feedback_tells_what_was_presented),
     ("what_appears_during_a_frame_is_presented_with_the_next", what_appears_during_a_frame_is_presented_with_the_next),
     ("new_pictures_ask_for_no_further_frame", new_pictures_ask_for_no_further_frame),
