@@ -1487,7 +1487,11 @@ impl Compositor {
 
     /// Presses or releases a button. `button` is a Linux input event code like `BTN_LEFT`: 272
     /// left, 273 right, 274 middle, 275 back (`BTN_SIDE`), 276 forward (`BTN_EXTRA`).
-    /// It goes to what the pointer is over. Telling the same state twice does nothing.
+    /// It goes to what the pointer is over. Telling the same state twice does nothing, except
+    /// that a button which goes down again during a drag of a client, or after one was given up
+    /// while buttons are still down, counts as released in between: that gives up the drag, and
+    /// the press is a new one. Except during a drag, the compositor releases the buttons by itself
+    /// when the window they were pressed in is minimized, hidden or closed.
     pub fn pointer_button(&self, button: u32, pressed: bool) {
         self.inner.with(|_, state| {
             state.catch_up_with_pointer();
