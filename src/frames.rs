@@ -52,6 +52,8 @@ pub struct FrameWait {
     since: Option<Duration>,
     /// Until when a frame is still waited for, beyond the usual, see [`Self::put_off`].
     put_off: Option<Duration>,
+    /// This tick of the timer did that.
+    put_off_now: bool,
 }
 
 impl FrameWait {
@@ -66,12 +68,17 @@ impl FrameWait {
     /// time has passed although the next frame, which is what is waited for, is about to come. As
     /// there is no telling whether one is, this is done only once.
     ///
+    /// Every tick of the timer has to call this before it asks [`Self::is_due`]. The one that puts
+    /// off does not end the wait, even if the machine is so busy that [`TICK`] passes within it.
+    ///
     /// `waited` is for how long it has been. Neither a minimized toplevel nor one without frames to
     /// wait for is put off.
     pub fn put_off(&mut self, waited: Duration) {
+        self.put_off_now = false;
         // A little early, as `waited` may be measured a little later than what is due.
         if self.put_off.is_none() && waited + Duration::from_millis(1) >= WITHOUT_FRAME {
             self.put_off = self.since.map(|since| since + waited + TICK);
+            self.put_off_now = self.put_off.is_some();
         }
     }
 
@@ -94,7 +101,10 @@ impl FrameWait {
     ) -> bool {
         match occasion {
             Occasion::Rendered => in_frame && !minimized,
-            Occasion::Timer => self.due_in(now, follows_rendering, minimized) == Some(Duration::ZERO),
+            Occasion::Timer => {
+                let put_off_now = self.put_off_now && follows_rendering && !minimized;
+                !put_off_now && self.due_in(now, follows_rendering, minimized) == Some(Duration::ZERO)
+            }
         }
     }
 
@@ -241,6 +251,9 @@ mod tests {
         assert_eq!(wait.due_in(ASKED + late, true, false), Some(TICK));
         assert!(wait.is_due(ASKED + late, Occasion::Rendered, true, false));
         assert!(!wait.is_due(ASKED + late + TICK - STEP, Occasion::Timer, true, false));
+        // Nor by the same tick, however long that takes.
+        assert!(!wait.is_due(ASKED + late * 2, Occasion::Timer, true, false));
+        assert!(wait.is_due(ASKED + late * 2, Occasion::Rendered, true, false));
         // However late the next look is, Slint had its time to render.
         for late in [late + TICK, late * 2] {
             wait.put_off(late);
