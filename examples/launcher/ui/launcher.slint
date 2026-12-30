@@ -73,9 +73,16 @@ global ListKeys {
 global Menus {
     // Whether there is a menu, or another popup, of any window.
     in property <bool> open;
-    // A press with the pointer on no window.
+    // The window with a finger on it, zero if there is none. Not for a mouse.
+    in-out property <int> finger-on;
+    // A press with the pointer on no window. It ends one of a finger that is on a window.
     public function close() {
         if root.open {
+            // The press of a finger that was lifted from a window while another one was down may count
+            // as going on. It has to end first, or the press below is none. The pointer leaves once
+            // more after that: during a press it stays on a window or a popup without a grab.
+            WaylandCompositor.pointer-left();
+            WaylandCompositor.pointer-button(272, false);
             WaylandCompositor.pointer-left();
             WaylandCompositor.pointer-button(272, true);
             WaylandCompositor.pointer-button(272, false);
@@ -88,6 +95,8 @@ global Menus {
 global Presses {
     public function begin() {
         Fingers.forget();
+        // Whichever finger was on a window is lifted, also if the window was gone by then.
+        Menus.finger-on = 0;
         Menus.close();
     }
 }
@@ -591,6 +600,25 @@ component ClientWindow inherits Rectangle {
             root.show-part-with-cursor();
         }
     }
+    // Closes a menu that has moved off the screen. A finger may be on a client, whose press that would end:
+    // it waits until the finger is lifted. In a window that is not the active one there is no menu to
+    // close: the compositor did that when the other became active. What is open there is its client's.
+    property <bool> menu-to-close;
+    function close-menu() {
+        if Menus.finger-on != 0 {
+            root.menu-to-close = true;
+        } else if toplevel.activated {
+            Menus.close();
+        }
+    }
+    property <bool> finger-lifted: Menus.finger-on == 0;
+    changed finger-lifted => {
+        if root.finger-lifted && root.menu-to-close {
+            root.menu-to-close = false;
+            root.keep-menu-on-screen();
+            root.keep-menu-between-sides();
+        }
+    }
     // A menu stays where it is in its window. When the keyboard comes or goes and the window moves up or
     // down for that, a menu that would leave the screen is closed: opened again, it is put where it has
     // room. A shadow counts as a part of the menu, as nothing tells where that ends. What is open beside
@@ -607,7 +635,7 @@ component ClientWindow inherits Rectangle {
         let count = toplevel.views.length;
         if is-cut-off(toplevel.views[count - 1], top) || is-cut-off(toplevel.views[count - 2], top)
             || is-cut-off(toplevel.views[count - 3], top) || is-cut-off(toplevel.views[count - 4], top) {
-            Menus.close();
+            root.close-menu();
         }
     }
     // Where the client's part of the window begins on the screen.
@@ -845,15 +873,18 @@ component ClientWindow inherits Rectangle {
         let left = root.float-x - root.slide + view.x;
         return view.popup && (left < 0 || left + view.width > root.screen-width);
     }
-    changed slide => {
+    function keep-menu-between-sides() {
         if root.fill || !root.menu-open || root.has-text-field {
             return;
         }
         let count = toplevel.views.length;
         if is-beside-screen(toplevel.views[count - 1]) || is-beside-screen(toplevel.views[count - 2])
             || is-beside-screen(toplevel.views[count - 3]) || is-beside-screen(toplevel.views[count - 4]) {
-            Menus.close();
+            root.close-menu();
         }
+    }
+    changed slide => {
+        root.keep-menu-between-sides();
     }
 
     // Terminals tell where their text cursor is, although keys are sent to them. One that fills the area
@@ -1398,29 +1429,49 @@ component ClientWindow inherits Rectangle {
         }
     }
 
-    surface := ShellSurfaceItem {
-        x: root.out-of-the-way ? -100000px : -root.pan-x;
-        y: root.bar-height - root.content-lift;
-        toplevel: root.toplevel;
-        stacking: root.stacking;
-        // Activating would bring back a window that starts out minimized.
-        focus-on-create: !root.toplevel.minimized;
-        // Move the whole window instead of the item within it.
-        move-enabled: false;
-        dragged(delta-x, delta-y) => {
-            if root.fill {
-                return;
-            }
-            // Resizing by the top or left edge moves the window as far as its size changes.
-            if root.toplevel.moving {
-                root.move(delta-x, delta-y);
-            } else {
-                root.drag(delta-x, delta-y);
+    // Knows how long a finger is on the item, which does not tell. The item takes the pointer everywhere in
+    // this area, so nothing else happens here. A finger that is lifted takes the hover with it.
+    property <length> surface-x: root.out-of-the-way ? -100000px : -root.pan-x;
+    property <length> surface-y: root.bar-height - root.content-lift;
+    TouchArea {
+        x: root.surface-x + toplevel.input-x;
+        y: root.surface-y + toplevel.input-y;
+        width: toplevel.input-width;
+        height: toplevel.input-height;
+
+        property <bool> has-finger: self.has-hover && WaylandCompositor.pointer-is-finger;
+        changed has-finger => {
+            if self.has-finger {
+                Menus.finger-on = toplevel.id;
+            } else if Menus.finger-on == toplevel.id {
+                Menus.finger-on = 0;
             }
         }
-        pressed => {
-            root.raise();
-            root.pressed();
+
+        surface := ShellSurfaceItem {
+            x: -parent.x + root.surface-x;
+            y: -parent.y + root.surface-y;
+            toplevel: root.toplevel;
+            stacking: root.stacking;
+            // Activating would bring back a window that starts out minimized.
+            focus-on-create: !root.toplevel.minimized;
+            // Move the whole window instead of the item within it.
+            move-enabled: false;
+            dragged(delta-x, delta-y) => {
+                if root.fill {
+                    return;
+                }
+                // Resizing by the top or left edge moves the window as far as its size changes.
+                if root.toplevel.moving {
+                    root.move(delta-x, delta-y);
+                } else {
+                    root.drag(delta-x, delta-y);
+                }
+            }
+            pressed => {
+                root.raise();
+                root.pressed();
+            }
         }
     }
 
@@ -1447,8 +1498,8 @@ component ClientWindow inherits Rectangle {
         }
 
         enabled: (Touch.scrolls || Touch.right-click) && root.visible && !toplevel.input-method && !WaylandCompositor.drag-active;
-        x: surface.x + toplevel.input-x;
-        y: surface.y + toplevel.input-y;
+        x: root.surface-x + toplevel.input-x;
+        y: root.surface-y + toplevel.input-y;
         width: toplevel.input-width;
         height: toplevel.input-height;
 
@@ -1540,8 +1591,8 @@ component ClientWindow inherits Rectangle {
     // The menus that reach out of the window.
     DragCover {
         enabled: root.visible && root.menu-reaches-out;
-        x: surface.x + toplevel.input-x;
-        y: surface.y + toplevel.input-y;
+        x: root.surface-x + toplevel.input-x;
+        y: root.surface-y + toplevel.input-y;
         width: toplevel.input-width;
         height: toplevel.input-height;
     }
@@ -1549,8 +1600,8 @@ component ClientWindow inherits Rectangle {
     // Each of them by itself: between a menu and its window nothing takes what is dragged.
     for view in root.menu-reaches-out ? toplevel.views : []: DragCover {
         enabled: root.visible && view.popup;
-        x: surface.x + view.x;
-        y: surface.y + view.y;
+        x: root.surface-x + view.x;
+        y: root.surface-y + view.y;
         width: view.width;
         height: view.height;
         covers => {

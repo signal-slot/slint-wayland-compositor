@@ -871,6 +871,9 @@ fn menu_leaves_the_list_free_in_a_later_part() {
 /// The tag of the image of a menu, as the id is that of a window.
 const MENU: i32 = 77;
 
+/// What closes a menu, also while a finger that was lifted from a window counts as down still.
+const CLOSE: [Call; 5] = [PointerLeft, PointerButton(false), PointerLeft, PointerButton(true), PointerButton(false)];
+
 /// The client opens a menu this far below the top of its window, 30 pixels high.
 fn open_menu(fixture: &Fixture, id: i32, y: f32) {
     let toplevel = fixture.toplevels.row_data(fixture.row(id)).unwrap();
@@ -886,7 +889,8 @@ fn open_menu(fixture: &Fixture, id: i32, y: f32) {
 /// The launcher keeps such a press to itself, so it has to tell the compositor about it: as one on
 /// no window, before anything else happens.
 fn press_on_the_launcher_closes_a_menu() {
-    let close = [PointerLeft, PointerButton(true), PointerButton(false)];
+    // Also while a finger that was lifted from a window counts as down still.
+    let close = CLOSE;
     let press = |fixture: &Fixture, position| {
         fixture.send(WindowEvent::PointerMoved { position });
         fixture.take();
@@ -923,6 +927,77 @@ fn press_on_the_launcher_closes_a_menu() {
     }
 }
 
+/// What the compositor makes of this. A press is one only if the button counts as up, and the pointer leaves
+/// no window while the button is down. Returns how often a window was pressed and whether a press on
+/// nothing came, which closes a menu.
+fn presses(calls: &[Call]) -> (usize, bool) {
+    let (mut down, mut on_window, mut on_windows, mut on_nothing) = (false, false, 0, false);
+    for call in calls {
+        match call {
+            PointerMoved(_) => on_window = true,
+            PointerLeft if !down => on_window = false,
+            PointerButton(true) if !down => {
+                down = true;
+                if on_window {
+                    on_windows += 1;
+                } else {
+                    on_nothing = true;
+                }
+            }
+            PointerButton(false) => down = false,
+            _ => {}
+        }
+    }
+    assert!(!down, "the button stays down: {calls:?}");
+    (on_windows, on_nothing)
+}
+
+/// A finger is on a window, another one lands on the launcher and the first is lifted. Slint tells that
+/// as a press of the second, while the item still holds back the release of the first.
+fn second_finger_on_the_launcher_closes_a_menu() {
+    for (mode, places) in [
+        ("Windows", &["background", "Client 1", "First"][..]),
+        ("Full screen", &["background", "Client 1", "empty part of the tab row"]),
+    ] {
+        for place in places {
+            // On the window, and on its menu.
+            for on_client in [(250.0, 200.0), (50.0, 35.0)] {
+                let fixture = Fixture::new(&[]);
+                record_pointer_left(&fixture);
+                fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+                fixture.activate(1);
+                fixture.click(mode);
+                open_menu(&fixture, 1, 20.0);
+                let second = match *place {
+                    "background" => BACKGROUND,
+                    "empty part of the tab row" => LogicalPosition::new(SCREEN.0 - 100.0, 25.0),
+                    label => fixture.find(label).unwrap(),
+                };
+                let first = fixture.at(1, on_client.0, on_client.1);
+                fixture.take();
+                for (finger, phase, position) in [
+                    (0, TouchPhase::Started, first),
+                    (1, TouchPhase::Started, second),
+                    (0, TouchPhase::Ended, first),
+                    (1, TouchPhase::Ended, second),
+                ] {
+                    fixture.send(WindowEvent::internal(InternalEvent::Touch {
+                        id: finger,
+                        position: LogicalPoint::new(position.x, position.y),
+                        phase,
+                        event_time: None,
+                        history: Default::default(),
+                    }));
+                    // Not as long as the item waits for the first finger.
+                    fixture.run_callbacks();
+                }
+                let calls = fixture.take();
+                assert_eq!(presses(&calls), (1, true), "{mode}, {place}, {on_client:?}: {calls:?}");
+            }
+        }
+    }
+}
+
 /// A menu is put where there is room in the window of the launcher, not only in the area.
 fn menu_reaches_over_the_tabs() {
     let fixture = Fixture::new(&[1]);
@@ -948,8 +1023,7 @@ fn menu_is_not_cut_off_by_the_keyboard() {
         assert!(fixture.at(2, 0.0, y).y >= 0.0 && fixture.shows(MENU));
         let calls = fixture.click("Keyboard");
         assert_eq!(fixture.at(2, 0.0, 0.0).y, 0.0, "the tabs are not covered");
-        let close = [PointerLeft, PointerButton(true), PointerButton(false)];
-        assert_eq!(calls.windows(3).any(|calls| calls == close), closes, "a menu at {y}: {calls:?}");
+        assert_eq!(calls.windows(CLOSE.len()).any(|calls| calls == CLOSE), closes, "a menu at {y}: {calls:?}");
     }
 }
 
@@ -979,8 +1053,7 @@ fn menu_does_not_leave_the_screen_with_its_window() {
         assert!(on_screen(&fixture), "{case}: not on the screen to begin with");
         let calls = fixture.click(key);
         assert_eq!(on_screen(&fixture), !closes, "{case}: the window is not where it should be");
-        let close = [PointerLeft, PointerButton(true), PointerButton(false)];
-        assert_eq!(calls.windows(3).any(|calls| calls == close), closes, "{case}: {calls:?}");
+        assert_eq!(calls.windows(CLOSE.len()).any(|calls| calls == CLOSE), closes, "{case}: {calls:?}");
     }
 }
 
@@ -1011,8 +1084,7 @@ fn menu_does_not_leave_the_screen_when_keys_are_called_up() {
     // The keyboard has five rows of keys.
     let bottom = fixture.at(1, 0.0, menu).y + 30.0;
     assert!((30.0..=LOW_SCREEN.1 - 276.0).contains(&bottom), "the menu ends at {bottom}");
-    let close = [PointerLeft, PointerButton(true), PointerButton(false)];
-    assert!(!calls.windows(3).any(|calls| calls == close), "{calls:?}");
+    assert!(!calls.windows(CLOSE.len()).any(|calls| calls == CLOSE), "{calls:?}");
 }
 
 /// The window is moved up for its text field, below the tabs. What opens while typing, like a list of
@@ -2658,9 +2730,9 @@ fn finger_that_scrolls_uses_a_menu() {
         finger.touch(0, TouchPhase::Ended, 50.0, -15.0);
         let told = [Told::Moved(50.0, -15.0), LEFT_CLICK[0], LEFT_CLICK[1], Told::Left];
         assert_eq!(finger.take(), told, "fill {fill}");
-        // A press on the launcher still closes it.
+        // A press on the launcher still closes it. It ends one that may be going on first.
         finger.fixture.click_at(BACKGROUND);
-        assert_eq!(buttons(&finger.take()), LEFT_CLICK, "fill {fill}");
+        assert_eq!(buttons(&finger.take()), [LEFT_CLICK[1], LEFT_CLICK[0], LEFT_CLICK[1]], "fill {fill}");
     }
 }
 
@@ -3357,6 +3429,7 @@ const TESTS: &[(&str, fn())] = &[
     ("windows_mode_shows_the_beginning", windows_mode_shows_the_beginning),
     ("menu_leaves_the_list_free_in_a_later_part", menu_leaves_the_list_free_in_a_later_part),
     ("press_on_the_launcher_closes_a_menu", press_on_the_launcher_closes_a_menu),
+    ("second_finger_on_the_launcher_closes_a_menu", second_finger_on_the_launcher_closes_a_menu),
     ("menu_reaches_over_the_tabs", menu_reaches_over_the_tabs),
     ("menu_is_not_cut_off_by_the_keyboard", menu_is_not_cut_off_by_the_keyboard),
     ("menu_does_not_leave_the_screen_with_its_window", menu_does_not_leave_the_screen_with_its_window),

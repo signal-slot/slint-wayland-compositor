@@ -1324,7 +1324,8 @@ fn window_moved_sideways_stays_while_it_has_a_menu() {
     open_menu(&fixture);
     fixture.leave_field();
     fixture.wait(A_WHILE);
-    assert_eq!(fixture.tap("Keyboard"), [PointerButton(true), PointerButton(false)]);
+    // The first release is for a finger that may count as down still.
+    assert_eq!(fixture.tap("Keyboard"), [PointerButton(false), PointerButton(true), PointerButton(false)]);
     fixture.wait(A_WHILE);
     assert_eq!(fixture.place(1).0, place.0, "with the keyboard for keys");
 }
@@ -1452,6 +1453,100 @@ fn window_with_a_popup_goes_back_without_the_keyboard() {
             assert_eq!(fixture.place(1), place, "full screen mode: {fill}, other window: {other_window}");
         }
     }
+}
+
+/// What was called about buttons, and the pointer leaving.
+fn of_the_pointer(calls: Vec<Call>) -> Vec<Call> {
+    calls.into_iter().filter(|call| matches!(call, PointerButton(_) | PointerLeft)).collect()
+}
+
+/// A window goes back when it is not typed into anymore, and with it goes a popup, which is closed if it leaves the
+/// screen. That takes a release of the button, and must not end the press of a finger that is on a client.
+fn popup_that_leaves_the_screen_does_not_end_a_press() {
+    for (other_window, fill) in [(true, false), (false, true)] {
+        let case = format!("other window: {other_window}");
+        let (fixture, finger) = if other_window {
+            // The first window is moved up for its text field, with a popup below that. The finger is
+            // pressed on the second one, which is activated.
+            let fixture = Fixture::new();
+            fixture.move_cursor(650.0);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            open_popup_at(&fixture, 650.0, 100.0);
+            let (x, y) = fixture.place(2);
+            (fixture, LogicalPosition::new(x + 5.0, y + 300.0))
+        } else {
+            // On a low screen the window gets the place of the tabs, over which the popup reaches. The press takes
+            // the focus from the text field.
+            let fixture = called_up(fill);
+            fixture.move_cursor(20.0);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            open_popup_at(&fixture, -20.0, 60.0);
+            let (x, y) = fixture.place(1);
+            (fixture, LogicalPosition::new(x + 200.0, y + 80.0))
+        };
+        fixture.wait(A_WHILE);
+        let place = fixture.place(1);
+        let calls = fixture.calls.clone();
+        fixture.compositor().on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+        fixture.take();
+
+        fixture.touch(0, TouchPhase::Started, finger);
+        if other_window {
+            fixture.go_to(2, None);
+        } else {
+            fixture.leave_field();
+        }
+        fixture.wait(A_WHILE);
+        assert_ne!(fixture.place(1), place, "the window did not move, {case}");
+        assert_eq!(of_the_pointer(fixture.take()), [PointerButton(true)], "with the finger down, {case}");
+
+        // The popup of a window that is not active is not the compositor's to close.
+        fixture.touch(0, TouchPhase::Ended, finger);
+        let calls = of_the_pointer(fixture.take());
+        assert_eq!(calls[..2], [PointerButton(false), PointerLeft], "{case}");
+        let closed = [PointerButton(true), PointerButton(false)];
+        assert_eq!(calls.ends_with(&closed), !other_window, "{calls:?}, {case}");
+        fixture.wait(A_WHILE);
+        assert_eq!(of_the_pointer(fixture.take()), [], "{case}");
+    }
+}
+
+/// The keyboard is put away while the last tap was one that opened a menu, and the window goes back to the bottom.
+/// The finger was lifted long ago: the menu is closed when it would leave the screen.
+fn menu_opened_with_a_tap_is_closed_with_the_keyboard() {
+    let fixture = Fixture::new();
+    fixture.change(1, |toplevel| {
+        (toplevel.width, toplevel.height) = (300.0, 200.0);
+        (toplevel.input_width, toplevel.input_height) = (300.0, 200.0);
+    });
+    let (x, y) = fixture.place(1);
+    let position = LogicalPosition::new(x + 10.0, y + 10.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+    fixture.change(1, |toplevel| toplevel.moving = true);
+    let position = LogicalPosition::new(position.x, position.y + 640.0 - y);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+    fixture.change(1, |toplevel| toplevel.moving = false);
+    let place = fixture.place(1);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    let lifted = fixture.place(1);
+    assert!(lifted.1 < place.1 - 200.0, "{place:?}, {lifted:?}");
+    // With a finger.
+    let position = LogicalPosition::new(lifted.0 + 10.0, lifted.1 + 10.0);
+    fixture.touch(0, TouchPhase::Started, position);
+    fixture.touch(0, TouchPhase::Ended, position);
+    open_popup_at(&fixture, 50.0, 140.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), lifted, "moved for the menu");
+    fixture.take();
+    let closed = fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place, "not back");
+    assert!(closed.ends_with(&[PointerButton(true), PointerButton(false)]), "{closed:?}");
 }
 
 /// Another popup of the first window, this far below its top, which can reach beyond the window.
@@ -2160,7 +2255,7 @@ fn tap_where_the_button_was_leaves_the_keys_to_the_window() {
         }
         fixture.take();
         fixture.click_at(button);
-        let close = [PointerLeft, PointerButton(true), PointerButton(false)];
+        let close = [PointerLeft, PointerButton(false), PointerLeft, PointerButton(true), PointerButton(false)];
         let calls = fixture.take();
         assert_eq!(calls.ends_with(&close), menu, "{calls:?}");
         assert_eq!(calls.contains(&PointerButton(true)), menu, "{calls:?}");
@@ -3420,7 +3515,8 @@ fn window_moved_sideways_goes_back_for_keys() {
     fixture.take();
     fixture.wait(A_WHILE);
     assert_eq!(fixture.take(), [], "the menu was closed");
-    assert_eq!(fixture.tap("Keyboard"), [PointerButton(true), PointerButton(false)]);
+    // The first release is for a finger that may count as down still.
+    assert_eq!(fixture.tap("Keyboard"), [PointerButton(false), PointerButton(true), PointerButton(false)]);
     fixture.wait(A_WHILE);
     assert_eq!(fixture.place(1).0, place.0, "with the keyboard for keys");
 }
@@ -3464,6 +3560,8 @@ fn nothing_goes_through_the_keyboard() {
 }
 
 const TESTS: &[(&str, fn())] = &[
+    ("menu_opened_with_a_tap_is_closed_with_the_keyboard", menu_opened_with_a_tap_is_closed_with_the_keyboard),
+    ("popup_that_leaves_the_screen_does_not_end_a_press", popup_that_leaves_the_screen_does_not_end_a_press),
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
     ("stays_away_with_an_input_method", stays_away_with_an_input_method),
