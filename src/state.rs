@@ -734,6 +734,7 @@ pub struct State {
     /// The size of the regions of clients, see `crate::limits`.
     pub regions: Regions,
     popups: PopupManager,
+    known_popups: crate::popups::KnownPopups,
     seat: Seat<State>,
     output: Output,
     output_size: (i32, i32),
@@ -1025,6 +1026,7 @@ impl State {
             seat_state,
             regions: Regions::default(),
             popups: PopupManager::default(),
+            known_popups: Default::default(),
             seat,
             output,
             output_size: (1920, 1080),
@@ -5076,7 +5078,7 @@ impl XdgShellHandler for State {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-        if !crate::popups::check_new(&self.display_handle, &surface, self.xdg_shell_state.popup_surfaces()) {
+        if !crate::popups::check_new(&self.display_handle, &surface, &mut self.known_popups) {
             return;
         }
         let geometry = self.place_popup(&surface, positioner);
@@ -5088,6 +5090,7 @@ impl XdgShellHandler for State {
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.known_popups.remove(&surface);
         self.leave_output(surface.wl_surface());
         self.look_under_pointer = true;
         self.mark_all_dirty();
