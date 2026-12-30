@@ -446,7 +446,9 @@ fn pixels(length: f32) -> i32 {
     }
 }
 
-type EventHandler = Box<dyn FnMut(QueuedEvent)>;
+/// Returns whether it may take another frame until all of the event is seen, if it is delivered while
+/// Slint is about to render.
+type EventHandler = Box<dyn FnMut(QueuedEvent) -> bool>;
 type CursorSetter = Box<dyn Fn(Cursor)>;
 type IdleSetter = Box<dyn Fn(bool)>;
 type TextInputSetter = Box<dyn Fn(TextInput)>;
@@ -475,7 +477,7 @@ struct Inner {
     undelivered: RefCell<VecDeque<QueuedEvent>>,
     /// How many calls of `deliver_events()` are on the stack, one within another.
     deliveries: std::cell::Cell<usize>,
-    /// Events went to the handler since this was last reset.
+    /// Events that may take another frame to be seen went to the handler since this was last reset.
     delivered: std::cell::Cell<bool>,
     /// Makes the window the compositor is bound to render again.
     redraw: RefCell<Option<Box<dyn Fn()>>>,
@@ -640,8 +642,9 @@ impl Inner {
                     self.handler.replace(Some(handler));
                     return;
                 };
-                self.delivered.set(true);
-                handler(event);
+                if handler(event) {
+                    self.delivered.set(true);
+                }
                 // The handler was replaced. What `set_event_handler()` has not given to the
                 // new one is for that one.
                 if self.handler.borrow().is_some() {
@@ -1136,7 +1139,11 @@ impl Compositor {
     /// only 16 of them run one within another. From there on, a new handler gets the events
     /// that are left once the one that set it has returned.
     pub fn set_event_handler(&self, mut handler: impl FnMut(Event) + 'static) {
-        self.set_queued_event_handler(Box::new(move |queued| handler(queued.event)));
+        self.set_queued_event_handler(Box::new(move |queued| {
+            handler(queued.event);
+            // What it does with a picture is not known, nor what it has shown so far.
+            true
+        }));
     }
 
     fn set_queued_event_handler(&self, handler: EventHandler) {
@@ -1463,8 +1470,10 @@ struct ToplevelRow {
 
 impl ToplevelRow {
     /// Shows other views. All that were there and stay are in the frame Slint may be about to
-    /// render, see `view_rows`.
-    fn update(&mut self, views: &[View], surfaces: Vec<ObjectId>) {
+    /// render, see `view_rows`. Returns whether more than pictures changed: a picture of another
+    /// size than before, like the first one of a view, counts as more.
+    fn update(&mut self, views: &[View], surfaces: Vec<ObjectId>) -> bool {
+        let mut changed = self.surfaces != surfaces;
         for row in rows_only_in(&self.surfaces, &surfaces).into_iter().rev() {
             self.views.remove(row);
         }
@@ -1481,6 +1490,12 @@ impl ToplevelRow {
             if row >= self.views.row_count() || inserted.binary_search(&row).is_ok() {
                 self.views.insert(row, view);
             } else {
+                changed |= self.views.row_data(row).is_none_or(|mut before| {
+                    if before.image.size() == view.image.size() {
+                        before.image = view.image.clone();
+                    }
+                    before != view
+                });
                 self.views.set_row_data(row, view);
             }
         }
@@ -1489,6 +1504,7 @@ impl ToplevelRow {
             self.views.remove(self.views.row_count() - 1);
         }
         self.surfaces = surfaces;
+        changed
     }
 }
 
@@ -1519,8 +1535,12 @@ impl ToplevelModel {
     /// do not: what they had the UI show is drawn once more. Whatever loses its image therefore
     /// has to have its image property emptied or its row removed, here and in what
     /// [`Compositor::bind`] sets up for the cursor and the icon of a drag.
-    fn handle(&self, QueuedEvent { event, surfaces }: QueuedEvent) {
+    ///
+    /// Returns whether that frame may not show all of it. It does if nothing but pictures of
+    /// toplevels changed, each in a view that was there with one of that size.
+    fn handle(&self, QueuedEvent { event, surfaces }: QueuedEvent) -> bool {
         let mut rows = self.rows.borrow_mut();
+        let mut needs_frame = true;
         match event {
             Event::ToplevelChanged(toplevel) => {
                 // Rows and their models stay what they are, so that the items showing them
@@ -1530,7 +1550,7 @@ impl ToplevelModel {
                     rows.push(ToplevelRow { id: toplevel.id, views: Default::default(), surfaces: Vec::new() });
                     rows.len() - 1
                 });
-                rows[row].update(&toplevel.views, surfaces);
+                let views_changed = rows[row].update(&toplevel.views, surfaces);
 
                 let data = ui::WaylandToplevel {
                     id: toplevel.id as i32,
@@ -1555,7 +1575,11 @@ impl ToplevelModel {
                     views: rows[row].views.clone().into(),
                 };
                 match known {
-                    Some(row) => self.toplevels.set_row_data(row, data),
+                    Some(row) => {
+                        // `views` is the same model as before, whatever is in it.
+                        needs_frame = views_changed || self.toplevels.row_data(row).as_ref() != Some(&data);
+                        self.toplevels.set_row_data(row, data);
+                    }
                     None => self.toplevels.push(data),
                 }
             }
@@ -1603,6 +1627,7 @@ impl ToplevelModel {
                 report!("slint-wayland-compositor: a buffer of {whose} is not shown: {:?}", refusal.reason);
             }
         }
+        needs_frame
     }
 }
 
@@ -1862,7 +1887,8 @@ impl Compositor {
                     // that have items already. A toplevel that appeared only gets its item
                     // when Slint looks at the model again, which takes another frame. A
                     // client that draws once and then waits, like most do, would not show
-                    // up until something else made Slint render.
+                    // up until something else made Slint render. Not for new pictures alone, as
+                    // of a video: the same would be drawn twice.
                     if inner.delivered.get() {
                         let weak = Rc::downgrade(&inner);
                         slint::Timer::single_shot(Duration::ZERO, move || {

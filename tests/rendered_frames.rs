@@ -16,6 +16,7 @@ mod client;
 mod headless;
 
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -411,6 +412,135 @@ fn what_appears_during_a_frame_is_presented_with_the_next() {
     assert!(!screen.shown.take_redraw_request());
 }
 
+/// Whether a frame asks for another one, if a client sends something that the compositor reads only
+/// while Slint is about to render it. A subsurface commits along with the window.
+fn asks_for_another(
+    screen: &Screen,
+    client: &Client,
+    command: impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static,
+) -> bool {
+    screen.catch_up();
+    screen.send(client, command);
+    headless::run_timers();
+    screen.shown.take_redraw_request();
+    screen.shown.render();
+    // Slint is not told while it renders.
+    assert!(!screen.shown.take_redraw_request());
+    headless::run_timers();
+    screen.shown.take_redraw_request()
+}
+
+/// A pixel of a view of the first window.
+fn color_of(screen: &Screen, view: usize) -> [u8; 4] {
+    let view = screen.toplevels()[0].views.row_data(view).expect("a view");
+    let pixels = view.image.to_rgba8_premultiplied().expect("an image in memory");
+    pixels.as_slice()[0].into()
+}
+
+/// A frame shows the new pictures of views that are there, so it is the only one: a video would be
+/// drawn twice as often otherwise. Whatever else changes with it still gets another frame.
+fn new_pictures_ask_for_no_further_frame() {
+    const RED_PIXEL: [u8; 4] = [255, 0, 0, 255];
+    const BLUE_PIXEL: [u8; 4] = [0, 0, 255, 255];
+    let screen = Screen::new();
+    let (client, _) = screen.client_with_window();
+    let asks = |what, command: fn(&mut State, &QueueHandle<State>)| {
+        assert!(asks_for_another(&screen, &client, command), "nobody asks for a frame after {what}");
+    };
+    let asks_not = |what, command: fn(&mut State, &QueueHandle<State>)| {
+        assert!(!asks_for_another(&screen, &client, command), "a frame too many after {what}");
+    };
+
+    asks_not("a picture", |state, qh| state.paint(qh, 50, 50, BLUE));
+    assert_eq!(color_of(&screen, 0), BLUE_PIXEL, "it is read before the frame");
+    asks("a new view", |state, qh| state.add_subsurface(qh, 0, 0, 10, 10, BLUE));
+    assert_eq!(screen.toplevels()[0].views.row_count(), 2);
+    asks_not("a picture of each view", |state, qh| {
+        state.paint_subsurface(qh, 10, 10, RED);
+        state.paint(qh, 50, 50, RED);
+    });
+    assert_eq!([color_of(&screen, 0), color_of(&screen, 1)], [RED_PIXEL; 2]);
+
+    asks("a view of another size", |state, qh| {
+        state.paint_subsurface(qh, 12, 10, BLUE);
+        state.commit();
+    });
+    asks("another view in the place of one", |state, qh| {
+        state.destroy_subsurface();
+        state.add_subsurface(qh, 5, 0, 12, 10, BLUE);
+    });
+    assert_eq!(screen.toplevels()[0].views.row_count(), 2);
+    asks("a view less", |state, _| {
+        state.destroy_subsurface();
+        state.commit();
+    });
+    assert_eq!(screen.toplevels()[0].views.row_count(), 1);
+    asks("a picture with more pixels in the same place", |state, qh| {
+        state.surface().set_buffer_scale(2);
+        state.paint_on(qh, state.surface(), (100, 100), |_, _| BLUE);
+    });
+    assert_eq!(screen.toplevels()[0].width, 50.0);
+    asks("a window of another size", |state, qh| state.paint(qh, 120, 100, BLUE));
+    asks("another title", |state, qh| {
+        state.toplevel().set_title("other".into());
+        state.paint(qh, 120, 100, RED);
+    });
+    asks_not("a picture after all of that", |state, qh| state.paint(qh, 120, 100, BLUE));
+
+    let (made, role) = channel();
+    client.run(move |state, qh| {
+        let (surface, role) = state.subsurface_in(qh, state.surface(), (0, 0));
+        state.paint_on(qh, &surface, (10, 10), |_, _| BLUE);
+        state.commit();
+        made.send(role).unwrap();
+    });
+    wait("the view", || screen.toplevels()[0].views.row_count() == 2);
+    let role = role.recv().unwrap();
+    let moves = move |state: &mut State, _: &QueueHandle<State>| {
+        role.set_position(5, 0);
+        state.commit();
+    };
+    assert!(asks_for_another(&screen, &client, moves), "nobody asks for a frame after a move");
+    assert_eq!(screen.toplevels()[0].views.row_data(1).unwrap().x, 5.0);
+
+    let other = screen.client();
+    other.run(|state, qh| {
+        state.draw_when_configured = false;
+        state.show(qh, "two", 40, 40, BLUE);
+    });
+    assert!(asks_for_another(&screen, &other, |state, qh| state.paint(qh, 40, 40, BLUE)), "for a new window");
+    assert_eq!(screen.toplevels().len(), 2);
+    assert!(!asks_for_another(&screen, &other, |state, qh| state.paint(qh, 40, 40, RED)), "for its picture");
+}
+
+/// A UI that is bound later goes by what it was told itself, and what another handler does with a
+/// picture is not known, so that one always gets another frame.
+fn another_ui_or_handler_gets_its_frames() {
+    let mut screen = Screen::new();
+    let (client, _) = screen.client_with_window();
+    let paint = |state: &mut State, qh: &QueueHandle<State>| state.paint(qh, 50, 50, BLUE);
+    assert!(!asks_for_another(&screen, &client, paint));
+
+    screen.shown = Shown::new();
+    screen.compositor.bind(&screen.shown.component);
+    assert_eq!(screen.toplevels().len(), 1, "it is told at once");
+    screen.frame();
+    // Its setup is told from a timer.
+    headless::run_timers();
+    screen.frame();
+    assert!(!asks_for_another(&screen, &client, paint));
+    assert!(asks_for_another(&screen, &client, |state, qh| state.add_subsurface(qh, 0, 0, 10, 10, RED)));
+    assert_eq!(screen.toplevels()[0].views.row_count(), 2);
+
+    let told = Rc::new(Cell::new(0));
+    let count = told.clone();
+    screen.compositor.set_event_handler(move |_| count.set(count.get() + 1));
+    for pictures in 1..3 {
+        assert!(asks_for_another(&screen, &client, paint), "for picture {pictures}");
+        assert_eq!(told.get(), pictures);
+    }
+}
+
 /// What a client asks for is up to the UI to answer, which it does in a `changed` callback that may
 /// run only after a frame was rendered. However many frames there are, it takes the timer to give up on
 /// that.
@@ -500,6 +630,8 @@ const TESTS: &[(&str, fn())] = &[
     ("only_the_bound_window_counts", only_the_bound_window_counts),
     ("feedback_tells_what_was_presented", feedback_tells_what_was_presented),
     ("what_appears_during_a_frame_is_presented_with_the_next", what_appears_during_a_frame_is_presented_with_the_next),
+    ("new_pictures_ask_for_no_further_frame", new_pictures_ask_for_no_further_frame),
+    ("another_ui_or_handler_gets_its_frames", another_ui_or_handler_gets_its_frames),
     ("frames_do_not_answer_for_the_ui", frames_do_not_answer_for_the_ui),
     ("compositor_sleeps_while_nothing_is_due", compositor_sleeps_while_nothing_is_due),
 ];
