@@ -144,7 +144,7 @@ cargo test --target i686-unknown-linux-gnu -p slint-wayland-compositor --lib
 setarch i686 --3gb cargo test --target i686-unknown-linux-gnu -p slint-wayland-compositor --test protocol
 ```
 
-Under valgrind, build with `RUSTFLAGS="--cfg rustix_use_libc"`, or what reads the clock, many of the protocol tests included, segfaults in rustix's lookup of the vDSO.
+Under valgrind, build with `RUSTFLAGS="--cfg rustix_use_libc"`, or what reads the clock, many of the protocol tests included, segfaults in rustix's lookup of the vDSO. `accept_pauses_while_descriptors_are_out` cannot pass there, as valgrind lets the kernel accept the connection, then closes the new descriptor and returns `EMFILE`, and `refused_a_buffer_that_cannot_be_read_is_not_said_to_lack_room` needs `--vex-iropt-level=0`, or valgrind drops the volatile read that is to raise `SIGBUS`. A full run takes well over 30 minutes (576 of 1114 tests in 30 minutes, commit cd74fc0), and tests with a busy client or a source that does not read can miss their deadlines of 5 s and 20 s; they passed with longer ones in a scratch copy. 802 of the 1114 tests were run under valgrind, without a memory error; the other 312 were not.
 
 ### Running an example to verify a change
 
