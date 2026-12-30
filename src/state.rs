@@ -200,6 +200,9 @@ impl Source {
     }
 }
 
+/// How many toplevels are looked at in search of the one a closed dialog belongs to.
+const MAX_PARENTS: usize = 32;
+
 struct ToplevelEntry {
     id: u32,
     /// The process on the other end of the connection the toplevel came through.
@@ -219,6 +222,9 @@ struct ToplevelEntry {
     /// The toplevel was left because its buffer is refused, and its client was not looked at for
     /// that since, see `leave_what_is_refused()`.
     left_refused: bool,
+    /// The toplevel this one belongs to, as a dialog does. If that is gone, the one it belonged to.
+    /// Ask [`State::parent_of`].
+    parent: Option<u32>,
     /// Until when pictures of the toplevel are held back while it is minimized, as some were
     /// converted, and whether any are, see [`State::hold_back_minimized`].
     next_pictures: Duration,
@@ -733,6 +739,8 @@ pub struct State {
     activation_order: Vec<u32>,
     /// The active toplevel was destroyed, and none has taken its place yet.
     destroyed_active: Option<u32>,
+    /// The toplevel that one belonged to, if there still is one.
+    destroyed_parent: Option<u32>,
     /// A client drags something around.
     dragging: bool,
     /// Whom the selections and what is dragged come from, see `crate::receive`.
@@ -978,6 +986,7 @@ impl State {
             item_stacking: HashMap::new(),
             activation_order: Vec::new(),
             destroyed_active: None,
+            destroyed_parent: None,
             dragging: false,
             offers: Default::default(),
             drag_icon: None,
@@ -1706,7 +1715,7 @@ impl State {
             entry.left_refused = true;
         }
         for &id in &gone {
-            self.deactivate(id);
+            self.deactivate(id, None);
         }
         self.close_refused_menu();
         for id in gone {
@@ -4127,7 +4136,7 @@ impl State {
         }
         if minimized {
             let surface = entry.surface().clone();
-            self.deactivate(id);
+            self.deactivate(id, None);
             // One that was not active can have a menu with the keyboard, too.
             self.close_menu_of(|toplevel| *toplevel == surface);
             self.end_pointer_use(id);
@@ -4135,8 +4144,8 @@ impl State {
     }
 
     /// Takes the keyboard away from a toplevel that is not to be used for now, and gives
-    /// it to the one that was used before.
-    fn deactivate(&mut self, id: u32) {
+    /// it to the one that comes next, see `activate_next()`.
+    fn deactivate(&mut self, id: u32, parent: Option<u32>) {
         let Some(entry) = self.entry(id) else { return };
         let toplevel = entry.toplevel();
         if !toplevel.with_pending_state(|state| state.states.unset(xdg_toplevel::State::Activated)) {
@@ -4146,11 +4155,22 @@ impl State {
             entry.send_pending_configure(self.output_size);
         }
         self.dirty.insert(id);
-        self.activate_next(id);
+        self.activate_next(id, parent);
     }
 
-    /// Activates the toplevel that was used before the one with this id, if there is one.
-    fn activate_next(&mut self, id: u32) {
+    /// The toplevel this one belongs to, as its client says, or the nearest above it that still
+    /// exists.
+    fn parent_of(&self, entry: &ToplevelEntry) -> Option<u32> {
+        // smithay does not tell when a client names the surface it named before, although that may
+        // have become another toplevel since.
+        let named = entry.toplevel().parent();
+        let named = named.and_then(|parent| self.toplevels.iter().find(|t| *t.surface() == parent));
+        named.map(|t| t.id).or(entry.parent)
+    }
+
+    /// Activates the toplevel that takes the place of the one with this id, if there is one: the
+    /// nearest of `parent` and those above it that can be used, or else the one used last.
+    fn activate_next(&mut self, id: u32, parent: Option<u32>) {
         let can_be_active = |t: &&ToplevelEntry| {
             let unseen = self.is_out_of_sight(t.surface());
             t.id != id && t.announced && t.mapped && !t.minimized && !t.input_method && !unseen
@@ -4158,7 +4178,13 @@ impl State {
         // `None`, one that was never activated, orders below every `Some`, and of those the
         // newest is taken.
         let last_used = |t: &&ToplevelEntry| self.activation_order.iter().position(|other| *other == t.id);
-        match self.toplevels.iter().filter(can_be_active).max_by_key(last_used).map(|t| t.id) {
+        // A client can make long chains, and circles by destroying what is between two windows.
+        let parents = std::iter::successors(parent.and_then(|id| self.entry(id)), |entry| {
+            self.parent_of(entry).and_then(|id| self.entry(id))
+        });
+        let parent = parents.take(MAX_PARENTS).find(can_be_active);
+        let next = parent.or_else(|| self.toplevels.iter().filter(can_be_active).max_by_key(last_used));
+        match next.map(|t| t.id) {
             Some(next) => self.activate_toplevel(next),
             None => self.clear_keyboard_focus(),
         }
@@ -4186,16 +4212,17 @@ impl State {
             || self.activation.refers_to(id)
     }
 
-    /// Makes up for toplevels that were destroyed: the one that was used before becomes the
-    /// active one again, a menu does not outlive its window, and neither does a press.
+    /// Makes up for toplevels that were destroyed: the one it belongs to or that was used before
+    /// becomes the active one, a menu does not outlive its window, and neither does a press.
     ///
     /// Not to be called while the objects of a client are destroyed. The focus leaves a surface of
     /// that client, or comes to its next window, and telling it so panics with libwayland-server
     /// (`bind-wayland-display`), which ends the compositor.
     fn follow_destroyed(&mut self) {
+        let parent = self.destroyed_parent.take();
         if let Some(id) = self.destroyed_active.take() {
             if self.active_surface().is_none() {
-                self.activate_next(id);
+                self.activate_next(id, parent);
             }
         }
         let windows: Vec<WlSurface> = self.toplevels.iter().map(|entry| entry.surface().clone()).collect();
@@ -4250,7 +4277,8 @@ impl State {
             self.resize = None;
         }
 
-        self.deactivate(id);
+        let parent = self.entry(id).and_then(|entry| self.parent_of(entry));
+        self.deactivate(id, parent);
         self.activation_order.retain(|other| *other != id);
         // One that was not active can have a menu, too, and so can one of an input method, whose
         // menus do not have the keyboard.
@@ -4842,6 +4870,7 @@ impl XdgShellHandler for State {
             announced: false,
             appeared: 0,
             left_refused: false,
+            parent: None,
             next_pictures: Duration::ZERO,
             holds_pictures: false,
             moving: false,
@@ -4862,9 +4891,23 @@ impl XdgShellHandler for State {
         });
     }
 
+    fn parent_changed(&mut self, surface: ToplevelSurface) {
+        let parent = surface.parent();
+        let parent = self.toplevels.iter().find(|t| Some(t.surface()) == parent.as_ref()).map(|t| t.id);
+        if let Some(entry) = self.toplevels.iter_mut().find(|t| *t.toplevel() == surface) {
+            entry.parent = parent;
+        }
+    }
+
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let Some(index) = self.toplevels.iter().position(|t| *t.toplevel() == surface) else { return };
         let entry = self.toplevels.remove(index);
+        // What belonged to it belongs to its own parent now, which smithay forgets.
+        let parent = self.parent_of(&entry);
+        let children = self.toplevels.iter_mut().map(|t| &mut t.parent).chain([&mut self.destroyed_parent]);
+        for child in children.filter(|child| **child == Some(entry.id)) {
+            *child = parent;
+        }
         self.leave_output(surface.wl_surface());
         self.item_positions.remove(&entry.id);
         self.item_stacking.remove(&entry.id);
@@ -4883,6 +4926,7 @@ impl XdgShellHandler for State {
         }
         // Not now, as the client may be going away with all it has: see follow_destroyed().
         self.destroyed_active = Some(entry.id);
+        self.destroyed_parent = parent;
         self.limit_configures_of_client(&surface.wl_surface().id());
     }
 
