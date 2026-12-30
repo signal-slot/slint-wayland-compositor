@@ -107,6 +107,11 @@ weston-terminal have neither. For those the Keyboard button calls it up: the but
 whenever a window is in use and the keyboard is not, unless an input method client is connected.
 The keyboard then sends keys, and has a row more with Esc, Tab, Ctrl (for the next key only) and
 the arrows. It does so only while the window it was called up for is in use, and until Hide.
+Such a program does not tell where in its window the typing ends up. A floating window of it that is
+higher than the room above the keyboard is therefore asked to be as low as that, and gets its height
+back half a second after the keys have gone. If it cannot get that low, its upper part is shown,
+and if it got lower at all, without the title bar meanwhile. A height that the user or the program
+chooses while the keys are there stays.
 
 That keyboard also comes by itself, like the one for text fields, for terminals that tell of a text
 field with the purpose `terminal`, as foot and xfce4-terminal do. What is typed without Ctrl arrives

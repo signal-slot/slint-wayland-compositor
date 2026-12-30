@@ -548,8 +548,10 @@ component ClientWindow inherits Rectangle {
         // then is not the size to go back to. Without any size yet, this one is better than none.
         if root.float-width == 0px || (!root.settling && !root.is-filled(toplevel.width, toplevel.height)) {
             root.float-width = toplevel.width;
-            root.float-height = toplevel.height;
+            root.float-height = root.own-height != 0px ? root.own-height : toplevel.height;
         }
+        root.own-height = 0;
+        root.room-seen-to = 0;
     }
     // What the client makes of the size it is asked for may be anything, and counts as well.
     function note-drawn() {
@@ -569,6 +571,7 @@ component ClientWindow inherits Rectangle {
     }
     changed client-height => {
         root.note-drawn();
+        root.note-height();
         // Not while the user drags an edge, which is not to move away from the finger.
         if !root.being-resized && (!root.typed-by-keys || root.follows-cursor) {
             root.reveal-cursor();
@@ -929,6 +932,83 @@ component ClientWindow inherits Rectangle {
     // is asked to be as low as that is, but may have a minimum size.
     property <bool> follows-cursor: !root.menu-open && root.has-text-field && root.cursor-height > 0;
 
+    // Not every program tells where its text cursor is, and what is typed can be anywhere in the window,
+    // in a terminal at its lower end. While keys are sent to such a window and it floats, it is asked to
+    // be no higher than the room above the keyboard, which leaves 12px above it and 20px below.
+    property <bool> keys-anywhere: root.typed-by-keys && root.liftable && !(root.has-text-field && root.cursor-height > 0);
+    property <length> room-for-keys: max(1px, round((root.area-height - (toplevel.server-decorated ? 48px : 0px) - 32px) / 1px) * 1px);
+    // The room the window was last looked at for, zero without keys. So a client is asked once and not
+    // again, whatever it does: it may have a minimum size.
+    property <length> room-seen-to;
+    // The height to go back to when the keys have gone, zero while what the client draws is its own. Kept
+    // until it has drawn in it again.
+    property <length> own-height;
+    // The height it is asked for meanwhile, and whether it has drawn in that, or as low as it can.
+    property <length> low-height;
+    property <bool> is-low;
+    // The height to float with as things are.
+    property <length> height-now: root.own-height != 0px && root.room-seen-to != 0px ? root.low-height : root.float-height;
+
+    function fit-above-keys(width: length, height: length) {
+        root.room-seen-to = root.room-for-keys;
+        // Less than 100px would show nothing of use.
+        let low = root.room-for-keys < 100px ? height : min(height, root.room-for-keys);
+        if low < height || root.own-height != 0px {
+            root.own-height = height;
+            root.low-height = low;
+            root.is-low = false;
+            WaylandCompositor.resize(toplevel.id, width, low);
+        }
+    }
+    // What the client shows is not its floating size while it is still on the way to that.
+    property <bool> on-the-way: root.settling || (root.float-width > 0px && root.is-filled(toplevel.width, toplevel.height));
+    // A moment later, as terminals may tell where their text cursor is only after they have the keyboard.
+    // Not while a menu is open, which some clients close when their window is resized.
+    Timer {
+        interval: 100ms;
+        running: root.keys-anywhere && root.room-seen-to != root.room-for-keys && !root.menu-open && !root.being-resized
+            && !root.fill && !root.settled-fill;
+        triggered => {
+            root.fit-above-keys(root.on-the-way ? root.float-width : toplevel.width,
+                root.own-height != 0px ? root.own-height : root.on-the-way ? root.float-height : toplevel.height);
+        }
+    }
+    // The keys may be gone for a moment only.
+    Timer {
+        interval: 500ms;
+        running: root.room-seen-to != 0px && !root.keys-anywhere && !root.menu-open && !root.being-resized
+            && !root.fill && !root.settled-fill;
+        triggered => {
+            root.room-seen-to = 0;
+            if root.own-height != 0px {
+                WaylandCompositor.resize(toplevel.id, root.on-the-way ? root.float-width : toplevel.width, root.own-height);
+                if toplevel.height == root.own-height {
+                    root.own-height = 0;
+                }
+            }
+        }
+    }
+    // Tells what the client was asked for from a height it has chosen itself, which it keeps.
+    function note-height() {
+        if root.own-height == 0px || root.fill || root.being-resized {
+            return;
+        }
+        if toplevel.height == root.own-height {
+            // Back, unless this is from before it was asked to be low once more.
+            if root.room-seen-to == 0px {
+                root.own-height = 0;
+            }
+        } else if (!root.is-low && toplevel.height < root.own-height)
+            // A grid of characters may leave it a cell below that.
+            || (toplevel.height <= root.low-height && root.low-height - toplevel.height < 32px) {
+            root.is-low = true;
+            // A window that filled the area can have been higher or lower.
+            root.reveal-cursor();
+        } else if !root.settling {
+            root.own-height = 0;
+        }
+    }
+
     // Browsers do not tell where the text cursor is before the first letter: Chromium says nothing about it,
     // and Firefox that it is at 0,0 without a size. The place that was tapped stands in for the cursor of
     // a text field that is told within a second, until the client tells it. A client may also tell the cursor
@@ -1010,7 +1090,12 @@ component ClientWindow inherits Rectangle {
         } else if root.typed-by-keys && !root.follows-cursor {
             // All of a floating window, or its upper part. One that fills the area is asked
             // to be as low as that is.
-            if !root.fill {
+            // One that got lower, but not as low as that, goes without its title bar until the keys are
+            // gone: that would take the place of what is typed at its lower end.
+            if !root.fill && root.own-height != 0px && root.is-low && toplevel.height > root.low-height {
+                let top = root.float-y + root.bar-height;
+                root.lift = lift-for(root.lift, top, top + toplevel.height + 20px);
+            } else if !root.fill {
                 reveal(root.float-y, root.float-y + root.bar-height + toplevel.height);
             }
             if root.is-behind-keyboard() {
@@ -1144,6 +1229,8 @@ component ClientWindow inherits Rectangle {
         }
         if root.being-resized {
             root.settling = false;
+            // The user chooses the height, also while keys are sent there.
+            root.own-height = 0;
             return;
         }
         // Who drags an edge of a window chooses its size, whatever it was before. Until that is
@@ -1208,7 +1295,15 @@ component ClientWindow inherits Rectangle {
         // It may have appeared filling the area, larger than it can float.
         root.float-width = min(root.float-width, root.screen-width);
         root.float-height = min(root.float-height, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
-        WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
+        root.own-height = 0;
+        root.room-seen-to = 0;
+        if root.keys-anywhere && !root.menu-open {
+            root.fit-above-keys(root.float-width, root.float-height);
+        }
+        // Otherwise it was asked already.
+        if root.own-height == 0px {
+            WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
+        }
     }
 
     function apply-mode() {
@@ -1283,7 +1378,7 @@ component ClientWindow inherits Rectangle {
     y: root.fill ? root.area-y : round((root.float-y - root.lift) / root.pixel) * root.pixel;
     width: root.fill ? root.area-width : max(root.least-width, root.transitioning ? root.float-width : surface.width);
     height: root.fill ? root.area-height
-        : root.transitioning ? root.float-height + self.bar-height : surface.height + self.bar-height;
+        : root.transitioning ? root.height-now + self.bar-height : surface.height + self.bar-height;
     animate x, y, width, height { duration: root.move-duration; easing: ease-in-out; }
     clip: (root.fill && !root.menu-reaches-out) || root.transitioning;
     // Below the content only while that may not cover the frame. Afterwards the window covers all
@@ -1301,9 +1396,9 @@ component ClientWindow inherits Rectangle {
             // The client may have stayed narrower than it was asked to be.
             if !root.fill {
                 root.float-x = max(root.float-x, root.least-x());
-                if root.squeezed && (toplevel.width != root.float-width || toplevel.height != root.float-height) {
+                if root.squeezed && (toplevel.width != root.float-width || toplevel.height != root.height-now) {
                     root.asks-again = true;
-                    WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height - 1px);
+                    WaylandCompositor.resize(toplevel.id, root.float-width, root.height-now - 1px);
                 }
             }
             root.squeezed = false;
