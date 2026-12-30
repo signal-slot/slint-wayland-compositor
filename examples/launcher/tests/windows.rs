@@ -28,8 +28,9 @@ use std::time::Duration;
 use i_slint_backend_testing::mock_elapsed_time;
 use i_slint_core::accessibility::AccessibleStringProperty;
 use i_slint_core::input::TouchPhase;
-use i_slint_core::item_tree::ItemRc;
+use i_slint_core::item_tree::{ItemRc, ItemTreeRc};
 use i_slint_core::items::{AccessibleRole, BasicBorderRectangle, ImageItem};
+use i_slint_core::layout::Orientation;
 use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
@@ -1141,6 +1142,19 @@ fn state_follows_the_decoration_in_full_screen_mode() {
     follow_states(&fixture, &calls);
     let toplevel = fixture.toplevels.row_data(fixture.row(1)).unwrap();
     assert!(!toplevel.maximized && !toplevel.fullscreen, "{calls:?}");
+}
+
+/// The layouts that count windows, and the id of the one in use, in pixels are no size limits of the
+/// launcher's window.
+fn windows_do_not_make_the_launcher_grow() {
+    let id = 900 * 65536 + 65535;
+    let fixture = Fixture::new(&[1, id]);
+    open_menu(&fixture, id, 0.0);
+    let component = WindowInner::from_pub(fixture.ui.window()).component();
+    for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+        let min = ItemTreeRc::borrow_pin(&component).as_ref().layout_info(orientation).min;
+        assert_eq!(min, 0.0, "{orientation:?}");
+    }
 }
 
 fn minimized_window_is_hidden() {
@@ -3356,6 +3370,7 @@ const TESTS: &[(&str, fn())] = &[
         client_that_was_maximized_stays_so_after_full_screen_mode,
     ),
     ("state_follows_the_decoration_in_full_screen_mode", state_follows_the_decoration_in_full_screen_mode),
+    ("windows_do_not_make_the_launcher_grow", windows_do_not_make_the_launcher_grow),
     ("minimized_window_is_hidden", minimized_window_is_hidden),
     ("minimized_window_comes_back", minimized_window_comes_back),
     ("minimized_window_is_hidden_in_full_screen_mode", minimized_window_is_hidden_in_full_screen_mode),
