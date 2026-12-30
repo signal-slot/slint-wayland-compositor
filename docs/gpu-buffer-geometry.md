@@ -139,7 +139,8 @@ worth a proposal to Slint.
 
 ### On the Raspberry Pi 5
 
-The copies had the size of the part then; the smaller ones of today were not measured on this board.
+The copies had the size of the part then. What smaller ones bring was measured here later with NV12
+([On the boards](#on-the-boards)).
 
 Confirmed on 2026-12-25 at commit ba9950e, compared with its parent e858d10, which has no pass: V3D 7.1,
 Mesa 26.2.2, Slint 1.19.0, 1920x1080 at 60 Hz, the launcher on Skia and on FemtoVG. The buffers were
@@ -168,7 +169,8 @@ XRGB8888, except the translucent ones below.
 
 Both on 2026-12-30, with Slint 1.19.0, the launcher on Skia and on FemtoVG, ten entries in its list and
 scale 1. The copies had the size of the source then
-([smaller ones](#smaller-copies-on-the-stm32mp257f-dk) were measured on the STM32MP257F-DK only). The frame rates are in full screen mode (`--fill`), of a client whose pictures are shown in
+([smaller ones](#smaller-copies-on-the-stm32mp257f-dk) of cropped and turned buffers were measured later, on the
+STM32MP257F-DK). The frame rates are in full screen mode (`--fill`), of a client whose pictures are shown in
 902x668 of a 1280x720 output, or in 1542x1028 of a 1920x1080 one.
 
 **reTerminal** (V3D 4.2, Mesa 25.0.7), commit 20782ec, DSI panel rotated to 1280x720, dmabufs:
@@ -269,7 +271,10 @@ Video in NV12 goes through the same pass. It was added after all of the above, w
   dragging left no wrong picture. Frame rates are in `CLAUDE.md`; against `a0569fc`, with copies in full
   size, FemtoVG showed a 1080p clip in full screen mode at 1280x720 at 23.6 instead of 21.6 pictures per
   second.
-- **Raspberry Pi 5** (V3D 7.1, Mesa 26.2.2), commit 7bced24, Slint 1.19.0, ten entries, on Skia and
-  FemtoVG: the patches were within 1 of 255, and the pass and the launcher's own drawing took 6.4 to 9.9 ms
-  of GPU time per frame for a 1920x1080 picture at 60 fps. That was before copies were drawn no larger than
-  shown, which was not measured on this board.
+- **Raspberry Pi 5** (V3D 7.1, Mesa 26.2.2), commit b7b9db9, Slint 1.19.0, 2026-12-30, ten entries, Skia and
+  FemtoVG, launcher at 1920x1080: dmabufs were within 1 of 255 and shared memory was right, partial damage
+  included. For a 1920x1080 picture at 60 fps, the pass and the launcher's own drawing took 6.4 to 7.6 ms of
+  GPU time per frame on Skia, and on FemtoVG about 8.0 ms in full screen mode and 10.6 ms in windows mode, as
+  from commit 44c9e4e on, which has the whole window on the screen. Shown at 960x540 in windows mode, with
+  copies no larger than shown, it took 5.2 instead of 7.6 ms on Skia and 5.9 instead of 8.1 ms on FemtoVG
+  (against commit 7bced24).
