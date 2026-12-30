@@ -108,8 +108,9 @@ system (`backend-linuxkms` of the launcher), needs `libinput-dev`, `libudev-dev`
 to build, only a library at run time (see below).
 
 With Skia (`renderer-skia`) and an existing lock file, the build may stop in `bindgen` because
-`syn::file::File` does not implement `syn::parse_quote::ParseQuote`.
-`cargo update prettyplease --precise 0.3.0` helps.
+`syn::file::File` does not implement `syn::parse_quote::ParseQuote`: the lock file has `bindgen` and
+`prettyplease` on different major versions of `syn`. `cargo update` helps. Updating only
+`prettyplease` may not.
 
 At run time a compositor needs the libraries it is linked to, `libfontconfig1`, `libxkbcommon0` and
 GCC's `libgcc_s`. It needs a font, too: without one no text is drawn and nothing says why (seen on
@@ -181,7 +182,7 @@ kernel, with the unit and protocol tests of the library, without a Slint rendere
 
 The crate works with Slint 1.19. The workspace build (the library and the examples, which import
 `@wayland_compositor`) and the protocol tests pass with Slint 1.19.0 and with 1.19.1, the newest
-release as of 2026-12-23. 1.18 and older do not satisfy the requirement.
+release as of 2026-12-28. 1.18 and older do not satisfy the requirement.
 
 The requirement in `Cargo.toml` is `"1.19"`, which also lets cargo pick 1.20 and any later 1.x
 release. Those are not tested before they are published, and `experimental-module-builds`, which
@@ -257,7 +258,8 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   pointer: put a `DragIcon` on top of everything in the window. There it also covers a cursor that
   is an image of the client's.
   During a drag that other programs can take, the pointer shows whether a drop would be accepted,
-  and Escape gives a drag up.
+  and Escape gives a drag up. A drag also begins when the program asks for it with a key pressed since
+  the button went down, as GTK 3 does after Ctrl.
 - idle-inhibit: the user interface knows whether a visible client wants the screen to stay on
   (`WaylandCompositor.idle-inhibited`). Blanking or suspending is up to the application.
 - Client buffers in shared memory, and, where Slint renders with OpenGL ES on EGL, on the GPU
@@ -418,6 +420,9 @@ HEVC decoder gives a format that is not taken (see below).
   in another one. Of the programs tried on Ubuntu 24.04, kitty 0.32 and one using GLFW 3.3 bind
   version 1, and their clipboard works. Dragging to an EFL 1.27 test program did not work either;
   its clipboard does.
+- A drag that begins in a menu holding a grab closes that menu; a program that expects it to stay
+  open may open it again after the drop, as lxqt-panel 1.4 does for a search result, and a click
+  elsewhere closes it.
 - The user interface is not told the minimum or maximum size of a window. A request of its to
   maximize a window that allows one size only is ignored. It can still maximize one whose maximum
   size is smaller than the room there is, and the client may keep to that size. SDL 2 (seen with
