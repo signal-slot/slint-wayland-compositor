@@ -78,6 +78,8 @@ pub struct Log {
     pub keyboard_focus: bool,
     /// Every surface the keyboard came to, by the id of its object.
     pub keyboard_entered: Vec<u32>,
+    /// The modifiers that were down as the keyboard came to each of those surfaces.
+    pub entered_with: Vec<u32>,
     /// What the text inputs were told, in words, and which of them it was.
     pub text_input: Vec<(usize, String)>,
     /// The same for the input methods, and "repeat rate delay" from a keyboard grab.
@@ -1672,7 +1674,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 let before = log.pointer.len();
                 log.pointer_before_keys.push(before);
             }
-            wl_keyboard::Event::Modifiers { group, .. } => log.layout = group,
+            wl_keyboard::Event::Modifiers { mods_depressed, group, .. } => {
+                log.layout = group;
+                // The first ones after `enter` belong to it.
+                if log.entered_with.len() < log.keyboard_entered.len() {
+                    log.entered_with.push(mods_depressed);
+                }
+            }
             _ => {}
         }
     }
