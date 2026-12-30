@@ -1857,6 +1857,109 @@ fn run_as_input_method() {
     }
 }
 
+/// The argument that makes this program one that types through the connection it is started with,
+/// and shows its window through another.
+const AS_INPUT_METHOD_BESIDE: &str = "--as-input-method-beside";
+
+fn input_method_window_of_another_connection_leaves_the_focus() {
+    for through_shell in [false, true] {
+        let fixture = Fixture::new();
+        let (client, one) = client_with_text_field(&fixture);
+        let program = std::env::current_exe().unwrap();
+        let started = if through_shell {
+            // With something left to do, the shell stays and has the program as its child.
+            let line = format!("'{}' {AS_INPUT_METHOD_BESIDE}; true", program.display());
+            fixture.compositor.spawn_input_method("sh", ["-c", &line])
+        } else {
+            fixture.compositor.spawn_input_method(program, [AS_INPUT_METHOD_BESIDE])
+        };
+        let pid = started.unwrap();
+        let keys = fixture.wait_for_toplevel("keys", |t| !t.views.is_empty());
+        assert!(keys.input_method, "through a shell: {through_shell}");
+        assert_eq!(keys.pid != pid, through_shell);
+        fixture.compositor.activate(keys.id);
+        fixture.settle();
+        assert!(client.log(|log| log.keyboard_focus));
+        assert_eq!(fixture.text_input.borrow().toplevel, Some(one.id));
+
+        // A click has the program type, which works only while the text field is in use. It types
+        // something else if its second connection could be an input method as well.
+        let click = || {
+            fixture.compositor.pointer_motion(keys.id, 10.0, 20.0);
+            fixture.compositor.pointer_button(BTN_LEFT, true);
+            fixture.compositor.pointer_button(BTN_LEFT, false);
+        };
+        click();
+        take_text_input(&fixture, &client, &["commit from beside", "done 1"]);
+
+        // What the application starts by itself is no part of the input method.
+        fixture.compositor.spawn_program(std::env::current_exe().unwrap(), [AS_ORDINARY]).unwrap();
+        let ordinary = fixture.wait_for_toplevel("ordinary", |t| !t.views.is_empty());
+        assert!(!ordinary.input_method);
+
+        // With the second click the program ends the connection it types through. Its window stays
+        // what it was, and what it connects with from then on is a client like any other. The shell
+        // has the connection as well, and keeps it open.
+        if through_shell {
+            continue;
+        }
+        click();
+        let late = fixture.wait_for_toplevel("late", |t| !t.views.is_empty());
+        assert!(!late.input_method);
+        fixture.compositor.activate(one.id);
+        fixture.compositor.activate(keys.id);
+        fixture.settle();
+        assert!(client.log(|log| log.keyboard_focus));
+    }
+}
+
+/// What the process does that the test above starts as an input method.
+fn run_as_input_method_beside() {
+    let fd: i32 = std::env::var("WAYLAND_SOCKET").expect("a connection").parse().expect("a file descriptor");
+    // SAFETY: the descriptor was opened for this, and nobody else in this process knows it.
+    let typist = Client::from_stream(unsafe { UnixStream::from_raw_fd(fd) });
+    typist.run(|state, qh| state.add_input_method(qh));
+    let socket = std::env::var("WAYLAND_DISPLAY").expect("a socket");
+    let window = Client::connect(&socket);
+    window.run(|state, qh| state.show(qh, "keys", 300, 80, BLUE));
+    let wait_for_clicks = |count| {
+        let clicks = |log: &client::Log| {
+            log.pointer.iter().filter(|event| **event == PointerEvent::Button(BTN_LEFT, false)).count()
+        };
+        while window.is_connected() && window.log(clicks) < count {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for_clicks(1);
+    let is_offered = window.log(|log| log.globals.iter().any(|name| name == "zwp_input_method_manager_v2"));
+    let text = if is_offered { "offered twice" } else { "from beside" };
+    typist.run(move |state, _| {
+        state.input_methods[0].commit_string(text.into());
+        state.input_methods[0].commit(1);
+    });
+    wait_for_clicks(2);
+    if !window.is_connected() {
+        return;
+    }
+    typist.leave().join().unwrap();
+    // As in `Fixture::disconnect()`: once it has answered the other client, the compositor knows.
+    for answered in client::ask_all().0 {
+        answered.recv().unwrap();
+    }
+    run_as_ordinary(&socket, "late");
+}
+
+/// The argument that makes this program one with a window and nothing else.
+const AS_ORDINARY: &str = "--as-ordinary";
+
+fn run_as_ordinary(socket: &str, title: &'static str) {
+    let client = Client::connect(socket);
+    client.run(move |state, qh| state.show(qh, title, 100, 100, RED));
+    while client.is_connected() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn only_one_window_is_active() {
     let fixture = Fixture::new();
     let (first, one) = fixture.client_with_window("one", 100, 100, RED);
@@ -3845,6 +3948,10 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("input_method_popup_and_keyboard_grab_do_nothing", input_method_popup_and_keyboard_grab_do_nothing),
     ("input_method_is_started_with_its_own_connection", input_method_is_started_with_its_own_connection),
+    (
+        "input_method_window_of_another_connection_leaves_the_focus",
+        input_method_window_of_another_connection_leaves_the_focus,
+    ),
     ("gaps_text_passwords_and_sensitive_data_are_sensitive", gaps_text::passwords_and_sensitive_data_are_sensitive),
     ("gaps_text_destroyed_text_inputs_do_not_count", gaps_text::destroyed_text_inputs_do_not_count),
     (
@@ -5371,6 +5478,12 @@ fn main() {
     }
     if std::env::args().any(|argument| argument == pid_namespace::AS_COMPOSITOR) {
         return pid_namespace::run_as_compositor();
+    }
+    if std::env::args().any(|argument| argument == AS_INPUT_METHOD_BESIDE) {
+        return run_as_input_method_beside();
+    }
+    if std::env::args().any(|argument| argument == AS_ORDINARY) {
+        return run_as_ordinary(&std::env::var("WAYLAND_DISPLAY").expect("a socket"), "ordinary");
     }
     if std::env::args().any(|argument| argument == AS_INPUT_METHOD) {
         return run_as_input_method();

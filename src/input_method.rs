@@ -168,9 +168,10 @@ impl GlobalDispatch<ZwpInputMethodManagerV2, ()> for State {
         data_init.init(manager, ());
     }
 
-    /// An input method reads what is typed, so this is only for those the application chose.
+    /// An input method reads what is typed, so this is only for the connections the application
+    /// chose, and not for others of the same program.
     fn can_view(client: Client, _: &()) -> bool {
-        ClientState::is_input_method(&client)
+        ClientState::may_be_input_method(&client)
     }
 }
 
