@@ -724,10 +724,7 @@ fn pile_up(state: &State, qh: &QueueHandle<State>, surfaces: usize, commits: usi
 pub fn hostile_limits_commits_that_wait_for_a_barrier() {
     for surfaces in [1, 32] {
         let scene = Scene::new();
-        scene.send_too_much(move |state, qh, connection| {
-            pile_up(state, qh, surfaces, 3 * MAX_QUEUED_COMMITS);
-            flush(connection);
-        });
+        scene.send_too_much_unread(move |state, qh, _| pile_up(state, qh, surfaces, 3 * MAX_QUEUED_COMMITS));
         scene.expect_no_memory("wl_surface");
     }
 }
@@ -764,7 +761,7 @@ pub fn hostile_limits_surfaces_of_commits_that_wait() {
     scene.send(move |state, qh, _| commit_trees(state, qh, SUBSURFACES, 0, most - 1));
     scene.expect_not_disturbed();
     let scene = Scene::new();
-    scene.send_too_much(move |state, qh, _| commit_trees(state, qh, SUBSURFACES, 0, 8 * most));
+    scene.send_too_much_unread(move |state, qh, _| commit_trees(state, qh, SUBSURFACES, 0, 8 * most));
     scene.expect_no_memory("wl_surface");
 }
 
@@ -776,14 +773,15 @@ pub fn hostile_limits_rectangles_of_commits_that_wait() {
     scene.send(move |state, qh, _| commit_trees(state, qh, SUBSURFACES, RECTANGLES, most));
     scene.expect_not_disturbed();
     let scene = Scene::new();
-    scene.send_too_much(move |state, qh, _| commit_trees(state, qh, SUBSURFACES, RECTANGLES, 20 * most));
+    // Not many more, or there are too many copies of the regions, which ends the client as well.
+    scene.send_too_much_unread(move |state, qh, _| commit_trees(state, qh, SUBSURFACES, RECTANGLES, 2 * most));
     scene.expect_no_memory("wl_surface");
 }
 
 /// Becoming synchronized and back has what waits applied with another commit, which counts, too.
 pub fn hostile_limits_commits_made_by_changing_the_mode() {
     let scene = Scene::new();
-    scene.send_too_much(|state, qh, _| {
+    scene.send_too_much_unread(|state, qh, _| {
         let (surface, role) = state.subsurface_in(qh, state.surface(), (0, 0));
         role.set_desync();
         let queue = Queue::new(state, qh, &surface);
