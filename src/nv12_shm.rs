@@ -18,10 +18,10 @@
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use smithay::reexports::wayland_server::protocol::wl_shm;
-use smithay::utils::Transform;
+use smithay::utils::{Buffer as BufferCoord, Rectangle, Transform};
 use smithay::wayland::shm::BufferData;
 
-use super::{upright_pixels, Area, Extent, MAX_DIMENSION, MAX_SHM_PIXELS};
+use super::{damaged_areas, upright_pixels, Area, Extent, Previous, MAX_DIMENSION, MAX_SHM_PIXELS};
 use crate::gpu_pass::Matrix;
 
 /// The format smithay is told in the place of NV12: one byte per pixel, as the plane Y has, so
@@ -38,7 +38,9 @@ struct Planes {
     /// Where the plane of Cb and Cr begins.
     chroma: usize,
     stride: usize,
-    /// The end of the last row of Cb and Cr.
+    /// The bytes of a row of Cb and Cr that are read. The rest of the stride is padding.
+    chroma_row: usize,
+    /// The end of the last row of Cb and Cr, with its padding.
     end: usize,
 }
 
@@ -52,15 +54,15 @@ fn planes(offset: i32, width: i32, height: i32, stride: i32) -> Result<Planes, &
     };
     // The last column of an odd width has a Cb and a Cr of its own. A width is an i32, so this sum
     // fits.
-    let row = width + width % 2;
-    let stride = usize::try_from(stride).ok().filter(|stride| *stride >= row);
+    let chroma_row = width + width % 2;
+    let stride = usize::try_from(stride).ok().filter(|stride| *stride >= chroma_row);
     let stride = stride.ok_or("stride must not be smaller than the width of NV12, rounded up to an even number")?;
     let ends = || {
         let chroma = luma.checked_add(stride.checked_mul(height)?)?;
         Some((chroma, chroma.checked_add(stride.checked_mul(height.div_ceil(2))?)?))
     };
     let (chroma, end) = ends().ok_or("the planes of NV12 are too large")?;
-    Ok(Planes { width, height, luma, chroma, stride, end })
+    Ok(Planes { width, height, luma, chroma, stride, chroma_row, end })
 }
 
 /// Whether a client may make this buffer in NV12 in a pool of this many bytes, and if not, why.
@@ -72,7 +74,7 @@ pub fn check(offset: i32, width: i32, height: i32, stride: i32, pool: usize) -> 
     Ok(())
 }
 
-/// What is read of a buffer in a pool of `len` bytes, or `None` if it is not shown: the limits are
+/// The planes of a buffer in a pool of `len` bytes, or `None` if it is not shown: the limits are
 /// those of every wl_shm buffer.
 fn shown(len: usize, data: &BufferData) -> Option<Planes> {
     let planes = planes(data.offset, data.width, data.height, data.stride).ok()?;
@@ -84,9 +86,10 @@ fn shown(len: usize, data: &BufferData) -> Option<Planes> {
 }
 
 /// The end of the bytes that are read of a buffer in a pool of `len` bytes, or `None` if it is not
-/// shown.
+/// shown. The padding after the last Cb and Cr has to be within the pool, but is not read: the
+/// client's file may end before it.
 pub(super) fn end(len: usize, data: &BufferData) -> Option<usize> {
-    shown(len, data).map(|planes| planes.end)
+    shown(len, data).map(|planes| planes.end - (planes.stride - planes.chroma_row))
 }
 
 /// The bits after the point in the numbers of [`Factors`].
@@ -190,20 +193,63 @@ fn convert_row(out: &mut [Rgba8Pixel], luma: &[u8], chroma: &[u8], odd: bool, fa
     }
 }
 
+/// Damage with every pixel that has its Cb and Cr in common with a damaged one: rounded outwards to
+/// even columns and rows of the buffer.
+fn with_whole_pairs(damage: &[Rectangle<i32, BufferCoord>]) -> Vec<Rectangle<i32, BufferCoord>> {
+    // The first column or row and how many there are. What is before the buffer is left out, so the
+    // difference fits, and at the largest i32 there is no buffer anymore.
+    let round = |start: i32, length: i32| {
+        let end = start.saturating_add(length);
+        let start = start.max(0);
+        (end > start).then(|| (start / 2 * 2, end.saturating_add(end % 2) - start / 2 * 2))
+    };
+    let rounded = damage.iter().filter_map(|rect| {
+        let (left, width) = round(rect.loc.x, rect.size.w)?;
+        let (top, height) = round(rect.loc.y, rect.size.h)?;
+        Some(Rectangle::new((left, top).into(), (width, height).into()))
+    });
+    rounded.collect()
+}
+
 /// The pixels of a part of a buffer, upright. `src` is the pool, and the part has to be within the
 /// buffer and not empty.
-fn pixels(src: &[u8], planes: &Planes, part: Area, transform: Transform) -> SharedPixelBuffer<Rgba8Pixel> {
+///
+/// Without a transform and with a previous image, only what is damaged is converted, into a copy
+/// of that image.
+fn pixels(
+    src: &[u8],
+    planes: &Planes,
+    part: Area,
+    transform: Transform,
+    previous: Option<Previous>,
+) -> SharedPixelBuffer<Rgba8Pixel> {
     // Neither is more than `MAX_DIMENSION`.
     let factors = Factors::of(Matrix::for_size((planes.width as u32, planes.height as u32)));
     let (width, height) = (part.width(), part.height());
-    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32);
-    // The pairs of Cb and Cr that the columns of the part have.
-    let pairs = part.left / 2 * 2..part.right.div_ceil(2) * 2;
-    for (y, out) in pixels.make_mut_slice().chunks_exact_mut(width).enumerate() {
-        let row = part.top + y;
-        let luma = &src[planes.luma + row * planes.stride..][part.left..part.right];
-        let chroma = &src[planes.chroma + row / 2 * planes.stride..][pairs.clone()];
-        convert_row(out, luma, chroma, part.left % 2 == 1, &factors);
+    let all = Area { left: 0, top: 0, right: width, bottom: height };
+    let base = previous.filter(|_| transform == Transform::Normal).and_then(|previous| {
+        // Rounded before their cost is counted, or many single pixels would cost more than all.
+        let areas = damaged_areas(&with_whole_pairs(previous.damage), part)?;
+        let pixels = previous.image.to_rgba8_premultiplied()?;
+        ((pixels.width() as usize, pixels.height() as usize) == (width, height)).then_some((pixels, areas))
+    });
+    let (mut pixels, areas) = match base {
+        Some((before, areas)) => {
+            (SharedPixelBuffer::clone_from_slice(before.as_bytes(), width as u32, height as u32), areas)
+        }
+        None => (SharedPixelBuffer::<Rgba8Pixel>::new(width as u32, height as u32), vec![all]),
+    };
+    let out = pixels.make_mut_slice();
+    for Area { left, top, right, bottom } in areas {
+        // In the buffer, and the pairs of Cb and Cr that these columns have.
+        let columns = part.left + left..part.left + right;
+        let pairs = columns.start / 2 * 2..columns.end.div_ceil(2) * 2;
+        for y in top..bottom {
+            let row = part.top + y;
+            let luma = &src[planes.luma + row * planes.stride..][columns.clone()];
+            let chroma = &src[planes.chroma + row / 2 * planes.stride..][pairs.clone()];
+            convert_row(&mut out[y * width..][left..right], luma, chroma, columns.start % 2 == 1, &factors);
+        }
     }
     if transform == Transform::Normal {
         return pixels;
@@ -213,7 +259,6 @@ fn pixels(src: &[u8], planes: &Planes, part: Area, transform: Transform) -> Shar
     let row = width * 4;
     let extent =
         Extent { width, height, offset: 0, stride: row, row, end: row * height, opaque: true, red_first: true };
-    let all = Area { left: 0, top: 0, right: width, bottom: height };
     upright_pixels::<true>(pixels.as_bytes(), &extent, all, transform)
 }
 
@@ -221,11 +266,17 @@ fn pixels(src: &[u8], planes: &Planes, part: Area, transform: Transform) -> Shar
 /// `src` is the pool. `None` if the buffer is larger than what is shown of wl_shm buffers, or not
 /// within the pool.
 ///
-/// All of the part is converted, whatever the damage.
-pub(super) fn image(src: &[u8], data: &BufferData, part: Area, transform: Transform) -> Option<Image> {
+/// With a previous image, only the damage is converted, as in [`super::image_from_buffer`].
+pub(super) fn image(
+    src: &[u8],
+    data: &BufferData,
+    part: Area,
+    transform: Transform,
+    previous: Option<Previous>,
+) -> Option<Image> {
     let planes = shown(src.len(), data)?;
     if part.right > planes.width || part.bottom > planes.height || part.width() == 0 || part.height() == 0 {
         return None;
     }
-    Some(Image::from_rgba8_premultiplied(pixels(src, &planes, part, transform)))
+    Some(Image::from_rgba8_premultiplied(pixels(src, &planes, part, transform, previous)))
 }
