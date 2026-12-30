@@ -1457,6 +1457,18 @@ impl State {
         }
     }
 
+    /// Sets the size and the scale of a window in one go. With one after the other, clients would
+    /// be told the new size along with the old scale first, as that of a screen that never was.
+    pub fn set_output(&mut self, width: i32, height: i32, scale: f64) {
+        let (size, told_scale) = (self.output_size, self.scale);
+        // Told by `set_output_scale()` if the scale changes, and below otherwise.
+        self.output_size = (width.clamp(1, crate::MAX_SIZE), height.clamp(1, crate::MAX_SIZE));
+        self.set_output_scale(scale);
+        if self.scale == told_scale && self.output_size != size {
+            self.update_output();
+        }
+    }
+
     /// Sets how many pixels of a buffer make up a logical pixel, which is what clients
     /// draw for. Sizes and positions stay logical everywhere.
     pub fn set_output_scale(&mut self, scale: f64) {

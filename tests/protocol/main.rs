@@ -3723,6 +3723,7 @@ const TESTS: &[(&str, fn())] = &[
     ("rebind_new_component_after_the_first_is_gone", rebind::new_component_after_the_first_is_gone),
     ("rebind_component_learns_about_everything_that_goes_on", rebind::component_learns_about_everything_that_goes_on),
     ("rebind_keeps_the_order_the_windows_appeared_in", rebind::keeps_the_order_the_windows_appeared_in),
+    ("rebind_scale_and_size_are_told_together", rebind::scale_and_size_are_told_together),
     ("broken_stderr_does_not_end_the_compositor", broken_stderr::does_not_end_the_compositor),
     ("event_handler_binds_while_it_runs", event_handler::binds_while_it_runs),
     (
