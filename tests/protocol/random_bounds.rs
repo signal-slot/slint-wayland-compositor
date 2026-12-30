@@ -34,8 +34,9 @@ use crate::Fixture;
 
 /// The seeds that run without settings. Each of these made one of them fail: not measuring a window
 /// again when a subsurface is destroyed (0), not looking for the pointer when a popup moves because of
-/// that (8), and counting surfaces that are not shown for the size (9).
-const DEFAULT_SEEDS: std::ops::RangeInclusive<u64> = 0..=14;
+/// that (8), going by the order of subsurfaces before the parent has committed it (9), and counting
+/// surfaces that are not shown for the size (22).
+const DEFAULT_SEEDS: std::ops::RangeInclusive<u64> = 0..=22;
 /// How many operations a seed has.
 const STEPS: usize = 50;
 const TITLE: &str = "random";
@@ -91,10 +92,8 @@ enum Op {
     DestroySurface(usize),
     Move(usize, Pair),
     SetSync(usize, bool),
-    /// Puts the first one right above (`true`) or below the second, which can be its parent, and
-    /// commits the window or popup they are in. The protocol has the order wait for the commit of the
-    /// parent. smithay changes it at once, but the UI is told only when something else changes, while
-    /// the pointer already goes by it: without that commit there would be nothing to compare with.
+    /// Puts the first one right above (`true`) or below the second, which can be its parent. That
+    /// waits for the commit of the parent.
     Stack(usize, usize, bool),
     /// A buffer of this size, or none. One of a single pixel does not need shared memory.
     Attach(usize, Option<Pair>),
@@ -121,6 +120,8 @@ struct Commit {
     geometry: Option<Rect>,
     /// Where all of its subsurfaces are to be.
     places: Vec<(usize, Pair)>,
+    /// These and the surface itself from the bottom to the top, each with its `times`.
+    order: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -140,8 +141,13 @@ struct Surface {
     has_object: bool,
     parent: Option<usize>,
     sync: bool,
-    /// The subsurfaces from the bottom to the top, and the surface itself among them.
+    /// How often it has become a subsurface. A commit from before says nothing about the order of
+    /// one that has become so anew.
+    times: usize,
+    /// The subsurfaces from the bottom to the top, and the surface itself among them: as they are
+    /// shown, and as the client wants them with the next commit.
     order: Vec<usize>,
+    wanted_order: Vec<usize>,
     /// Where the client wants it in its parent, and where it is.
     wanted_place: Pair,
     place: Pair,
@@ -158,6 +164,12 @@ struct Surface {
     geometry: Option<Rect>,
     /// Not after it was taken out of its window, until something above it commits.
     shown: bool,
+}
+
+impl Surface {
+    fn new(number: usize) -> Self {
+        Self { order: vec![number], wanted_order: vec![number], ..Default::default() }
+    }
 }
 
 /// All that is compared.
@@ -189,8 +201,7 @@ struct Model {
 
 impl Model {
     fn new(size: Pair) -> Self {
-        let window =
-            Surface { role: Role::Window, order: vec![0], size: Some(size), shown: true, ..Default::default() };
+        let window = Surface { role: Role::Window, size: Some(size), shown: true, ..Surface::new(0) };
         Self { surfaces: BTreeMap::from([(0, window)]), point: None, shows_early: false }
     }
 
@@ -254,7 +265,6 @@ impl Model {
             Op::DestroySurface(surface) => self.exists(*surface) && self.surfaces[surface].role == Role::Subsurface,
             Op::Stack(surface, other, _) => {
                 let parent = is_subsurface(*surface).then(|| self.surfaces[surface].parent).flatten();
-                let parent = parent.filter(|parent| is_usable(self.root(*parent)));
                 surface != other && parent.is_some_and(|parent| self.surfaces[&parent].order.contains(other))
             }
             // What xdg_shell wants of a window or popup that has none comes with `Hide` and `Show`.
@@ -288,14 +298,13 @@ impl Model {
     fn perform(&mut self, op: &Op) {
         match op.clone() {
             Op::Subsurface { surface, parent, place } => {
-                let known = self.surfaces.entry(surface).or_insert_with(|| Surface {
-                    sync: true,
-                    order: vec![surface],
-                    ..Default::default()
-                });
+                let known =
+                    self.surfaces.entry(surface).or_insert_with(|| Surface { sync: true, ..Surface::new(surface) });
                 (known.has_object, known.parent, known.wanted_place) = (true, Some(parent), place);
                 known.is_placed = false;
+                known.times += 1;
                 self.of(parent).order.push(surface);
+                self.of(parent).wanted_order.push(surface);
                 self.commit(parent);
             }
             Op::DestroyRole(surface) => {
@@ -314,11 +323,10 @@ impl Model {
             Op::SetSync(surface, false) => self.desynchronize(surface),
             Op::Stack(surface, other, above) => {
                 let parent = self.surfaces[&surface].parent.expect("a parent");
-                let order = &mut self.of(parent).order;
+                let order = &mut self.of(parent).wanted_order;
                 order.retain(|sibling| *sibling != surface);
                 let index = order.iter().position(|sibling| *sibling == other).expect("a sibling or the parent");
                 order.insert(index + usize::from(above), surface);
-                self.commit(self.root(surface));
             }
             Op::Attach(surface, size) => self.of(surface).pending.size = Some(size),
             Op::InputRegion(surface, region) => self.of(surface).pending.region = Some(region),
@@ -341,7 +349,7 @@ impl Model {
                 self.commit(0);
             }
             Op::Popup(surface, place, size) => {
-                let popup = Surface { role: Role::Popup(place), order: vec![surface], ..Default::default() };
+                let popup = Surface { role: Role::Popup(place), ..Surface::new(surface) };
                 self.surfaces.insert(surface, popup);
                 self.of(surface).pending.size = Some(Some(size));
                 self.commit(surface);
@@ -357,16 +365,19 @@ impl Model {
         }
         if let Some(parent) = self.of(surface).parent.take() {
             self.of(parent).order.retain(|child| *child != surface);
+            self.of(parent).wanted_order.retain(|child| *child != surface);
         }
     }
 
     fn commit(&mut self, surface: usize) {
         let children = self.children(surface);
         let places = children.iter().map(|child| (*child, self.surfaces[child].wanted_place)).collect();
+        let wanted = self.surfaces[&surface].wanted_order.iter();
+        let order = wanted.map(|child| (*child, self.surfaces[child].times)).collect();
         let is_sync = self.is_sync(surface);
         let known = self.of(surface);
         known.last += 1;
-        let commit = Commit { places, ..std::mem::take(&mut known.pending) };
+        let commit = Commit { places, order, ..std::mem::take(&mut known.pending) };
         known.waiting.push_back((known.last, commit));
         for child in children {
             if is_sync {
@@ -413,6 +424,15 @@ impl Model {
                         (self.of(child).place, self.of(child).is_placed) = (place, true);
                     }
                 }
+                // Those that it does not know are above all others.
+                let known = |(child, times): &(usize, usize)| {
+                    let subsurface = &self.surfaces[child];
+                    *child == changed || (subsurface.parent == Some(changed) && subsurface.times == *times)
+                };
+                let mut order: Vec<_> = commit.order.into_iter().filter(known).map(|(child, _)| child).collect();
+                let new = self.surfaces[&changed].order.iter().filter(|child| !order.contains(child));
+                order.extend(new.copied().collect::<Vec<_>>());
+                self.of(changed).order = order;
             }
         }
         if self.surfaces[&self.root(surface)].role != Role::Subsurface {
@@ -628,6 +648,12 @@ fn write(seed: u64) -> Vec<Op> {
                 next.extend([Op::Attach(surface, Some(random.size())), Op::Commit(surface), Op::Commit(parent)]);
             }
         }
+        // Many of the others are not committed before something else happens to them.
+        if let Op::Stack(surface, ..) = op {
+            if random.below(2) == 0 {
+                next.extend(model.surfaces[&surface].parent.map(Op::Commit));
+            }
+        }
         for op in next {
             if let Some(after) = model.after(&op) {
                 model = after;
@@ -701,14 +727,9 @@ impl World {
             }
             op => {
                 let closes = popup.filter(|_| matches!(op, Op::Hide));
-                let restacked = match op {
-                    Op::Stack(surface, ..) => Some(self.model.root(surface)),
-                    _ => None,
-                };
                 self.run(move |state, qh, objects| {
                     request(&op, state, qh, objects);
                     closes.inspect(|_| state.close_popup());
-                    restacked.inspect(|root| objects[root].0.commit());
                 });
             }
         }

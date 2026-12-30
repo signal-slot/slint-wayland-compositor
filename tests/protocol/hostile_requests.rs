@@ -106,6 +106,31 @@ pub fn hostile_stacking_on_itself_ends_only_the_client() {
     }
 }
 
+/// The order waits for a commit, but the error does not.
+pub fn hostile_stacking_on_no_sibling_ends_only_the_client() {
+    for above in [true, false] {
+        for was_sibling in [true, false] {
+            let scene = Scene::new();
+            scene.hostile.run(move |state, qh| {
+                let (_, subsurface) = state.empty_subsurface(qh);
+                let other = if was_sibling {
+                    let (other, role) = state.empty_subsurface(qh);
+                    role.destroy();
+                    other
+                } else {
+                    state.compositor().create_surface(qh, ())
+                };
+                if above {
+                    subsurface.place_above(&other);
+                } else {
+                    subsurface.place_below(&other);
+                }
+            });
+            scene.expect_error("wl_subsurface", wl_subsurface::Error::BadSurface as u32);
+        }
+    }
+}
+
 pub fn hostile_negative_damage_is_ignored() {
     let scene = Scene::new();
     // What is right in the same commit still counts.

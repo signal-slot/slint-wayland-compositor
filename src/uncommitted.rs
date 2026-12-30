@@ -16,17 +16,27 @@
 //! Where a subsurface is, smithay takes from what is pending when the subsurface commits, and not
 //! from the commit of the parent that said so. That one may still wait, for its own parent or for
 //! a barrier, or not be made yet. [`place_subsurfaces()`] therefore goes by [`Positions`].
+//!
+//! Which subsurface is above which is state of the parent as well, but smithay changes the order
+//! of its list with the request. That list is what the next commit of the parent says, and
+//! [`Positions`] takes it along. What is shown, and what has the pointer, goes by the order of the
+//! last commit that was applied: [`walk_upward()`] and [`walk_downward()`] go through a tree in it.
 
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
+use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_subsurface::{self, WlSubsurface};
 use smithay::reexports::wayland_server::protocol::wl_surface::{self, WlSurface};
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource, Weak};
 use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{
-    add_pre_commit_hook, get_children, get_parent, is_sync_subsurface, with_states, Cacheable, CompositorState,
-    SubsurfaceCachedState, SubsurfaceUserData, SurfaceAttributes, SurfaceData, SurfaceUserData,
+    add_pre_commit_hook, get_children, get_parent, is_sync_subsurface, with_states, with_surface_tree_upward,
+    Cacheable, CompositorState, SubsurfaceCachedState, SubsurfaceUserData, SurfaceAttributes, SurfaceData,
+    SurfaceUserData, TraversalAction,
 };
 use smithay::wayland::fifo::FifoCachedState;
 use smithay::wayland::presentation::PresentationFeedbackCachedState;
@@ -118,6 +128,8 @@ pub fn keep_during_commit(surface: &WlSurface, display: &DisplayHandle, commit: 
 /// What makes a surface a subsurface.
 struct Role {
     subsurface: Weak<WlSubsurface>,
+    /// No other has the same, also not one the surface had before.
+    number: u64,
     /// Where the last commit of its parent put it, if there was any since it is a subsurface. The
     /// position is state of the parent, but smithay has it go along with the commits of the
     /// subsurface.
@@ -129,10 +141,19 @@ struct Role {
 /// Has to be called for every new subsurface.
 pub fn note_role(surface: &WlSurface, subsurface: &WlSubsurface) {
     // Weak, as the object has a reference to the surface.
-    let role = Role { subsurface: subsurface.downgrade(), position: None, applied: None };
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let role = Role { subsurface: subsurface.downgrade(), number, position: None, applied: None };
     with_states(surface, |states| {
         *states.data_map.get_or_insert_threadsafe(Mutex::<Option<Role>>::default).lock().unwrap() = Some(role);
     });
+    // It begins on top, also if the parent had it further down before.
+    if let Some(parent) = get_parent(surface) {
+        let mut order = applied_order(&parent);
+        order.retain(|child| child != surface);
+        order.push(surface.clone());
+        set_applied_order(&parent, &order);
+    }
 }
 
 fn with_role<T>(surface: &WlSurface, f: impl FnOnce(&mut Role) -> T) -> Option<T> {
@@ -143,12 +164,105 @@ fn with_position<T>(surface: &WlSurface, f: impl FnOnce(&mut SubsurfaceCachedSta
     with_states(surface, |states| f(states.cached_state.get::<SubsurfaceCachedState>().current()))
 }
 
-/// Where a commit of a surface puts the subsurfaces it has. It goes through smithay's queue with
-/// the commit. The last one there is has all of them.
+/// The subsurfaces of a surface and the surface itself, each with its place from the bottom to the
+/// top, as the last commit of the surface that was applied has them. Those that are gone since stay
+/// in here until the next one.
+#[derive(Default)]
+struct AppliedOrder(Mutex<HashMap<ObjectId, usize>>);
+
+#[allow(clippy::mutable_key_type)] // neither the hash nor `==` of an id read what can change
+fn set_applied_order(parent: &WlSurface, order: &[WlSurface]) {
+    let places = order.iter().enumerate().map(|(place, child)| (child.id(), place)).collect();
+    with_states(parent, |states| {
+        *states.data_map.get_or_insert_threadsafe(AppliedOrder::default).0.lock().unwrap() = places;
+    });
+}
+
+/// The subsurfaces of a surface and the surface itself from the bottom to the top, as they are
+/// to be shown.
+fn applied_order(parent: &WlSurface) -> Vec<WlSurface> {
+    let mut order = get_children(parent);
+    order.insert(0, parent.clone());
+    if order.len() > 1 {
+        with_states(parent, |states| {
+            if let Some(AppliedOrder(places)) = states.data_map.get() {
+                let places = places.lock().unwrap();
+                // Every subsurface got a place when it was made, see `note_role()`.
+                order.sort_by_cached_key(|child| places.get(&child.id()).copied().unwrap_or(usize::MAX));
+            }
+        });
+    }
+    order
+}
+
+/// The same as the client wants it, which is how the next commit of the surface has it.
+fn wanted_order(parent: &WlSurface) -> Vec<WlSurface> {
+    let mut order = Vec::new();
+    with_surface_tree_upward(
+        parent,
+        (),
+        |surface, _, _| match surface == parent {
+            true => TraversalAction::DoChildren(()),
+            false => TraversalAction::SkipChildren,
+        },
+        |surface, _, _| order.push(surface.clone()),
+        |_, _, _| true,
+    );
+    order
+}
+
+/// What is worked out for the subsurfaces of a surface from what was for that, or `None` to leave
+/// them out.
+type Descend<'a, T> = &'a mut dyn FnMut(&WlSurface, &SurfaceData, &T) -> Option<T>;
+type Visit<'a, T> = &'a mut dyn FnMut(&WlSurface, &SurfaceData, &T) -> ControlFlow<()>;
+
+/// Visits a surface and its subsurfaces from the bottom to the top, in the order they are shown in.
+/// smithay's `with_surface_tree_upward()` does so in the order the client wants after its next
+/// commit: that is for what does not depend on the order. Each surface is visited with what
+/// `descend` gave for its parent. `crate::limits` bounds how deep this goes.
+pub fn walk_upward<T>(root: &WlSurface, initial: &T, descend: Descend<T>, visit: Visit<T>) {
+    let _ = walk(root, initial, false, descend, visit);
+}
+
+/// The same from the top to the bottom.
+pub fn walk_downward<T>(root: &WlSurface, initial: &T, descend: Descend<T>, visit: Visit<T>) {
+    let _ = walk(root, initial, true, descend, visit);
+}
+
+fn walk<T>(surface: &WlSurface, given: &T, downward: bool, descend: Descend<T>, visit: Visit<T>) -> ControlFlow<()> {
+    let Some(inner) = with_states(surface, |states| descend(surface, states, given)) else {
+        return with_states(surface, |states| visit(surface, states, given));
+    };
+    let mut order = applied_order(surface);
+    if downward {
+        order.reverse();
+    }
+    for child in &order {
+        if child == surface {
+            with_states(surface, |states| visit(surface, states, given))?;
+        } else {
+            walk(child, &inner, downward, descend, visit)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// A subsurface in the commit of its parent, or the parent itself between those below and above it.
+struct Placed {
+    surface: Weak<WlSurface>,
+    /// The number of what made it one. The parent has none here, even if it is a subsurface itself.
+    role: Option<u64>,
+    /// Says nothing for the parent.
+    position: Point<i32, Logical>,
+}
+
+/// Where a commit of a surface puts the subsurfaces it has, and which is above which. It goes
+/// through smithay's queue with the commit. The last one there is has all of them.
 #[derive(Default)]
 struct Positions {
-    all: Vec<(Weak<WlSurface>, Point<i32, Logical>)>,
-    /// Counts them.
+    /// From the bottom to the top.
+    all: Vec<Placed>,
+    /// Counts the subsurfaces.
     _kept: Kept,
 }
 
@@ -171,21 +285,26 @@ pub fn track_surface(surface: &WlSurface) {
         if state.applies_waiting {
             return;
         }
-        let children = get_children(surface);
-        if children.is_empty() {
+        let count = get_children(surface).len();
+        if count == 0 {
             return;
         }
-        let position = |child: &WlSurface| {
-            with_states(child, |states| states.cached_state.get::<SubsurfaceCachedState>().pending().location)
+        let placed = |child: &WlSurface| Placed {
+            surface: child.downgrade(),
+            role: with_role(child, |role| role.number).filter(|_| child != surface),
+            position: with_states(child, |states| {
+                states.cached_state.get::<SubsurfaceCachedState>().pending().location
+            }),
         };
-        let all = children.iter().map(|child| (child.downgrade(), position(child))).collect();
-        let positions = Positions { all, _kept: Kept::new(surface, children.len()) };
+        let all = wanted_order(surface).iter().map(placed).collect();
+        let positions = Positions { all, _kept: Kept::new(surface, count) };
         with_states(surface, |states| *states.cached_state.get::<Positions>().pending() = positions);
     });
 }
 
-/// The state of a surface was applied: puts its subsurfaces where that has them, and itself where
-/// its parent has it. This has to come before smithay looks at the positions.
+/// The state of a surface was applied: puts its subsurfaces where that has them, in its order, and
+/// itself where its parent has it. This has to come before smithay looks at the positions.
+#[allow(clippy::mutable_key_type)] // neither the hash nor `==` of an id read what can change
 pub fn place_subsurfaces(surface: &WlSurface) {
     // A synchronized one, too: with the commit of the window, smithay applies the pending position
     // of those further down, although their parent has not committed.
@@ -199,14 +318,33 @@ pub fn place_subsurfaces(surface: &WlSurface) {
             Default::default()
         }
     });
-    for (child, position) in positions {
+    if positions.is_empty() {
+        return;
+    }
+    let mut order = Vec::with_capacity(positions.len());
+    for Placed { surface: child, role: noted, position } in positions {
+        if child == *surface {
+            order.push(surface.clone());
+            continue;
+        }
         // It may have got another parent since.
         let Some(child) = child.upgrade().ok().filter(|child| get_parent(child).as_ref() == Some(surface)) else {
             continue;
         };
-        with_role(&child, |role| role.applied = Some(position));
+        let was_it = with_role(&child, |role| {
+            role.applied = Some(position);
+            noted == Some(role.number)
+        });
         with_position(&child, |state| state.location = position);
+        // One that has become a subsurface anew is on top until the parent says something else.
+        if was_it == Some(true) {
+            order.push(child);
+        }
     }
+    // As are all that were made since that commit.
+    let known: HashSet<ObjectId> = order.iter().map(Resource::id).collect();
+    order.extend(applied_order(surface).into_iter().filter(|child| !known.contains(&child.id())));
+    set_applied_order(surface, &order);
 }
 
 /// Notes where a surface that has committed has its subsurfaces.

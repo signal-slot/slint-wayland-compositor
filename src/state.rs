@@ -1,6 +1,7 @@
 //! The Wayland side of the compositor: protocol state and smithay handlers.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1959,18 +1960,15 @@ impl State {
         let view_of = |states: &smithay::wayland::compositor::SurfaceData| {
             states.data_map.get::<RendererSurfaceStateUserData>().and_then(|data| data.lock().unwrap().view())
         };
-        with_surface_tree_upward(
+        uncommitted::walk_upward(
             surface,
-            origin,
-            |_, states, location| match view_of(states) {
-                Some(view) => TraversalAction::DoChildren(*location + view.offset),
-                None => TraversalAction::SkipChildren,
-            },
-            |surface, states, location| {
-                let Some(view) = view_of(states) else { return };
+            &origin,
+            &mut |_, states, location| view_of(states).map(|view| *location + view.offset),
+            &mut |surface, states, location| {
+                let Some(view) = view_of(states) else { return ControlFlow::Continue(()) };
                 let shown = self.images.get(&surface.id());
                 if shown.is_none() && !self.waits_for_texture(surface) {
-                    return;
+                    return ControlFlow::Continue(());
                 }
                 let location = *location + view.offset;
                 let (width, height) = states
@@ -1982,8 +1980,8 @@ impl State {
                 let image = shown.map(|(_, image)| image.clone()).unwrap_or_default();
                 let view = View { x: location.x as f32, y: location.y as f32, width, height, image, popup };
                 add(surface, view);
+                ControlFlow::Continue(())
             },
-            |_, _, _| true,
         );
     }
 

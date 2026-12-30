@@ -321,3 +321,233 @@ pub fn pointer_follows_the_smaller_window() {
         });
     }
 }
+
+/// A window of 200x100 with subsurfaces of 60x50 at the given places in one of its surfaces, or in
+/// itself, which overlap where the pointer rests: at 40,30.
+struct Stack {
+    fixture: Fixture,
+    client: Client,
+    parent: WlSurface,
+    subsurfaces: Vec<(WlSurface, WlSubsurface)>,
+    is_nested: bool,
+}
+
+impl Stack {
+    fn new(places: &[(i32, i32)], desync: bool) -> Self {
+        let fixture = Fixture::new();
+        let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        client.run(move |state, _| sender.send(state.surface().clone()).unwrap());
+        fixture.settle();
+        let parent = receiver.recv().unwrap();
+        Self::fill(fixture, client, parent, places, desync, false)
+    }
+
+    /// The same in a synchronized subsurface that covers the window.
+    fn nested(places: &[(i32, i32)]) -> Self {
+        let fixture = Fixture::new();
+        let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+        let (outer, _) = add_subsurface(&fixture, &client, (0, 0), |state| state.surface().clone());
+        let shown = outer.clone();
+        client.run(move |state, qh| state.paint_on(qh, &shown, (200, 100), |_, _| RED));
+        Self::fill(fixture, client, outer, places, false, true)
+    }
+
+    fn fill(
+        fixture: Fixture,
+        client: Client,
+        parent: WlSurface,
+        places: &[(i32, i32)],
+        desync: bool,
+        is_nested: bool,
+    ) -> Self {
+        let add = |place: &(i32, i32)| {
+            let parent = parent.clone();
+            add_subsurface(&fixture, &client, *place, move |_| parent)
+        };
+        let subsurfaces: Vec<_> = places.iter().map(add).collect();
+        let roles: Vec<_> = subsurfaces.iter().map(|(_, role)| role.clone()).collect();
+        client.run(move |state, _| {
+            roles.iter().filter(|_| desync).for_each(|role| role.set_desync());
+            state.commit();
+        });
+        let stack = Self { fixture, client, parent, subsurfaces, is_nested };
+        stack.wait_for(places);
+        let id = stack.fixture.toplevel("one").unwrap().id;
+        stack.fixture.compositor.pointer_motion(id, 40.0, 30.0);
+        let (x, y) = *places.last().unwrap();
+        assert_eq!(stack.told(), [PointerEvent::Enter((40 - x).into(), (30 - y).into())]);
+        stack
+    }
+
+    /// Where the parent and its subsurfaces are, from the bottom to the top.
+    fn order(&self) -> Vec<(i32, i32)> {
+        let order = views(&self.fixture).into_iter().map(|(x, y)| (x as i32, y as i32));
+        // The window is below the parent if that is another surface.
+        order.skip(usize::from(self.is_nested)).collect()
+    }
+
+    /// Waits for these subsurfaces above their parent.
+    fn wait_for(&self, above: &[(i32, i32)]) {
+        self.wait_for_all(&[&[(0, 0)], above].concat());
+    }
+
+    fn wait_for_all(&self, order: &[(i32, i32)]) {
+        self.fixture.wait(&format!("the order {order:?}"), || self.order() == order);
+    }
+
+    /// What the client was told about the pointer since the last time.
+    fn told(&self) -> Vec<PointerEvent> {
+        self.fixture.settle();
+        std::mem::take(&mut self.client.log.lock().unwrap().pointer)
+    }
+
+    /// Has the client do something that is not to be seen, also when the UI is told of something
+    /// else and the user moves the pointer.
+    fn nothing_changes(&self, act: impl FnOnce(&mut State, &QueueHandle<State>) + Send + 'static) {
+        let before = self.order();
+        self.client.run(act);
+        assert_eq!((self.told(), self.order()), (vec![], before.clone()), "without a commit");
+        self.client.run(|state, _| state.toplevel().set_app_id("changed".into()));
+        self.fixture.wait_for_toplevel("one", |t| t.app_id == "changed");
+        self.client.run(|state, _| state.toplevel().set_app_id("again".into()));
+        self.fixture.wait_for_toplevel("one", |t| t.app_id == "again");
+        assert_eq!(self.order(), before, "with another change");
+        let id = self.fixture.toplevel("one").unwrap().id;
+        self.fixture.compositor.pointer_motion(id, 41.0, 30.0);
+        self.fixture.compositor.pointer_motion(id, 40.0, 30.0);
+        let told = self.told();
+        assert!(matches!(told[..], [PointerEvent::Motion(..), PointerEvent::Motion(..)]), "told {told:?}");
+    }
+
+    fn commit(&self, surface: &WlSurface) {
+        let surface = surface.clone();
+        self.client.run(move |_, _| surface.commit());
+    }
+}
+
+/// The order is state of the parent, whichever of the two requests changes it, and relative to a
+/// sibling as well as to the parent.
+fn restacked_only_with_a_commit_of_the_parent(
+    restack: fn(&WlSubsurface, &WlSurface),
+    lower: bool,
+    to_parent: &[(i32, i32)],
+    pointer: PointerEvent,
+) {
+    for desync in [false, true] {
+        let stack = Stack::new(&[(10, 10), (30, 20)], desync);
+        let [(first, first_role), (second, second_role)] = &stack.subsurfaces[..] else { unreachable!() };
+        // Either way, the first one is above the second then.
+        let (role, sibling) = if lower { (second_role, first) } else { (first_role, second) };
+        let (role, sibling, moved) = (role.clone(), sibling.clone(), if lower { second } else { first }.clone());
+        stack.nothing_changes(move |_, _| {
+            restack(&role, &sibling);
+            // Not the parent, so this does not count.
+            moved.commit();
+        });
+        stack.commit(&stack.parent);
+        stack.wait_for(&[(30, 20), (10, 10)]);
+        assert_eq!(stack.told(), [PointerEvent::Leave, PointerEvent::Enter(30.0, 20.0)], "desync: {desync}");
+
+        // The one that has the pointer now.
+        let (role, parent) = (first_role.clone(), stack.parent.clone());
+        stack.nothing_changes(move |_, _| restack(&role, &parent));
+        stack.commit(&stack.parent);
+        stack.wait_for_all(to_parent);
+        assert_eq!(stack.told(), [PointerEvent::Leave, pointer.clone()], "desync: {desync}");
+    }
+}
+
+pub fn placed_above_only_with_a_commit_of_the_parent() {
+    let order = [(0, 0), (10, 10), (30, 20)];
+    let pointer = PointerEvent::Enter(10.0, 10.0);
+    restacked_only_with_a_commit_of_the_parent(|role, other| role.place_above(other), false, &order, pointer);
+}
+
+pub fn placed_below_only_with_a_commit_of_the_parent() {
+    let order = [(10, 10), (0, 0), (30, 20)];
+    let pointer = PointerEvent::Enter(10.0, 10.0);
+    restacked_only_with_a_commit_of_the_parent(|role, other| role.place_below(other), true, &order, pointer);
+}
+
+/// The commit of a synchronized parent waits for the window, and has the order from when it was made.
+pub fn restacked_in_a_synchronized_one_only_with_the_window() {
+    let stack = Stack::nested(&[(10, 10), (30, 20)]);
+    let (parent, role) = (stack.parent.clone(), stack.subsurfaces[0].1.clone());
+    let second = stack.subsurfaces[1].0.clone();
+    stack.nothing_changes(move |_, _| {
+        role.place_above(&second);
+        parent.commit();
+        role.place_below(&second);
+    });
+    stack.client.run(|state, _| state.commit());
+    stack.wait_for(&[(30, 20), (10, 10)]);
+    assert_eq!(stack.told(), [PointerEvent::Leave, PointerEvent::Enter(30.0, 20.0)]);
+
+    // The window alone does not bring what its subsurface has not committed.
+    stack.nothing_changes(|state, _| state.commit());
+    stack.commit(&stack.parent);
+    stack.client.run(|state, _| state.commit());
+    stack.wait_for(&[(10, 10), (30, 20)]);
+}
+
+/// They apply one after the other, and all at once.
+pub fn restacked_several_times_before_a_commit() {
+    let stack = Stack::new(&[(10, 10), (20, 15), (30, 20)], false);
+    let all = stack.subsurfaces.clone();
+    let parent = stack.parent.clone();
+    stack.nothing_changes(move |_, _| {
+        let [(a, a_role), (b, b_role), (c, c_role)] = &all[..] else { unreachable!() };
+        a_role.place_above(c); // b c a
+        c_role.place_below(b); // c b a
+        b_role.place_below(&parent); // b, the parent, c a
+        a_role.place_below(c); // b, the parent, a c
+        b_role.place_above(a); // the parent, a b c
+        a_role.place_above(b); // the parent, b a c
+        c_role.place_below(a); // the parent, b c a
+    });
+    stack.commit(&stack.parent);
+    stack.wait_for(&[(20, 15), (30, 20), (10, 10)]);
+    assert_eq!(stack.told(), [PointerEvent::Leave, PointerEvent::Enter(30.0, 20.0)]);
+}
+
+/// What it was put next to goes before the commit, and leaves the order of the others alone.
+pub fn restacked_next_to_one_that_is_gone() {
+    for gone in [Gone::Role, Gone::Surface] {
+        let stack = Stack::new(&[(10, 10), (20, 15), (30, 20)], false);
+        let (role, middle) = (stack.subsurfaces[2].1.clone(), stack.subsurfaces[0].0.clone());
+        // To the bottom, right below the one that goes.
+        stack.nothing_changes(move |_, _| role.place_below(&middle));
+        gone.destroy(&stack.client, &stack.subsurfaces[0]);
+        stack.wait_for(&[(20, 15), (30, 20)]);
+        assert_eq!(stack.told(), [], "{gone:?}");
+        stack.commit(&stack.parent);
+        stack.wait_for(&[(30, 20), (20, 15)]);
+        assert_eq!(stack.told(), [PointerEvent::Leave, PointerEvent::Enter(20.0, 15.0)], "{gone:?}");
+    }
+}
+
+/// A new subsurface is on top, wherever the surface was before in the same parent, and what a commit
+/// from before says when it is applied is not about it.
+pub fn made_anew_begins_on_top() {
+    let stack = Stack::nested(&[(10, 10), (30, 20)]);
+    let (parent, (surface, role)) = (stack.parent.clone(), stack.subsurfaces[0].clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    stack.client.run(move |state, qh| {
+        // Has it at the bottom, and waits for the window.
+        parent.commit();
+        role.destroy();
+        let role = state.bind_again::<WlSubcompositor>(qh, 1).get_subsurface(&surface, &parent, qh, ());
+        role.set_position(10, 10);
+        state.paint_on(qh, &surface, (60, 50), |_, _| BLUE);
+        state.commit();
+        sender.send(role).unwrap();
+    });
+    stack.fixture.settle();
+    let _role = receiver.recv().unwrap();
+    stack.wait_for(&[(30, 20), (10, 10)]);
+    stack.commit(&stack.parent);
+    stack.client.run(|state, _| state.commit());
+    stack.fixture.settle();
+    stack.wait_for(&[(30, 20), (10, 10)]);
+}
