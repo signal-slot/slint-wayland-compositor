@@ -271,7 +271,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - Buffer transforms: what a client has drawn rotated or flipped, and says so with
   `wl_surface.set_buffer_transform`, is shown upright.
 - For buffers on the GPU, such a part or transform takes a copy on the GPU: up to two textures of the
-  size of what is shown for each such surface, which count towards `set_gpu_memory_limit()`. On the
+  size of what is shown for each such surface, which count towards `set_gpu_memory_limit()`. Those of
+  video in NV12 are drawn no larger than they are on the output, but count with the size of the part of
+  the buffer that is shown. On the
   Raspberry Pi 5 (V3D 7.1) cropped and turned dmabufs were right with the launcher on Skia and on
   FemtoVG, at 60 fps for a 1920x1080 picture, the copy taking about 2.2 ms of GPU time per frame
   (2026-12-25, commit ba9950e, Slint 1.19.0). Drivers with a protocol of their own were not tried, nor
@@ -338,23 +340,27 @@ gst-launch-1.0 filesrc location=clip.mp4 ! qtdemux ! h264parse ! v4l2slh264dec !
 ```
 
 The frames go to the compositor as linear NV12 dmabufs, without a copy on the CPU. For the best rate,
-run the launcher on Skia at 1280x720 in full screen mode
-(`SLINT_BACKEND=linuxkms-skia-opengl SLINT_DRM_MODE=1280x720`, started with `--fill`). Page flips per
-second for clips of 30 fps (commit 0b62493, Slint 1.19.0, GStreamer 1.22.12 of ST's image, ten
-entries in the launcher's list), a 720p clip / a 1080p clip:
+run the launcher on Skia at 1280x720
+(`SLINT_BACKEND=linuxkms-skia-opengl SLINT_DRM_MODE=1280x720`), in full screen mode (started with
+`--fill`). Page flips per second for clips of 30 fps (2026-12-30, commit 20782ec, Slint 1.19.0,
+GStreamer 1.22.12 of ST's image, ten entries in the launcher's list), a 720p clip / a 1080p clip:
 
 | Launcher | 1280x720, windows | 1280x720, full screen | 1920x1080, windows | 1920x1080, full screen |
 |---|---|---|---|---|
-| Skia | 30 / 24 | 35 to 38 / 31 | 20 / 15 | 20 / 20 |
-| FemtoVG | 16 / 15 | 24 / 22 | 14 / 8 | 12 / 12 |
+| Skia | 29.6 / 24.5 | 29.9 / 30.0 | 20.3 / 14.8 | 20.2 / 20.1 |
+| FemtoVG | 15.5 / 15.7 | 24.5 / 23.6 | 13.9 / 8.1 | 12.3 / 11.9 |
 
-A flip is not always a new picture of the video: on this board every fourth one showed the previous
-picture again (the cause is not known, and it happens without video in NV12 too), and figures above
-30 include such frames. Counted as new pictures per second, Skia at 1280x720 showed 25 / 20 in
-windows mode and 25 / 25 in full screen mode, and at 1920x1080 17 / 13 and 17 / 17. The player took
-3 % and the launcher 6 to 23 % of one of the two cores. Weston, at 1920x1080, showed 30 for both
-clips. Colours were right by pixel value with both renderers (at most 2 of 255 off, commit bc59e82),
-and so were the pictures after seeking, resizing, full screen and minimizing.
+Every flip showed a new picture of the video. In full screen mode the launcher's list stays beside the
+video, which is about 900x506 on a 1280x720 output. The player took 2 to 3 % and the launcher 7 to
+22 % of one of the two cores. Weston, at 1920x1080, showed 30 for both clips (commit 7867e7a).
+Colours were right by pixel value with both renderers (at most 2 of 255 off, commit bc59e82), and so
+were the pictures after seeking, full screen and minimizing (bc59e82) and resizing (20782ec).
+
+When a dmabuf is refused for what it is, the compositor prints why, once for each kind of fault (a
+limit is told to the UI instead, and what smithay refuses itself prints nothing). Where only
+linux-dmabuf, or only NV12 in it, is not offered, it prints why, and again when the reason changes.
+Where buffers on the GPU cannot be used at all, `Compositor::gpu_buffers_unavailable_reason()` says
+why.
 
 GStreamer before 1.24.1, like that of the board, uses its decoder's dmabufs only if NV12 is listed
 for shared memory as well, which it is while NV12 dmabufs are offered. A program that connects before
