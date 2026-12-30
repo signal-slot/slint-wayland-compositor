@@ -1970,9 +1970,12 @@ export component LauncherWindow inherits Window {
     // While such a window is left, the compositor activates one, and its item takes the
     // keyboard.
     //
-    // A pixel for every such window, as Slint cannot count the elements of a model. Without an
-    // alignment the layout would limit the height of the launcher's window to these pixels.
+    // A pixel for every such window, as Slint cannot count the elements of a model. The explicit
+    // position keeps the layout out of the size limits of the launcher's window, which would
+    // otherwise have to be as tall as these pixels. The other layouts that count have one, too.
     keyboard-windows := VerticalLayout {
+        x: 0;
+        y: 0;
         width: 0;
         height: 0;
         alignment: start;
@@ -1983,6 +1986,8 @@ export component LauncherWindow inherits Window {
     }
     // The same for every window that fills the area in full screen mode, minimized or not.
     filling-windows := VerticalLayout {
+        x: 0;
+        y: 0;
         width: 0;
         height: 0;
         alignment: start;
@@ -2000,6 +2005,8 @@ export component LauncherWindow inherits Window {
         return id - high * 65536 < 0 ? high - 1 : high;
     }
     active-window-high := VerticalLayout {
+        x: 0;
+        y: 0;
         width: 0;
         height: 0;
         alignment: start;
@@ -2009,6 +2016,8 @@ export component LauncherWindow inherits Window {
         }
     }
     active-window-low := VerticalLayout {
+        x: 0;
+        y: 0;
         width: 0;
         height: 0;
         alignment: start;
@@ -2020,6 +2029,8 @@ export component LauncherWindow inherits Window {
     }
     // A pixel for every window with a menu.
     menu-windows := VerticalLayout {
+        x: 0;
+        y: 0;
         width: 0;
         height: 0;
         alignment: start;
@@ -2035,6 +2046,8 @@ export component LauncherWindow inherits Window {
     // The keyboard only goes by the windows that matter to it. A popup without a grab, as a tooltip, is not
     // closed when its window is left, and a client that hangs never takes it away.
     keyboard-menu-windows := VerticalLayout {
+        x: 0;
+        y: 0;
         width: 0;
         height: 0;
         alignment: start;
