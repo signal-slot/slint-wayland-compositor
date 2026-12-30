@@ -2855,7 +2855,8 @@ impl State {
     pub fn frames_waiting(&mut self) -> Option<Duration> {
         let now = self.start.elapsed();
         let follows = self.follows_rendering;
-        let mut next = self.presentation.is_waiting().then_some(Duration::ZERO);
+        let again = self.presentation.is_waiting() || self.text_inputs.between.is_waiting();
+        let mut next = again.then_some(Duration::ZERO);
         let mut add = |due: Option<Duration>| next = next.into_iter().chain(due).min();
         add(self.held_pointer.as_ref().map(|held| next_look(&held.surface, now)));
         for entry in &mut self.toplevels {
@@ -2942,7 +2943,10 @@ impl State {
     pub fn send_frames(&mut self, occasion: Occasion) {
         match occasion {
             Occasion::Rendered => self.presentation.rendered(&self.output),
-            Occasion::Timer => self.presentation.discard_expired(),
+            Occasion::Timer => {
+                self.presentation.discard_expired();
+                self.text_inputs.between.tick();
+            }
         }
         if self.held_pointer.as_ref().is_some_and(|held| !is_behind(&held.surface)) {
             self.release_pointer();
@@ -3727,6 +3731,7 @@ impl State {
         // A click with Shift means something else.
         self.give_back_modifiers();
         if pressed {
+            self.text_inputs.between.pressed();
             // smithay would close it as well, but the press would then get no grab, unlike any other.
             let focus = pointer.current_focus();
             let closed = |_, grab: &dyn PointerGrab<Self>| {
@@ -3997,6 +4002,9 @@ impl State {
                 self.escape_kept = pressed;
                 return;
             }
+        }
+        if pressed {
+            self.text_inputs.between.typed();
         }
         let Some(keymap) = &self.keymap else { return };
         if !pressed {

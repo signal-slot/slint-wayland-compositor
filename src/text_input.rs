@@ -459,6 +459,48 @@ impl Asked {
     }
 }
 
+/// Whether the UI has to hear that the client has gone from one text field straight to another. It is
+/// told that there is none for a moment, as both can look the same: a keyboard that the user has put
+/// away would stay away.
+///
+/// A client that enables a text input it has not disabled before may be at the same text field, and
+/// often is: GTK 4 and Firefox do so with a click into the one in use. The answer to a question, see
+/// [`Doubt`], is not about another one either.
+///
+/// It is told once for each press in a window, as it is for the user who taps on a text field. Not again
+/// after that, nor once something was typed, for which there is a keyboard: that is not to blink when a
+/// text field that is full hands on to the next, nor for a client that starts anew all the time.
+#[derive(Default)]
+pub struct Between {
+    /// The client has gone on to another text field since the end of the last turn.
+    is_another: bool,
+    /// Something was typed, or the UI was told, since the user pressed something in a window.
+    is_settled: bool,
+    /// The UI is told that there is no text field, and whether the timer has ticked since. That it is
+    /// told so by one tick only would not do: it may look only after the next one is due.
+    ticked: Option<bool>,
+}
+
+impl Between {
+    pub fn pressed(&mut self) {
+        self.is_settled = false;
+    }
+
+    pub fn typed(&mut self) {
+        self.is_settled = true;
+    }
+
+    /// Whether the timer has to tick.
+    pub fn is_waiting(&self) -> bool {
+        self.ticked.is_some()
+    }
+
+    /// The timer ticks. With the second time the UI is told of the text field.
+    pub fn tick(&mut self) {
+        self.ticked = self.ticked.filter(|ticked| !ticked).map(|_| true);
+    }
+}
+
 /// The text inputs of all clients, of which at most one is active.
 pub struct TextInputs {
     /// The surface with the keyboard focus.
@@ -471,6 +513,8 @@ pub struct TextInputs {
     sessions: u64,
     /// Whether the client has to be asked where the cursor is.
     pub doubt: Doubt,
+    /// Whether the UI hears of no text field on the way from one to the next.
+    pub between: Between,
     /// What the UI knows.
     told: TextInput,
     /// The client that types, next to the UI. Whatever changes `active` tells it.
@@ -491,6 +535,7 @@ impl TextInputs {
             old: OldTextInputs::default(),
             sessions: 0,
             doubt: Doubt::default(),
+            between: Between::default(),
             told: TextInput::default(),
             input_method: InputMethod::default(),
         }
@@ -656,6 +701,7 @@ impl TextInputs {
         self.note_row();
         let asked = self.take_question(&object);
         let disabled = self.doubt.disabled.take();
+        let was_disabled = self.active.is_none();
         if self.active.is_none() && asked.is_some() {
             self.active = disabled;
         }
@@ -664,12 +710,14 @@ impl TextInputs {
                 self.take_answer(asked, pending);
             }
             Some(asked) => {
+                self.between.is_another |= was_disabled;
                 let known = self.active.as_ref().and_then(|active| active.rectangle).or(asked.rectangle);
                 self.start(object);
                 self.update(Pending { rectangle: pending.rectangle.or(known), ..pending });
                 self.end_preedit(&asked);
             }
             None => {
+                self.between.is_another |= was_disabled;
                 self.start(object);
                 self.doubt.is_new = true;
                 self.doubt.is_misplaced = is_qt;
@@ -722,12 +770,20 @@ impl TextInputs {
         self.settle_old();
         let is_late = self.enable_uncommitted();
         self.settle_doubt();
+        let is_another = std::mem::take(&mut self.between.is_another);
+        if self.active.is_none() {
+            self.between.ticked = None;
+        } else if is_another && self.told.enabled && !self.between.is_settled {
+            self.between.is_settled = true;
+            self.between.ticked = Some(false);
+        }
         // Nobody has looked for the place of that one yet. The UI keeps what it knows until the answer,
-        // or it would put its keyboard away for a moment.
-        if is_late && place.is_none() {
+        // or it would put its keyboard away while somebody types.
+        if is_late && place.is_none() && !self.between.is_waiting() {
             return None;
         }
         let now = match (&self.active, place) {
+            _ if self.between.is_waiting() => TextInput::default(),
             (Some(active), Some((toplevel, origin))) => TextInput {
                 enabled: true,
                 toplevel: Some(toplevel),
@@ -752,6 +808,7 @@ impl TextInputs {
     /// Changes the text of the active text input. Without one, this does nothing.
     pub fn edit(&mut self, edit: Edit) {
         let Some(active) = &mut self.active else { return };
+        self.between.typed();
         if let Some(asked) = &mut self.doubt.asked {
             asked.composing = edit.preedit.as_ref().is_some_and(|preedit| !preedit.text.is_empty());
         }
@@ -1005,6 +1062,18 @@ mod tests {
         let surrounding = SurroundingText::new("añ".into(), 1, 1).unwrap();
         assert_eq!(surrounding.deletable(0, 1), (0, 0));
         assert_eq!(surrounding.deletable(0, 2), (0, 2));
+    }
+
+    #[test]
+    fn no_text_field_is_told_for_two_ticks() {
+        let mut between = Between { ticked: Some(false), ..Between::default() };
+        between.tick();
+        // It may have been about to come when the UI was told.
+        assert!(between.is_waiting());
+        between.tick();
+        assert!(!between.is_waiting());
+        between.tick();
+        assert!(!between.is_waiting());
     }
 
     #[test]
