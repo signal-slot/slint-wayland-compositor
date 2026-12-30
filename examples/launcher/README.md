@@ -115,7 +115,9 @@ with the right button; a drag before that does nothing. A second tap on either k
 go off with the last window. They leave an open menu and the text field in use alone. While Scroll is on,
 a drag does nothing else: no text is selected, sliders and scroll bars do not follow the finger, nothing
 is dragged from one program to another, and windows are not moved or resized by a title bar or border
-that the client draws. The title bars of the launcher work as ever. A client is told about a tap only when
+that the client draws. A scroll that begins on a slider changes the slider, and one that begins on a
+sideways list moves only the list, so begin beside them. The title bars of the launcher work as ever.
+A client is told about a tap only when
 the finger is lifted, so holding a button of it does not repeat. The windows of input methods take fingers
 as before, for their keys to be typed on, and are above the two keys, which cannot be reached while
 such a window covers them. The keys are right of the Keyboard button. Where the keyboard

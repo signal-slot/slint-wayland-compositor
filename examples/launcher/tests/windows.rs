@@ -543,6 +543,29 @@ fn tiny_window_can_be_moved() {
     assert_eq!(fixture.click("Close"), [Close(1)]);
 }
 
+/// A client that draws its own edges may ask to be resized by them although it fills the area.
+fn window_that_fills_the_area_fills_it_again_after_a_resize() {
+    let mode = || {
+        let fixture = Fixture::new(&[1]);
+        let asked = size_asked_for(&fixture.click("Full screen"), 1);
+        fixture.change(1, |toplevel| toplevel.maximized = true);
+        (fixture, asked)
+    };
+    let maximized = || {
+        let fixture = Fixture::new(&[1]);
+        let asked = switch(&fixture, 1, Fill::Maximized, true);
+        (fixture, asked)
+    };
+    for (fixture, asked) in [mode(), maximized()] {
+        fixture.change(1, |toplevel| resize(toplevel, asked));
+        fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+        fixture.change(1, |toplevel| resize(toplevel, (asked.0 + 50.0, asked.1 + 30.0)));
+        fixture.take();
+        fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+        assert_eq!(size_asked_for(&fixture.take(), 1), asked);
+    }
+}
+
 /// The pointer can leave the window of the launcher meanwhile.
 fn resized_window_stays_in_reach() {
     let fixture = Fixture::new(&[1]);
@@ -3444,6 +3467,10 @@ const TESTS: &[(&str, fn())] = &[
     ("title_bar", title_bar),
     ("windows_have_a_name_of_one_line", windows_have_a_name_of_one_line),
     ("tiny_window_can_be_moved", tiny_window_can_be_moved),
+    (
+        "window_that_fills_the_area_fills_it_again_after_a_resize",
+        window_that_fills_the_area_fills_it_again_after_a_resize,
+    ),
     ("resized_window_stays_in_reach", resized_window_stays_in_reach),
     ("new_window_without_a_title_bar_is_on_a_narrow_screen", new_window_without_a_title_bar_is_on_a_narrow_screen),
     (
