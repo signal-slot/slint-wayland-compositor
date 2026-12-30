@@ -46,6 +46,7 @@ mod hostile_sizes;
 mod input_region;
 mod kept_offers;
 mod key_levels;
+mod keyboard_layouts;
 mod keypad_release;
 mod late_faults;
 mod late_handler;
@@ -3867,6 +3868,18 @@ const TESTS: &[(&str, fn())] = &[
         key_levels::menus_and_submenus_are_entered_with_the_modifiers_of_the_user,
     ),
     ("key_levels_escape_in_a_drag_leaves_a_held_key_alone", key_levels::escape_in_a_drag_leaves_a_held_key_alone),
+    ("keyboard_layouts_whole", keyboard_layouts::the_whole_keyboard_arrives),
+    ("keyboard_layouts_second", keyboard_layouts::characters_of_a_second_layout_arrive),
+    ("keyboard_layouts_first_wins", keyboard_layouts::the_first_layout_wins),
+    ("keyboard_layouts_held", keyboard_layouts::a_held_key_goes_on_typing_its_character),
+    ("keyboard_layouts_release", keyboard_layouts::keys_go_up_whatever_their_release_is_called),
+    ("keyboard_layouts_shortcuts", keyboard_layouts::shortcuts_with_letters_of_a_second_layout),
+    ("keyboard_layouts_caps_lock", keyboard_layouts::caps_lock_counts_in_every_layout),
+    ("keyboard_layouts_levels", keyboard_layouts::shift_and_alt_gr_of_a_second_layout),
+    ("keyboard_layouts_shift", keyboard_layouts::shift_is_added_where_only_that_has_the_key),
+    ("keyboard_layouts_shift_not_for_case", keyboard_layouts::no_shift_is_added_for_the_other_case_of_a_letter),
+    ("keyboard_layouts_one", keyboard_layouts::one_layout_is_told_as_ever),
+    ("keyboard_layouts_focus", keyboard_layouts::the_next_client_is_told_the_first_layout),
     ("keypad_release_after_num_lock_went_off", keypad_release::keypad_release_after_num_lock_went_off),
     ("keypad_release_after_num_lock_went_on", keypad_release::keypad_release_after_num_lock_went_on),
     ("keypad_release_of_5", keypad_release::keypad_release_of_5),

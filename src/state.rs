@@ -662,10 +662,13 @@ impl ToplevelEntry {
     }
 }
 
-/// Shift and AltGr as a character needs them, where the user holds them otherwise.
+/// Shift and AltGr as a character needs them, where the user holds them otherwise, or a layout of the
+/// clients' keymap that is not the first.
 struct Borrowed {
     /// The key that types the character.
     keycode: Keycode,
+    /// The layout that is in use for it.
+    layout: u32,
     /// Those that are down only for it.
     faked: Vec<Keycode>,
     /// Those that are up only for it.
@@ -792,7 +795,7 @@ pub struct State {
     /// Whether the user held Shift and AltGr when these keys went down, by the same text. May
     /// have keys that are up again.
     pressed_with: HashMap<String, (bool, bool)>,
-    /// What was done to Shift and AltGr for the key that went down last, until
+    /// What was done to Shift, AltGr and the layout for the key that went down last, until
     /// `give_back_modifiers()`.
     borrowed: Option<Borrowed>,
     /// The names of presses whose release is still to come and must not let go of another key:
@@ -3918,9 +3921,10 @@ impl State {
             for name in released {
                 if let Some(keycode) = self.pressed_keys.remove(&name) {
                     self.release_pointer_before_key();
-                    // What the user does with Shift and AltGr goes by how they really are.
+                    // What the user does with Shift and AltGr goes by how they really are. The
+                    // layout is not the user's, and a key that is still down goes on needing it.
                     if self.keymap.as_ref().is_some_and(|it| it.is_shift(keycode) || it.level3() == Some(keycode)) {
-                        self.give_back_modifiers();
+                        self.give_back_levels();
                     }
                     self.send_key(keycode, false);
                     if self.borrowed.as_ref().is_some_and(|borrowed| borrowed.keycode == keycode) {
@@ -3939,7 +3943,8 @@ impl State {
         let wanted = keymap.resolve(text).and_then(|resolved| {
             // Only for characters Shift and AltGr are changed.
             let enforced = resolved.printable && !shortcut;
-            let by_level = (resolved.location, false, resolved.location.level >= 2);
+            let add_shift = shortcut && keymap.wants_shift_in_shortcut(text, resolved.location, caps_lock);
+            let by_level = (resolved.location, add_shift, resolved.location.level >= 2);
             let reached = if enforced { keymap.reach(text, self.held_levels(keymap).0, caps_lock)? } else { by_level };
             Some((resolved.printable, reached))
         });
@@ -3974,10 +3979,10 @@ impl State {
         self.pressed_with.insert(text.to_lowercase(), held);
         self.pressed_keys.insert(text.to_lowercase(), keycode);
         self.gone_presses.remove(&text.to_lowercase());
-        self.use_first_layout();
+        self.use_layout(location.layout);
         self.send_key(keycode, true);
-        if !faked.is_empty() || !lifted.is_empty() {
-            self.borrowed = Some(Borrowed { keycode, faked, lifted });
+        if !faked.is_empty() || !lifted.is_empty() || location.layout != 0 {
+            self.borrowed = Some(Borrowed { keycode, layout: location.layout, faked, lifted });
         }
     }
 
@@ -3995,10 +4000,10 @@ impl State {
                 self.send_key(keycode, false);
             }
             let (lifted, faked) = self.fake_levels(wants_shift, wants_level3, false);
-            self.use_first_layout();
+            self.use_layout(0);
             self.send_key(keycode, true);
             self.send_key(keycode, false);
-            self.borrowed = Some(Borrowed { keycode, faked, lifted });
+            self.borrowed = Some(Borrowed { keycode, layout: 0, faked, lifted });
             self.give_back_modifiers();
         }
     }
@@ -4011,7 +4016,7 @@ impl State {
     fn fake_levels(&mut self, wants_shift: bool, wants_level3: bool, shortcut: bool) -> (Vec<Keycode>, Vec<Keycode>) {
         let Some(keymap) = &self.keymap else { return Default::default() };
         let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
-        let fake_shift = keymap.shift().filter(|_| wants_shift && shift_keys.is_empty() && !shortcut);
+        let fake_shift = keymap.shift().filter(|_| wants_shift && shift_keys.is_empty());
         let lift_shift = !wants_shift && !shortcut;
         let level3 = keymap.level3();
         let level3_key = self.pressed_keys.values().copied().find(|k| Some(*k) == level3);
@@ -4029,21 +4034,31 @@ impl State {
         (lifted, faked)
     }
 
-    /// With options like `grp:alt_shift_toggle`, the keys clients get switch their keymap to its
-    /// next layout, also a Shift that is faked. `Keymap` searches the first one only, so that has to
-    /// count for the key that comes next. The client is told at once.
-    fn use_first_layout(&mut self) {
+    /// Has a layout of the clients' keymap count for the key that comes next, as `Keymap` found it
+    /// there. The client is told at once if that is not in use: it is the first one, unless keys were
+    /// what switched it, as they do with options like `grp:alt_shift_toggle`, also a Shift that is
+    /// faked.
+    fn use_layout(&mut self, layout: u32) {
         let Some(keyboard) = self.seat.get_keyboard() else { return };
-        if keyboard.modifier_state().serialized.layout_effective != 0 {
-            keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(0)));
+        if keyboard.modifier_state().serialized.layout_effective != layout {
+            keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(layout)));
         }
     }
 
-    /// Puts Shift and AltGr back to how the user holds them, for what comes next. A key that is
-    /// still down for its character then repeats what it types with those. Asks the pointer for
-    /// nothing, as a grab of it can lead here.
+    /// Puts Shift and AltGr back to how the user holds them, and the first layout if a key had
+    /// another, for what comes next. A key that is still down for its character then repeats what it
+    /// types with those. Asks the pointer for nothing, as a grab of it can lead here.
     fn give_back_modifiers(&mut self) {
-        let Some(Borrowed { faked, lifted, .. }) = self.borrowed.take() else { return };
+        self.give_back_levels();
+        if self.borrowed.take().is_some_and(|borrowed| borrowed.layout != 0) {
+            self.use_layout(0);
+        }
+    }
+
+    /// The part of it that is about Shift and AltGr.
+    fn give_back_levels(&mut self) {
+        let Some(borrowed) = &mut self.borrowed else { return };
+        let (faked, lifted) = (std::mem::take(&mut borrowed.faked), std::mem::take(&mut borrowed.lifted));
         for key in faked {
             self.send_key(key, false);
         }
