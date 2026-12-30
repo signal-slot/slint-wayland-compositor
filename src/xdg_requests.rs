@@ -172,7 +172,8 @@ impl Dispatch<XdgToplevel, XdgShellSurfaceUserData> for State {
                 return;
             }
         }
-        // Most of these configures are sent later, with the answer of the UI or the next frame.
+        // Most of these configures are sent later, with the answer of the UI or the second tick of
+        // the timer.
         // Those the requests before led to are what is counted then.
         let leads_to_configure = matches!(
             request,
