@@ -94,6 +94,11 @@ struct RenderingWindow {
 impl RenderingWindow {
     /// Renders a frame, which draws nothing, and tells what it would have shown.
     fn frame(&self) -> Shown {
+        self.render().expect("the picture of the client")
+    }
+
+    /// The same for a frame that may show nothing.
+    fn render(&self) -> Option<Shown> {
         let window = WindowInner::from_pub(&self.window);
         let notify = |state| {
             let api = GraphicsAPI::NativeOpenGL { get_proc_address: &|_| std::ptr::null() };
@@ -105,7 +110,7 @@ impl RenderingWindow {
             notify(RenderingState::AfterRendering);
             shown
         });
-        shown.flatten().expect("the picture of the client")
+        shown.flatten()
     }
 }
 
@@ -260,6 +265,51 @@ pub fn other_edges_show_the_size_at_once() {
     resized.drag(20.0, 10.0);
     resized.wait_for_commit(220.0, 110.0);
     assert_eq!(resized.window.frame(), shown_with(ITEM.0, ITEM.1, 220.0, 110.0));
+}
+
+/// An event handler that was set after `bind()` is also called while a frame is rendered. When it
+/// binds the window again, the notifier that runs must not be replaced: FemtoVG has it borrowed,
+/// as [`RenderingWindow`] has.
+pub fn bound_again_while_a_frame_is_rendered() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    WANTED.set(true);
+    let ui = bound_window(&compositor);
+    let window = MADE.take().expect("a window that renders");
+    let rendering = Rc::new(Cell::new(false));
+    let bound = Rc::new(Cell::new(false));
+    let (again, weak) = (compositor.clone(), ui.as_weak());
+    let (is_rendering, is_bound) = (rendering.clone(), bound.clone());
+    compositor.set_event_handler(move |_| {
+        if is_rendering.get() && !is_bound.replace(true) {
+            again.bind(&weak.unwrap());
+        }
+    });
+    *client.size.lock().unwrap() = Some((300, 150));
+    // The frame reads what the client has sent, not the event loop.
+    let deadline = Instant::now() + PATIENCE;
+    rendering.set(true);
+    let mut shown = None;
+    while !bound.get() {
+        assert!(Instant::now() < deadline, "timed out waiting for an event in a frame");
+        std::thread::sleep(Duration::from_millis(1));
+        shown = window.render();
+    }
+    // The items of the new rows are made for the next frame.
+    assert_eq!(shown, None);
+    let widths = || ui.global::<WaylandCompositor>().get_toplevels().iter().map(|t| t.width).collect::<Vec<_>>();
+    assert_eq!(widths(), [300.0]);
+    // The window goes on to be followed: first by the notifier from before, then by the new one.
+    for width in [310, 320] {
+        *client.size.lock().unwrap() = Some((width, 150));
+        while widths() != [width as f32] {
+            assert!(Instant::now() < deadline, "timed out waiting for the width {width}");
+            std::thread::sleep(Duration::from_millis(1));
+            window.render();
+        }
+        run_event_loop_for(Duration::ZERO);
+    }
+    assert_eq!(window.frame(), shown_with(ITEM.0, ITEM.1, 320.0, 150.0));
 }
 
 /// The client asks to be resized after the last motion: the window gets the size all the same.

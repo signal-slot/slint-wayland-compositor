@@ -5270,6 +5270,7 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("calls_back_a_drag_is_told_before_its_position", calls_back::a_drag_is_told_before_its_position),
     ("calls_back_the_same_position_of_a_drag_is_told_once", calls_back::the_same_position_of_a_drag_is_told_once),
+    ("calls_back_binds_from_a_callback_of_the_component", calls_back::binds_from_a_callback_of_the_component),
     ("calls_back_getters_can_be_ahead_of_events", calls_back::getters_can_be_ahead_of_events),
     (
         "calls_back_a_second_drag_where_the_first_ended_is_told_its_position",

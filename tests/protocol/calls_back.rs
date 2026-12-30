@@ -4,7 +4,8 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use slint_wayland_compositor::Event;
+use slint::{ComponentHandle, Model};
+use slint_wayland_compositor::{ui, Event};
 
 use super::client::{Client, PointerEvent};
 use super::{Fixture, BLUE, BTN_LEFT, RED};
@@ -130,4 +131,26 @@ pub fn a_second_drag_where_the_first_ended_is_told_its_position() {
     fixture.wait("the second drag", || is_told("active true"));
     fixture.settle();
     assert!(is_told("at 120 70"), "{:?}", told.borrow());
+}
+
+/// The component calls `activate()`, which a handler that was set after `bind()` answers with
+/// another `bind()`. Slint panics when the handler of a callback is set while that runs.
+pub fn binds_from_a_callback_of_the_component() {
+    let fixture = Fixture::new();
+    let (_one, one) = fixture.client_with_window("one", 50, 50, RED);
+    let (_two, two) = fixture.client_with_window("two", 50, 50, BLUE);
+    fixture.compositor.activate(one.id);
+    let component = ui::DragIcon::new().unwrap();
+    fixture.compositor.bind(&component);
+    let (compositor, weak) = (fixture.compositor.clone(), component.as_weak());
+    fixture.compositor.set_event_handler(move |_| compositor.bind(&weak.unwrap()));
+
+    let global = component.global::<ui::WaylandCompositor>();
+    let is_active = |id: u32| global.get_toplevels().iter().any(|t| t.id == id as i32 && t.activated);
+    global.invoke_activate(two.id as i32);
+    assert!(is_active(two.id));
+    fixture.settle();
+    // The callbacks work as before.
+    global.invoke_activate(one.id as i32);
+    assert!(is_active(one.id));
 }

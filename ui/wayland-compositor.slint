@@ -150,6 +150,8 @@ export global WaylandCompositor {
     // Activating closes an open menu (a popup with a grab), unless it is a menu of the
     // toplevel that is activated. Menus of input methods are left open, and activating the
     // toplevel of an input method closes none.
+    // Do not call this from `init` of an element made for one of `views`: with a menu, its views
+    // go, and Slint 1.19 panics when rows are removed while the elements for them are made.
     callback activate(id: int);
     // Asks the client to close a toplevel.
     callback close(id: int);
@@ -170,6 +172,7 @@ export global WaylandCompositor {
     // Minimizing a toplevel closes its open menu, and minimizing the active one also closes
     // a menu of any other toplevel than the one activated in its place, unless it is
     // a menu of an input method.
+    // Like activate(), not to be called from `init` of an element made for one of `views`.
     callback set-minimized(id: int, minimized: bool);
     // Starts a program as a client of the compositor. The arguments reach the program as
     // they are.

@@ -613,6 +613,7 @@ const TESTS: &[(&str, fn())] = &[
     ("client_that_does_not_answer_is_waited_for", resting_pointer::client_that_does_not_answer_is_waited_for),
     ("resize_opposite_corner_stays_in_every_frame", resize_frames::opposite_corner_stays_in_every_frame),
     ("resize_opposite_edge_stays_in_every_frame", resize_frames::opposite_edge_stays_in_every_frame),
+    ("bound_again_while_a_frame_is_rendered", resize_frames::bound_again_while_a_frame_is_rendered),
     ("resize_other_edges_show_the_size_at_once", resize_frames::other_edges_show_the_size_at_once),
     ("resize_motion_before_the_request_counts", resize_frames::motion_before_the_request_counts),
     ("resize_ends_during_slow_frames", resize_frames::resize_ends_during_slow_frames),
