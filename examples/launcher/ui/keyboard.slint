@@ -218,7 +218,8 @@ export component Keyboard inherits Rectangle {
     in property <int> active-toplevel;
     // How high its client draws that.
     in property <length> active-height;
-    // Whether there is a menu, or another popup, of any window.
+    // Whether the active window, or a window of an input method, has a menu or another popup, also one
+    // without a grab, like a tooltip. Popups of other windows do not count.
     in property <bool> popup-open;
     // There is a window to type into, so there can be a keyboard: the moment for a control that
     // brings it up.
