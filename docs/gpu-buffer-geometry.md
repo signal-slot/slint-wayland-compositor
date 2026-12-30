@@ -2,8 +2,9 @@
 
 Option (b), a pass on the GPU by this crate, is implemented. It needed no change of the public API, so
 nothing has to be decided about `View` or `WaylandView` for this before 0.1.0. A
-[Raspberry Pi 5 has confirmed it](#on-the-raspberry-pi-5) with dmabufs. The rest of this document is how that
-was chosen; [As built](#as-built) has what is different from it.
+[Raspberry Pi 5 has confirmed it](#on-the-raspberry-pi-5) with dmabufs, and so have the reTerminal and, with
+its driver's own buffers, the STM32MP257F-DK ([below](#on-the-other-boards)). The rest of this document is how
+that was chosen; [As built](#as-built) has what is different from it.
 
 **The problem.** A client can show a part of its buffer (`wp_viewport.set_source`, in surface
 coordinates, in steps of 1/256) and say that the content is turned or flipped
@@ -153,8 +154,45 @@ XRGB8888, except the translucent ones below.
 - **Translucency:** translucent dmabufs have the same values with the pass as without it, so they are still
   too dark, as with every borrowed texture.
 
-Not tried: the reTerminal, and drivers with a buffer protocol of their own, like that of the STM32MP257F-DK,
-where the speed of the pass was not measured either.
+### On the other boards
+
+Both on 2026-12-30, with Slint 1.19.0, the launcher on Skia and on FemtoVG, ten entries in its list and
+scale 1. The copies had the size of the source then. The frame rates are in full screen mode (`--fill`), of a client whose pictures are shown in
+902x668 of a 1280x720 output, or in 1542x1028 of a 1920x1080 one.
+
+**reTerminal** (V3D 4.2, Mesa 25.0.7), commit 20782ec, DSI panel rotated to 1280x720, dmabufs:
+
+- **Pixels:** all eight transforms, whole and fractional sources, both together, a buffer scale of 2 and
+  `y_inverted` dmabufs were within 2 of 255, tiled and linear, with the exceptions of the Raspberry Pi 5.
+- **Changes:** 120 pictures per run showed none torn, old or wrong, with one buffer drawn again and with
+  only the source or only the transform changed. A dmabuf destroyed right after its commit stayed right.
+- **Speed:** 60 flips per second for 1280x720 and 1920x1080 pictures drawn beforehand, cropped or turned.
+  The pass cost about 2.3 ms of GPU time per frame at 1280x720 and 5.1 ms at 1920x1080 on either renderer.
+  With a client that draws each 1920x1080 picture as well, FemtoVG fell to 48 (cropped, or cropped and
+  turned); Skia stayed at 60. FemtoVG takes 11 ms per frame without the pass, so prefer Skia.
+- **Memory:** descriptors and dmabufs were given back after 100 clients and 200 sizes, and GPU memory once
+  another window had opened.
+
+**STM32MP257F-DK** (Vivante), commit db18da8, `bind-wayland-display`, buffers of the `wl_viv` protocol:
+
+- **Pixels:** all eight transforms, whole and fractional sources, buffer scales 1 and 2, were the same as
+  from shared memory in all 120 cells, and right except where a source begins at half a pixel or a picture is
+  enlarged or smoothed.
+- **Changes:** 22 runs of 120 pictures showed none torn, old or wrong. A buffer destroyed right after its
+  commit, or before the parent of its synchronized subsurface committed, stayed visible (180 of 180).
+- **Speed:** flips per second without, and with crop or turn:
+
+  | Launcher, picture | neither | cropped or turned |
+  |---|---|---|
+  | Skia, 1280x720 | 60 | 45 |
+  | FemtoVG, 1280x720 | 40 | 31 to 32 |
+  | Skia, 1920x1080 | 36 | 28 to 29 |
+
+  Without the pass, the cropped picture ran at 60 on Skia at 1280x720.
+- **Memory:** descriptors and the driver's memory came back after 100 clients and 200 sizes.
+
+Not tried on either board: translucent buffers with the pass, and popups, cursors or drag icons beside such a
+surface.
 
 ## NV12
 

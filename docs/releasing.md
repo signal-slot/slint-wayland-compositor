@@ -155,23 +155,38 @@ cargo +1.96 build -p slint-wayland-compositor -p minimal
 ### Do, if you have a board: buffers on the GPU
 
 Textures that were deleted while shown, or used with another window's OpenGL context or after the
-display, are fixed. No test draws buffers on the GPU with a real Slint renderer. On the
-STM32MP257F-DK a destroyed buffer of the driver's own protocol was since seen to stay visible
-(commit `8b2c440`). `CLAUDE.md` records no board check made to confirm these:
+display, are fixed. No test draws buffers on the GPU with a real Slint renderer. These were checked
+on boards, with Slint 1.19.0, on Skia and on FemtoVG:
 
-- A dmabuf client that destroys the buffer it shows keeps its picture.
-- Resizing and closing windows many times does not make GPU memory grow without end. `CLAUDE.md`
-  has GPU memory figures of the Raspberry Pi 5 (`54abfbf`, `ba9950e`), not a test of this.
-- STM32MP257F-DK with `bind-wayland-display`: the launcher exits cleanly on linuxkms, best under a
-  memory checker, and about 270 starts of full-size clients no longer use up the buffers.
+- A dmabuf client that destroys the buffer it shows keeps its picture: reTerminal, 100 of 100
+  pictures, also with the buffer destroyed a few milliseconds after its commit (2026-12-30, commit
+  `20782ec`, ten entries in the launcher's list). With the driver's own protocol on the
+  STM32MP257F-DK, 20 of 20 in each of nine cases (2026-12-30, `db18da8`, ten entries).
+- Many clients and sizes do not make GPU memory grow without end: after 100 clients and 200 sizes
+  the reTerminal was back near its figure for one client once another window had opened
+  (`20782ec`), and the STM32MP257F-DK right after (`db18da8`), both with ten entries in the list.
+- STM32MP257F-DK with `bind-wayland-display`, on linuxkms (commit `4855dea`, 2026-12-29 by the
+  board's clock, one entry in the list):
+  - **Exits:** all ended as expected, without a crash or a hang. Per renderer: 50 quits of the event
+    loop (by a scratch addition, as the launcher has none) each with no client, a client showing a
+    buffer, one committing all the time and one that had destroyed what is shown, and 20 SIGHUP each
+    with no client and with a client. SIGTERM was not tried.
+  - **Memory checkers:** AddressSanitizer (120 quits on Skia and FemtoVG, leak detection off) and
+    valgrind 3.22 (five quits) found no memory error in this crate. With leak detection on, each of
+    16 rounds found 104 bytes that wayland-backend 0.3.17 and the crate `input` keep. Valgrind also
+    reported what is in the driver, and uninitialised reads with this crate or smithay innermost,
+    probably from optimised code (not proven).
+  - **Client starts:** 300 of 300 full-size clients were shown per renderer at 1280x720, every third
+    one killed, and at 1920x1080 on Skia. Descriptors and GPU memory levelled off and no buffer was
+    refused.
 
 ### Not verified
 
-Nothing was run on a board or a GPU for this list. The latest board checks `CLAUDE.md` records are
-of new views: at `4483e77` on the STM32MP257F-DK (there in the frame of their commit, on Skia and
-FemtoVG), at `567ad3a` on the Raspberry Pi 5 (new subsurfaces and popups, presentation feedback,
-replaced subsurfaces). It records no board check of other late fixes, or of anything after these
-commits, such as the damage limit (`e811e32`) and the later fixes to drags and menus.
+Nothing was run on a board or a GPU for this list itself. The latest board checks `CLAUDE.md` and
+`docs/gpu-buffer-geometry.md` record are of cropped and turned buffers (reTerminal at `20782ec`,
+STM32MP257F-DK at `db18da8` and `a2a6a0b`), of exits and client starts (`4855dea`) and of 32-bit ARM
+(`88e9d8e`, a 32-bit process on the reTerminal's 64-bit kernel, not 32-bit hardware). None of them
+looked at the damage limit (`e811e32`) or the later fixes to drags and menus.
 
 ### Decide: Slint's default features
 
@@ -307,9 +322,11 @@ It does not have these:
 - 32-bit targets: one connection may have 512 MiB of shared memory pools and all together 1 GiB, so
   two can take all of it and others that then ask are disconnected, while the compositor goes on. An
   application that raises `set_shm_memory_limit()` (512 MiB by default there) can still have Slint
-  panic for want of addresses. Only the unit and protocol tests of the library were run, on i686 on
-  a 64-bit kernel, without a Slint renderer or a GPU driver's buffers; armv7 was only type-checked,
-  and `bind-wayland-display` and 32-bit hardware were not tried.
+  panic for want of addresses. On i686 only the unit and protocol tests of the library were run,
+  without a Slint renderer or a GPU driver. armv7 ran those and the launcher on linuxkms with dmabuf
+  clients on the reTerminal (2026-12-30, commit `88e9d8e`, Slint 1.19.0, Skia and FemtoVG, ten
+  entries in the list): a 32-bit process on a 64-bit kernel. No 32-bit hardware or kernel was tried,
+  nor, on either target, a driver with a buffer protocol of its own.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
 - A key that is held can go up early: if Shift or AltGr changes after it was pressed, and then the
   release comes of a press that left nothing down (a character the clients' keymap lacks, or a key
@@ -320,8 +337,6 @@ It does not have these:
   bounds them.
 - After Escape gave up a drag whose window is gone, hovering and scrolling reach no client until a
   button is pressed.
-- From reading only, not tried for lack of a GPU: when rendering is torn down, an active window with
-  a buffer on the GPU leaves the UI but seems to keep the keyboard focus.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
 - Several clients that are pasted from while they do not read can together reach the system's
@@ -333,7 +348,8 @@ It does not have these:
 - `ci.yml` as it is now has not been seen to run on GitHub, with its cache or without (section 2,
   "push and see GitHub pass").
 - Debian 13, Fedora, Arch Linux and Alpine: no run of the packaged crate without a font on Slint's
-  linuxkms backend.
+  linuxkms backend. (`examples/minimal` without a font ran on linuxkms on the reTerminal and drew no
+  text.)
 
 ### `Cargo.toml`
 
@@ -362,6 +378,15 @@ It does not have these:
   advisory, a yanked version or a higher minimum Rust version. Nor does any check build with Skia
   from a fresh resolution.
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
+- Known faults in tests, seen on 32-bit ARM and 64-bit on the reTerminal (V3D 4.2, commit
+  `88e9d8e`) and not fixed: `cargo test --lib --features bind-wayland-display` crashes there, as the
+  `Server` of the tests in `src/dmabuf_requests.rs` drops its display before the EGL importer (the
+  library drops them the other way round); three NV12 pixel tests are too strict for that GPU;
+  `hostile_piles_popups_without_a_surface` takes about the 20 s it has in a debug build
+  (`hostile_piles_copies_of_positions` did too, and has had 120 s since `92671f3`); and
+  `hostile_fifo_limits_*` can see `ECONNRESET` where it expects `ENOMEM`.
+- `gpu::offer_tests::nv12_is_not_offered_without_the_program` fails with the Mesa 25.0.7 of Debian
+  trixie drawing in software, on x86-64 and on armv7 (2026-12-30). Not looked into.
 - The end of `cursor_follows_the_client` (`examples/minimal/tests/client_cursor.rs`) waits only
   100 ms before it checks that the cursor did not change. *Holds up: no* (on a stalled machine it
   can pass wrongly, but it does not fail wrongly).
@@ -373,9 +398,6 @@ It does not have these:
 
 - `Compositor::new()` panics when no thread can be made (`async-io`).
 - There is no limit on connections per program.
-- xdg-output (`zxdg_output_manager_v1`), without which GTK 4.14.5 draws blurred cursors on a scaled
-  output, can be added after 0.1.0: it is not a breaking change, and needs a protocol test and a
-  limit on the number of its objects.
 - A pool that its client shrank is reported as `RefusalReason::TooLarge`; a reason of its own would
   be new API.
 - The cost of an event grows with the number of windows, at most about 35 microseconds with twenty.
