@@ -604,6 +604,72 @@ fn more_modifiers_without_a_click() {
     assert_eq!(fixture.take(), [key(&control, true), key("w", true)]);
 }
 
+/// Ctrl with the wheel zooms: a window that got the keyboard without a click is told about the
+/// modifiers that are held before it is scrolled, once, and about their release.
+fn modifiers_go_along_with_the_wheel() {
+    let position = LogicalPosition::new(SECOND.0 + 5.0, SECOND.1 + 6.0);
+    let notch = WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 };
+    let scrolled = [PointerScrolled(0.0, 60.0), PointerMoved(2, 5.0, 6.0)];
+    for (left, right) in modifiers() {
+        for held in [&left, &right] {
+            let fixture = first_has_the_keyboard();
+            fixture.key(held, true);
+            keyboard_moves_on(&fixture, false);
+            fixture.send(notch.clone());
+            let mut calls = vec![Key(left.to_string(), true)];
+            calls.extend(scrolled.clone());
+            assert_eq!(fixture.take(), calls, "{held:?}");
+            fixture.send(notch.clone());
+            assert_eq!(fixture.take(), scrolled, "{held:?}");
+            fixture.key(held, false);
+            let calls = fixture.take();
+            let released = calls.iter().filter(|call| **call == Key(left.to_string(), false)).count();
+            assert_eq!(released, 1, "{held:?}: {calls:?}");
+            assert!(!calls.iter().any(|call| matches!(call, Key(_, true))), "{held:?}: {calls:?}");
+            fixture.send(notch.clone());
+            assert_eq!(fixture.take(), scrolled, "{held:?}");
+        }
+    }
+}
+
+/// The wheel over a window that does not have the keyboard presses nothing, for that one or for the
+/// one that has it.
+fn wheel_without_the_keyboard_presses_nothing() {
+    let control: SharedString = KeyName::Control.into();
+    let position = LogicalPosition::new(SECOND.0 + 5.0, SECOND.1 + 6.0);
+    let notch = WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 };
+    let scrolled = [PointerScrolled(0.0, 60.0), PointerMoved(2, 5.0, 6.0)];
+    let fixture = first_has_the_keyboard();
+    fixture.key(&control, true);
+    fixture.take();
+    fixture.send(notch.clone());
+    assert_eq!(fixture.take(), scrolled);
+
+    // Nor after the keyboard has left all of them.
+    fixture.ui.invoke_focus_elsewhere();
+    fixture.take();
+    fixture.send(notch);
+    assert_eq!(fixture.take(), scrolled);
+}
+
+/// The only window is minimized and restored while a modifier is held. Its item has the focus all
+/// along, but the compositor released the keys when it took the keyboard away from the client.
+fn modifiers_go_along_after_minimizing() {
+    let control: SharedString = KeyName::Control.into();
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.key(&control, true);
+    fixture.change(0, |toplevel| (toplevel.minimized, toplevel.activated) = (true, false));
+    fixture.change(0, |toplevel| (toplevel.minimized, toplevel.activated) = (false, true));
+    fixture.take();
+    fixture.key("w", true);
+    assert_eq!(fixture.take(), [Key(control.to_string(), true), Key("w".into(), true)]);
+    fixture.key(&control, false);
+    assert_eq!(fixture.take(), [Key(control.to_string(), false)]);
+}
+
 /// The window of an input method gets no modifiers when it is activated, clicked or typed at, nor does
 /// the one that keeps the keyboard get them again.
 fn modifiers_and_input_methods() {
@@ -2318,6 +2384,9 @@ const TESTS: &[(&str, fn())] = &[
     ("held_key_does_not_go_along", held_key_does_not_go_along),
     ("more_modifiers_without_a_click", more_modifiers_without_a_click),
     ("modifiers_and_input_methods", modifiers_and_input_methods),
+    ("modifiers_go_along_with_the_wheel", modifiers_go_along_with_the_wheel),
+    ("wheel_without_the_keyboard_presses_nothing", wheel_without_the_keyboard_presses_nothing),
+    ("modifiers_go_along_after_minimizing", modifiers_go_along_after_minimizing),
     ("modifiers_where_the_focus_stays", modifiers_where_the_focus_stays),
     ("position_and_stacking", position_and_stacking),
     ("moving", moving),
