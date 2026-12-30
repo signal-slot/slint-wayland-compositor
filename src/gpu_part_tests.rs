@@ -37,6 +37,10 @@ mod nv12_player_tests;
 #[path = "nv12_unshown_tests.rs"]
 mod nv12_unshown_tests;
 
+/// Random buffers, and what clients and the UI do with them.
+#[path = "nv12_random_gpu_tests.rs"]
+mod nv12_random_gpu_tests;
+
 /// What stays when Slint's rendering ends.
 #[path = "teardown_tests.rs"]
 mod teardown_tests;
