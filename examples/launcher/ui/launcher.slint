@@ -1056,7 +1056,61 @@ component ClientWindow inherits Rectangle {
         }
     }
 
+    // The state and the size reach the client one after the other. One that begins to fill the area is
+    // told the state first, one that is to float again the size: mpv takes no notice of a size it was told
+    // before it became full screen, and floats with a mixture of both sizes if it is told to do so while it
+    // still has that of the area. Whatever begins or ends the mode goes through here.
+    property <bool> told-mode;
+    function tell-mode() {
+        // `changed` handlers may see the new mode in any order.
+        if root.told-mode == root.fill-mode {
+            return;
+        }
+        root.told-mode = root.fill-mode;
+        if root.fill-mode {
+            root.leaving = false;
+            root.begin-filling();
+        } else if toplevel.maximized && !root.maximized-for-mode {
+            // It goes on filling the area.
+            WaylandCompositor.set-fullscreen(toplevel.id, false);
+        } else {
+            root.leave-fill();
+        }
+    }
+    // The client was told to float, but `fill` does not say so yet: no size of the area is for it.
+    property <bool> leaving;
+    function leave-fill() {
+        root.keep-float-size();
+        root.leaving = true;
+        leave.restart();
+        root.resize-to-float();
+        root.maximized-for-mode = false;
+        WaylandCompositor.set-fullscreen(toplevel.id, false);
+        WaylandCompositor.set-maximized(toplevel.id, false);
+    }
+    // A client that asked to fill the area again at once gets its size after all.
+    leave := Timer {
+        interval: 700ms;
+        running: root.leaving;
+        triggered => {
+            root.leaving = false;
+            if root.fill {
+                root.apply-mode();
+            }
+        }
+    }
+    function resize-to-float() {
+        // It may have appeared filling the area, larger than it can float.
+        root.float-width = min(root.float-width, root.screen-width);
+        root.float-height = min(root.float-height, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
+        WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
+    }
+
     function apply-mode() {
+        root.tell-mode();
+        if root.fill && root.leaving {
+            return;
+        }
         if root.fill {
             root.keep-float-size();
             // Whole pixels, as the client is told them. A narrow screen leaves hardly any width
@@ -1070,15 +1124,13 @@ component ClientWindow inherits Rectangle {
             root.note-filled({ width: width, height: height, slack: 32px });
             WaylandCompositor.resize(toplevel.id, width, height);
         } else {
+            root.leaving = false;
             root.float-kept = false;
-            // It may have appeared filling the area, larger than it can float.
-            root.float-width = min(root.float-width, root.screen-width);
-            root.float-height = min(root.float-height, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
+            root.resize-to-float();
             // It may be narrower than when it was dragged beyond the left edge.
             root.float-x = max(root.float-x, root.least-x());
             // The end of a resize by the top edge does not look after a window that fills the area by then.
             root.float-y = max(root.float-y, 0px);
-            WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height);
         }
     }
 
@@ -1247,9 +1299,7 @@ component ClientWindow inherits Rectangle {
         self.settled-fill = self.fill;
         self.appear = 1;
         root.decorated-before = toplevel.server-decorated;
-        if root.fill-mode {
-            root.begin-filling();
-        }
+        root.tell-mode();
         if root.fill {
             root.apply-mode();
         }
@@ -1273,15 +1323,7 @@ component ClientWindow inherits Rectangle {
     }
     changed fill-mode => {
         root.part-due = root.fill-mode;
-        if root.fill-mode {
-            root.begin-filling();
-        } else {
-            WaylandCompositor.set-fullscreen(toplevel.id, false);
-            if root.maximized-for-mode {
-                root.maximized-for-mode = false;
-                WaylandCompositor.set-maximized(toplevel.id, false);
-            }
-        }
+        root.tell-mode();
     }
     changed fill => {
         root.part-column = 0;
@@ -1406,8 +1448,7 @@ component ClientWindow inherits Rectangle {
         if root.restorable: RestoreButton {
             x: root.bar-width - 96px;
             clicked => {
-                WaylandCompositor.set-fullscreen(toplevel.id, false);
-                WaylandCompositor.set-maximized(toplevel.id, false);
+                root.leave-fill();
             }
         }
 

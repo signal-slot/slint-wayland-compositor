@@ -451,6 +451,122 @@ fn appears_for_a_text_field_and_goes_after_it() {
     assert!(!fixture.shown(), "the keyboard outlasts the text field");
 }
 
+/// A client tells of a text field in this window, but not where its text cursor is.
+fn enter_field_without_a_cursor(fixture: &Fixture, id: i32, purpose: &str) {
+    let global = fixture.compositor();
+    global.set_text_input_toplevel(id);
+    global.set_text_input_purpose(purpose.into());
+    global.set_text_input_active(true);
+    fixture.set_cursor(0.0, 0.0, 0.0);
+}
+
+/// SDL 2 tells of a text field in every program that never said that it has none, whenever its window gets the
+/// keyboard, but not of a text cursor. A game is not to be covered for that.
+fn text_field_without_a_cursor_does_not_bring_the_keyboard() {
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        let assert_no_keyboard = |when: &str| {
+            fixture.wait(A_WHILE);
+            assert!(!fixture.shown(), "covers the window {when}, full screen: {fill}");
+        };
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        assert_no_keyboard("at the start");
+        // It is played for a while, and left for a window with a text field and for one without.
+        for other in [Some("normal"), None] {
+            fixture.tap_window(1);
+            assert_no_keyboard("after a tap");
+            fixture.go_to(2, other);
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.shown(), other.is_some());
+            fixture.go_to(1, None);
+            enter_field_without_a_cursor(&fixture, 1, "normal");
+            assert_no_keyboard("on return");
+        }
+
+        // Some text is typed into such a program all the same: the button brings the keyboard, with keys.
+        fixture.tap("Keyboard");
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+        fixture.tap("Hide");
+        assert_no_keyboard("after Hide");
+
+        // A program that does tell where its text cursor is has a text field.
+        fixture.move_cursor(100.0);
+        fixture.wait(A_WHILE);
+        fixture.assert_types_text();
+    }
+}
+
+/// The press that goes back to such a program is what makes its window the active one.
+fn press_that_activates_a_window_is_no_tap_on_a_text_field() {
+    let fixture = Fixture::new();
+    fixture.go_to(2, None);
+    fixture.wait(A_WHILE);
+    fixture.tap_window(1);
+    fixture.go_to(1, None);
+    enter_field_without_a_cursor(&fixture, 1, "normal");
+    fixture.wait(A_WHILE);
+    assert!(!fixture.shown());
+}
+
+/// Browsers do not tell where the text cursor is before the first letter. What was tapped in the window in
+/// use is a text field all the same.
+fn tapped_text_field_without_a_cursor() {
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        fixture.tap_window(1);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.assert_types_text();
+        fixture.tap("Hide");
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+        fixture.tap("Keyboard");
+        fixture.wait(A_WHILE);
+        fixture.assert_types_text();
+        // Beside it, then into another one.
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "outlasts the text field");
+        fixture.tap_window(1);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.assert_types_text();
+
+        // The tap was not for a text field in another window.
+        fixture.go_to(2, None);
+        enter_field_without_a_cursor(&fixture, 2, "normal");
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+    }
+}
+
+/// A terminal says itself what it is.
+fn terminal_without_a_cursor_gets_keys_by_itself() {
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        enter_field_without_a_cursor(&fixture, 1, "terminal");
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "no keyboard, full screen: {fill}");
+        assert_eq!(fixture.rows(), 5);
+        assert_eq!(fixture.sent("a"), [text("a")]);
+    }
+}
+
+/// GTK 4 tells only of the corner of a popup that has the text field, without a size.
+fn popup_that_tells_only_its_corner_has_a_text_field() {
+    for fill in [false, true] {
+        let fixture = in_mode(fill);
+        fixture.open_popup(1);
+        let global = fixture.compositor();
+        global.set_text_input_toplevel(1);
+        global.set_text_input_active(true);
+        fixture.set_cursor(0.0, 250.0, 0.0);
+        fixture.wait(A_WHILE);
+        fixture.assert_types_text();
+    }
+}
+
 /// Between two text fields there is none for a moment, which is not to be seen.
 fn stays_from_one_text_field_to_the_next() {
     let fixture = Fixture::with_keyboard();
@@ -3992,6 +4108,17 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_opened_with_a_tap_is_closed_with_the_keyboard", menu_opened_with_a_tap_is_closed_with_the_keyboard),
     ("popup_that_leaves_the_screen_does_not_end_a_press", popup_that_leaves_the_screen_does_not_end_a_press),
     ("appears_for_a_text_field_and_goes_after_it", appears_for_a_text_field_and_goes_after_it),
+    (
+        "text_field_without_a_cursor_does_not_bring_the_keyboard",
+        text_field_without_a_cursor_does_not_bring_the_keyboard,
+    ),
+    (
+        "press_that_activates_a_window_is_no_tap_on_a_text_field",
+        press_that_activates_a_window_is_no_tap_on_a_text_field,
+    ),
+    ("tapped_text_field_without_a_cursor", tapped_text_field_without_a_cursor),
+    ("terminal_without_a_cursor_gets_keys_by_itself", terminal_without_a_cursor_gets_keys_by_itself),
+    ("popup_that_tells_only_its_corner_has_a_text_field", popup_that_tells_only_its_corner_has_a_text_field),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
     ("stays_away_with_an_input_method", stays_away_with_an_input_method),
     ("letters", letters),

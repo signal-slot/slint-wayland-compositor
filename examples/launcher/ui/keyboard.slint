@@ -226,7 +226,41 @@ export component Keyboard inherits Rectangle {
     out property <bool> available: (root.text-field || root.active-toplevel != 0) && !WaylandCompositor.input-method-connected;
 
     // The client has told about a text field, which can be the list of a combo box that is open.
-    property <bool> told: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected;
+    // Not one that never said where its text cursor is: SDL 2 tells of a text field in every program
+    // that does not turn that off, games too, whenever its window gets the keyboard. A terminal says
+    // itself what it is.
+    property <bool> told: WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected
+        && (root.has-cursor || root.cursor-in == WaylandCompositor.text-input-toplevel
+            || root.tapped-in == WaylandCompositor.text-input-toplevel || WaylandCompositor.text-input-purpose == "terminal");
+    // Browsers tell of no cursor before the first letter. A text field that comes after a press in a
+    // window that was in use before counts all the same: SDL 2 tells of its own when the window gets the
+    // keyboard, also when it does so by a press. This is the toplevel with such a text field.
+    property <int> tapped-in;
+    // The toplevel that was pressed last. Not if the press made it the active one: this runs after it.
+    property <int> pressed-in;
+    changed active-toplevel => {
+        root.pressed-in = 0;
+    }
+    // Also with a place alone: GTK 4 tells of the corner of a popup that has the text field.
+    property <bool> has-cursor: WaylandCompositor.text-input-active && root.knows-cursor();
+    // The toplevel whose text field told of its cursor. With text-input-v1 there is none for a moment
+    // when another text field is used.
+    property <int> cursor-in;
+    function note-cursor() {
+        if root.has-cursor {
+            root.cursor-in = WaylandCompositor.text-input-toplevel;
+        }
+    }
+    changed has-cursor => {
+        root.note-cursor();
+    }
+    property <bool> text-input-active: WaylandCompositor.text-input-active;
+    changed text-input-active => {
+        root.tapped-in = root.text-input-active ? root.pressed-in : 0;
+        if !root.text-input-active {
+            root.cursor-in = 0;
+        }
+    }
     // It is a text field and no such list. This comes and goes with the list while the text field stays
     // in use: what is to last as long as that does goes by `told`.
     //
@@ -456,6 +490,7 @@ export component Keyboard inherits Rectangle {
         Fingers.forget();
         root.window-pressed-last = true;
         root.typed-last = root.typed-last && root.popup-open;
+        root.pressed-in = toplevel;
         if root.put-away && toplevel == root.toplevel {
             root.follow-cursor();
             root.cursor-moves = 0;
@@ -556,6 +591,7 @@ export component Keyboard inherits Rectangle {
     }
     property <int> text-input-toplevel: WaylandCompositor.text-input-toplevel;
     changed text-input-toplevel => {
+        root.note-cursor();
         root.follow();
     }
     property <string> text-input-purpose: WaylandCompositor.text-input-purpose;

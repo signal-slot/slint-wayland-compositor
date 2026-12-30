@@ -359,6 +359,15 @@ impl Fixture {
         self.take()
     }
 
+    /// The same without any time going by, for a test to answer what is asked for at once like the compositor.
+    fn click_now(&self, label: &str) -> Vec<Call> {
+        let position = self.find(label).unwrap_or_else(|| panic!("no \"{label}\" is to be seen"));
+        self.take();
+        self.click_at(position);
+        self.run_callbacks();
+        self.calls.take()
+    }
+
     /// A position relative to the content of a toplevel, where the launcher told it is.
     fn at(&self, id: i32, x: f32, y: f32) -> LogicalPosition {
         let (left, top) = self.positions.borrow()[&id];
@@ -1283,6 +1292,93 @@ fn state_follows_the_decoration_in_full_screen_mode() {
     assert!(!toplevel.maximized && !toplevel.fullscreen, "{calls:?}");
 }
 
+/// Where a call is first among those that were made.
+fn place_of(calls: &[Call], call: Call) -> usize {
+    let place = calls.iter().position(|made| *made == call);
+    place.unwrap_or_else(|| panic!("no {call:?} in {calls:?}"))
+}
+
+/// The state and the size reach the client one after the other. mpv takes no notice of a size it was told
+/// already when it becomes full screen, and floats with a mixture of both sizes when it is told that it is not
+/// full screen anymore while it still has the size of that.
+fn client_is_never_told_to_float_with_the_size_of_filling() {
+    // The compositor tells the launcher of the states it asked for. Returns what it asks for then.
+    let answer = |fixture: &Fixture, calls: &[Call]| {
+        for call in calls {
+            fixture.change_now(1, |toplevel| match *call {
+                SetFullscreen(_, on) => toplevel.fullscreen = on,
+                SetMaximized(_, on) => toplevel.maximized = on,
+                _ => {}
+            });
+        }
+        fixture.calls.take()
+    };
+    // The client draws in the size it was asked for last.
+    let follow = |fixture: &Fixture, calls: &[Call]| {
+        let size = size_asked_for(calls, 1);
+        fixture.change_now(1, |toplevel| resize(toplevel, size));
+        fixture.settle();
+        assert_eq!(requests(fixture.take()), [], "asked again");
+    };
+    for decorated in [true, false] {
+        let fixture = Fixture::new(&[]);
+        fixture.open(WaylandToplevel { server_decorated: decorated, ..toplevel(1) });
+        fixture.activate(1);
+        let state = |on| if decorated { SetFullscreen(1, on) } else { SetMaximized(1, on) };
+        let assert_floats = |calls: &[Call]| {
+            assert!(place_of(calls, Resize(1, SIZE.0, SIZE.1)) < place_of(calls, state(false)), "{calls:?}");
+            let mut sizes = calls.iter().filter(|call| matches!(call, Resize(..)));
+            assert!(sizes.all(|size| *size == Resize(1, SIZE.0, SIZE.1)), "the size of the area again: {calls:?}");
+        };
+        for _ in 0..2 {
+            let mut calls = fixture.click_now("Full screen");
+            let size = calls.iter().position(|call| matches!(call, Resize(..)));
+            assert!(place_of(&calls, state(true)) < size.unwrap(), "{calls:?}");
+            calls.extend(answer(&fixture, &calls));
+            follow(&fixture, &calls);
+
+            let mut calls = fixture.click_now("Windows");
+            calls.extend(answer(&fixture, &calls));
+            assert_floats(&calls);
+            follow(&fixture, &calls);
+        }
+
+        // The client asks for it itself, and the launcher's button ends it.
+        let size = switch(&fixture, 1, Fill::Fullscreen, true);
+        fixture.change(1, |toplevel| resize(toplevel, size));
+        let mut calls = fixture.click_now("Restore");
+        calls.extend(answer(&fixture, &calls));
+        assert_floats(&calls);
+        follow(&fixture, &calls);
+    }
+}
+
+/// A window that is maximized on its own goes on filling the area when the mode ends.
+fn maximized_window_is_not_asked_to_float_when_the_mode_ends() {
+    let fixture = Fixture::new(&[1]);
+    fixture.change(1, |toplevel| toplevel.maximized = true);
+    fixture.click("Full screen");
+    let calls = fixture.click("Windows");
+    assert!(!calls.contains(&SetMaximized(1, false)), "{calls:?}");
+    assert!(!calls.contains(&Resize(1, SIZE.0, SIZE.1)), "{calls:?}");
+    // It is told that there are no tabs above it anymore.
+    let (width, height) = size_asked_for(&calls, 1);
+    assert_eq!(fixture.at(1, width, height), LogicalPosition::new(SCREEN.0, SCREEN.1));
+}
+
+/// A client that asks to fill the area again as soon as the launcher has ended that gets the size for it.
+/// The launcher may never see that the window floated.
+fn client_that_fills_the_area_again_at_once_gets_its_size() {
+    let fixture = Fixture::new(&[]);
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+    fixture.activate(1);
+    let filled = switch(&fixture, 1, Fill::Fullscreen, true);
+    fixture.settle();
+    let calls = fixture.click("Restore");
+    assert_eq!(size_asked_for(&calls, 1), filled, "{calls:?}");
+    assert_eq!(switch(&fixture, 1, Fill::Fullscreen, false), SIZE);
+}
+
 /// The layouts that count windows, and the id of the one in use, in pixels are no size limits of the
 /// launcher's window.
 fn windows_do_not_make_the_launcher_grow() {
@@ -1567,6 +1663,7 @@ fn old_window_is_covered_above_the_keyboard() {
     fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
     let global = fixture.ui.global::<WaylandCompositor>();
     global.set_text_input_toplevel(2);
+    global.set_text_input_height(20.0);
     global.set_text_input_active(true);
     fixture.run_callbacks();
     // The keyboard takes that long to appear.
@@ -1795,6 +1892,7 @@ fn tabs_are_back_for_a_text_field() {
     assert_eq!(fixture.find(&title(2)), None, "a tab is to be seen");
     let global = fixture.ui.global::<WaylandCompositor>();
     global.set_text_input_toplevel(2);
+    global.set_text_input_height(20.0);
     global.set_text_input_active(true);
     fixture.settle();
     assert!(fixture.find("Space").is_some() && fixture.find("Esc").is_none(), "not the keyboard for text fields");
@@ -3309,7 +3407,8 @@ fn restore_ends_filling() {
         drag_pointer(&fixture, fixture.at(1, 50.0, -24.0), LogicalPosition::new(900.0, 500.0));
         // Neither does a client that asks to be moved.
         move_window(&fixture, 1, LogicalPosition::new(600.0, 300.0));
-        assert_eq!(requests(fixture.click("Restore")), [SetFullscreen(1, false), SetMaximized(1, false)]);
+        let expected = [Resize(1, SIZE.0, SIZE.1), SetFullscreen(1, false), SetMaximized(1, false)];
+        assert_eq!(requests(fixture.click_now("Restore")), expected);
         assert_eq!(switch(&fixture, 1, fill, false), SIZE);
         fixture.settle();
         assert_eq!(fixture.at(1, 0.0, 0.0), floating);
@@ -3517,6 +3616,12 @@ const TESTS: &[(&str, fn())] = &[
         "client_that_was_maximized_stays_so_after_full_screen_mode",
         client_that_was_maximized_stays_so_after_full_screen_mode,
     ),
+    ("client_is_never_told_to_float_with_the_size_of_filling", client_is_never_told_to_float_with_the_size_of_filling),
+    (
+        "maximized_window_is_not_asked_to_float_when_the_mode_ends",
+        maximized_window_is_not_asked_to_float_when_the_mode_ends,
+    ),
+    ("client_that_fills_the_area_again_at_once_gets_its_size", client_that_fills_the_area_again_at_once_gets_its_size),
     ("state_follows_the_decoration_in_full_screen_mode", state_follows_the_decoration_in_full_screen_mode),
     ("windows_do_not_make_the_launcher_grow", windows_do_not_make_the_launcher_grow),
     ("minimized_window_is_hidden", minimized_window_is_hidden),
