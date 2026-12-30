@@ -39,7 +39,7 @@ use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     add_pre_commit_hook, get_children, get_parent, get_role, is_sync_subsurface, send_surface_state, with_states,
     with_surface_tree_upward, Cacheable, CompositorClientState, CompositorHandler, CompositorState, RectangleKind,
-    SurfaceAttributes, SurfaceData, TraversalAction, SUBSURFACE_ROLE,
+    SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{
@@ -1224,7 +1224,11 @@ impl State {
     /// it is converted only later, but the size is needed with the commit (`keep_size()`). One that
     /// waits for its texture counts from the start, or the window would change its size again with
     /// the next frame, but not if the buffer before was not shown: this one may well not be, either.
+    /// One that no commit of its parent has placed yet does not count, whatever it has.
     fn counts(&self, surface: &WlSurface, states: &SurfaceData) -> bool {
+        if !uncommitted::is_placed(states) {
+            return false;
+        }
         let id = surface.id();
         if !self.committed.1.contains(&id) {
             return self.waits_for_texture(surface) || self.images.contains_key(&id);
@@ -1286,11 +1290,13 @@ impl State {
         self.removed_from.insert(client);
     }
 
-    /// Lets go of the copies of what a surface shows, and of those of its subsurfaces, as it was taken
-    /// out of its window. smithay applies no commit of such a surface, so its client could not free
-    /// them by taking the content away. If it gets a parent again, they are made anew with the commit
-    /// of that. The surface keeps its buffer, and so a texture that is shown without a copy stays: the
-    /// content of a driver's buffer that is destroyed could not be had again.
+    /// Lets go of what a surface and its subsurfaces show, as it was taken out of its window, or got
+    /// a parent that has not committed yet: a surface without a role can have content already. It is
+    /// not to be shown before a parent commits, and gets its image anew then.
+    /// smithay applies no commit of such a surface, so its client could not free what the image takes
+    /// by taking the content away. The surface keeps its buffer, and so the texture of one on the GPU
+    /// stays (`gpu_buffers`): the UI may still have it, and the content of a driver's buffer that is
+    /// destroyed could not be had again.
     ///
     /// This is called while the objects of a client are destroyed: nothing can be sent to it.
     pub fn taken_out(&mut self, surface: &WlSurface) {
@@ -1298,12 +1304,12 @@ impl State {
         while let Some(surface) = below.pop() {
             below.extend(get_children(&surface));
             let id = surface.id();
-            let was_shm = self.shm_memory.remove(&surface);
-            self.shm_freed |= was_shm;
-            if was_shm || self.images.get(&id).is_some_and(|(source, _)| source.drawn.is_some()) {
-                self.images.remove(&id);
-                self.forget_unused_copies(&id);
-            }
+            self.shm_freed |= self.shm_memory.remove(&surface);
+            // It can be that of a buffer before the one the surface has now, which is kept for nobody
+            // else if its client has destroyed it.
+            let on_gpu = self.images.remove(&id).is_some_and(|(source, _)| source.gpu.is_some());
+            self.needs_redraw |= on_gpu && !self.dead_buffers.is_empty();
+            self.forget_unused_copies(&id);
         }
     }
 
@@ -2288,8 +2294,8 @@ impl State {
         due
     }
 
-    /// Has a buffer on the GPU whose picture is held back stay until that is drawn, also if its client
-    /// destroys it before.
+    /// Has a buffer on the GPU whose picture is held back, or whose surface is not to be shown yet,
+    /// stay until that is drawn, also if its client destroys it before.
     fn keep_held_buffer(&mut self, surface: &WlSurface) {
         let Some(importer) = &self.importer else { return };
         let content = with_renderer_surface_state(surface, |data| {
@@ -2339,8 +2345,11 @@ impl State {
 
     /// Converts the buffer of a surface into its image, unless that is what it shows.
     fn update_image(&mut self, surface: &WlSurface) {
-        // Nobody sees it, and what it takes could not be freed, see `taken_out()`.
-        if is_taken_out(surface) {
+        // Nobody is to see it, and what it takes could not always be freed, see `taken_out()`. The
+        // commit of the parent that places it comes back here. A buffer on the GPU has to last until
+        // then.
+        if !uncommitted::is_shown_in_root(surface) {
+            self.keep_held_buffer(surface);
             return;
         }
         let was_shown = self.images.contains_key(&surface.id());
@@ -4751,11 +4760,6 @@ fn root_surface(surface: &WlSurface) -> WlSurface {
         root = parent;
     }
     root
-}
-
-/// Whether a surface, or one it is a subsurface of, was a subsurface and has no parent anymore.
-fn is_taken_out(surface: &WlSurface) -> bool {
-    get_role(&root_surface(surface)) == Some(SUBSURFACE_ROLE)
 }
 
 impl State {

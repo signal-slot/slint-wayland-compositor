@@ -506,6 +506,24 @@ pub fn subsurfaces_are_restacked_with_the_commit_that_waits() {
     }
 }
 
+/// A new one is not shown before the commit that knows it had its turn.
+pub fn new_subsurface_is_shown_with_the_commit_that_waits() {
+    let (fixture, client, window) = window();
+    let told = record(&fixture, |t| (t.width as i32, t.views.len()));
+    fixture.run_at_once(&client, move |state, qh| {
+        window.draw(state, qh, 101);
+        window.draw(state, qh, 102);
+        let (surface, role) = state.subsurface_in(qh, &window.surface, (0, 0));
+        role.set_desync();
+        attach(state, qh, &surface, 10);
+        surface.commit();
+        window.draw(state, qh, 103);
+    });
+    fixture.wait("the last commit", || told.borrow().last().is_some_and(|(_, (width, _))| *width == 103));
+    fixture.settle();
+    assert_eq!(values(&told), [(101, 1), (102, 1), (103, 2)]);
+}
+
 /// Damage counts from the commit before, also of those that waited.
 pub fn damage_of_commits_that_waited() {
     let (fixture, client, queue) = window();

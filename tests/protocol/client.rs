@@ -833,6 +833,12 @@ impl State {
         self.inhibitors.push(manager.create_inhibitor(surface, qh, ()));
     }
 
+    /// The same for any surface.
+    pub fn inhibit_idle_from(&mut self, qh: &QueueHandle<Self>, surface: &wl_surface::WlSurface) {
+        let manager = self.idle_manager.as_ref().expect("zwp_idle_inhibit_manager_v1");
+        self.inhibitors.push(manager.create_inhibitor(surface, qh, ()));
+    }
+
     /// Destroys the idle inhibitor made last.
     pub fn destroy_idle_inhibitor(&mut self) {
         self.inhibitors.pop().expect("an idle inhibitor").destroy();

@@ -269,6 +269,9 @@ impl Dispatch<WlSubcompositor, ()> for State {
         if let Some((surface, id)) = added {
             if let Ok(subsurface) = WlSubsurface::from_id(display, id) {
                 note_role(&surface, &subsurface);
+                // It may have had content before, which is not to be shown nor to take anything until
+                // its parent commits. No window had it, so none has to be measured or told.
+                state.taken_out(&surface);
             }
         }
     }
