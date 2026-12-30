@@ -17,6 +17,10 @@ Entry 15, the one of smithay, was added on 2026-12-30, with the same rustc and L
 with smithay 0.7.0 and the same Wayland crates, and with the `master` of smithay that it names. Line
 numbers in smithay are of 0.7.0 unless another is named.
 
+Entry 16, one of Slint, was added on 2026-12-30 as well, with the same Slint, rustc and Linux. For it
+"1.19.1" is still the newest release and "master" is `69d3b9a4a7` (2026-12-30). The board figures in
+it are from a session of that day and were not measured again.
+
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
 Their entries here have facts and programs only: **write the text yourself**, and do not paste what
@@ -50,6 +54,7 @@ others.
 | 13 | Slint | Qt backend: `Window` tells a logical size and scale 1 | low (Qt backend) |
 | 14 | Slint | Qt backend: a `FocusScope` does not get letters composed with dead keys | low (Qt backend) |
 | 15 | smithay | A client with many surfaces leaves slowly, more so when others have many | low to medium (partly worked around) |
+| 16 | Slint | Skia keeps textures of images that are gone, up to 256 MiB | low to medium (memory, small boards) |
 
 ## 1. wayland-rs: panic over a client of another PID namespace
 
@@ -1530,3 +1535,171 @@ Nothing is done about the lists of toplevels and popups.
 **Importance: low to medium.** It takes thousands of surfaces to notice, and it delays the other
 clients without ending anything. With the workaround, mostly a client that spaces its ids on purpose
 still gets a long stall.
+
+## 16. Slint: the Skia renderer keeps textures of images that are gone, up to 256 MiB
+
+**Versions.** 1.19.0, 1.19.1 and master; run with 1.19.0 only (skia-safe 0.157.0, which all three
+name). This belongs to [slint#13834](https://github.com/slint-ui/slint/issues/13834), see "Known
+upstream?": post it as a comment there, not as a new issue.
+
+**What happens.** A program that shows images of ever new sizes one after the other keeps the textures
+of those that are gone in Skia's resource cache until that reaches its limit, 256 MiB by default. It
+is bounded, not a leak, but it is not given back. A Wayland compositor does this with the windows of
+its clients.
+
+**Measured on a board** (Raspberry Pi 5, V3D, Mesa 26.2.2, Slint 1.19.0, Skia on OpenGL, linuxkms at
+1920x1080, a compositor written with Slint; a session on 2026-12-30, not repeated for this text):
+
+- After 150 clients in turn with windows of random sizes, half in shared memory and half in dmabufs,
+  the process had 294 MB of GPU memory, and it levelled off at about 330 MB after 200 to 400 clients.
+  With dmabufs only, which are borrowed textures, it had 77 MB.
+- A build that logs the cache printed `bytes 268244400 purgeable 255686744 limit 268435456`: nearly
+  all of it could have been freed.
+- In a test build that calls `gr_context.perform_deferred_cleanup(Duration::from_secs(5), None)`
+  before `swap_buffers` in `opengl_surface.rs`, the same work stayed at 119 to 128 MB.
+
+**Run on a desktop** (virtual machine, 8 cores, Xvfb, Mesa 25.2.8's software rasterizer, no GPU). The
+rasterizer keeps textures in the memory of the process, so `RssAnon` shows them. This is not GPU
+memory.
+
+**Program** (`slint = { version = "=1.19.0", default-features = false, features = ["std",
+"compat-1-2", "backend-winit-x11", "renderer-skia-opengl"] }`):
+
+```rust
+//! Shows images made from pixel data, a new size every 100 ms for 20 s, then one size for 15 s,
+//! and prints the process's anonymous memory every 5 s.
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+
+slint::slint! {
+    #[edition = "1.19"]
+    export component App inherits Window {
+        width: 1280px;
+        height: 800px;
+        in property <image> picture;
+        Image {
+            x: 0;
+            y: 0;
+            width: self.source.width * 1px;
+            height: self.source.height * 1px;
+            source: root.picture;
+        }
+    }
+}
+
+fn picture(width: u32, height: u32, shade: u8) -> Image {
+    let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    buffer.make_mut_slice().fill(Rgba8Pixel::new(shade, 128, 128, 255));
+    Image::from_rgba8(buffer)
+}
+
+fn rss_mib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|line| line.starts_with("RssAnon:")).unwrap();
+    line.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap() / 1024
+}
+
+fn main() {
+    let app = App::new().unwrap();
+    let weak = app.as_weak();
+    let (mut step, mut random) = (0u32, 1u32);
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(100), move || {
+        let app = weak.unwrap();
+        let mut next = |from: u32, to: u32| {
+            random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            from + (random >> 16) % (to - from)
+        };
+        if step % 50 == 0 {
+            println!("after {:2} s: RssAnon {} MiB", step / 10, rss_mib());
+        }
+        match step {
+            0..200 => app.set_picture(picture(next(400, 1200), next(300, 800), step as u8)),
+            200..350 => app.set_picture(picture(800, 550, step as u8)),
+            _ => slint::quit_event_loop().unwrap(),
+        }
+        step += 1;
+    });
+    app.run().unwrap();
+}
+```
+
+```sh
+Xvfb :97 -screen 0 1280x800x24 &
+export DISPLAY=:97; unset WAYLAND_DISPLAY
+SLINT_BACKEND=winit-skia-opengl ./skia-cache
+```
+
+It printed (a second run was within 4 MiB at every line):
+
+```text
+after  0 s: RssAnon 28 MiB
+after  5 s: RssAnon 131 MiB
+after 10 s: RssAnon 222 MiB
+after 15 s: RssAnon 306 MiB
+after 20 s: RssAnon 319 MiB
+after 25 s: RssAnon 319 MiB
+after 30 s: RssAnon 319 MiB
+after 35 s: RssAnon 319 MiB
+```
+
+A scratch copy of the 1.19.0 renderer then printed `resource_cache_usage()`, the purgeable bytes and
+the limit every 50 frames, and made the call of the change below, or none, before `swap_buffers`. One
+run of the program each:
+
+| Call | Cache at the end of the new sizes (20 s) | at the end (35 s) | `RssAnon` at the end |
+|---|---|---|---|
+| none | 267049172 | 267197668 (263101668 purgeable) | 316 MiB |
+| `None` (all resources) | 94635796 | 7648768 | 82 MiB |
+| `ScratchResourcesOnly` | 94635796 | 7648768 | 84 MiB |
+
+The limit printed was 268435456.
+
+**Cause** (read in the source). No Skia surface ever asks Skia to drop what has not been used for a
+while, or sets the cache's limit: there is no call of `perform_deferred_cleanup`,
+`purge_unlocked_resources` or `set_resource_cache_limit` in `internal/renderers/skia/`, in 1.19.0,
+1.19.1 or master. So Skia's default applies (`kDefaultMaxSize`, 256 MiB, `GrResourceCache.h` of
+Skia's `chrome/m157`), and Skia purges only to stay within it.
+
+- OpenGL: `render()` in `opengl_surface.rs` draws and calls `swap_buffers` (line 148; the same line in
+  1.19.1 and master). The context is made in line 294 with no limit set.
+- Vulkan, Metal and Direct3D 12 go through wgpu and have the same question (read only, none was
+  run): `wgpu_29_surface.rs:464` and `wgpu_30_surface.rs:491` call `flush_and_submit` and no cleanup
+  (the same lines in 1.19.1; master has `wgpu_30_surface.rs:524` and `wgpu_31_surface.rs:489`).
+  `wgpu_renderer.rs`, which draws into a texture of the application, has no cleanup either.
+- The software surface has no such context.
+- The one call that frees anything is `free_gpu_resources()`, which the winit backend uses on iOS
+  when a window is shown again (`renderer/skia.rs:205`) and the Android backend when memory is low.
+  `slint` has no API for an application to do the same.
+
+**Possible change.** In each of these `render()` functions, before `swap_buffers` or after
+`flush_and_submit`:
+
+```rust
+gr_context.perform_deferred_cleanup(std::time::Duration::from_secs(5), None);
+```
+
+The signature fits skia-safe 0.157.0: `perform_deferred_cleanup(&mut self, not_used: Duration, opts:
+impl Into<Option<PurgeResourceOptions>>)`, where `None` means all resources. It compiled and ran in
+the OpenGL surface; the wgpu surfaces were not compiled with it.
+
+- **Drawback:** an image that comes back after more than the 5 s has to be uploaded again.
+- `Some(skia_safe::gpu::PurgeResourceOptions::ScratchResourcesOnly)` in place of `None` is documented
+  by Skia to leave unlocked resources "with persistent data", such as the textures of images that
+  still exist, so it should avoid that drawback. It freed as much in the runs above. The uploads were
+  not counted, and it was not run on the board.
+- The call runs only when a frame is rendered: a window that then stays still keeps what it had.
+- Its cost per frame was not measured.
+
+**Known upstream?** Yes, in part: [#13834](https://github.com/slint-ui/slint/issues/13834), open, is
+about layers for `opacity` that stay in the same cache up to the same limit. A maintainer wrote there
+on 2026-10-13: "We're indeed missing handling for Skia's resource cache, purging it as needed or
+setting limits (or both)." [PR #14307](https://github.com/slint-ui/slint/pull/14307), an open draft,
+makes those layers smaller and, going by a summary of its page, changes nothing about the cache. No
+issue about images in the cache, and no pull request that purges or limits it, was found in Slint's
+issues and pull requests (searched by keywords on 2026-12-30).
+
+**This crate.** The board figures are of `examples/launcher` at commit `80cd6ed` on
+`linuxkms-skia-opengl`. The launcher and `examples/minimal` are what is affected with Skia; the crate
+does nothing about it and cannot, as it has no access to Skia's context.
+
+**Importance: low to medium.** Nothing fails, but up to 256 MiB matters on a board with 1 or 2 GB.
