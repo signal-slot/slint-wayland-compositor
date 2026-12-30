@@ -262,6 +262,28 @@ fn a_reduced_picture_is_drawn_as_small_as_it_is_shown() {
     }
 }
 
+/// The compositor is not told how large the UI shows a surface, so an item that is enlarged gets no
+/// more detail than this. RGB has no copy to lose any in.
+#[test]
+fn a_copy_for_a_surface_smaller_than_its_buffer_has_the_size_of_the_surface() {
+    let Some(mut f) = Fixture::new() else { return };
+    let picture = picture(1);
+    let video = f.nv12_buffer(&picture);
+    let rgb = f.buffer(1, false);
+    let show = |f: &mut Fixture, buffer: &WlBuffer| {
+        f.commit(|attributes, viewport| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+            viewport.dst = Some((4, 3).into());
+        });
+        f.frame();
+    };
+    show(&mut f, &video);
+    f.assert_shows_nv12(&picture, Part::whole(SIZE), upright(), (4, 3));
+    show(&mut f, &rgb);
+    let (_, image) = &f.state.images[&f.surface.id()];
+    assert_eq!((image.size().width, image.size().height), SIZE);
+}
+
 #[test]
 fn a_paused_video_is_drawn_again_for_a_new_size() {
     let Some(mut f) = Fixture::new() else { return };

@@ -287,8 +287,10 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   `wl_surface.set_buffer_transform`, is shown upright.
 - For buffers on the GPU, such a part or transform takes a copy on the GPU: up to two textures of the
   size of what is shown for each such surface, which count towards `set_gpu_memory_limit()`. Those of
-  video in NV12 are drawn no larger than they are on the output, but count with the size of the part of
-  the buffer that is shown. On the
+  video in NV12 are drawn no larger than their surface is on the output (its size times the output scale),
+  but count with the size of the part of the buffer that is shown. A user interface that enlarges such a
+  video, as with `transform-scale`, therefore gets no more detail than that; RGB buffers and NV12 in
+  shared memory are not affected. On the
   Raspberry Pi 5 (V3D 7.1) cropped and turned dmabufs were right with the launcher on Skia and on
   FemtoVG, at 60 fps for a 1920x1080 picture, the copy taking about 2.2 ms of GPU time per frame
   (2026-12-25, commit ba9950e, Slint 1.19.0). They were right on the reTerminal (V3D 4.2) and, with
