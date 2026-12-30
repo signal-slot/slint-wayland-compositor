@@ -1141,6 +1141,15 @@ export component ShellSurfaceItem {
 
         pointer-event(event) => {
             root.release-modifiers(event.modifiers);
+            // When a gesture of two fingers ends in a ScaleRotateGestureHandler of the application,
+            // Slint moves the pointer to between them, like a mouse. The client has the press of the
+            // first finger, which would be dragged there and released. A real mouse does not move
+            // the pointer either while a press is held back, which is not for long.
+            if event.kind == PointerEventKind.move && event.touch-finger-id == 0 && HeldPress.toplevel != 0 && HeldPress.finger != 0 {
+                // Or what the wheel did before would go out with a move long after.
+                root.scroll-waits = false;
+                return;
+            }
             // Before anything that can open or close a menu. There is no position when the
             // events are cancelled.
             if event.kind != PointerEventKind.cancel {

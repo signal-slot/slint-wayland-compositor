@@ -425,9 +425,14 @@ fn move_to(ui: &TestWindow, (x, y): (f32, f32)) {
 }
 
 /// What the only finger does.
-fn touch(ui: &TestWindow, phase: TouchPhase, (x, y): (f32, f32)) {
+fn touch(ui: &TestWindow, phase: TouchPhase, position: (f32, f32)) {
+    touch_with(ui, 0, phase, position);
+}
+
+/// What one of several fingers does.
+fn touch_with(ui: &TestWindow, id: i32, phase: TouchPhase, (x, y): (f32, f32)) {
     ui.window().dispatch_event(WindowEvent::internal(InternalEvent::Touch {
-        id: 0,
+        id,
         position: LogicalPoint::new(x, y),
         phase,
         event_time: None,
@@ -547,6 +552,25 @@ fn finger_brings_up_no_mouse() {
     assert_eq!(motions.get(), 0, "a mouse was made up after the finger");
 }
 
+/// Neither does a gesture of two fingers that is cancelled, in an application with a handler for
+/// those: the client is over the middle between them and would name another cursor there.
+fn gesture_brings_up_no_mouse() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    ui.set_gestures(true);
+    let motions = count_mouse_motions();
+    touch(&ui, TouchPhase::Started, TEXT);
+    wait("the name", || ui.global::<WaylandCompositor>().get_cursor_name() == "text");
+    let beside = (TEXT.0 + 270.0, TEXT.1);
+    touch_with(&ui, 1, TouchPhase::Started, beside);
+    touch_with(&ui, 1, TouchPhase::Moved, (beside.0 + 20.0, beside.1));
+    touch_with(&ui, 1, TouchPhase::Cancelled, (beside.0 + 20.0, beside.1));
+    wait("the end of the press", || client.heard.lock().unwrap().contains(&Heard::Leave));
+    run_event_loop_for(Duration::from_millis(100));
+    assert_eq!(motions.get(), 0, "a mouse was made up after the gesture");
+}
+
 /// With both a mouse and a touch screen, what was used last counts.
 fn mouse_after_a_finger() {
     let compositor = Compositor::new().unwrap();
@@ -630,6 +654,7 @@ const TESTS: &[(&str, fn())] = &[
     ("cursor_follows_while_a_button_is_down", cursor_follows_while_a_button_is_down),
     ("alternating_client_comes_to_rest", alternating_client_comes_to_rest),
     ("finger_brings_up_no_mouse", finger_brings_up_no_mouse),
+    ("gesture_brings_up_no_mouse", gesture_brings_up_no_mouse),
     ("mouse_after_a_finger", mouse_after_a_finger),
     ("only_the_window_bound_last_is_moved_in", only_the_window_bound_last_is_moved_in),
     ("window_that_moves_under_the_pointer", resting_pointer::window_that_moves_under_the_pointer),

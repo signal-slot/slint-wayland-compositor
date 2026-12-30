@@ -34,6 +34,8 @@
 //!   that reaches out of its window to the top left (`World::pointer_moved()`).
 //! - A press that is held back when yet another finger lands is held anew: another tap whose finger
 //!   has the same number can then go on with it, wherever it is (`World::held_again`).
+//! - A mouse that moves or scrolls while a press is held back is ignored, as the item cannot tell it
+//!   from the end of a gesture of two fingers. The mouse here waits until the press is given up.
 //! - An item that is wholly off the screen loses the focus.
 //! - A modifier that is held while the keyboard moves on without a click is not told to the next
 //!   client.
@@ -1220,6 +1222,9 @@ impl Fixture {
 
     fn perform(&mut self, op: &Op) {
         let no_touch = self.touches.down.is_empty();
+        if matches!(op, Op::Move(..) | Op::Wheel(..)) && no_touch && self.world.borrow().holds_back {
+            self.elapse(600);
+        }
         match *op {
             Op::Move(x, y) if no_touch => {
                 self.mouse = (x, y);
@@ -1344,7 +1349,8 @@ impl Fixture {
             if world.holds_back && world.grab.is_none() && self.buttons.is_empty() && !world.buttons.is_empty() {
                 world.broken("button stays down", format!("{:?}, {time} ms after a second finger", world.buttons));
             }
-            world.holds_back = self.touches.pair.is_some();
+            // Without a toplevel there is no item whose timer would give up a press.
+            world.holds_back = self.touches.pair.is_some() || world.holds_back && world.windows.is_empty();
         }
     }
 
