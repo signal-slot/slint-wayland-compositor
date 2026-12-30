@@ -234,26 +234,62 @@ impl Process {
     /// How long the program has to clean up behind itself.
     const GRACE: Duration = Duration::from_secs(1);
 
-    /// Ends this process, and no other that has its id by now.
+    /// Ends this process and, if `all`, every one that has the mark of its start: a script and
+    /// what it started. No other process that has one of their ids by now.
     ///
     /// SIGTERM comes first: programs that wait for it remove their temporary files and locks, and
     /// for the others it is as good. One that is stopped or hangs in what it does about the
     /// signal, as the driver of the STM32MP257F-DK can, is left to SIGKILL.
-    fn end(self) -> std::io::Result<()> {
-        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
-        let Some(pid) = Pid::from_raw(self.pid as i32) else { return Ok(()) };
-        // Stands for whichever process has the id now, also after that is gone. So what is found
-        // out about the id from here on is true for the signals.
-        let process = pidfd_open(pid, PidfdFlags::empty())?;
-        if !self.is_running() {
-            return Ok(());
-        }
-        pidfd_send_signal(&process, Signal::TERM)?;
+    fn end(self, all: bool) -> std::io::Result<()> {
+        let result = self.signal(all, rustix::process::Signal::TERM);
         slint::Timer::single_shot(Self::GRACE, move || {
-            // Fails if it is gone, as it should be.
-            let _ = pidfd_send_signal(&process, Signal::KILL);
+            // Looked for anew: a script may have started something meanwhile. What has gone, as it
+            // should have, is not found.
+            if let Err(error) = self.signal(all, rustix::process::Signal::KILL) {
+                eprintln!("launcher: cannot end process {}: {error}", self.pid);
+            }
         });
-        Ok(())
+        result
+    }
+
+    /// When `pid` was started, if it is one to be ended: this process, or with `all` one that has
+    /// the mark of its start. Never the launcher.
+    fn to_be_ended(self, pid: u32, all: bool) -> Option<u64> {
+        let started = started_at(pid)?;
+        let this = pid == self.pid && self.started_at == Some(started);
+        (pid != std::process::id() && (this || all && self.began(pid))).then_some(started)
+    }
+
+    /// Sends the signal to what `end()` is to end. Goes on after a process that cannot be sent it,
+    /// and returns the first such error.
+    fn signal(self, all: bool, signal: rustix::process::Signal) -> std::io::Result<()> {
+        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags};
+        let pids: Vec<u32> = if all {
+            let processes = std::fs::read_dir("/proc")?.flatten();
+            processes.filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect()
+        } else {
+            vec![self.pid]
+        };
+        let mut result = Ok(());
+        for pid in pids {
+            let Some(started) = self.to_be_ended(pid, all) else { continue };
+            let Some(id) = Pid::from_raw(pid as i32) else { continue };
+            // Stands for whichever process has the id now, also after that is gone. So what is
+            // found out about the id from here on is true for the signal.
+            let sent = pidfd_open(id, PidfdFlags::empty()).and_then(|process| {
+                if self.to_be_ended(pid, all) != Some(started) {
+                    return Ok(());
+                }
+                pidfd_send_signal(&process, signal)
+            });
+            if let Err(error) = sent {
+                // It may have ended just now.
+                if error != rustix::io::Errno::SRCH && result.is_ok() {
+                    result = Err(error.into());
+                }
+            }
+        }
+        result
     }
 }
 
@@ -269,10 +305,15 @@ impl Started {
         started.push((title, process));
     }
 
-    /// The demo that has this window by itself. Not one whose script or terminal started the
-    /// program of the window.
-    fn find(&self, toplevel: &WaylandToplevel) -> Option<(&'static str, Process)> {
-        let has_window = |process: Process| process.pid == toplevel.pid as u32 && process.is_running();
+    /// The demo this window is one of, as `Process::windows()` tells: by its own process, or by
+    /// the mark of its start if that has no window, like a script. So not by what was started in
+    /// a terminal that has a window.
+    fn find(
+        &self,
+        toplevel: &WaylandToplevel,
+        toplevels: &impl Model<Data = WaylandToplevel>,
+    ) -> Option<(&'static str, Process)> {
+        let has_window = |process: Process| process.windows(toplevels).contains(&toplevel.id);
         self.0.borrow().iter().copied().find(|&(_, process)| has_window(process))
     }
 
@@ -287,14 +328,33 @@ impl Started {
     }
 }
 
-impl closing::Programs for Rc<Started> {
+/// The demos, as programs that can be ended.
+struct Demos {
+    started: Rc<Started>,
+    /// For its windows, which tell what is a demo's.
+    ui: slint::Weak<LauncherWindow>,
+}
+
+impl Demos {
+    fn find(&self, toplevel: &WaylandToplevel) -> Option<(&'static str, Process)> {
+        let toplevels = self.ui.upgrade()?.global::<WaylandCompositor>().get_toplevels();
+        self.started.find(toplevel, &toplevels)
+    }
+}
+
+impl closing::Programs for Demos {
     fn name(&self, toplevel: &WaylandToplevel) -> Option<slint::SharedString> {
         self.find(toplevel).map(|(title, _)| title.into())
     }
 
+    /// Of a window of the process that was started, ends that process alone. What it started is
+    /// left to it: a terminal hangs up on its shell as it goes, and programs with windows of their
+    /// own, which the question did not name, stay. A window of another process of the start means
+    /// that the start is a script, or what one left, and all of it is ended.
     fn end(&self, toplevel: &WaylandToplevel) {
         let Some((title, process)) = self.find(toplevel) else { return };
-        if let Err(error) = process.end() {
+        let own = toplevel.pid as u32 == process.pid && process.is_running();
+        if let Err(error) = process.end(!own) {
             eprintln!("launcher: cannot end {title}: {error}");
         }
     }
@@ -699,7 +759,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let starting_input_method = starting.clone();
     let started = Rc::new(Started::default());
     let closer = compositor.clone();
-    closing::Closing::connect(&ui, started.clone(), move |id| closer.close(id as u32));
+    let programs = Demos { started: started.clone(), ui: ui.as_weak() };
+    closing::Closing::connect(&ui, programs, move |id| closer.close(id as u32));
     let titles: Vec<&'static str> = installed.iter().map(|(entry, _)| entry.title).collect();
     let (demos, weak) = (started.clone(), ui.as_weak());
     launcher.on_close_demo(move |index| {
@@ -1017,6 +1078,7 @@ mod tests {
         a_tap_on_a_demo_that_runs_or_starts_starts_no_other(&compositor);
         a_demo_that_a_script_starts_is_told_apart_by_what_it_inherits(&compositor);
         a_program_that_is_stopped_is_ended_and_no_other();
+        all_of_a_script_is_ended_and_of_a_terminal_only_itself();
     }
 
     /// Whether the child ends within the time.
@@ -1041,7 +1103,7 @@ mod tests {
         let successor = Process { started_at: process(&other).started_at.map(|time| time - 1), ..process(&other) };
 
         for process in [process(&running), process(&stopped), successor] {
-            process.end().unwrap();
+            process.end(false).unwrap();
         }
         let by_sigterm = [ends(&mut running, Duration::from_secs(5)), ends(&mut stopped, Duration::from_millis(100))];
         i_slint_backend_testing::mock_elapsed_time(Process::GRACE);
@@ -1054,23 +1116,146 @@ mod tests {
         assert_eq!((by_sigterm, by_sigkill, other_ended), ([true, false], true, false));
     }
 
-    /// Only the process itself, as long as it is the one that was started, has a window that puts it in question.
-    #[test]
-    fn the_program_of_a_window_is_the_process_that_was_started() {
+    /// Kills what is left when a test is over, also when it failed.
+    struct Leftovers(Vec<Process>);
+
+    impl Drop for Leftovers {
+        fn drop(&mut self) {
+            for process in &self.0 {
+                let _ = process.signal(true, rustix::process::Signal::KILL);
+            }
+        }
+    }
+
+    /// The processes that run `sleep` and have the mark of this start, once there are as many.
+    fn sleepers(start: Process, count: usize) -> Vec<Process> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let found: Vec<Process> = std::fs::read_dir("/proc")
+                .unwrap()
+                .flatten()
+                .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+                .filter(|&pid| {
+                    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name == "sleep\n")
+                        && start.began(pid)
+                })
+                .map(|pid| Process::new(pid, start.start))
+                .collect();
+            if found.len() == count || Instant::now() >= deadline {
+                assert_eq!(found.len(), count, "start {}", start.start);
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Whether the process ends soon. Somebody else may have to reap it, which does not count.
+    fn is_gone(process: Process) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !process.is_running()
+    }
+
+    /// The window in question is that of a program that is stopped. A script that waits for it,
+    /// or has ended, goes with it, and so does what the script starts meanwhile. A program with a
+    /// window of its own that started another goes alone. Processes without the mark of the start
+    /// stay.
+    fn all_of_a_script_is_ended_and_of_a_terminal_only_itself() {
         use closing::Programs;
+        // The script, how many programs it starts, and whether it has ended then.
+        let scripts = [
+            ("waits", "sleep 60 & wait", 1, false),
+            ("ends", "sleep 60 >/dev/null &", 1, true),
+            ("starts another", "trap 'sleep 60 & wait' TERM; sleep 60 & wait", 1, false),
+            ("terminal", "sleep 60 & wait", 1, false),
+        ];
+        for (start, (name, script, count, ends)) in (200..).zip(scripts) {
+            let spawn = |mark: &str| std::process::Command::new("env").args([mark, "sh", "-c", script]).spawn();
+            let mut shell = spawn(&mark(start)).unwrap();
+            let process = Process::new(shell.id(), start);
+            let _leftovers = Leftovers(vec![process]);
+            let program = sleepers(process, count)[0];
+            if ends {
+                shell.wait().unwrap();
+            }
+            // Without a mark, and of another start.
+            let mut unmarked = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+            let mut other = std::process::Command::new("env").args([&mark(start + 50), "sleep", "60"]).spawn().unwrap();
+            std::process::Command::new("kill").args(["-STOP", &program.pid.to_string()]).status().unwrap();
+
+            let (ui, toplevels) = launcher_with_toplevels();
+            let window = |id, pid: u32| WaylandToplevel { id, pid: pid as i32, ..Default::default() };
+            let terminal = name == "terminal";
+            if terminal {
+                toplevels.push(window(1, shell.id()));
+            }
+            toplevels.push(window(2, program.pid));
+            toplevels.push(window(3, unmarked.id()));
+            let started = Rc::new(Started::default());
+            started.add("Puzzle", process);
+            let demos = Demos { started, ui: ui.as_weak() };
+            let names: Vec<_> = toplevels.iter().map(|toplevel| demos.name(&toplevel)).collect();
+            // The window the user was asked about: that of the terminal, or of the program.
+            demos.end(&toplevels.row_data(0).unwrap());
+            // Whoever is to answer SIGTERM has done so.
+            let by_sigterm = terminal || ends || is_gone(process) || name == "starts another";
+            let later = (name == "starts another").then(|| sleepers(process, 2));
+            i_slint_backend_testing::mock_elapsed_time(Process::GRACE);
+
+            if terminal {
+                assert!(ends_within(&mut shell), "{name}: the terminal stays");
+                assert!(program.is_running(), "{name}: what was started in it went");
+                // Without the terminal's window it counts as the demo's.
+                assert_eq!(names, [Some("Puzzle".into()), None, None], "{name}");
+            } else {
+                assert_eq!(names, [Some("Puzzle".into()), None], "{name}");
+                assert!(by_sigterm, "{name}: SIGTERM did not end the script");
+                for process in [process, program].into_iter().chain(later.into_iter().flatten()) {
+                    assert!(is_gone(process), "{name}: {} stays", process.pid);
+                }
+                let _ = shell.wait();
+                assert!(!process.is_alive(), "{name}");
+            }
+            for child in [&mut unmarked, &mut other] {
+                assert_eq!(child.try_wait().unwrap(), None, "{name}: ended what is not of this start");
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+        }
+    }
+
+    fn ends_within(child: &mut std::process::Child) -> bool {
+        ends(child, Duration::from_secs(5))
+    }
+
+    /// The process that was started has a window that puts it in question, and so has one it
+    /// started while it has none itself.
+    #[test]
+    fn the_program_of_a_window_is_what_a_start_of_it_began() {
         let mut child = std::process::Command::new("env").args([&mark(41), "sleep", "60"]).spawn().unwrap();
         let mut from_it = std::process::Command::new("env").args([&mark(41), "sleep", "60"]).spawn().unwrap();
         let process = Process::new(child.id(), 41);
         let window = |id, pid: u32| WaylandToplevel { id, pid: pid as i32, ..Default::default() };
-        let name = |process, pid| {
-            let started = Rc::new(Started::default());
+        let name = |process, pids: &[u32]| {
+            let started = Started::default();
             started.add("Puzzle", process);
-            started.name(&window(1, pid))
+            let toplevels = VecModel::from_iter((1..).zip(pids).map(|(id, &pid)| window(id, pid)));
+            let last = toplevels.row_data(pids.len() - 1).unwrap();
+            started.find(&last, &toplevels).map(|(title, _)| title)
         };
-        let own = name(process, child.id());
-        let inherited = name(process, from_it.id());
-        let stranger = name(process, std::process::id());
-        let successor = name(Process { started_at: process.started_at.map(|time| time - 1), ..process }, child.id());
+        // A shell tells the id of a child before that has its environment: look for it.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !process.began(from_it.id()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let own = name(process, &[child.id()]);
+        let inherited = name(process, &[from_it.id()]);
+        let beside_own = name(process, &[child.id(), from_it.id()]);
+        let stranger = name(process, &[std::process::id()]);
+        let successor = Process { started_at: process.started_at.map(|time| time - 1), start: 43, ..process };
+        let successor = name(successor, &[child.id()]);
         // What is closed by the entry is all that belongs to the demo, also of an earlier start of it.
         let started = Started::default();
         started.add("Puzzle", process);
@@ -1082,10 +1267,10 @@ mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
-        assert_eq!(own.as_deref(), Some("Puzzle"));
-        assert_eq!((inherited, stranger, successor), (None, None, None));
+        assert_eq!((own, inherited), (Some("Puzzle"), Some("Puzzle")));
+        assert_eq!((beside_own, stranger, successor), (None, None, None));
         assert_eq!(windows, [1, 2]);
-        assert_eq!(name(process, process.pid), None, "after it has ended");
+        assert_eq!(name(process, &[process.pid]), None, "after it has ended");
     }
 
     /// A window of the launcher, and the model that stands for the windows of its clients.
