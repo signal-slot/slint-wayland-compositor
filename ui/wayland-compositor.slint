@@ -306,6 +306,34 @@ global Items {
     // item that the pointer has left it only after the item it went to was told about the pointer,
     // which has it by then.
     in-out property <int> pointer-on;
+    // The toplevel of that item.
+    in-out property <int> pointer-toplevel;
+    // Slint does not say that an item is gone, so those that are left are asked whether one of them shows
+    // the toplevel with the pointer. `sought` is that toplevel until one does. All `changed` callbacks
+    // that wait run before those they cause: by the time `answered` changes, every item was asked.
+    in-out property <int> sought;
+    in-out property <int> asked;
+    in-out property <int> answered;
+    changed asked => {
+        self.answered = self.asked;
+    }
+    public function seek-pointer() {
+        if self.pointer-on != 0 {
+            self.sought = self.pointer-toplevel;
+            self.asked += 1;
+        }
+    }
+    property <int> toplevel-count: WaylandCompositor.toplevels.length;
+    changed toplevel-count => {
+        self.seek-pointer();
+    }
+    // A drag can go on without the window: what was left alone for it is looked at again.
+    property <bool> drag-active: WaylandCompositor.drag-active;
+    changed drag-active => {
+        if !self.drag-active {
+            self.seek-pointer();
+        }
+    }
     // The toplevel one of whose items has the keyboard or asked for it, until that item loses it or
     // the toplevel is not active anymore. The other items of the toplevel are not to take it away.
     in-out property <int> activated;
@@ -803,6 +831,38 @@ export component ShellSurfaceItem {
         }
     }
 
+    // The toplevel with the pointer may be gone, see Items.
+    property <int> asked: Items.asked;
+    changed asked => {
+        if Items.sought == root.toplevel.id {
+            Items.sought = 0;
+        }
+    }
+    property <int> answered: Items.answered;
+    changed answered => {
+        // Not if they were asked again since.
+        if root.answered == Items.asked && Items.sought != 0 {
+            if Items.pointer-on != 0 && Items.pointer-toplevel == Items.sought {
+                root.leave-gone-toplevel();
+            }
+            Items.sought = 0;
+        }
+    }
+
+    // Does what the item of a toplevel that is gone would have done when the pointer left it. The release
+    // of a button that is adrift may reach no item from here on, so that also gives up what is dragged.
+    // With the button of the drag not adrift, that goes on without the window. A press that is held back
+    // takes the pointer away when it ends.
+    function leave-gone-toplevel() {
+        if HeldPress.toplevel == 0 && (ButtonsDown.adrift || !WaylandCompositor.drag-active) {
+            Items.pointer-on = 0;
+            if ButtonsDown.adrift {
+                root.release-all-buttons();
+            }
+            WaylandCompositor.pointer-left();
+        }
+    }
+
     // Tells the client about the release that was held back, whichever toplevel it is for.
     function release-held-press() {
         root.release-button(PointerEventButton.left);
@@ -968,6 +1028,11 @@ export component ShellSurfaceItem {
         root.last-height = root.height;
         Items.count += 1;
         root.number = Items.count;
+        // The toplevels can be as many as before with one gone. This item is not asked itself yet.
+        Items.seek-pointer();
+        if Items.sought == root.toplevel.id {
+            Items.sought = 0;
+        }
         // The item that had the keyboard may be gone, and has not said so.
         if Items.activated == root.toplevel.id {
             Items.activated = 0;
@@ -1082,6 +1147,7 @@ export component ShellSurfaceItem {
                 // A release alone does not report where the pointer is.
                 if event.kind != PointerEventKind.up {
                     Items.pointer-on = root.number;
+                    Items.pointer-toplevel = root.toplevel.id;
                 }
                 root.tell-position-again();
                 // The compositor works out where the pointer is in the window from the position of the
@@ -1148,6 +1214,7 @@ export component ShellSurfaceItem {
                 root.pressed();
                 // The end of a press that was held back has unset it.
                 Items.pointer-on = root.number;
+                Items.pointer-toplevel = root.toplevel.id;
                 WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
                 root.press-button(event.button, event.touch-finger-id);
             } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left && HeldPress.toplevel != 0 {
