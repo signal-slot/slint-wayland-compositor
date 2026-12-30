@@ -5,6 +5,7 @@
 //! needed.
 
 use std::cell::Cell;
+use std::fs::File;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -54,6 +55,10 @@ fn input_method_needs_a_command() {
 const CASE: &str = "MINIMAL_TEST_CASE";
 /// What is expected to happen is waited for this long.
 const PATIENCE: Duration = Duration::from_secs(30);
+/// What the example says of a program that it could not start.
+const CANNOT_START: &str = "cannot start a program";
+/// Where the other process writes its standard error, in its runtime directory.
+const STDERR: &str = "stderr";
 
 /// Runs `in_another_process()` with this case. The example gets to see all of the command line,
 /// that for the test runner included, and starts its words as clients, which fails.
@@ -66,15 +71,19 @@ fn run(case: &str, arguments: &[&str], look: impl FnOnce(&Path, Output)) {
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
     let directory = std::env::temp_dir().join(format!("cm-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let output = Command::new(std::env::current_exe().unwrap())
+    // A file and no pipe, so that the other process can see what it has said so far.
+    let stderr = directory.join(STDERR);
+    let mut output = Command::new(std::env::current_exe().unwrap())
         .args(["tests::in_another_process", "--exact", "--ignored", "--nocapture", "--"])
         .args(arguments)
         .env(CASE, case)
         .env("XDG_RUNTIME_DIR", &directory)
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
+        .stderr(File::create(&stderr).unwrap())
         .output()
         .unwrap();
+    output.stderr = std::fs::read(stderr).unwrap();
     print!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     look(&directory, output);
     std::fs::remove_dir_all(&directory).unwrap();
@@ -84,26 +93,27 @@ fn run(case: &str, arguments: &[&str], look: impl FnOnce(&Path, Output)) {
 #[ignore = "for a process of its own, see run()"]
 fn in_another_process() {
     match std::env::var(CASE).as_deref() {
-        Ok("program") => program(PATIENCE),
+        Ok("program") => {
+            program(|directory| ["client", "input-method"].iter().all(|name| directory.join(name).exists()))
+        }
         Ok("no-shell") => {
             std::env::set_var("PATH", "");
-            program(Duration::from_secs(1));
+            program(|directory| std::fs::read_to_string(directory.join(STDERR)).unwrap().contains(CANNOT_START));
         }
         Ok("sizes") => sizes(),
         _ => {}
     }
 }
 
-/// The whole example, until the programs named in `starts_programs()` have run or time is over.
-/// The time counts from when the event loop runs, so that the example has started what is named on
-/// the command line by then, however long it took to get there.
-fn program(time: Duration) {
+/// The whole example, until what the test expects is `done` or `PATIENCE` is over. That counts
+/// from when the event loop runs, however long it took to get there.
+fn program(done: impl Fn(&Path) -> bool + 'static) {
     i_slint_backend_testing::init_integration_test_with_system_time();
     let directory = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
     let (timer, mut deadline) = (slint::Timer::default(), None);
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(10), move || {
-        let deadline = *deadline.get_or_insert_with(|| Instant::now() + time);
-        if ["client", "input-method"].iter().all(|name| directory.join(name).exists()) || Instant::now() > deadline {
+        let deadline = *deadline.get_or_insert_with(|| Instant::now() + PATIENCE);
+        if done(&directory) || Instant::now() > deadline {
             slint::quit_event_loop().unwrap();
         }
     });
@@ -131,7 +141,7 @@ fn starts_programs() {
 fn tells_what_cannot_be_started() {
     run("no-shell", &["one"], |_, output| {
         assert!(output.status.success(), "{}", output.status);
-        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot start a program"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(CANNOT_START));
     });
 }
 
@@ -269,6 +279,9 @@ impl Dispatch<wl_output::WlOutput, ()> for Screen {
     }
 }
 
+/// After this long, or a little less, the example no longer waits for a window without a size.
+const GIVES_UP: Duration = Duration::from_millis(1900);
+
 /// Has a client connect as soon as programs are started. `after` is called once, when the window has
 /// had no size for a while. Returns what the client is told, and how long it took.
 fn first_client(size: PhysicalSize, scale: f32, after: impl FnOnce(&SizedWindow) + 'static) -> (Screen, Duration) {
@@ -290,13 +303,20 @@ fn first_client(size: PhysicalSize, scale: f32, after: impl FnOnce(&SizedWindow)
         });
     });
     let before = started.clone();
-    slint::Timer::single_shot(Duration::from_millis(300), move || {
+    // Dropped with this run: a later one must not be ended or looked at by them.
+    let (change, patience) = (slint::Timer::default(), slint::Timer::default());
+    let mut after = Some(after);
+    change.start(slint::TimerMode::SingleShot, Duration::from_millis(300), move || {
         if size.width == 0 {
-            assert_eq!(before.get(), None, "started before the window had a size");
+            // On a machine that stood still, the example may have given up by now.
+            let early = before.get().filter(|after| *after < GIVES_UP);
+            assert_eq!(early, None, "started before the window had a size");
         }
-        after(&window);
+        if let Some(after) = after.take() {
+            after(&window);
+        }
     });
-    slint::Timer::single_shot(PATIENCE, || slint::quit_event_loop().unwrap());
+    patience.start(slint::TimerMode::SingleShot, PATIENCE, || slint::quit_event_loop().unwrap());
     slint::run_event_loop_until_quit().unwrap();
     assert!(!waiting.running(), "it goes on looking at the size");
     (screen.try_recv().expect("nothing was started"), started.get().unwrap())
@@ -308,10 +328,18 @@ fn sizes() {
 
     let (screen, _) = first_client(PhysicalSize::new(1000, 500), 2.0, |_| {});
     assert_eq!(screen, Screen { size: (1000, 500), scale: 2 });
-    // The window gets its size late.
-    let (screen, _) = first_client(PhysicalSize::default(), 1.0, |window| window.size.set(PhysicalSize::new(640, 400)));
-    assert_eq!(screen, Screen { size: (640, 400), scale: 1 });
+    // The window gets its size late. If the example gave up on it first, the machine stood still
+    // and the run says nothing: it is made again.
+    let (late, begin) = (Screen { size: (640, 400), scale: 1 }, Instant::now());
+    loop {
+        let (screen, after) =
+            first_client(PhysicalSize::default(), 1.0, |window| window.size.set(PhysicalSize::new(640, 400)));
+        if screen == late || after < GIVES_UP || begin.elapsed() > PATIENCE {
+            assert_eq!(screen, late);
+            break;
+        }
+    }
     // It never does.
     let (_, after) = first_client(PhysicalSize::default(), 1.0, |_| {});
-    assert!(after >= Duration::from_millis(1900), "started after {after:?}");
+    assert!(after >= GIVES_UP, "started after {after:?}");
 }
