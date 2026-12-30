@@ -1,7 +1,9 @@
 # Publishing 0.1.0
 
-The owner's list. On 2026-12-30 `cargo package` and the lock file commands were run at commit
-`a3ca3b7` with Rust 1.100.1. The known faults of section 3 were compared with the
+The owner's list. The commands to publish and tag are in [section 1](#1-publish-and-tag). What is
+open before that is in [section 2](#2-before-publishing): the "Decide" parts and the "Do" parts.
+[Section 3](#3-open-for-later) can wait. On 2026-12-30 `cargo package` and the lock file commands
+were run at commit `24408ee` with Rust 1.100.1. The known faults of section 3 were compared with the
 code of `6f09a93` on 2026-12-28, as far as reading it can tell (none was reproduced). A statement
 with an older commit or date was not checked again.
 
@@ -45,8 +47,7 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`a3ca3b7`, 2026-12-30, clean checkout, in no fixed order;
-`scripts/check-package.sh` prints the same six; `cargo package` did again at `e3b53dd`):
+are all the warnings it prints (`24408ee`, 2026-12-30, clean checkout, in no fixed order):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -60,16 +61,20 @@ warning: package `field-offset v0.3.6` in Cargo.lock is yanked in registry `crat
 The choice is yours, and no agent updates the lock file:
 
 - **Publish as it is.** These are warnings, and users of the library resolve their own versions.
-  Whoever builds this repository keeps the yanked versions, and those of `serde_json` and `url`
-  with advisories.
+  Whoever builds this repository keeps the yanked versions, and those of `serde_json`, `url`,
+  `zbus` and `zvariant` with vulnerabilities.
 - **Update first** (recommended), with the commands below. The first removes the warning about
   `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
   each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
 
-Run in a scratch clone at `a3ca3b7` (2026-12-30), the commands left `cargo package --no-verify`
-without a warning; nothing was built on the result. At `8d91459` (2026-12-28, Rust 1.100.1) the
-build, fmt, clippy, the unit and protocol tests, those of `minimal` and `launcher`, rustdoc,
-`cargo package` and both scripts passed on the updated lock file. Run them in this order:
+Run in a scratch clone at `24408ee` (2026-12-30), the commands left `cargo package` without a
+warning, clippy over the workspace with all targets and features was clean, and `cargo audit` found
+no vulnerability. The tests were not run with `zbus` 5.19.2. They last ran on a lock file with
+`zbus` 5.19.1 and otherwise these commands, at `1408348` (2026-12-28, Rust 1.100.1): the build, fmt,
+clippy, the unit tests of the library (without `bind-wayland-display`), the protocol tests with and
+without it (982 each), the tests of `minimal` and `launcher`, rustdoc, `cargo package` (no warnings)
+and both scripts passed. One unit test that imports a dmabuf was skipped, as `/dev/udmabuf` could
+not be used; Rust 1.96 and boards were not tried. Run the commands in this order:
 
 ```sh
 git switch main && git pull --ff-only
@@ -79,7 +84,8 @@ cargo update -p field-offset@0.3.6 --precise 0.3.8
 cargo update -p serde@1.0.229 --precise 1.0.230
 cargo update -p serde_json@1.0.154 --precise 1.0.157      # RUSTSEC-2026-0649, -0650, -0659
 cargo update -p url@2.5.8 --precise 2.5.9                 # RUSTSEC-2026-0592
-cargo update -p bindgen@0.73.2 --precise 0.73.2           # last: brings bindgen back to syn 3
+cargo update -p bindgen@0.73.2 --precise 0.73.2           # once: brings bindgen back to syn 3
+cargo update -p zbus@5.19.0 --precise 5.19.2              # RUSTSEC-2026-0724, -0740, -0741; after bindgen
 sed -n '/^name = "bindgen"$/,/^]/p' Cargo.lock | grep syn # "syn 3.x", not 2.x
 grep -A1 '^name = "prettyplease"$' Cargo.lock             # 0.3.0
 git commit -m "Update yanked dependencies in Cargo.lock" Cargo.lock
@@ -89,7 +95,15 @@ The `bindgen` command names no package in its output but is needed: the `serde` 
 bindgen to `syn` 2, which does not compile with `prettyplease` 0.3. Each run of the `bindgen`
 command switches between `syn` 2 and 3, so run it once; if the `sed` line then prints `syn` 2, run
 it once more, and commit only when it prints `syn` 3. Do not update `owned_ttf_parser` alone:
-`ab_glyph` 0.2.32 stays and does not compile with it.
+`ab_glyph` 0.2.32 stays and does not compile with it. The `zbus` command also moves `zvariant` to
+5.15.2, which `-0741` is about. It comes after the `bindgen`
+command, never before it, or `bindgen` ends on `syn` 2.
+
+Some advisories stay, with no version to move to: `cgmath` (unmaintained, and its `swap_columns` is
+unsound, which neither smithay nor this crate calls), `chrono`, `pin-utils`, `ttf-parser`,
+`zbus_names`, `zvariant` and `zvariant_derive` (unmaintained), and `bincode` (unmaintained; in the
+lock file but not built). **Look at the advisories again right before publishing** (`cargo audit`):
+nothing scheduled does, and two of those the `zbus` command is about are dated 2026-12-29.
 
 ### Do: check
 
@@ -125,9 +139,10 @@ The last runs of "CI" on GitHub recorded here were seen on 2026-12-27: it passed
 `1364d57`. Code, tests and `ci.yml` have changed since, and GitHub was not looked at again. It has
 to pass for what you publish. On 2026-12-27 "Newest Slint" had never run there.
 
-The steps of `ci.yml` were also rehearsed locally, in a clean `ubuntu:24.04` container at `df16449`
-(2026-12-25): every command passed, `Swatinem/rust-cache` was not run. `ci.yml` has gained steps and
-a variable since, which that rehearsal did not cover.
+The `run` steps of `ci.yml` and `slint-latest.yml` were also rehearsed locally, at `6f09a93`
+(2026-12-28), as a non-root user in a clean `ubuntu:24.04` container with Rust 1.101.0, and every one
+exited 0; `actions/checkout` and `Swatinem/rust-cache` were not run. Steps added since were not part
+of it, and neither was what `scripts/test-latest-slint.sh` has gained since.
 
 ```sh
 git push origin main
@@ -266,12 +281,13 @@ commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository
 
 - Slint's royalty-free licence says it does not permit distributing an application that exposes
   Slint's APIs, which may matter to a compositor whose users can extend it with `.slint` code.
-  It is in section 3, "Limitations". `README.md` does not mention it. This is an agent's reading,
-  not legal advice.
+  That is in section 3, "Limitations", of the licence; `README.md` says so under "License". This is
+  an agent's reading, not legal advice.
 - `README.md` says what licences Slint is offered under. Slint's development branch moves to
   version 4.0 of its Software License, so check that statement again with the next Slint.
-- `wayland-protocols-plasma` 0.3.12, a dependency through Slint's winit, ships protocol XML under
-  LGPL-2.1 or later. It is not part of this package.
+- Two dependencies ship protocol XML marked LGPL-2.1-or-later although their licence field says
+  MIT: `wayland-protocols-plasma` 0.3.12 (through Slint's winit) and `wayland-protocols-misc` 0.3.12
+  (`server-decoration.xml`, through smithay and Slint's winit). Neither is part of this package.
 
 ## 3. Open for later
 
@@ -338,6 +354,11 @@ It does not have these:
   bounds them.
 - After Escape gave up a drag whose window is gone, hovering and scrolling reach no client until a
   button is pressed.
+- With Mesa before 26.2.4 clients get no dmabufs, and use shared memory, if another window of the
+  application was created before the first one that is bound has rendered, as Mesa forgets the
+  device of its display (fixed there in `996dfc21d3d6`). Seen on Mesa's software renderer only.
+- A client that has run since before the window of the UI was hidden or replaced more than eight
+  times is disconnected when it next creates a dmabuf with `create_immed`.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
 - Linux limits the file descriptors in flight (sent and not read yet) per user, over all processes,
@@ -411,9 +432,6 @@ It does not have these:
 - The cost of an event grows with the number of windows, at most about 35 microseconds with twenty.
 - With Slint's software renderers, `gpu_buffers_unavailable_reason()` says "Slint has not started
   to render" also while it renders (the text is in `src/state.rs`).
-- With Mesa older than 26.2.4, a bound window gets no dmabufs if another window was created before
-  it had rendered. *Holds up: no* (the fault is Mesa's, and clients use shared memory). Tried with
-  the software renderer only, which offers no dmabufs anyway.
 - `WaylandCompositor.pointer-button` passes a negative button on as a large number, as documented
   ([Q14](api-review.md#q14-raw-input-in-the-global)).
 - The examples in the crate's documentation are marked `ignore`, so doc tests check nothing.
