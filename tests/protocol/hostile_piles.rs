@@ -88,6 +88,9 @@ pub fn copies_of_regions_of_surfaces_that_are_gone() {
 /// Every commit that waits has the position of every subsurface.
 pub fn copies_of_positions() {
     const CHILDREN: usize = 1000;
+    // Every commit copies that many positions, and reaching the limit takes a thousand commits:
+    // seconds in a debug build, and many times that where other processes want the processor too.
+    const LIMIT: Duration = Duration::from_secs(120);
     fn parent(state: &State, qh: &QueueHandle<State>) -> WlSurface {
         let (parent, _) = state.empty_subsurface(qh);
         for _ in 0..CHILDREN {
@@ -96,7 +99,7 @@ pub fn copies_of_positions() {
         parent
     }
     let scene = Scene::new();
-    scene.send(|state, qh, connection| {
+    scene.send_within(LIMIT, |state, qh, connection| {
         let parent = parent(state, qh);
         // They are given back when they are applied.
         for _ in 0..2 {
@@ -107,7 +110,7 @@ pub fn copies_of_positions() {
     scene.expect_not_disturbed();
 
     let scene = Scene::new();
-    scene.send_too_much(|state, qh, connection| {
+    scene.send_too_much_within(LIMIT, |state, qh, connection| {
         let parent = parent(state, qh);
         repeat(connection, MAX_KEPT / CHILDREN, || parent.commit());
         assert!(connection.backend().last_error().is_none());

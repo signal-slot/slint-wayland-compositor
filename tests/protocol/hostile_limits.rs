@@ -21,6 +21,9 @@ const MAX_FRAME_CALLBACKS: usize = 4096;
 const MAX_FEEDBACK: usize = 4096;
 const MAX_SHM_POOLS: usize = 512;
 
+/// How long the compositor may take to handle what the hostile client sends.
+const LIMIT: Duration = Duration::from_secs(20);
+
 /// Sends what there is to send. That can be more than the connection holds, so this waits for
 /// the compositor to read. If the client was disconnected there is nothing to wait for.
 pub fn flush(connection: &Connection) {
@@ -59,17 +62,36 @@ impl Scene {
     /// Has the hostile client do something that is allowed, and returns when the compositor has
     /// handled it.
     pub fn send(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
-        self.run_and_wait(command, wait_until_handled);
+        self.send_within(LIMIT, command);
+    }
+
+    /// The same for what takes longer than most.
+    pub fn send_within(
+        &self,
+        limit: Duration,
+        command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static,
+    ) {
+        self.run_and_wait(limit, command, wait_until_handled);
     }
 
     /// Has the hostile client do something it is disconnected for. That has to be the last
     /// request.
     pub fn send_too_much(&self, command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static) {
-        self.run_and_wait(command, wait_for_error);
+        self.send_too_much_within(LIMIT, command);
+    }
+
+    /// The same for what takes longer than most.
+    pub fn send_too_much_within(
+        &self,
+        limit: Duration,
+        command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static,
+    ) {
+        self.run_and_wait(limit, command, wait_for_error);
     }
 
     fn run_and_wait(
         &self,
+        limit: Duration,
         command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static,
         wait: fn(&Connection),
     ) {
@@ -84,7 +106,7 @@ impl Scene {
             }
             done.send(()).unwrap();
         });
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + limit;
         while is_done.try_recv().is_err() {
             assert!(Instant::now() < deadline, "timed out waiting for the requests to be handled");
             run_event_loop_for(Duration::from_millis(5));
