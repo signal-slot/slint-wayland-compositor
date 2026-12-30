@@ -18,12 +18,16 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use i_slint_backend_testing::mock_elapsed_time;
+use i_slint_backend_testing::testing_backend::TestingWindow;
+use i_slint_core::cursor::MouseCursorInner;
 use i_slint_core::input::TouchPhase;
+use i_slint_core::item_tree::ItemRc;
+use i_slint_core::items::{BuiltInMouseCursor, ClippedImage, ImageItem};
 use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
 use slint::platform::{Key as KeyName, PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, LogicalPosition, Model, ModelRc, SharedPixelBuffer, SharedString, VecModel};
 use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
 
 // Written by the build script, apart from the UI of the example.
@@ -192,6 +196,28 @@ impl Fixture {
             history: Default::default(),
         }));
     }
+}
+
+/// An image that is told from others by its width in pixels.
+fn picture(width: u32) -> Image {
+    Image::from_rgba8(SharedPixelBuffer::new(width, 1))
+}
+
+/// Where the picture with this width in pixels is drawn in the window, and in what size. None if it is
+/// not.
+fn drawn(fixture: &Fixture, width: u32) -> Option<(f32, f32, f32, f32)> {
+    fn find(item: &ItemRc, width: u32) -> Option<(f32, f32, f32, f32)> {
+        let source = item.downcast::<ImageItem>().map(|image| image.as_pin_ref().source());
+        let source = source.or_else(|| item.downcast::<ClippedImage>().map(|image| image.as_pin_ref().source()));
+        if source.is_some_and(|source| source.size().width == width) {
+            let geometry = item.geometry();
+            let origin = item.map_to_window(geometry.origin);
+            return Some((origin.x, origin.y, geometry.width(), geometry.height()));
+        }
+        std::iter::successors(item.first_child(), ItemRc::next_sibling).find_map(|child| find(&child, width))
+    }
+    fixture.settle();
+    find(&ItemRc::new_root(WindowInner::from_pub(fixture.ui.window()).component()), width)
 }
 
 /// What a press of a button makes the item tell.
@@ -1776,6 +1802,285 @@ fn window_in_a_list_is_scrolled_to() {
     assert_eq!(type_key(&fixture, "a"), typed("a"));
 }
 
+/// Every view is drawn where the model says, in its size there and not that of its picture.
+fn views_are_drawn_where_the_model_says() {
+    let mut shown = toplevel(1);
+    let shadow = WaylandView { image: picture(2), ..view(-10.0, -8.0, 220.0, 120.0, false) };
+    let menu = WaylandView { image: picture(3), ..view(20.0, 90.0, 60.0, 50.0, true) };
+    shown.views = ModelRc::new(VecModel::from(vec![shadow, menu]));
+    let fixture = Fixture::new(vec![shown]);
+    assert_eq!(drawn(&fixture, 2), Some((FIRST.0 - 10.0, FIRST.1 - 8.0, 220.0, 120.0)));
+    assert_eq!(drawn(&fixture, 3), Some((FIRST.0 + 20.0, FIRST.1 + 90.0, 60.0, 50.0)));
+}
+
+/// The names a client has for cursors are those of Slint, or the nearest there is.
+fn check_cursor_names(fixture: &Fixture) {
+    use BuiltInMouseCursor::*;
+    let names = [
+        ("none", None),
+        ("", None),
+        ("default", Default),
+        ("something-new", Default),
+        ("help", Help),
+        ("context-menu", Help),
+        ("pointer", Pointer),
+        ("progress", Progress),
+        ("wait", Wait),
+        ("crosshair", Crosshair),
+        ("cell", Crosshair),
+        ("text", Text),
+        ("vertical-text", Text),
+        ("alias", Alias),
+        ("copy", Copy),
+        ("move", Move),
+        ("all-scroll", Move),
+        ("all-resize", Move),
+        ("no-drop", NoDrop),
+        ("not-allowed", NotAllowed),
+        ("grab", Grab),
+        ("grabbing", Grabbing),
+        ("col-resize", ColResize),
+        ("row-resize", RowResize),
+        ("n-resize", NResize),
+        ("e-resize", EResize),
+        ("s-resize", SResize),
+        ("w-resize", WResize),
+        ("ne-resize", NeResize),
+        ("nw-resize", NwResize),
+        ("se-resize", SeResize),
+        ("sw-resize", SwResize),
+        ("ew-resize", EwResize),
+        ("ns-resize", NsResize),
+        ("nesw-resize", NeswResize),
+        ("nwse-resize", NwseResize),
+    ];
+    let adapter = WindowInner::from_pub(fixture.ui.window()).window_adapter();
+    let window = adapter.internal(i_slint_core::InternalToken).unwrap() as &dyn std::any::Any;
+    let window = window.downcast_ref::<TestingWindow>().expect("the testing backend");
+    for (name, expected) in names {
+        fixture.ui.global::<WaylandCompositor>().set_cursor_name(name.into());
+        // Slint applies it with an event only.
+        fixture.move_to(FIRST, 30.0, 40.0);
+        assert_eq!(window.mouse_cursor(), MouseCursorInner::BuiltIn(expected), "{name:?}");
+    }
+}
+
+/// The cursor a client names is that of the window. One that is a picture of the client is drawn
+/// instead of it, with its hotspot at the pointer, in the size the client gave it, while the pointer is
+/// over the window and the window is neither moved nor resized.
+fn names_and_picture_of_the_cursor() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_cursor_image(picture(2));
+    global.set_cursor_width(24.0);
+    global.set_cursor_height(16.0);
+    global.set_cursor_hotspot_x(3.0);
+    global.set_cursor_hotspot_y(5.0);
+    global.set_cursor_name("".into());
+    assert_eq!(drawn(&fixture, 2), None, "the pointer is elsewhere");
+    fixture.move_to(FIRST, 30.0, 40.0);
+    let at_the_pointer = Some((FIRST.0 + 27.0, FIRST.1 + 35.0, 24.0, 16.0));
+    assert_eq!(drawn(&fixture, 2), at_the_pointer);
+    // The window moves under a pointer that rests.
+    fixture.ui.set_desk_x(-10.0);
+    fixture.ui.set_desk_y(-15.0);
+    assert_eq!(drawn(&fixture, 2), at_the_pointer);
+
+    global.set_cursor_name("text".into());
+    assert_eq!(drawn(&fixture, 2), None, "the cursor has a name");
+    global.set_cursor_name("".into());
+    fixture.change(0, |toplevel| toplevel.moving = true);
+    assert_eq!(drawn(&fixture, 2), None, "the window is moved");
+    fixture.change(0, |toplevel| (toplevel.moving, toplevel.resizing) = (false, true));
+    assert_eq!(drawn(&fixture, 2), None, "the window is resized");
+    fixture.change(0, |toplevel| toplevel.resizing = false);
+    check_cursor_names(&fixture);
+}
+
+/// What is dragged is drawn at the pointer, wherever `DragIcon` is, and only during a drag.
+fn picture_of_a_drag() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_drag_icon(picture(2));
+    global.set_drag_icon_width(24.0);
+    global.set_drag_icon_height(16.0);
+    global.set_drag_icon_offset_x(3.0);
+    global.set_drag_icon_offset_y(-5.0);
+    global.set_drag_x(300.0);
+    global.set_drag_y(200.0);
+    assert_eq!(drawn(&fixture, 2), None, "nothing is dragged");
+    global.set_drag_active(true);
+    assert_eq!(drawn(&fixture, 2), Some((303.0, 195.0, 24.0, 16.0)));
+    global.set_drag_x(310.0);
+    global.set_drag_y(220.0);
+    assert_eq!(drawn(&fixture, 2), Some((313.0, 215.0, 24.0, 16.0)));
+}
+
+/// Whatever edge or corner is dragged, the opposite one stays, also with the second size.
+fn resizing_by_each_edge() {
+    // The edges, and how much of what the window grows by goes to the left and to the top.
+    for (edges, left, top) in [
+        (1, 0.0, 1.0),
+        (2, 0.0, 0.0),
+        (4, 1.0, 0.0),
+        (8, 0.0, 0.0),
+        (5, 1.0, 1.0),
+        (6, 1.0, 0.0),
+        (9, 0.0, 1.0),
+        (10, 0.0, 0.0),
+    ] {
+        let fixture = Fixture::new(vec![toplevel(1)]);
+        fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, edges));
+        for (width, height) in [(210.0, 120.0), (190.0, 95.0)] {
+            let before = fixture.toplevels.row_data(0).unwrap();
+            let grown = (width - before.width, height - before.height);
+            fixture.change(0, |toplevel| (toplevel.width, toplevel.height) = (width, height));
+            let moved = fixture.take().iter().fold((0.0, 0.0), |sum, call| match call {
+                Dragged(1, x, y) => (sum.0 + x, sum.1 + y),
+                _ => sum,
+            });
+            assert_eq!(moved, (-grown.0 * left, -grown.1 * top), "edges {edges}, {width} by {height}");
+        }
+    }
+}
+
+/// A window that moves up or down tells where it is as well, and the lowest place that can be told is
+/// zero.
+fn position_from_top_and_lowest_stacking() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.ui.set_desk_y(25.0);
+    assert_eq!(fixture.take(), [ItemMoved(1, FIRST.0, FIRST.1 + 25.0)]);
+    fixture.ui.set_stacking(0);
+    assert_eq!(fixture.take(), [ItemStacked(1, 0)]);
+}
+
+/// Keys end at the item, also Tab, by which Slint would move the focus on. The item says whether it
+/// has the keyboard, takes it when asked to, and leaves it where it is when its window stops being the
+/// active one.
+fn keyboard_as_the_ui_sees_it() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    assert_eq!(fixture.ui.get_focused(), 0);
+    fixture.ui.set_focus_asked(1);
+    fixture.settle();
+    assert_eq!(fixture.ui.get_focused(), 1);
+    let tab: SharedString = KeyName::Tab.into();
+    for text in [tab.as_str(), "a"] {
+        fixture.key(text, true);
+        fixture.key(text, false);
+        assert_eq!(fixture.take(), [Key(text.into(), true), Key(text.into(), false)]);
+    }
+    assert_eq!(fixture.ui.get_focused(), 1);
+
+    fixture.change(1, |toplevel| toplevel.activated = true);
+    assert_eq!(fixture.ui.get_focused(), 2);
+    fixture.ui.invoke_focus_elsewhere();
+    fixture.take();
+    fixture.change(1, |toplevel| toplevel.activated = false);
+    assert_eq!(fixture.ui.get_focused(), 0, "taken by a window that is not active anymore");
+    fixture.key("a", true);
+    assert_eq!(fixture.take(), []);
+}
+
+/// The same as in `click_that_activates_the_window_before`, with a window that got the keyboard by
+/// being activated after a click on the other one.
+fn click_that_activates_the_window_before_again() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    assert_eq!(fixture.ui.get_focused(), 1);
+    // The compositor activates the second one with the click, and the UI the first one again: for the
+    // items nothing has changed.
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.settle();
+    assert_eq!(fixture.ui.get_focused(), 1);
+}
+
+/// The end of a held press does not choose from a menu below many views of other popups, and takes
+/// whichever corner of the window is left.
+fn held_press_with_many_popups_ends() {
+    for above in (0..=8).chain([15, 16, 24, 32, 40, 48, 56, 62]) {
+        let mut with_menu = toplevel(1);
+        let mut views = vec![view(0.0, 0.0, 200.0, 100.0, false), view(20.0, 20.0, 180.0, 80.0, true)];
+        views.resize(2 + above, view(50.0, 50.0, 10.0, 10.0, true));
+        with_menu.views = ModelRc::new(VecModel::from(views));
+        let fixture = Fixture::new(vec![with_menu]);
+        two_fingers(&fixture);
+        mock_elapsed_time(Duration::from_millis(500));
+        // The farthest corner, at the bottom right, is on the menu.
+        assert_eq!(fixture.take()[0], PointerMoved(1, 199.0, 0.0), "{above} views above the menu");
+    }
+
+    let mut with_menus = toplevel(1);
+    // The nearest corner is the only one without a menu.
+    with_menus.views = ModelRc::new(VecModel::from(vec![
+        view(0.0, 0.0, 200.0, 100.0, false),
+        view(0.0, 60.0, 200.0, 60.0, true),
+        view(150.0, 0.0, 60.0, 50.0, true),
+    ]));
+    let fixture = Fixture::new(vec![with_menus]);
+    two_fingers(&fixture);
+    mock_elapsed_time(Duration::from_millis(500));
+    assert_eq!(fixture.take(), [PointerMoved(1, 0.0, 0.0), PointerButton(LEFT, false), PointerLeft]);
+}
+
+/// A finger drags something to another toplevel, where a second one lands again: nothing is dropped,
+/// neither then nor when the press is given up. A window that is moved or resized is let go of at once.
+fn second_finger_during_a_drag_a_move_and_a_resize() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    finger_moves_to_another_toplevel(&fixture, true);
+    fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
+    assert_eq!(buttons(fixture.take()), [], "dropped by the second finger");
+    mock_elapsed_time(Duration::from_millis(500));
+    assert_eq!(fixture.take(), [PointerLeft, PointerButton(LEFT, false), PointerLeft]);
+
+    for moving in [true, false] {
+        let fixture = Fixture::new(vec![toplevel(1)]);
+        fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+        fixture.change(0, |toplevel| (toplevel.moving, toplevel.resizing) = (moving, !moving));
+        fixture.take();
+        fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 60.0);
+        assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, false)], "moving: {moving}");
+    }
+}
+
+/// A gesture of two fingers says nothing about the next two, which may move together as far as they
+/// like. After one, a tap further down is not the finger that was there before.
+fn fingers_after_a_gesture() {
+    let pinch = |fixture: &Fixture| {
+        fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+        fixture.touch(1, TouchPhase::Started, FIRST, 30.0, 300.0);
+        fixture.touch(1, TouchPhase::Moved, FIRST, 30.0, 330.0);
+    };
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    pinch(&fixture);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 330.0);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+    fixture.take();
+    two_fingers_move_on(&fixture);
+
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    pinch(&fixture);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 330.0);
+    fixture.take();
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 90.0);
+    assert_eq!(buttons(fixture.take()), [PointerButton(LEFT, false), PointerButton(LEFT, true)]);
+}
+
+/// Two fingers move by 60 pixels, and the second lifts: the press of the first goes on.
+fn two_fingers_move_on(fixture: &Fixture) {
+    two_fingers(fixture);
+    for step in 1..=12 {
+        let x = 5.0 * step as f32;
+        fixture.touch(0, TouchPhase::Moved, FIRST, 30.0 + x, 40.0);
+        fixture.touch(1, TouchPhase::Moved, FIRST, 150.0 + x, 60.0);
+    }
+    fixture.touch(1, TouchPhase::Ended, FIRST, 210.0, 60.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 90.0, 40.0)]);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("keys_while_clipped_away", keys_while_clipped_away),
     ("keys_while_out_of_the_window", keys_while_out_of_the_window),
@@ -1850,6 +2155,16 @@ const TESTS: &[(&str, fn())] = &[
     ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
     ("tap_after_the_application_closed_a_menu", tap_after_the_application_closed_a_menu),
     ("brief_second_finger_is_no_press", brief_second_finger_is_no_press),
+    ("views_are_drawn_where_the_model_says", views_are_drawn_where_the_model_says),
+    ("names_and_picture_of_the_cursor", names_and_picture_of_the_cursor),
+    ("picture_of_a_drag", picture_of_a_drag),
+    ("resizing_by_each_edge", resizing_by_each_edge),
+    ("position_from_top_and_lowest_stacking", position_from_top_and_lowest_stacking),
+    ("keyboard_as_the_ui_sees_it", keyboard_as_the_ui_sees_it),
+    ("click_that_activates_the_window_before_again", click_that_activates_the_window_before_again),
+    ("held_press_with_many_popups_ends", held_press_with_many_popups_ends),
+    ("second_finger_during_a_drag_a_move_and_a_resize", second_finger_during_a_drag_a_move_and_a_resize),
+    ("fingers_after_a_gesture", fingers_after_a_gesture),
     ("random_input", random_input::random_input),
 ];
 

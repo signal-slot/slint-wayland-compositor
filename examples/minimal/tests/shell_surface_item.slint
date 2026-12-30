@@ -1,7 +1,7 @@
 // The UI of shell_surface_item.rs: an item for every toplevel, the first at 100, 50 and the
 // others 300 to the right of the one before.
 
-import { ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
+import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
 export { WaylandCompositor }
 
 export component TestWindow inherits Window {
@@ -10,6 +10,7 @@ export component TestWindow inherits Window {
     in property <int> stacking: -1;
     // Moves what the items are in.
     in property <length> desk-x;
+    in property <length> desk-y;
     // Cuts off what is outside of what the items are in, and moves all of them within it.
     in property <bool> clips;
     in property <length> shift;
@@ -19,6 +20,10 @@ export component TestWindow inherits Window {
     // Shows something above the first item, over its left half, that takes the pointer and leaves the
     // wheel to what is below.
     in property <bool> panel;
+    // The item of this toplevel is asked to take the keyboard, by focus().
+    in property <int> focus-asked;
+    // The toplevel whose item says that it has the keyboard, zero while none does.
+    out property <int> focused;
 
     callback pressed(id: int);
     callback dragged(id: int, delta-x: length, delta-y: length);
@@ -35,7 +40,9 @@ export component TestWindow inherits Window {
 
     Rectangle {
         x: root.desk-x;
+        y: root.desk-y;
         width: 1000px;
+        height: 600px;
         clip: root.clips;
 
         for toplevel[index] in WaylandCompositor.toplevels: ShellSurfaceItem {
@@ -45,6 +52,19 @@ export component TestWindow inherits Window {
             focus-on-create: root.focus-on-create;
             move-enabled: root.move-enabled;
             stacking: root.stacking;
+            property <bool> asked: root.focus-asked == toplevel.id;
+            changed asked => {
+                if self.asked {
+                    self.focus();
+                }
+            }
+            changed has-focus => {
+                if self.has-focus {
+                    root.focused = toplevel.id;
+                } else if root.focused == toplevel.id {
+                    root.focused = 0;
+                }
+            }
             pressed => {
                 root.pressed(toplevel.id);
             }
@@ -79,5 +99,13 @@ export component TestWindow inherits Window {
         scroll-event(_) => {
             return reject;
         }
+    }
+
+    // Not at the corner of the window, which is not to matter.
+    Rectangle {
+        x: 40px;
+        y: 30px;
+
+        DragIcon { }
     }
 }
