@@ -904,6 +904,10 @@ impl State {
             },
         );
         let _global = output.create_global::<State>(dh);
+        // GTK 4.14 takes the scale of an output for 1 without xdg-output. No toolkit that was
+        // tried depends on its place here: next to the output, which a client then knows by the
+        // time it is told of the manager. The manager hands out nothing per seat.
+        objects::xdg_output::create_global(dh);
 
         let mut state = Self {
             clients: Vec::new(),
@@ -1417,6 +1421,8 @@ impl State {
         let scale =
             if self.scale.fract() == 0.0 { Scale::Integer(self.scale as i32) } else { Scale::Fractional(self.scale) };
         let previous = self.output.current_mode().filter(|previous| *previous != mode);
+        // First, as smithay ends what follows with wl_output.done.
+        objects::xdg_output::tell_size(&self.output, width, height);
         // No transform and no location: smithay would send wl_output.geometry again for them, over
         // which SDL 2.30 crashes. The output starts with the ones it keeps.
         self.output.change_current_state(Some(mode), None, Some(scale), None);
