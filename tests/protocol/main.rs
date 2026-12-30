@@ -130,6 +130,7 @@ mod shell_answers;
 mod stale_keys;
 mod view_rows;
 mod window_measure;
+mod xdg_output;
 
 /// A compositor without UI, and what it would have told one.
 struct Fixture {
@@ -4113,6 +4114,10 @@ const TESTS: &[(&str, fn())] = &[
     ("scale_leaves_other_buffers_at_their_logical_size", scale::other_buffers_keep_their_logical_size),
     ("scale_change_is_followed_without_a_commit", scale::change_is_followed_without_a_commit),
     ("scale_output_geometry_is_told_once", scale::geometry_is_told_once),
+    ("xdg_output_is_offered", xdg_output::global_is_offered),
+    ("xdg_output_follows_the_output", xdg_output::logical_position_and_size_follow_the_output),
+    ("xdg_output_geometry_is_told_once", xdg_output::geometry_is_told_once),
+    ("xdg_output_client_with_too_many_is_disconnected", xdg_output::client_with_too_many_is_disconnected),
     ("scale_window_enters_the_output_with_its_content", scale::window_enters_the_output_with_its_content),
     (
         "scale_window_enters_the_output_with_a_single_pixel_at_scale_2",

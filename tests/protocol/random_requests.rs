@@ -62,7 +62,7 @@ use wayland_protocols::wp::{
 use wayland_protocols::xdg::{
     activation::v1::client::xdg_activation_v1::XdgActivationV1,
     decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
-    shell::client::xdg_wm_base::XdgWmBase,
+    shell::client::xdg_wm_base::XdgWmBase, xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1,
 };
 use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_manager_v2::ZwpInputMethodManagerV2;
 
@@ -92,6 +92,7 @@ fn globals() -> Vec<(Known, u32)> {
         known::<WlShm>(2),
         known::<WlDataDeviceManager>(3),
         known::<WlOutput>(4),
+        known::<ZxdgOutputManagerV1>(3),
         known::<XdgWmBase>(6),
         known::<ZxdgDecorationManagerV1>(1),
         known::<XdgActivationV1>(1),
