@@ -732,11 +732,14 @@ component ClientWindow inherits Rectangle {
     // The text field in use is in this window or in a popup of it. The list of a combo box is none.
     property <bool> has-text-field: WaylandCompositor.text-input-active && WaylandCompositor.text-input-toplevel == toplevel.id
         && !(root.menu-open && TextFields.entry-marked);
+    // The text field is gone and the keyboard for it still there: for good, as long as a list of completions
+    // is open, see `typed-popup` there, and otherwise for a moment.
+    property <bool> behind-list: !root.has-text-field && root.liftable && !root.typed-by-keys;
     // A menu is put where there is room in the window of the launcher, and may reach over the tabs,
     // the list and the title bar. Not while the window is moved up for a text field: its content
     // would cover them as well, for every list of completions that opens while typing. Nor while
     // another part of the window than the first is shown, for the same reason.
-    property <bool> menu-reaches-out: root.menu-open && !(root.has-text-field && root.fill-lift > 0px)
+    property <bool> menu-reaches-out: root.menu-open && !((root.has-text-field || root.behind-list) && root.fill-lift > 0px)
         && root.pan-x == 0px && root.pan-y == 0px;
 
     // In full screen mode, the part that is shown of a window that is larger than the area without
@@ -750,9 +753,12 @@ component ClientWindow inherits Rectangle {
     property <length> row-top: root.rows > 1 ? min(surface.height - root.full-height, root.part-row * root.full-height) : 0px;
     // A line of text that the edge between two rows goes through is shown whole while it is typed into:
     // what the row then lacks at its lower end is behind the keyboard.
-    property <length> pan-y: root.liftable && root.has-text-field
-        && root.cursor-y < root.row-top && root.cursor-y + root.cursor-height > root.row-top
-        ? max(0px, root.cursor-y - 12px) : root.row-top;
+    // A list of completions does not change that.
+    property <length> line-top: root.behind-list ? root.said-top : root.cursor-y;
+    property <length> line-height: root.behind-list ? root.said-cursor-height : root.cursor-height;
+    property <length> pan-y: root.liftable && (root.has-text-field || root.behind-list)
+        && root.line-top < root.row-top && root.line-top + root.line-height > root.row-top
+        ? max(0px, root.line-top - 12px) : root.row-top;
     property <length> content-lift: max(root.fill-lift, root.pan-y);
     property <int> pans: Launcher.pans;
     changed pans => {
@@ -2078,6 +2084,17 @@ export component LauncherWindow inherits Window {
                 ? (toplevel.id - root.id-high(toplevel.id) * 65536) * 1px : 0px;
         }
     }
+    active-window-height := VerticalLayout {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.activated && !toplevel.minimized && !toplevel.input-method ? toplevel.height : 0px;
+        }
+    }
     // A pixel for every window with a menu.
     menu-windows := VerticalLayout {
         x: 0;
@@ -2403,7 +2420,7 @@ export component LauncherWindow inherits Window {
             make-room => {
                 keyboard.make-room();
             }
-            typed-by-keys: keyboard.by-keys && keyboard.toplevel == toplevel.id;
+            typed-by-keys: keyboard.by-keys-only && keyboard.toplevel == toplevel.id;
             screen-width: root.width;
             screen-height: root.height;
             raise => {
@@ -2437,6 +2454,7 @@ export component LauncherWindow inherits Window {
         width: min(root.width, max(560px, root.width - root.area-x));
         active-toplevel: round(active-window-high.preferred-height / 1px) * 65536
             + round(active-window-low.preferred-height / 1px);
+        active-height: active-window-height.preferred-height;
         popup-open: root.keyboard-menu-open;
 
         DragShield {

@@ -3385,6 +3385,435 @@ fn edit_page_while_choosing() {
     }
 }
 
+/// What was typed opens a list that takes the keys, like that of Qt, and with them the text field.
+fn open_list_by_typing(fixture: &Fixture) {
+    fixture.leave_field();
+    fixture.wait(A_MOMENT);
+    open_popup_at(fixture, 120.0, 100.0);
+    fixture.wait(A_WHILE);
+}
+
+/// It closes, and the client tells of its text field again, with the cursor in this row.
+fn close_list_of_completions(fixture: &Fixture, purpose: &str, cursor: f32) {
+    fixture.close_popup(1);
+    fixture.wait(A_MOMENT);
+    fixture.cursor.set(cursor);
+    fixture.enter_field(1, purpose);
+    fixture.wait(A_WHILE);
+}
+
+/// The list of completions of Qt takes the keys, and with them the text field, when the first letter is
+/// typed. It passes on what comes as keys.
+fn keyboard_stays_for_a_list_of_completions() {
+    for fill in [false, true] {
+        let case = format!("full screen mode: {fill}");
+        let fixture = in_mode(fill);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.sent("a"), [text("a")]);
+        for _ in 0..2 {
+            open_list_by_typing(&fixture);
+            assert!(fixture.shown(), "the keyboard went with the first letter, {case}");
+            assert_eq!(fixture.rows(), 4, "the keys have moved, {case}");
+            assert_eq!(fixture.sent("p"), letter("p"));
+            assert_eq!(fixture.sent("Backspace"), key(Key::Backspace));
+            // A finger on the list does not make the keyboard go.
+            fixture.tap_window(1);
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "gone with a tap on the list, {case}");
+            assert_eq!(fixture.sent("p"), letter("p"));
+
+            close_list_of_completions(&fixture, "normal", 100.0);
+            fixture.assert_types_text();
+        }
+
+        // The list closes, and there is no text field after it.
+        open_list_by_typing(&fixture);
+        fixture.close_popup(1);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+
+        // A terminal goes on with keys alone, and a window without text fields as before.
+        fixture.enter_field(1, "terminal");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.sent("a"), [text("a")]);
+        open_list_by_typing(&fixture);
+        fixture.assert_sends_keys();
+        close_list_of_completions(&fixture, "terminal", 100.0);
+        assert_eq!(fixture.sent("a"), [text("a")], "{case}");
+        let fixture = by_keys_in(fill);
+        fixture.sent("a");
+        open_list_by_typing(&fixture);
+        fixture.assert_sends_keys();
+        fixture.close_popup(1);
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+    }
+}
+
+/// What a press opens, or Return, is no list of completions: the keyboard goes with the text field.
+fn keyboard_goes_for_other_popups() {
+    for fill in [false, true] {
+        for by_press in [true, false] {
+            let fixture = in_mode(fill);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            fixture.sent("a");
+            if by_press {
+                fixture.tap_window(1);
+            } else {
+                fixture.sent("Return");
+            }
+            open_list_by_typing(&fixture);
+            assert!(!fixture.shown(), "it types into a menu, by_press: {by_press}, full screen mode: {fill}");
+            close_list_of_completions(&fixture, "normal", 100.0);
+            fixture.assert_types_text();
+        }
+
+        // Nor is what opens long after the text field went, or in a window that is used next.
+        let fixture = in_mode(fill);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.sent("a");
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        fixture.open_popup(1);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "it comes for a popup, full screen mode: {fill}");
+        fixture.close_popup(1);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.sent("a");
+        fixture.go_to(2, None);
+        fixture.open_popup(2);
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown(), "it types into another window, full screen mode: {fill}");
+    }
+}
+
+/// The page stays when a list opens or closes, whatever it is, or the next tap would hit another key.
+fn list_opened_by_typing_leaves_the_edit_page() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    let [down, up] = letter("v");
+    let paste = [ctrl_down, down, up, ctrl_up];
+    let fixture = Fixture::with_keyboard();
+    fixture.tap("Edit");
+    let place = fixture.position_of("Paste");
+    assert_eq!(fixture.sent("Paste"), paste);
+    open_list_by_typing(&fixture);
+    assert_eq!(fixture.find("Paste"), Some(place), "with the list");
+    assert_eq!(fixture.sent("Paste"), paste);
+    assert_eq!(fixture.sent("←"), key(Key::LeftArrow));
+    close_list_of_completions(&fixture, "normal", 100.0);
+    assert_eq!(fixture.find("Paste"), Some(place), "after the list");
+
+    let fixture = Fixture::new();
+    fixture.enter_field(1, "number");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.sent("1"), [text("1")]);
+    open_list_by_typing(&fixture);
+    assert!(fixture.has_digits_only(), "with the list");
+    assert_eq!(fixture.sent("1"), letter("1"));
+    close_list_of_completions(&fixture, "number", 100.0);
+    assert!(fixture.has_digits_only(), "after the list");
+    assert_eq!(fixture.sent("1"), [text("1")]);
+}
+
+/// The window is where it was moved for the text cursor all the time, and is asked for no other size.
+fn list_opened_by_typing_moves_no_window() {
+    let assert_still = |fixture: &Fixture, cursor: f32, case: &str| {
+        fixture.sent("a");
+        let place = fixture.place(1);
+        fixture.take();
+        let still = |when: &str| {
+            for _ in 0..50 {
+                fixture.wait(Duration::from_millis(20));
+                assert_eq!(fixture.place(1), place, "{when}, {case}");
+            }
+            assert_eq!(fixture.take(), [], "{when}, {case}");
+            assert!(fixture.shown(), "{when}, {case}");
+        };
+        fixture.leave_field();
+        for _ in 0..5 {
+            fixture.wait(Duration::from_millis(20));
+            assert_eq!(fixture.place(1), place, "before the list, {case}");
+        }
+        open_popup_at(fixture, cursor + 20.0, 100.0);
+        still("with the list");
+        fixture.sent("b");
+        still("typing on");
+        fixture.close_popup(1);
+        fixture.wait(A_MOMENT);
+        assert_eq!(fixture.place(1), place, "right after the list, {case}");
+        // At its place in the window, which may be another part than the first.
+        let (x, y) = if case == "in a part" { (700.0, cursor) } else { (20.0, cursor) };
+        enter_field_in_part(fixture, x, y);
+        still("after the list");
+    };
+    for fill in [false, true] {
+        let (fixture, place) = window_to_move_up(fill);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        assert!(fixture.place(1).1 < place.1, "not moved up");
+        assert_still(&fixture, low_cursor(fill), &format!("full screen mode: {fill}"));
+    }
+    // To the side.
+    let (fixture, place) = narrow_screen(600.0);
+    assert!(fixture.place(1).0 < place.0, "not moved to the side");
+    fixture.sent("a");
+    let moved = fixture.place(1);
+    open_list_by_typing(&fixture);
+    assert_eq!(fixture.place(1), moved, "to the side");
+    // The cursor is in a line that the edge between two parts goes through.
+    let fixture = window_in_parts();
+    go_to_the_last_part(&fixture);
+    enter_field_in_part(&fixture, 700.0, 266.0);
+    fixture.wait(A_WHILE);
+    assert_still(&fixture, 266.0, "in a part");
+}
+
+/// Such a list opens over content that is moved up in its window, which must not cover the tabs then.
+fn tabs_stay_in_reach_with_a_list_that_takes_the_text_field() {
+    let fixture = Fixture::new();
+    fixture.ui.global::<Launcher>().on_window_name(|title, _| title);
+    fixture.ui.window().set_size(LogicalSize::new(800.0, 480.0));
+    fixture.full_screen();
+    fixture.change(2, |toplevel| toplevel.title = "Other".into());
+    draw(&fixture, 428.0, 0.0);
+    fixture.move_cursor(300.0);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    assert!(place.1 < 0.0, "not moved up");
+    fixture.sent("a");
+    open_list_by_typing(&fixture);
+    assert!(fixture.shown());
+    assert_eq!(fixture.place(1), place);
+    let activated = Rc::new(Cell::new(0));
+    let told = activated.clone();
+    fixture.compositor().on_activate(move |id| told.set(id));
+    let tab = fixture.find_as(AccessibleRole::Text, "Other").expect("no tab");
+    fixture.click_at(tab);
+    assert_eq!(activated.get(), 2, "the window is over the tabs");
+}
+
+/// Hide over a list of completions counts for the text field the list belongs to. The client tells of that anew
+/// when the list closes, maybe before it says where the cursor is.
+fn put_away_over_a_list_opened_by_typing() {
+    let hidden = || {
+        let fixture = Fixture::with_keyboard();
+        fixture.tap("a");
+        open_list_by_typing(&fixture);
+        assert_eq!(fixture.tap("Hide"), []);
+        fixture.wait(A_WHILE);
+        fixture.assert_only_the_button();
+        fixture
+    };
+    let row = 100.0;
+    for late in [false, true] {
+        for (cursor, back) in [(row, false), (row + 60.0, true)] {
+            let fixture = hidden();
+            if late {
+                fixture.close_popup(1);
+                fixture.compositor().set_text_input_toplevel(1);
+                fixture.compositor().set_text_input_active(true);
+                fixture.wait(A_MOMENT);
+                fixture.move_cursor(cursor);
+                fixture.wait(A_WHILE);
+            } else {
+                close_list_of_completions(&fixture, "normal", cursor);
+            }
+            assert_eq!(fixture.shown(), back, "cursor at {cursor}, told late: {late}");
+        }
+    }
+
+    // A window that fills the area gets higher when the keyboard goes, and the row of the text field with it, unless
+    // that is at the top.
+    for (cursor, after, back) in [(466.0, 688.0, false), (100.0, 100.0, false), (466.0, 560.0, true)] {
+        let fixture = in_mode(true);
+        draw(&fixture, 526.0, 0.0);
+        fixture.move_cursor(cursor);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.sent("a");
+        open_list_by_typing(&fixture);
+        fixture.tap("Hide");
+        fixture.wait(A_MOMENT);
+        draw(&fixture, 748.0, 0.0);
+        fixture.wait(A_WHILE);
+        close_list_of_completions(&fixture, "normal", after);
+        assert_eq!(fixture.shown(), back, "in full screen mode, from {cursor} to {after}");
+    }
+
+    // The next text field has nothing to do with that, wherever it is.
+    let fixture = hidden();
+    fixture.close_popup(1);
+    fixture.wait(A_WHILE);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard for a text field long after the list");
+    let fixture = hidden();
+    fixture.close_popup(1);
+    fixture.go_to(2, Some("normal"));
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown(), "no keyboard for the text field of another window");
+
+    // Called up again over the list, it stays, with the keys where they were.
+    let fixture = hidden();
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.rows(), 4);
+    assert_eq!(fixture.sent("a"), letter("a"));
+    close_list_of_completions(&fixture, "normal", row);
+    assert!(fixture.shown(), "the button does not end hiding");
+    fixture.assert_types_text();
+}
+
+/// The button had called up the keyboard before the window told of a text field. Lists of completions change as
+/// little then, and Hide over one lasts. Only when the text field is gone for good the keys are back.
+fn list_opened_by_typing_after_the_keyboard_was_called_up() {
+    for fill in [false, true] {
+        for purpose in ["normal", "number", "terminal"] {
+            let case = format!("full screen mode: {fill}, {purpose}");
+            let typing = || {
+                let fixture = by_keys_in(fill);
+                fixture.enter_field(1, purpose);
+                fixture.wait(A_WHILE);
+                fixture
+            };
+            let fixture = typing();
+            let rows = if purpose == "terminal" { 5 } else { 4 };
+            let sample = if purpose == "number" { "1" } else { "b" };
+            let assert_same = |when: &str| {
+                assert!(fixture.shown(), "gone {when}, {case}");
+                assert_eq!(fixture.has_digits_only(), purpose == "number", "{when}, {case}");
+                if purpose != "number" {
+                    assert_eq!(fixture.rows(), rows, "{when}, {case}");
+                }
+            };
+            assert_same("before the list");
+            assert_eq!(fixture.sent(sample), [text(sample)]);
+            let place = fixture.place(1);
+            for _ in 0..2 {
+                fixture.leave_field();
+                assert_same("right after the text field");
+                fixture.wait(A_MOMENT);
+                assert_same("before the list opens");
+                open_popup_at(&fixture, 120.0, 100.0);
+                fixture.wait(A_WHILE);
+                assert_same("with the list");
+                assert_eq!(fixture.place(1), place, "with the list, {case}");
+                assert_eq!(fixture.sent(sample), letter(sample), "{case}");
+                fixture.close_popup(1);
+                fixture.wait(A_MOMENT);
+                assert_same("right after the list");
+                fixture.enter_field(1, purpose);
+                fixture.wait(A_WHILE);
+                assert_same("after the list");
+                assert_eq!(fixture.sent(sample), [text(sample)], "{case}");
+            }
+
+            // The text field does not come back, after a list or without one.
+            open_list_by_typing(&fixture);
+            fixture.close_popup(1);
+            fixture.wait(A_WHILE);
+            fixture.assert_sends_keys();
+            fixture.enter_field(1, purpose);
+            fixture.wait(A_WHILE);
+            fixture.sent(sample);
+            fixture.leave_field();
+            fixture.wait(A_WHILE);
+            fixture.assert_sends_keys();
+
+            let fixture = typing();
+            fixture.sent(sample);
+            open_list_by_typing(&fixture);
+            assert_eq!(fixture.sent("Hide"), [], "{case}");
+            fixture.wait(A_WHILE);
+            fixture.assert_only_the_button();
+            close_list_of_completions(&fixture, purpose, 100.0);
+            fixture.assert_only_the_button();
+        }
+
+        // The page for editing goes with the text field, but not for a list.
+        let fixture = by_keys_in(fill);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.tap("Edit");
+        fixture.sent("Paste");
+        open_list_by_typing(&fixture);
+        assert!(fixture.find("Paste").is_some(), "gone with the list, full screen mode: {fill}");
+        fixture.close_popup(1);
+        fixture.wait(A_WHILE);
+        fixture.assert_sends_keys();
+    }
+
+    // A letter that waits when the text field goes is for the list, and for nothing else.
+    for list in [true, false] {
+        let fixture = by_keys_in(false);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.sent("b");
+        fixture.down(0, "e");
+        fixture.leave_field();
+        fixture.wait(A_MOMENT);
+        if list {
+            fixture.open_popup(1);
+        }
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.take(), [], "typed before the finger was lifted, list: {list}");
+        fixture.up(0);
+        assert_eq!(fixture.take(), if list { letter("e").to_vec() } else { vec![] }, "list: {list}");
+    }
+}
+
+/// The list opens for one letter while the finger is still on the next, which has variants. There are none for
+/// keys, so it is typed as it is.
+fn list_opens_while_a_letter_waits() {
+    for held in [Duration::ZERO, HOLD] {
+        let fixture = Fixture::with_keyboard();
+        fixture.tap("b");
+        fixture.down(0, "e");
+        fixture.wait(held);
+        fixture.leave_field();
+        fixture.wait(A_MOMENT);
+        fixture.open_popup(1);
+        fixture.wait(A_WHILE);
+        assert!(!offered(&fixture, "é"), "variants where keys are sent");
+        assert_eq!(fixture.take(), [], "typed before the finger was lifted");
+        fixture.up(0);
+        assert_eq!(fixture.take(), letter("e"), "held for {held:?}");
+        assert!(fixture.shown());
+    }
+}
+
+/// Text arrives in a terminal, so it gets the variants too. With Ctrl keys are sent, for which there are none.
+fn held_letters_of_a_terminal() {
+    let [ctrl_down, ctrl_up] = key(Key::Control);
+    let fixture = Fixture::new();
+    fixture.enter_field(1, "terminal");
+    fixture.wait(A_WHILE);
+    let step = key_step(&fixture);
+    fixture.take();
+    fixture.down(0, "e");
+    fixture.wait(HOLD);
+    assert!(offered(&fixture, "é"));
+    fixture.slide(0, step, 0.0);
+    fixture.up(0);
+    assert_eq!(fixture.typed(), "é");
+    assert_eq!(fixture.tap("e"), [text("e")]);
+
+    fixture.tap("Ctrl");
+    fixture.down(0, "e");
+    let [down, up] = letter("e");
+    assert_eq!(fixture.take(), [ctrl_down, down, up, ctrl_up], "it waits");
+    fixture.wait(HOLD);
+    assert!(!offered(&fixture, "é"));
+    fixture.up(0);
+    assert_eq!(fixture.take(), []);
+}
+
 /// A tap on another text field brings the keyboard back that was put away, also while "Scroll" is on. And what
 /// is known about popups ends with them: a client that tells a wide text cursor has a text field and not the
 /// list of a combo box, which only a popup can be.
@@ -3691,6 +4120,18 @@ const TESTS: &[(&str, fn())] = &[
     ("no_variants_where_keys_are_sent", no_variants_where_keys_are_sent),
     ("choosing_changes_no_window", choosing_changes_no_window),
     ("edit_page_while_choosing", edit_page_while_choosing),
+    ("keyboard_stays_for_a_list_of_completions", keyboard_stays_for_a_list_of_completions),
+    ("keyboard_goes_for_other_popups", keyboard_goes_for_other_popups),
+    ("list_opened_by_typing_leaves_the_edit_page", list_opened_by_typing_leaves_the_edit_page),
+    ("list_opened_by_typing_moves_no_window", list_opened_by_typing_moves_no_window),
+    (
+        "tabs_stay_in_reach_with_a_list_that_takes_the_text_field",
+        tabs_stay_in_reach_with_a_list_that_takes_the_text_field,
+    ),
+    ("put_away_over_a_list_opened_by_typing", put_away_over_a_list_opened_by_typing),
+    ("list_opened_by_typing_after_the_keyboard_was_called_up", list_opened_by_typing_after_the_keyboard_was_called_up),
+    ("list_opens_while_a_letter_waits", list_opens_while_a_letter_waits),
+    ("held_letters_of_a_terminal", held_letters_of_a_terminal),
     (
         "text_field_has_the_keyboard_after_a_scrolling_finger_and_a_menu",
         text_field_has_the_keyboard_after_a_scrolling_finger_and_a_menu,
