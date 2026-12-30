@@ -960,7 +960,7 @@ impl State {
             nv12_in_dmabufs: Err("Slint has not started to render".into()),
             nv12_reported: None,
             importer: None,
-            gpu_unavailable: Some("Slint has not started to render".into()),
+            gpu_unavailable: Some(Self::NOT_TOLD_OF_RENDERING.into()),
             rendering: false,
             pending_imports: Vec::new(),
             gpu_buffers: HashMap::new(),
@@ -2425,6 +2425,10 @@ impl State {
             self.needs_redraw |= importer.forget_copies(surface);
         }
     }
+
+    /// The `gpu_unavailable` of a window of which the rendering notifier has told nothing yet. It
+    /// stays where Slint never calls that, so it has to be true there as well.
+    pub const NOT_TOLD_OF_RENDERING: &str = "Slint has not told of rendering with OpenGL yet";
 
     /// Starts to take buffers on the GPU from clients, if the OpenGL context that is current
     /// can show them.

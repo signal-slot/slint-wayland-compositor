@@ -44,6 +44,8 @@ fn each_window_that_is_bound_is_looked_at() {
     assert_ne!(of_first, before, "Slint renders");
 
     let fresh = Shown::new();
+    compositor.bind(&fresh.component);
+    assert_eq!(reason(), before, "nothing is known yet of a window that was just bound");
     assert_eq!(bound(&fresh), of_first, "a window that has not rendered");
     let rendered = Shown::new();
     render(&rendered);

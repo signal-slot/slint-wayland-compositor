@@ -5057,6 +5057,7 @@ const TESTS: &[(&str, fn())] = &[
     ("bound_ui_rows_tell_what_the_window_is_like", bound_ui::rows_tell_what_the_window_is_like),
     ("bound_ui_callbacks_reach_the_clients", bound_ui::callbacks_reach_the_clients),
     ("bound_ui_negative_numbers_for_text_fields", bound_ui::negative_numbers_for_text_fields),
+    ("bound_ui_says_why_there_are_no_buffers_on_the_gpu", bound_ui::says_why_there_are_no_buffers_on_the_gpu),
     ("from_ui_distances_and_positions_that_are_no_numbers", from_ui::distances_and_positions_that_are_no_numbers),
     (
         "accept_too_few_descriptors_for_a_compositor_are_an_error",

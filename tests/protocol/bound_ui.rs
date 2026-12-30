@@ -52,6 +52,21 @@ fn fewest_rows(
     (move || fewest.get(), (first, counted))
 }
 
+/// The testing backend renders nothing and has no rendering notifier, like Slint's software
+/// renderer and Qt.
+pub fn says_why_there_are_no_buffers_on_the_gpu() {
+    let fixture = Fixture::new();
+    let reason = || fixture.compositor.gpu_buffers_unavailable_reason().expect("no buffers on the GPU");
+    assert_eq!(reason(), "Slint has not told of rendering with OpenGL yet");
+    let no_notifier = "Slint's renderer has no rendering notifier, as with the software renderer and Qt";
+    let first = bound(&fixture);
+    assert_eq!(reason(), no_notifier);
+    fixture.compositor.bind(&first);
+    assert_eq!(reason(), no_notifier, "the same window again");
+    let _second = bound(&fixture);
+    assert_eq!(reason(), no_notifier, "another window");
+}
+
 /// The items that show the windows have state, like where they are and the button that is down,
 /// which would be lost with their rows.
 pub fn rows_are_updated_in_place() {
