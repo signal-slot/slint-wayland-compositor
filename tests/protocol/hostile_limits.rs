@@ -89,6 +89,44 @@ impl Scene {
         self.run_and_wait(limit, command, wait_for_error);
     }
 
+    /// The same, but the client writes all of it before the compositor reads any. A client that
+    /// writes on while the compositor reads can be disconnected before it is done, however late the
+    /// request that is too much comes in the end, and then the error of the failed write takes the
+    /// place of the one it was sent. What is sent has to fit into the socket, and `command` must not
+    /// wait for the compositor.
+    pub fn send_too_much_unread(
+        &self,
+        command: impl FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send + 'static,
+    ) {
+        let connection = self.hostile.connection.clone();
+        let (ready, is_ready) = channel();
+        let (go, may_go) = channel();
+        let (written, is_written) = channel();
+        let (done, is_done) = channel();
+        self.hostile.run(move |state, qh| {
+            ready.send(()).unwrap();
+            may_go.recv().unwrap();
+            command(state, qh, &connection);
+            flush(&connection);
+            written.send(()).unwrap();
+            wait_for_error(&connection);
+            done.send(()).unwrap();
+        });
+        // The command starts after a round trip, for which the compositor has to run.
+        let deadline = Instant::now() + LIMIT;
+        while is_ready.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "timed out waiting for the client");
+            run_event_loop_for(Duration::from_millis(5));
+        }
+        // It runs on this thread, so it reads nothing while this waits.
+        go.send(()).unwrap();
+        is_written.recv_timeout(LIMIT).expect("the requests to fit into the socket");
+        while is_done.try_recv().is_err() {
+            assert!(Instant::now() < deadline, "timed out waiting for the error");
+            run_event_loop_for(Duration::from_millis(5));
+        }
+    }
+
     fn run_and_wait(
         &self,
         limit: Duration,
