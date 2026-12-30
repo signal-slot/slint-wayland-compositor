@@ -116,6 +116,8 @@ export global WaylandCompositor {
     in property <bool> input-method-connected;
     // The client with the keyboard focus has a text field that takes text: the moment to
     // show an on-screen keyboard. The rest is about that text field.
+    // When the user goes from one text field straight to another, this can be false for a few
+    // hundredths of a second in between: a keyboard is to stay for a moment after it.
     in property <bool> text-input-active;
     // The id of the toplevel it is in, zero while there is none.
     in property <int> text-input-toplevel;

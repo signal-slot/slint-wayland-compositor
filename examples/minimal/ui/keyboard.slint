@@ -133,9 +133,18 @@ component KeyCap inherits Rectangle {
     touch := KeyArea { }
 }
 
-// Types into the text field of a client. To be shown while WaylandCompositor.text-input-active.
+// Types into the text field of a client. To be shown while WaylandCompositor.text-input-active, and for a
+// moment after that: when the user goes from one text field to the next, there is none in between.
 export component Keyboard inherits Rectangle {
-    property <string> purpose: WaylandCompositor.text-input-purpose;
+    // Without a text field that of the last one, for the keys to stay what they are until the next one.
+    property <string> purpose: WaylandCompositor.text-input-active ? WaylandCompositor.text-input-purpose : root.last-purpose;
+    property <string> last-purpose;
+    init => {
+        root.last-purpose = root.purpose;
+    }
+    changed purpose => {
+        root.last-purpose = root.purpose;
+    }
     property <bool> numeric: root.purpose == "digits" || root.purpose == "number" || root.purpose == "phone" || root.purpose == "pin" || root.purpose == "date" || root.purpose == "time" || root.purpose == "datetime";
     property <[[string]]> letters: [
         ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
@@ -151,11 +160,21 @@ export component Keyboard inherits Rectangle {
     // For the next letter only.
     property <bool> shift;
 
+    // Without a text field nothing is typed: a key would go to whatever has the keyboard then.
+    function type(text: string) {
+        if WaylandCompositor.text-input-active {
+            WaylandCompositor.commit-text(text);
+            root.shift = false;
+        }
+    }
+
     // Not every client deletes when it is told to with delete-surrounding-text(), but all of
     // them know these keys.
     function press(key: string) {
-        WaylandCompositor.key(key, true);
-        WaylandCompositor.key(key, false);
+        if WaylandCompositor.text-input-active {
+            WaylandCompositor.key(key, true);
+            WaylandCompositor.key(key, false);
+        }
     }
 
     width: 560px;
@@ -183,8 +202,7 @@ export component Keyboard inherits Rectangle {
                 horizontal-stretch: 1;
                 text: self.character;
                 tapped => {
-                    WaylandCompositor.commit-text(self.character);
-                    root.shift = false;
+                    root.type(self.character);
                 }
             }
         }
@@ -207,7 +225,7 @@ export component Keyboard inherits Rectangle {
                 horizontal-stretch: 1;
                 text: "Space";
                 tapped => {
-                    WaylandCompositor.commit-text(" ");
+                    root.type(" ");
                 }
             }
 
