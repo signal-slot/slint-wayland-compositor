@@ -1337,30 +1337,108 @@ fn press_of_an_item_that_is_made_anew() {
     assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 5.0, 6.0)]);
 }
 
-/// Of two buttons one went up, and the item with the presses goes. The other one is released with its
-/// own release, or when it goes down again.
+/// Of two buttons one went up, and the item with the presses goes. The other one is released at once: its
+/// own release reaches only an item that is under the pointer by then, and there may be none.
 fn second_button_of_an_item_that_goes() {
     let press_goes = || {
         let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
         fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Right);
         fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
         fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
-        fixture.toplevels.remove(0);
         fixture.take();
+        fixture.toplevels.remove(0);
+        assert_eq!(fixture.take(), [PointerButton(RIGHT, false), PointerLeft, ItemMoved(2, FIRST.0, FIRST.1)]);
         fixture
     };
+    // It is not told again.
     let fixture = press_goes();
     fixture.move_to(FIRST, 5.0, 6.0);
-    assert_eq!(buttons(fixture.take()), []);
     fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Right);
-    assert_eq!(buttons(fixture.take()), [PointerButton(RIGHT, false)]);
+    assert_eq!(buttons(fixture.take()), []);
 
     let fixture = press_goes();
     fixture.release(FIRST, 30.0, 300.0, PointerEventButton::Right);
     fixture.press(FIRST, 5.0, 6.0, PointerEventButton::Right);
     fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Right);
     let [up, down] = [false, true].map(|pressed| PointerButton(RIGHT, pressed));
-    assert_eq!(buttons(fixture.take()), [up.clone(), down, up]);
+    assert_eq!(buttons(fixture.take()), [down, up]);
+}
+
+/// Of two buttons one went up over another window, and that window goes: the other button is released,
+/// as its own release reaches no item. That holds as well if another window comes with the same update,
+/// and for windows that are scaled or shown twice.
+fn window_below_a_button_that_is_adrift_goes() {
+    for (another, twin, zoom) in [(false, false, 1.0), (true, false, 1.0), (false, true, 1.0), (false, false, 0.5)] {
+        let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+        fixture.ui.set_twin(twin);
+        fixture.ui.set_zoom(zoom);
+        fixture.settle();
+        let [first, second] = [FIRST, SECOND].map(|(x, y)| (x * zoom, y * zoom));
+        fixture.press(first, 5.0, 6.0, PointerEventButton::Back);
+        fixture.press(first, 5.0, 6.0, PointerEventButton::Left);
+        fixture.move_to(second, 5.0, 6.0);
+        fixture.release(second, 5.0, 6.0, PointerEventButton::Left);
+        assert!(!fixture.take().contains(&PointerButton(BACK, false)));
+        fixture.toplevels.remove(1);
+        if another {
+            fixture.toplevels.push(toplevel(3));
+        }
+        fixture.release(second, 5.0, 6.0, PointerEventButton::Back);
+        fixture.move_to(first, 5.0, 6.0);
+        let context = format!("another: {another}, twin: {twin}, zoom: {zoom}");
+        assert_eq!(buttons(fixture.take()), [PointerButton(BACK, false)], "{context}");
+    }
+}
+
+/// A window goes that told of a resize and not of the pointer, which another window has by what was told
+/// last: the pointer leaves that.
+fn window_that_was_resized_goes_below_the_pointer() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Right);
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+    fixture.move_to(FIRST, 5.0, 6.0);
+    fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Left);
+    fixture.move_to(SECOND, 5.0, 6.0);
+    fixture.release(SECOND, 5.0, 6.0, PointerEventButton::Right);
+    fixture.take();
+    fixture.toplevels.remove(1);
+    fixture.move_to(SECOND, 5.0, 300.0);
+    assert_eq!(fixture.take(), [PointerLeft]);
+}
+
+/// The window with the pointer stays: nothing is told when another one goes, nor when the item is made
+/// anew, as by a model that sorts the toplevels. The pointer is not taken from a drag either, whose
+/// window goes, before that is over.
+fn pointer_stays_when_another_window_goes() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    let told = |fixture: &Fixture| {
+        fixture.take().into_iter().filter(|call| !matches!(call, ItemMoved(..))).collect::<Vec<_>>()
+    };
+    fixture.move_to(FIRST, 5.0, 6.0);
+    fixture.take();
+    fixture.toplevels.remove(1);
+    assert_eq!(told(&fixture), []);
+    fixture.toplevels.insert(0, toplevel(3));
+    assert_eq!(told(&fixture), []);
+    // The same with a button down: its release, over the new item, is still a click.
+    fixture.toplevels.remove(0);
+    fixture.press(FIRST, 5.0, 6.0, PointerEventButton::Left);
+    fixture.take();
+    let row = fixture.toplevels.remove(0);
+    fixture.toplevels.push(row);
+    assert_eq!(told(&fixture), []);
+    fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(told(&fixture)[0], PointerButton(LEFT, false));
+
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.press(SECOND, 5.0, 6.0, PointerEventButton::Left);
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
+    fixture.take();
+    fixture.toplevels.remove(1);
+    assert_eq!(told(&fixture), []);
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(false);
+    assert_eq!(told(&fixture), [PointerLeft]);
 }
 
 /// The window something is dragged out of closes: no motion drops it, nor does another button. If the
@@ -2252,6 +2330,9 @@ const TESTS: &[(&str, fn())] = &[
     ("press_of_an_item_that_goes", press_of_an_item_that_goes),
     ("press_of_an_item_that_is_made_anew", press_of_an_item_that_is_made_anew),
     ("second_button_of_an_item_that_goes", second_button_of_an_item_that_goes),
+    ("window_below_a_button_that_is_adrift_goes", window_below_a_button_that_is_adrift_goes),
+    ("window_that_was_resized_goes_below_the_pointer", window_that_was_resized_goes_below_the_pointer),
+    ("pointer_stays_when_another_window_goes", pointer_stays_when_another_window_goes),
     ("drag_from_a_closed_toplevel_is_not_dropped", drag_from_a_closed_toplevel_is_not_dropped),
     ("press_beside_the_items", press_beside_the_items),
     ("another_button_during_a_resize", another_button_during_a_resize),
