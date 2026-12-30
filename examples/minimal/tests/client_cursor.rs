@@ -590,7 +590,42 @@ fn only_the_window_bound_last_is_moved_in() {
     wait_for_cursor(&second, BuiltInMouseCursor::Text);
 }
 
+/// A client that names another cursor on each half of its window keeps the pointer, although where the
+/// compositor would look for that is not where it is: the item is scaled, or another one shows the same
+/// toplevel.
+fn keeps_the_pointer(ui: &TestWindow, client: &Shared, zoom: f32) {
+    let at = |(x, y): (f32, f32)| (x * zoom, y * zoom);
+    client.heard.lock().unwrap().clear();
+    move_to(ui, at(TEXT));
+    wait("the first cursor", || client.answers.load(SeqCst) == 1);
+    run_event_loop_for(Duration::from_millis(300));
+    move_to(ui, at(CROSSHAIR));
+    wait("the second cursor", || client.answers.load(SeqCst) == 2);
+    run_event_loop_for(Duration::from_millis(300));
+    assert_eq!(*client.heard.lock().unwrap(), [Heard::Enter(30.0, 40.0), Heard::Motion(150.0, 40.0)]);
+}
+
+fn scaled_item_keeps_the_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    ui.set_zoom(0.5);
+    run_event_loop_for(Duration::from_millis(50));
+    keeps_the_pointer(&ui, &client, 0.5);
+}
+
+fn item_with_a_twin_keeps_the_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    ui.set_twin(true);
+    run_event_loop_for(Duration::from_millis(50));
+    keeps_the_pointer(&ui, &client, 1.0);
+}
+
 const TESTS: &[(&str, fn())] = &[
+    ("scaled_item_keeps_the_pointer", scaled_item_keeps_the_pointer),
+    ("item_with_a_twin_keeps_the_pointer", item_with_a_twin_keeps_the_pointer),
     ("cursor_follows_the_client", cursor_follows_the_client),
     ("cursor_follows_while_a_button_is_down", cursor_follows_while_a_button_is_down),
     ("alternating_client_comes_to_rest", alternating_client_comes_to_rest),

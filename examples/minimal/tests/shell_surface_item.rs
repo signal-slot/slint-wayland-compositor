@@ -1094,6 +1094,119 @@ fn cancelled_drag_drops_nothing() {
     assert_eq!(fixture.take()[..2], [PointerLeft, PointerButton(LEFT, false)]);
 }
 
+/// In an item that is shown at half its size, the pointer goes twice as far on the client as in the
+/// window, and the item, which moves with its left edge, half as far in the window as the client grows.
+fn resize_in_a_scaled_item() {
+    // The item is at 50, 25 in the window.
+    let item = (50.0, 25.0);
+    let resize = |toplevel: &mut WaylandToplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 4);
+    let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_zoom(0.5));
+    fixture.move_to(item, 2.0, 20.0);
+    fixture.press(item, 2.0, 20.0, PointerEventButton::Left);
+    fixture.change(0, resize);
+    fixture.take();
+    for step in 1..=3 {
+        fixture.move_to(item, 2.0 - 10.0 * step as f32, 20.0);
+        let grown = 20.0 * step as f32;
+        assert_eq!(fixture.take(), [ResizeDragged(1, -grown, 0.0)]);
+        fixture.change(0, |toplevel| toplevel.width = 200.0 + grown);
+        assert_eq!(fixture.take(), [Dragged(1, -20.0, 0.0), ItemMoved(1, 50.0 - grown / 2.0, 25.0)]);
+    }
+
+    // The client asks when the pointer has gone all its way already, to be resized or moved.
+    for (begin, told) in [
+        (&resize as &dyn Fn(&mut WaylandToplevel), ResizeDragged(1, -20.0, 10.0)),
+        (&|toplevel| toplevel.moving = true, Dragged(1, -20.0, 10.0)),
+    ] {
+        let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_zoom(0.5));
+        fixture.press(item, 12.0, 20.0, PointerEventButton::Left);
+        fixture.move_to(item, 2.0, 25.0);
+        fixture.take();
+        fixture.change(0, begin);
+        assert_eq!(fixture.take()[0], told);
+    }
+}
+
+/// Where the second item of the first toplevel is, with `twin`.
+const TWIN: (f32, f32) = (100.0, 350.0);
+
+/// The pointer goes from one item of a toplevel to another: it has not left the toplevel. The item
+/// that has it is the one whose position counts, also once the other is gone.
+fn pointer_in_two_items_of_a_toplevel() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.ui.set_twin(true);
+    assert_eq!(fixture.take(), [ItemMoved(1, TWIN.0, TWIN.1)]);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    assert_eq!(fixture.take(), [ItemMoved(1, FIRST.0, FIRST.1), PointerMoved(1, 30.0, 40.0)]);
+    fixture.move_to(FIRST, 31.0, 40.0);
+    assert_eq!(fixture.take(), [PointerMoved(1, 31.0, 40.0)]);
+    // The position of the item with the pointer stays when a drag begins.
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
+    assert_eq!(fixture.take(), []);
+    fixture.ui.global::<WaylandCompositor>().set_drag_active(false);
+    fixture.move_to(TWIN, 50.0, 60.0);
+    assert_eq!(fixture.take(), [ItemMoved(1, TWIN.0, TWIN.1), PointerMoved(1, 50.0, 60.0)]);
+    fixture.ui.set_twin(false);
+    fixture.take();
+    fixture.move_to(FIRST, 30.0, 40.0);
+    assert_eq!(fixture.take(), [ItemMoved(1, FIRST.0, FIRST.1), PointerMoved(1, 30.0, 40.0)]);
+}
+
+/// The other items of a toplevel do not take the keyboard from the one that was clicked, and keys
+/// still arrive when they are gone.
+fn keyboard_in_two_items_of_a_toplevel() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.ui.set_twin(true);
+    fixture.move_to(FIRST, 30.0, 40.0);
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    assert!(!fixture.take().contains(&KeysReleased), "the other item took the keyboard");
+    fixture.ui.set_twin(false);
+    fixture.take();
+    fixture.key("a", true);
+    assert_eq!(fixture.take(), [Key("a".into(), true)]);
+    // The compositor activates another toplevel, and this one again: one item takes the keyboard, the
+    // one that has been there for longer.
+    fixture.ui.set_twin(true);
+    fixture.change(0, |toplevel| toplevel.activated = false);
+    fixture.ui.invoke_focus_elsewhere();
+    fixture.take();
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    assert_eq!(fixture.take(), []);
+    fixture.ui.set_twin(false);
+    fixture.take();
+    fixture.key("b", true);
+    assert_eq!(fixture.take(), [Key("b".into(), true)]);
+}
+
+/// A Flickable takes a finger that has pressed the client: it pans, and that is no click for the
+/// client, which gets the release across the nearest edge of its window.
+fn panning_is_no_click() {
+    let fixture = Fixture::new(vec![]);
+    let listed = Rc::new(VecModel::from(vec![toplevel(1)]));
+    fixture.ui.set_in_a_list(ModelRc::from(listed.clone()));
+    fixture.settle();
+    listed.set_row_data(0, WaylandToplevel { activated: true, ..toplevel(1) });
+    fixture.settle();
+    for _ in 0..10 {
+        mock_elapsed_time(Duration::from_millis(100));
+    }
+    // It has scrolled to the window, which is at the top of the list now.
+    let scrolled = fixture.ui.get_scrolled();
+    let item = (0.0, 400.0);
+    fixture.take();
+    fixture.touch(0, TouchPhase::Started, item, 30.0, 40.0);
+    // The Flickable holds a press back for 100 ms.
+    mock_elapsed_time(Duration::from_millis(150));
+    assert_eq!(fixture.take(), [Activate(1), PointerMoved(1, 30.0, 40.0), PointerButton(LEFT, true)]);
+    fixture.touch(0, TouchPhase::Moved, item, 30.0, 20.0);
+    let calls = fixture.take();
+    assert_eq!(calls[..2], [PointerMoved(1, -10.0, 40.0), PointerButton(LEFT, false)], "{calls:?}");
+    assert!(calls.contains(&PointerLeft), "{calls:?}");
+    assert_ne!(fixture.ui.get_scrolled(), scrolled, "not panned");
+}
+
 /// The first of two buttons goes up, and Slint stops following the pointer: the other one is released
 /// when the pointer leaves the window for a place without one, as its own release comes nowhere.
 fn second_button_goes_up_elsewhere() {
@@ -2130,6 +2243,10 @@ const TESTS: &[(&str, fn())] = &[
     ("second_finger_after_a_cancelled_press", second_finger_after_a_cancelled_press),
     ("two_buttons", two_buttons),
     ("cancelled_drag_drops_nothing", cancelled_drag_drops_nothing),
+    ("panning_is_no_click", panning_is_no_click),
+    ("resize_in_a_scaled_item", resize_in_a_scaled_item),
+    ("pointer_in_two_items_of_a_toplevel", pointer_in_two_items_of_a_toplevel),
+    ("keyboard_in_two_items_of_a_toplevel", keyboard_in_two_items_of_a_toplevel),
     ("second_button_goes_up_elsewhere", second_button_goes_up_elsewhere),
     ("drag_from_a_closed_toplevel_goes_on", drag_from_a_closed_toplevel_goes_on),
     ("press_of_an_item_that_goes", press_of_an_item_that_goes),
