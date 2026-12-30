@@ -58,12 +58,20 @@ use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, Image, LogicalPosition, LogicalSize, Model, ModelRc, SharedPixelBuffer, VecModel};
 use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
 
-/// The seeds that run without settings. Each of them breaks a rule when one of these fixes is taken out of
-/// the launcher: windows without a title bar are placed on narrow screens, windows stay in reach when
-/// they get narrower or were resized, a text field stays in sight when the mode changes, a tab gives
-/// its window the keys, and a key that is held on the keyboard is released. The last four do when a
-/// `ShellSurfaceItem` that is out of sight for a moment loses the keyboard.
-const DEFAULT_SEEDS: [u64; 17] = [2, 3, 6, 9, 50, 75, 76, 115, 136, 151, 205, 258, 435, 413499, 420009, 433180, 470369];
+/// The seeds that run without settings. Each of them breaks a rule when a fix is taken out.
+///
+/// - 2 to 435, of the launcher: windows without a title bar are placed on narrow screens, windows stay
+///   in reach when they get narrower or were resized, a text field stays in sight when the mode changes,
+///   a tab gives its window the keys, and a key that is held on the keyboard is released.
+/// - 413499 to 470369: a `ShellSurfaceItem` that is out of sight for a moment keeps the keyboard.
+/// - 1132 and 5000412, of this test: `keyboard_top()` finds the keyboard on its page to edit text, which
+///   has no key for a space.
+/// - 7200019 and 900025, of the launcher: on a low screen a window that fills the area goes down to the
+///   keyboard, one without a title bar and one with that of the launcher.
+const DEFAULT_SEEDS: [u64; 21] = [
+    2, 3, 6, 9, 50, 75, 76, 115, 136, 151, 205, 258, 435, 413499, 420009, 433180, 470369, 1132, 5000412, 7200019,
+    900025,
+];
 /// How often a sequence comes to rest.
 const RESTS: usize = 40;
 /// Longer than everything the launcher does by itself after something has changed, in milliseconds.
