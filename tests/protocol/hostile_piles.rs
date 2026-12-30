@@ -280,9 +280,12 @@ pub fn own_selections_are_told_at_once() {
     let (client, one) = fixture.client_with_window("one", 50, 50, RED);
     let (other, _) = fixture.client_with_window("other", 50, 50, BLUE);
     fixture.compositor.activate(one.id);
-    fixture.wait("the keyboard focus", || client.log(|log| log.keyboard_focus));
     let counts = || client.log(|log| (log.clipboard.len(), log.no_clipboard, log.primary.len(), log.no_primary));
-    let before = counts();
+    // With the keyboard it is told once that there is nothing. Having the keyboard is not enough to wait
+    // for, as the primary selection is told after it.
+    let before = (0, 1, 0, 1);
+    fixture.wait("the keyboard focus and what is selected", || counts() == before);
+    assert!(client.log(|log| log.keyboard_focus));
     client.run(|state, qh| {
         let manager: WlDataDeviceManager = state.bind_again(qh, 1);
         let device: WlDataDevice = manager.get_data_device(state.seat(), qh, ());
