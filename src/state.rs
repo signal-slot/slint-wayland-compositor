@@ -79,7 +79,7 @@ use crate::fifo::{self, Fifo};
 use crate::frames::{has_callbacks, FrameWait, Occasion, WHILE_MINIMIZED};
 use crate::gpu::{could_be_imported, GpuImporter};
 use crate::idle::IdleInhibit;
-use crate::keymap::{is_character, on_same_keypad_key, Keymap};
+use crate::keymap::{is_character, on_same_keypad_key, KeyLocation, Keymap};
 use crate::limits::{
     bound_applied_damage, forget_queued_commit, newly_applied_commits, KeptCopies, PoolSums, QueuedCommits, Regions,
     SelectionDevices, ShmPools,
@@ -3790,8 +3790,8 @@ impl State {
         let caps_lock = self.seat.get_keyboard().is_some_and(|keyboard| keyboard.modifier_state().caps_lock);
         // Whether a letter of a shortcut is a capital says nothing: that can come from Caps Lock.
         // What counts is the Shift the user holds.
-        let shortcut = text.chars().all(char::is_alphabetic)
-            && self.pressed_keys.values().any(|k| keymap.is_shortcut_modifier(*k));
+        let with_shortcut_modifier = self.pressed_keys.values().any(|k| keymap.is_shortcut_modifier(*k));
+        let shortcut = text.chars().all(char::is_alphabetic) && with_shortcut_modifier;
         let wanted = keymap.resolve(text).and_then(|resolved| {
             // Only for characters Shift and AltGr are changed.
             let enforced = resolved.printable && !shortcut;
@@ -3800,7 +3800,13 @@ impl State {
             Some((resolved.printable, reached))
         });
         let Some((printable, (location, wants_shift, wants_level3))) = wanted else {
+            // No shortcut is made with a dead key.
+            let composed =
+                if with_shortcut_modifier { None } else { keymap.compose(text, self.held_levels(keymap).0, caps_lock) };
             self.note_gone_press(text.to_lowercase());
+            if let Some(keys) = composed {
+                self.tap(keys);
+            }
             return;
         };
         let keycode = location.keycode;
@@ -3815,28 +3821,11 @@ impl State {
             self.send_key(before, false);
         }
         let Some(keymap) = &self.keymap else { return };
-
-        // The window showing the compositor may use another keyboard layout than the keymap
-        // the clients got. Then the character needs a different state of Shift or AltGr than
-        // the user is holding, which is faked until something else is done or the key is up:
-        // clients repeat a key with the modifiers of the moment.
-        let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
-        let fake_shift = keymap.shift().filter(|_| printable && wants_shift && shift_keys.is_empty() && !shortcut);
-        let lift_shift = printable && !wants_shift && !shortcut;
-        let level3 = keymap.level3();
-        let level3_key = self.pressed_keys.values().copied().find(|k| Some(*k) == level3);
-        let held = (!shift_keys.is_empty(), level3_key.is_some());
-        let fake_level3 = level3.filter(|_| printable && wants_level3 && level3_key.is_none());
-        let lift_level3 = level3_key.filter(|_| printable && !wants_level3 && !shortcut);
-
-        let lifted: Vec<Keycode> = shift_keys.into_iter().filter(|_| lift_shift).chain(lift_level3).collect();
-        let faked: Vec<Keycode> = fake_shift.into_iter().chain(fake_level3).collect();
-        for key in &lifted {
-            self.send_key(*key, false);
-        }
-        for key in &faked {
-            self.send_key(*key, true);
-        }
+        let held = self.held_levels(keymap);
+        // Until something else is done or the key is up: clients repeat a key with the modifiers
+        // of the moment.
+        let (lifted, faked) =
+            if printable { self.fake_levels(wants_shift, wants_level3, shortcut) } else { Default::default() };
         self.pressed_with.retain(|name, _| self.pressed_keys.contains_key(name));
         self.pressed_with.insert(text.to_lowercase(), held);
         self.pressed_keys.insert(text.to_lowercase(), keycode);
@@ -3846,6 +3835,54 @@ impl State {
         if !faked.is_empty() || !lifted.is_empty() {
             self.borrowed = Some(Borrowed { keycode, faked, lifted });
         }
+    }
+
+    /// Presses and releases a dead key and the key after it, each with whether it needs Shift and
+    /// AltGr. The client composes a character of them. Neither stays down: a client would repeat
+    /// the second one without its accent, and Slint names the release of it by what it types alone.
+    fn tap(&mut self, keys: [(KeyLocation, bool, bool); 2]) {
+        self.release_pointer_before_key();
+        self.give_back_modifiers();
+        for (KeyLocation { keycode, .. }, wants_shift, wants_level3) in keys {
+            let is_down = self.pressed_keys.iter().find(|(_, down)| **down == keycode).map(|(name, _)| name.clone());
+            if let Some(name) = is_down {
+                self.pressed_keys.remove(&name);
+                self.note_gone_press(name);
+                self.send_key(keycode, false);
+            }
+            let (lifted, faked) = self.fake_levels(wants_shift, wants_level3, false);
+            self.use_first_layout();
+            self.send_key(keycode, true);
+            self.send_key(keycode, false);
+            self.borrowed = Some(Borrowed { keycode, faked, lifted });
+            self.give_back_modifiers();
+        }
+    }
+
+    /// Releases and presses Shift and AltGr as a character needs them, and returns the keys that
+    /// went up and those that went down for it.
+    ///
+    /// The window showing the compositor may use another keyboard layout than the keymap the
+    /// clients got. Then the character needs a different state of these than the user is holding.
+    fn fake_levels(&mut self, wants_shift: bool, wants_level3: bool, shortcut: bool) -> (Vec<Keycode>, Vec<Keycode>) {
+        let Some(keymap) = &self.keymap else { return Default::default() };
+        let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
+        let fake_shift = keymap.shift().filter(|_| wants_shift && shift_keys.is_empty() && !shortcut);
+        let lift_shift = !wants_shift && !shortcut;
+        let level3 = keymap.level3();
+        let level3_key = self.pressed_keys.values().copied().find(|k| Some(*k) == level3);
+        let fake_level3 = level3.filter(|_| wants_level3 && level3_key.is_none());
+        let lift_level3 = level3_key.filter(|_| !wants_level3 && !shortcut);
+
+        let lifted: Vec<Keycode> = shift_keys.into_iter().filter(|_| lift_shift).chain(lift_level3).collect();
+        let faked: Vec<Keycode> = fake_shift.into_iter().chain(fake_level3).collect();
+        for key in &lifted {
+            self.send_key(*key, false);
+        }
+        for key in &faked {
+            self.send_key(*key, true);
+        }
+        (lifted, faked)
     }
 
     /// With options like `grp:alt_shift_toggle`, the keys clients get switch their keymap to its

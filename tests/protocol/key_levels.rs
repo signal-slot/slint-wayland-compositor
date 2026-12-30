@@ -29,6 +29,9 @@ const KEY_SPACE: u32 = 57;
 const KEY_LEVEL3: u32 = 84;
 const KEY_LEFT: u32 = 105;
 
+/// What dead keys compose depends on the locale.
+const LOCALE: &str = "en_US.UTF-8";
+
 struct Typist {
     fixture: Fixture,
     client: Client,
@@ -55,6 +58,8 @@ impl Typist {
     /// An empty layout is the default, a US one.
     fn new(layout: &'static str) -> Self {
         let before = std::env::var_os("XKB_DEFAULT_LAYOUT");
+        let locale = std::env::var_os("LC_ALL");
+        std::env::set_var("LC_ALL", LOCALE);
         // As xkbcommon takes an empty variable for a layout without a name, there is none then.
         if !layout.is_empty() {
             std::env::set_var("XKB_DEFAULT_LAYOUT", layout);
@@ -64,6 +69,10 @@ impl Typist {
         match before {
             Some(before) => std::env::set_var("XKB_DEFAULT_LAYOUT", before),
             None => std::env::remove_var("XKB_DEFAULT_LAYOUT"),
+        }
+        match locale {
+            Some(locale) => std::env::set_var("LC_ALL", locale),
+            None => std::env::remove_var("LC_ALL"),
         }
         let (client, toplevel) = fixture.client_with_window("one", 200, 100, RED);
         fixture.compositor.activate(toplevel.id);
@@ -81,6 +90,34 @@ impl Typist {
 
     fn log(&self) -> Vec<(u32, bool)> {
         self.client.log(|log| log.keys.clone())
+    }
+
+    /// What a client types that composes characters by the table of its locale.
+    fn composed(&self) -> String {
+        use xkb::compose::{self, Status};
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let table = compose::Table::new_from_locale(&context, LOCALE.as_ref(), compose::COMPILE_NO_FLAGS)
+            .expect("the locale data of libX11 is installed (libx11-data on Debian)");
+        let mut compose = compose::State::new(&table, compose::STATE_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(&context, "", "", self.layout, "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .expect("the keymap compiles");
+        let mut state = xkb::State::new(&keymap);
+        let mut text = String::new();
+        for (key, pressed) in self.log() {
+            let keycode = Keycode::new(key + 8);
+            if pressed {
+                let taken = compose.feed(state.key_get_one_sym(keycode)) == compose::FeedResult::Accepted;
+                match compose.status() {
+                    // A key like Shift, which says nothing new.
+                    _ if !taken => {}
+                    Status::Nothing => text += &state.key_get_utf8(keycode),
+                    Status::Composed => text += &compose.utf8().unwrap_or_default(),
+                    Status::Composing | Status::Cancelled => {}
+                }
+            }
+            state.update_key(keycode, if pressed { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up });
+        }
+        text
     }
 
     fn typed(&self) -> Typed {
@@ -520,4 +557,74 @@ pub fn escape_in_a_drag_leaves_a_held_key_alone() {
     assert_eq!((typed.text.as_str(), typed.repeats.as_str()), ("@", "@"));
     typist.keys(&[("@", false)]);
     assert_eq!(typist.typed().down, []);
+}
+
+/// Slint names the press of a composed letter by what it types and the release by the letter.
+pub fn letters_with_an_accent_arrive_as_a_dead_key_and_the_letter() {
+    let typist = Typist::new("fr");
+    typist.keys(&[("a", true), ("a", false), ("ê", true), ("e", false), ("b", true), ("b", false)]);
+    // Shift is held for the letter, and the dead key of the diaeresis needs it when it is not.
+    typist.keys(&[(SHIFT, true), ("Ê", true), (SHIFT, false), ("e", false), ("ï", true), ("i", false)]);
+    assert_eq!(typist.composed(), "aêbÊï");
+    assert_eq!(typist.typed().down, []);
+
+    // With the dead key on AltGr.
+    let typist = Typist::new("be");
+    typist.keys(&[("ñ", true), ("n", false), (ALT_GR, true), ("ñ", true), (ALT_GR, false), ("n", false)]);
+    assert_eq!(typist.composed(), "ññ");
+    assert_eq!(typist.typed().down, []);
+}
+
+/// A client that knows no dead keys types the letter alone, and none repeats it.
+pub fn a_composed_letter_is_not_held_and_leaves_other_keys_alone() {
+    let typist = Typist::new("fr");
+    typist.keys(&[("w", true), ("ê", true)]);
+    let typed = typist.typed();
+    assert_eq!((typed.text.as_str(), typed.down.len()), ("we", 1));
+    // The key of the letter is down, as of another layout: it goes up before it is pressed again.
+    typist.keys(&[("ê", false), ("e", true), ("ê", true)]);
+    assert_eq!(typist.composed(), "wêeê");
+    assert_eq!(typist.typed().down.len(), 1, "that of w");
+    typist.keys(&[("ê", false), ("e", false), ("w", false)]);
+    assert_eq!(typist.typed().down, []);
+}
+
+pub fn nothing_is_composed_with_control_or_without_dead_keys() {
+    let typist = Typist::new("fr");
+    typist.keys(&[(CONTROL, true), ("ê", true), ("ê", false), (CONTROL, false)]);
+    assert_eq!(typist.log().len(), 2, "only Control");
+    let typist = Typist::new("");
+    typist.keys(&[("ê", true), ("ê", false)]);
+    assert_eq!(typist.log(), []);
+}
+
+/// Caps Lock, a held key that has a Shift or AltGr of its own, and a switched layout.
+pub fn composed_letters_get_the_modifiers_and_the_layout_they_need() {
+    let typist = Typist::new("fr");
+    typist.keys(&[(CAPS_LOCK, true), (CAPS_LOCK, false), ("Ê", true), ("e", false), ("ê", true), ("e", false)]);
+    assert_eq!(typist.composed(), "Êê");
+    assert_eq!(typist.typed().down, []);
+
+    // The AltGr of the @ is not left down for the letter, nor afterwards.
+    let typist = Typist::new("fr");
+    typist.keys(&[("@", true), ("ê", true)]);
+    assert_eq!(typist.composed(), "@ê");
+    assert_eq!(typist.typed().down.len(), 1, "that of @");
+    typist.keys(&[("@", false)]);
+    assert_eq!(typist.typed().down, []);
+
+    const ALT: &str = "\u{12}";
+    let before = std::env::var_os("XKB_DEFAULT_OPTIONS");
+    std::env::set_var("XKB_DEFAULT_OPTIONS", "grp:alt_shift_toggle");
+    let typist = Typist::new("fr,ru");
+    match before {
+        Some(before) => std::env::set_var("XKB_DEFAULT_OPTIONS", before),
+        None => std::env::remove_var("XKB_DEFAULT_OPTIONS"),
+    }
+    typist.keys(&[(ALT, true), (SHIFT, true), (SHIFT, false), (ALT, false)]);
+    assert_eq!(typist.client.log(|log| log.layout), 1, "the option does what it is for");
+    let switched = typist.log().len();
+    typist.keys(&[("ê", true), ("e", false)]);
+    let layouts = typist.client.log(|log| log.key_layouts[switched..].to_vec());
+    assert_eq!(layouts, [0; 4]);
 }

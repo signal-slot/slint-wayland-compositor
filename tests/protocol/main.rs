@@ -3721,6 +3721,22 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("key_levels_shortcuts_keep_the_shift_that_is_held", key_levels::shortcuts_keep_the_shift_that_is_held),
     ("key_levels_alt_gr_of_another_keymap", key_levels::alt_gr_of_another_keymap),
+    (
+        "key_levels_letters_with_an_accent_arrive_as_a_dead_key_and_the_letter",
+        key_levels::letters_with_an_accent_arrive_as_a_dead_key_and_the_letter,
+    ),
+    (
+        "key_levels_a_composed_letter_is_not_held_and_leaves_other_keys_alone",
+        key_levels::a_composed_letter_is_not_held_and_leaves_other_keys_alone,
+    ),
+    (
+        "key_levels_nothing_is_composed_with_control_or_without_dead_keys",
+        key_levels::nothing_is_composed_with_control_or_without_dead_keys,
+    ),
+    (
+        "key_levels_composed_letters_get_the_modifiers_and_the_layout_they_need",
+        key_levels::composed_letters_get_the_modifiers_and_the_layout_they_need,
+    ),
     ("key_levels_repeated_presses_and_released_keys", key_levels::repeated_presses_and_released_keys),
     ("key_levels_modifiers_stay_with_keys_and_shortcuts", key_levels::modifiers_stay_with_keys_and_shortcuts),
     ("key_levels_caps_lock_and_letters_with_alt_gr", key_levels::caps_lock_and_letters_with_alt_gr),

@@ -1505,8 +1505,14 @@ impl Compositor {
     /// toplevel with the keyboard focus. The key is searched for in the keymap the clients
     /// get, which is xkbcommon's default: a US layout, unless the environment variable
     /// `XKB_DEFAULT_LAYOUT` (or one of its neighbours, like `XKB_DEFAULT_VARIANT`) names another
-    /// one when the compositor is created. Only the first layout of it is searched, and the press
-    /// of a text that no key of it produces is ignored.
+    /// one when the compositor is created. Only the first layout of it is searched.
+    ///
+    /// A character that no key of it produces, but a dead key together with another key, arrives
+    /// as the press and release of these two, and the client composes it. Which two these are is
+    /// looked up in the compose table of the locale the compositor was created with (`LC_ALL`,
+    /// `LC_CTYPE` or `LANG`), which comes with libX11. The client does not repeat such a character,
+    /// and one that does not compose types the letter without its accent. With Control, Alt or
+    /// Super held nothing is composed. The press of any other text is ignored.
     ///
     /// The client gets the character of the text: Shift and AltGr are pressed or released around
     /// the key if what is held does not lead there. Letters of shortcuts with Control, Alt or
