@@ -119,6 +119,7 @@ mod pointer_order;
 mod popup_edges;
 mod popup_order;
 mod program_start;
+mod random_bounds;
 mod random_requests;
 mod rebind;
 mod resize_drift;
@@ -3406,6 +3407,7 @@ const TESTS: &[(&str, fn())] = &[
     ("globals_are_each_told_once", globals_order::each_is_told_once),
     ("random_requests", random_requests::random_requests),
     ("hostile_request_without_its_file", random_requests::missing_file),
+    ("random_bounds", random_bounds::random_bounds),
     ("pid_namespace_ordinary_client_has_its_process", pid_namespace::ordinary_client_has_its_process),
     ("pid_namespace_client_from_another_one_is_shown", pid_namespace::client_from_another_one_is_shown),
     ("window_follows_what_the_client_draws", window_follows_what_the_client_draws),

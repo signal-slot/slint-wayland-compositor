@@ -66,6 +66,8 @@ pub struct Log {
     /// Every activation token the client got, whatever it is good for.
     pub activation_tokens: Vec<String>,
     pub pointer: Vec<PointerEvent>,
+    /// The surface the pointer came to last, until it leaves that.
+    pub pointer_on: Option<wl_surface::WlSurface>,
     /// Key code and whether it was pressed.
     pub keys: Vec<(u32, bool)>,
     /// The layout of the keymap that counted for each of them, and the one that counts now.
@@ -1605,11 +1607,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         let event = match event {
-            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
                 state.pointer_serial = serial;
+                state.log.lock().unwrap().pointer_on = Some(surface);
                 PointerEvent::Enter(surface_x, surface_y)
             }
-            wl_pointer::Event::Leave { .. } => PointerEvent::Leave,
+            wl_pointer::Event::Leave { .. } => {
+                state.log.lock().unwrap().pointer_on = None;
+                PointerEvent::Leave
+            }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => PointerEvent::Motion(surface_x, surface_y),
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(button_state), .. } => {
                 state.button_serial = serial;

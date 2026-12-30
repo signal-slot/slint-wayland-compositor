@@ -126,6 +126,8 @@ RANDOM_REQUESTS_REPLAY=1234 cargo test --test protocol -- random_requests
 
 A seed means the same only while that file stays the same.
 
+`random_bounds.rs` has one client do random things with subsurfaces and a popup, and compares the size of its window, the input area, the views and the surface with the pointer with a model after each. `RANDOM_BOUNDS_SECONDS`, `RANDOM_BOUNDS_SEED`, `RANDOM_BOUNDS_REPLAY` and `RANDOM_BOUNDS_REDUCE` work like those of `random_requests.rs`; what is left out because the compositor is known to differ is described at `Op::Stack` and `Model::after()`.
+
 A test of a drag has to wait between the `enter` of the target and the drop, until the compositor has what the target answers: a drop that comes first is one nobody has accepted. `go_to_target()` in `tests/protocol/drag_leave.rs` does this.
 
 For 32-bit x86, on Ubuntu 24.04 (these packages sufficed; `--3gb` gives the tests the addresses a usual 32-bit kernel would):
