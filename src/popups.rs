@@ -1,11 +1,13 @@
 //! What a client has to fulfil for its popups: who may take the keyboard and the pointer with
 //! one, and what can be the parent of one.
 
+use std::collections::HashMap;
+
 use smithay::desktop::PopupManager;
 use smithay::input::pointer::PointerHandle;
 use smithay::input::Seat;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_wm_base::{Error, XdgWmBase};
-use smithay::reexports::wayland_server::backend::ClientId;
+use smithay::reexports::wayland_server::backend::{ClientId, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{DisplayHandle, Resource as _};
 use smithay::wayland::compositor::{get_role, with_states};
@@ -83,6 +85,71 @@ pub fn has_input(seat: &Seat<State>, activation: &Activation, used: &UsedWithPoi
     has_keyboard || (used.is_client_of(surface) && has_pointer())
 }
 
+/// Which surfaces are popups, and which are the parent of one: what smithay has in its list of
+/// popups and in the data of their surfaces, without going through all of them for every new one.
+///
+/// It has only the ids of surfaces. They keep nothing alive, no surface gets that of another one
+/// again, and they can still be told apart when the objects of a client that left are destroyed, in
+/// whatever order. An entry goes with the `xdg_popup` it is about, which outlives its surface if the
+/// client destroys that first.
+#[derive(Default)]
+pub struct KnownPopups {
+    /// By their surface.
+    popups: HashMap<ObjectId, KnownPopup>,
+    /// How many popups have this surface as their parent, which need not be a popup or exist.
+    children: HashMap<ObjectId, usize>,
+}
+
+#[derive(Default)]
+struct KnownPopup {
+    /// How many `xdg_popup` the surface has. More than one ends the client.
+    objects: usize,
+    parent: Option<ObjectId>,
+}
+
+impl KnownPopups {
+    fn add(&mut self, popup: &PopupSurface) {
+        let surface = popup.wl_surface().id();
+        self.popups.entry(surface.clone()).or_default().objects += 1;
+        self.set_parent(&surface, popup.get_parent_surface().map(|parent| parent.id()));
+    }
+
+    /// An `xdg_popup` is destroyed, by its client or with it. To be called for each that
+    /// `check_new()` was, also if it was refused. Smithay forgets the parent then as well.
+    pub fn remove(&mut self, popup: &PopupSurface) {
+        let surface = popup.wl_surface().id();
+        self.set_parent(&surface, None);
+        if let Some(known) = self.popups.get_mut(&surface) {
+            known.objects -= 1;
+            if known.objects == 0 {
+                self.popups.remove(&surface);
+            }
+        }
+    }
+
+    fn set_parent(&mut self, surface: &ObjectId, parent: Option<ObjectId>) {
+        let Some(known) = self.popups.get_mut(surface) else { return };
+        if let Some(parent) = &parent {
+            *self.children.entry(parent.clone()).or_default() += 1;
+        }
+        let Some(before) = std::mem::replace(&mut known.parent, parent) else { return };
+        if let Some(count) = self.children.get_mut(&before) {
+            *count -= 1;
+            if *count == 0 {
+                self.children.remove(&before);
+            }
+        }
+    }
+
+    fn is_popup_twice(&self, surface: &WlSurface) -> bool {
+        self.popups.get(&surface.id()).is_some_and(|known| known.objects > 1)
+    }
+
+    fn is_parent(&self, surface: &WlSurface) -> bool {
+        self.children.contains_key(&surface.id())
+    }
+}
+
 /// Checks a popup that was just made against all there are, itself included. If there is
 /// something wrong with it, the client gets an error, which ends it, and the popup must not be
 /// used.
@@ -90,11 +157,12 @@ pub fn has_input(seat: &Seat<State>, activation: &Activation, used: &UsedWithPoi
 /// Only new popups have to be checked, as nothing else gives a surface another parent. That none
 /// of them has popups of its own yet is what keeps those from getting too deep, or into a circle,
 /// afterwards.
-pub fn check_new(display: &DisplayHandle, popup: &PopupSurface, all: &[PopupSurface]) -> bool {
+pub fn check_new(display: &DisplayHandle, popup: &PopupSurface, known: &mut KnownPopups) -> bool {
+    known.add(popup);
     let surface = popup.wl_surface();
-    let (error, message) = if all.iter().filter(|other| other.wl_surface() == surface).count() > 1 {
+    let (error, message) = if known.is_popup_twice(surface) {
         (Error::Role, "the surface already is a popup")
-    } else if all.iter().any(|other| other.get_parent_surface().as_ref() == Some(surface)) {
+    } else if known.is_parent(surface) {
         (Error::InvalidPopupParent, "the surface already is the parent of a popup")
     } else if !is_within_levels(surface) {
         (Error::InvalidPopupParent, "too many popups are nested")
@@ -102,6 +170,7 @@ pub fn check_new(display: &DisplayHandle, popup: &PopupSurface, all: &[PopupSurf
         return true;
     };
     // Smithay has stored the parent, and would follow it until the client is gone.
+    known.set_parent(&surface.id(), None);
     with_states(surface, |states| {
         if let Some(data) = states.data_map.get::<XdgPopupSurfaceData>() {
             data.lock().unwrap().parent = None;
