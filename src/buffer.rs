@@ -506,7 +506,7 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
             // memory: the pointer is not null and `len` bytes can be read from it. The client can
             // write to them meanwhile, see below.
             let src = unsafe { std::slice::from_raw_parts(ptr, len) };
-            return nv12_shm::image(src, &data, part, layout.transform);
+            return nv12_shm::image(src, &data, part, layout.transform, previous);
         }
         let mut extent = extent(len, &data)?;
         extent.opaque |= layout.opaque;

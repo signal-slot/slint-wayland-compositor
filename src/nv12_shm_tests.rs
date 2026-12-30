@@ -564,13 +564,171 @@ fn a_buffer_is_drawn_into_again() {
         use std::os::unix::fs::FileExt as _;
         file.write_all_at(&next.bytes, 0).unwrap();
         file.flush().unwrap();
-        // One pixel is enough to have all of them converted.
-        client.surface.attach(Some(&buffer), 0, 0);
-        client.surface.damage_buffer(5, 3, 1, 1);
-        client.surface.commit();
-        client.queue.roundtrip(&mut client.told).unwrap();
+        client.commit(&buffer);
     });
     fixture.assert_shows(&second, (6, 4), |x, y| (x, y));
+}
+
+/// A place and a size in pixels of a buffer.
+type Rect = (i32, i32, i32, i32);
+
+/// Damage at odd and even columns and rows, single pixels, up to the last column and row, beyond
+/// them, in part before the buffer, and nothing at all.
+const DAMAGE: [&[Rect]; 9] = [
+    &[(5, 3, 1, 1)],
+    &[(4, 6, 2, 2)],
+    &[(7, 5, 3, 1), (2, 9, 1, 3)],
+    &[(0, 0, 1, 1)],
+    &[(20, 12, 1, 1)],
+    &[(19, 11, i32::MAX, i32::MAX)],
+    &[(-3, -3, 4, 6)],
+    &[(9, 9, 0, 4)],
+    &[(3, 3, 1, 1), (4, 4, 1, 1), (11, 7, 4, 3)],
+];
+
+impl Client {
+    /// Commits a buffer with damage in its pixels.
+    fn commit_damage(&mut self, buffer: &wl_buffer::WlBuffer, damage: &[Rect]) {
+        self.surface.attach(Some(buffer), 0, 0);
+        for &(x, y, width, height) in damage {
+            self.surface.damage_buffer(x, y, width, height);
+        }
+        self.surface.commit();
+        self.queue.roundtrip(&mut self.told).unwrap();
+    }
+}
+
+impl Fixture {
+    /// The buffer the only surface shows, and its layout.
+    fn buffer_and_layout(&self) -> (WlBuffer, ShmLayout) {
+        let surface = self.state.images.keys().next().unwrap().clone();
+        let surface = WlSurface::from_id(&self.display.handle(), surface).unwrap();
+        with_states(&surface, |states| {
+            let data = states.data_map.get::<RendererSurfaceStateUserData>().unwrap().lock().unwrap();
+            (WlBuffer::clone(data.buffer().unwrap()), shm_layout(&data).unwrap())
+        })
+    }
+}
+
+/// A client that draws into two buffers in turn and says what it changed gets the same image as from
+/// converting all of the last one, to the bit.
+#[test]
+fn damage_gives_what_converting_everything_gives() {
+    // The sizes, and the sources of a viewport.
+    let whole = |width, height| (0, 0, width, height);
+    let cases = [
+        ((21, 13), whole(21, 13)),
+        ((22, 14), whole(22, 14)),
+        ((21, 13), (3, 1, 17, 11)),
+        ((21, 13), (1, 3, 20, 10)),
+        ((22, 13), (4, 2, 15, 9)),
+    ];
+    for ((width, height), source) in cases {
+        let mut fixture = Fixture::new();
+        let mut picture = Picture::new(width, height, 26, 3);
+        let shown = Picture::new(width, height, 26, 3);
+        let buffers = fixture.run(move |client| {
+            let (x, y, width, height) = source;
+            client.viewport.set_source(x as f64, y as f64, width as f64, height as f64);
+            let buffers = [0, 1].map(|_| {
+                let (file, pool) = client.pool("nv12-shm-test", &shown.bytes);
+                (Arc::new(file), client.buffer(&pool, &shown))
+            });
+            client.commit(&buffers[1].1);
+            buffers
+        });
+        assert!(fixture.image().is_some());
+
+        for turn in 0..3 * DAMAGE.len() {
+            let damage = DAMAGE[turn % DAMAGE.len()];
+            // Y of what is damaged, and Cb and Cr of every pair that has a pixel of it.
+            for y in 0..height {
+                for x in 0..width {
+                    let is_damaged = damage.iter().any(|&(left, top, width, height)| {
+                        let (x, y) = (x as i64 - i64::from(left), y as i64 - i64::from(top));
+                        (0..i64::from(width)).contains(&x) && (0..i64::from(height)).contains(&y)
+                    });
+                    if is_damaged {
+                        let pair = picture.offset + (height + y / 2) * picture.stride + x / 2 * 2;
+                        for at in [picture.offset + y * picture.stride + x, pair, pair + 1] {
+                            picture.bytes[at] = picture.bytes[at].wrapping_add(83);
+                        }
+                    }
+                }
+            }
+            let (file, buffer) = buffers[turn % 2].clone();
+            let bytes = picture.bytes.clone();
+            fixture.run(move |client| {
+                std::os::unix::fs::FileExt::write_all_at(&*file, &bytes, 0).unwrap();
+                client.commit_damage(&buffer, damage);
+            });
+            // Now and then two commits are looked at as one.
+            if turn % 4 == 2 {
+                continue;
+            }
+            let (left, top, shown_width, shown_height) = source;
+            fixture.assert_shows(&picture, (shown_width as u32, shown_height as u32), |x, y| (left + x, top + y));
+            let (_, found) = fixture.image().unwrap();
+            let (buffer, layout) = fixture.buffer_and_layout();
+            let all = image_from_buffer(&buffer, &layout, None).unwrap().to_rgba8_premultiplied().unwrap();
+            assert_eq!(found, all.as_slice(), "{width}x{height}, {source:?}, turn {turn}");
+        }
+    }
+}
+
+/// Shows a source of one picture, then of another with only this damage. The pixels in `converted`,
+/// from a column and a row up to others, in the buffer, have to be those of the second one, and all
+/// others those of the first.
+#[track_caller]
+fn assert_converted(damage: &'static [Rect], source: (usize, usize, usize, usize), converted: [usize; 4]) {
+    let mut fixture = Fixture::new();
+    let first = Arc::new(Picture::new(21, 13, 26, 3));
+    let mut second = Picture::new(21, 13, 26, 3);
+    // Every pixel gets another colour, which is checked below.
+    second.bytes.iter_mut().for_each(|byte| *byte = byte.wrapping_add(128));
+    let second = Arc::new(second);
+    let (shown, next) = (first.clone(), second.clone());
+    let (left, top, width, height) = source;
+    fixture.run(move |client| {
+        client.viewport.set_source(left as f64, top as f64, width as f64, height as f64);
+        client.show("nv12-shm-test", &shown)
+    });
+    let (_, before) = fixture.image().unwrap();
+    fixture.run(move |client| {
+        let (_, pool) = client.pool("nv12-shm-test", &next.bytes);
+        let buffer = client.buffer(&pool, &next);
+        client.commit_damage(&buffer, damage);
+    });
+    let (_, after) = fixture.image().unwrap();
+    let (buffer, layout) = fixture.buffer_and_layout();
+    let all = image_from_buffer(&buffer, &layout, None).unwrap().to_rgba8_premultiplied().unwrap();
+    let [from_x, from_y, to_x, to_y] = converted;
+    for (i, pixel) in after.iter().enumerate() {
+        let (x, y) = (left + i % width, top + i / width);
+        assert_ne!(before[i], all.as_slice()[i], "{x},{y} tells nothing");
+        let is_converted = (from_x..to_x).contains(&x) && (from_y..to_y).contains(&y);
+        let expected = if is_converted { all.as_slice()[i] } else { before[i] };
+        assert_eq!(*pixel, expected, "{x},{y} with damage {damage:?} of {source:?}");
+    }
+}
+
+#[test]
+fn only_the_pairs_that_are_damaged_are_converted() {
+    let whole = (0, 0, 21, 13);
+    assert_converted(&[(5, 3, 1, 1)], whole, [4, 2, 6, 4]);
+    assert_converted(&[(4, 2, 2, 2)], whole, [4, 2, 6, 4]);
+    assert_converted(&[(5, 3, 2, 2)], whole, [4, 2, 8, 6]);
+    // The last column and row have no others with them.
+    assert_converted(&[(20, 12, 1, 1)], whole, [20, 12, 21, 13]);
+    assert_converted(&[(19, 11, i32::MAX, i32::MAX)], whole, [18, 10, 21, 13]);
+    assert_converted(&[(7, 7, 0, 3)], whole, [0; 4]);
+    // The pairs are those of the buffer, also where a source begins or ends within one.
+    let part = (3, 1, 15, 11);
+    assert_converted(&[(5, 4, 1, 1)], part, [4, 4, 6, 6]);
+    assert_converted(&[(3, 1, 1, 1)], part, [3, 1, 4, 2]);
+    assert_converted(&[(2, 0, 1, 1)], part, [3, 1, 4, 2]);
+    assert_converted(&[(17, 11, 1, 1)], part, [16, 10, 18, 12]);
+    assert_converted(&[(0, 0, 2, 13)], part, [0; 4]);
 }
 
 #[test]
@@ -851,6 +1009,122 @@ fn a_file_without_its_last_page_ends_its_client() {
     assert_eq!(error, Some(("wl_buffer".into(), wl_shm::Error::InvalidFd as u32)));
 }
 
+const TRANSFORMS: [WlTransform; 8] = [
+    WlTransform::Normal,
+    WlTransform::_90,
+    WlTransform::_180,
+    WlTransform::_270,
+    WlTransform::Flipped,
+    WlTransform::Flipped90,
+    WlTransform::Flipped180,
+    WlTransform::Flipped270,
+];
+
+/// The end of the last Cb and Cr of a picture, without the padding after them.
+fn end_of_colours(picture: &Picture) -> usize {
+    let Picture { width, height, stride, offset, .. } = *picture;
+    offset + (height + height.div_ceil(2) - 1) * stride + width + width % 2
+}
+
+/// A surface with a picture in a pool whose file has only `len` bytes. Nothing was read of it yet.
+fn with_short_file(
+    (width, height, stride, offset): (usize, usize, usize, usize),
+    len: usize,
+    limit: usize,
+    show: impl FnOnce(&Client) + Send + 'static,
+) -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.state.set_shm_memory_limit(limit);
+    fixture.run(move |client| {
+        let picture = Picture::new(width, height, stride, offset);
+        let (file, pool) = client.pool("nv12-shm-test", &picture.bytes);
+        file.set_len(len as u64).unwrap();
+        let buffer = client.buffer(&pool, &picture);
+        show(client);
+        client.commit(&buffer);
+    });
+    fixture
+}
+
+/// Whether there is room for the picture must not decide about its client.
+#[test]
+fn a_file_without_the_last_padding_is_enough() {
+    // Two rows of Y and one of Cb and Cr in 24576 bytes, of which the file has 16386.
+    let picture = (2, 2, 8192, 0);
+    assert_eq!(end_of_colours(&Picture::new(2, 2, 8192, 0)), 16386);
+    let mut fixture = with_short_file(picture, 16386, 0, |_| ());
+    assert!(fixture.image().is_none());
+    assert_eq!(fixture.state.refused.len(), 1);
+    assert_eq!(fixture.run(|client| client.error()), None);
+    // It is shown once there is room.
+    fixture.state.set_shm_memory_limit(1 << 20);
+    fixture.assert_shows(&Picture::new(2, 2, 8192, 0), (2, 2), |x, y| (x, y));
+    assert_eq!(fixture.run(|client| client.error()), None);
+
+    let mut fixture = with_short_file(picture, 16386, 1 << 20, |_| ());
+    fixture.assert_shows(&Picture::new(2, 2, 8192, 0), (2, 2), |x, y| (x, y));
+    assert_eq!(fixture.run(|client| client.error()), None);
+}
+
+/// However a picture is cropped and turned, nothing is read after its last Cb and Cr.
+#[test]
+fn the_last_padding_is_never_read() {
+    for (width, height) in [(1, 1), (2, 2), (3, 3), (5, 4)] {
+        let picture = (width, height, 8192, 0);
+        let whole = Picture::new(width, height, 8192, 0);
+        let (len, enough) = (whole.bytes.len(), end_of_colours(&whole));
+        for transform in TRANSFORMS {
+            // All of it, and its last pixel.
+            for is_cropped in [false, true] {
+                let show = move |client: &Client| {
+                    // The last pixel is at the corner of the surface that the transform puts it at.
+                    let (across, down) = match transform {
+                        WlTransform::Normal | WlTransform::Flipped90 => (true, true),
+                        WlTransform::_270 | WlTransform::Flipped180 => (true, false),
+                        WlTransform::_180 | WlTransform::Flipped270 => (false, false),
+                        _ => (false, true),
+                    };
+                    let is_turned = matches!(
+                        transform,
+                        WlTransform::_90 | WlTransform::_270 | WlTransform::Flipped90 | WlTransform::Flipped270
+                    );
+                    let (right, bottom) = if is_turned { (height - 1, width - 1) } else { (width - 1, height - 1) };
+                    client.surface.set_buffer_transform(transform);
+                    if is_cropped {
+                        let at = |is_last: bool, last: usize| if is_last { last as f64 } else { 0.0 };
+                        client.viewport.set_source(at(across, right), at(down, bottom), 1.0, 1.0);
+                    }
+                };
+                let expected = with_short_file(picture, len, 1 << 20, show).image();
+                let mut fixture = with_short_file(picture, enough, 1 << 20, show);
+                let found = fixture.image();
+                assert!(found.is_some() && found == expected, "{width}x{height} {transform:?} {is_cropped}");
+                if is_cropped {
+                    fixture.assert_shows(&whole, (1, 1), |_, _| (width - 1, height - 1));
+                }
+                assert_eq!(fixture.run(|client| client.error()), None);
+            }
+        }
+    }
+}
+
+/// A file that lacks the last Cb and Cr themselves, which are the first of a page here.
+#[test]
+fn a_file_without_the_last_colours_ends_its_client() {
+    for (width, height) in [(1, 1), (2, 2), (5, 3)] {
+        let offset = 4096 + 2 - (width + width % 2);
+        let picture = (width, height, 8192, offset);
+        let end = end_of_colours(&Picture::new(width, height, 8192, offset));
+        assert_eq!((end - 2) % 4096, 0);
+        for limit in [0, 1 << 20] {
+            let mut fixture = with_short_file(picture, end - 2, limit, |_| ());
+            assert!(fixture.image().is_none());
+            let error = fixture.run(|client| client.error());
+            assert_eq!(error, Some(("wl_buffer".into(), wl_shm::Error::InvalidFd as u32)), "{width}x{height} {limit}");
+        }
+    }
+}
+
 /// A pool of a picture whose file can no longer be mapped for writing, and the buffer of the
 /// picture: `wl_shm_pool.resize` of it fails. smithay 0.7.0 unmaps a pool before it maps it anew
 /// for that request, and is then left with no memory at all, a null pointer and a length of zero.
@@ -936,7 +1210,8 @@ fn a_buffer_of_a_pool_without_memory_is_not_read() {
     assert!(!is_small_enough(&buffer));
 }
 
-/// Prints how long pictures of 1280 by 720 and 1920 by 1080 take to convert: run it in a release
+/// Prints how long pictures of 1280 by 720 and 1920 by 1080 take to convert, whole and with one
+/// damaged pixel: run it in a release
 /// build, with `cargo test --release --lib -- --ignored --nocapture nv12_shm_tests::how_long`.
 #[test]
 #[ignore = "measures, and tests nothing"]
@@ -944,14 +1219,15 @@ fn how_long_a_picture_takes() {
     for (width, height) in [(1280, 720), (1920, 1080)] {
         let mut fixture = Fixture::new();
         let nv12 = fixture.run(move |client| client.show("nv12-shm-test", &Picture::tight(width, height)));
-        println!("{width}x{height} NV12: {:?}", median_of_conversions(&mut fixture));
+        println!("{width}x{height} NV12: {:?}", median_of_conversions(&mut fixture, None));
+        println!("{width}x{height} NV12, one pixel: {:?}", median_of_conversions(&mut fixture, Some(ONE_PIXEL)));
         for transform in [WlTransform::_180, WlTransform::_90] {
             let buffer = nv12.clone();
             fixture.run(move |client| {
                 client.surface.set_buffer_transform(transform);
                 client.commit(&buffer);
             });
-            println!("{width}x{height} NV12, {transform:?}: {:?}", median_of_conversions(&mut fixture));
+            println!("{width}x{height} NV12, {transform:?}: {:?}", median_of_conversions(&mut fixture, None));
         }
 
         // The same for four bytes per pixel, to compare.
@@ -963,23 +1239,26 @@ fn how_long_a_picture_takes() {
             client.surface.set_buffer_transform(WlTransform::Normal);
             client.commit(&buffer);
         });
-        println!("{width}x{height} XRGB8888: {:?}", median_of_conversions(&mut fixture));
+        println!("{width}x{height} XRGB8888: {:?}", median_of_conversions(&mut fixture, None));
+        println!("{width}x{height} XRGB8888, one pixel: {:?}", median_of_conversions(&mut fixture, Some(ONE_PIXEL)));
     }
 }
 
-/// How long it takes to make the image of what the surface shows, all of it.
-fn median_of_conversions(fixture: &mut Fixture) -> Duration {
+/// Damage of a single pixel, at an odd column and row.
+const ONE_PIXEL: Rect = (501, 301, 1, 1);
+
+/// How long it takes to make the image of what the surface shows: all of it, or what is damaged
+/// on top of the image it has.
+fn median_of_conversions(fixture: &mut Fixture, damage: Option<Rect>) -> Duration {
     assert!(fixture.image().is_some());
-    let surface = fixture.state.images.keys().next().unwrap().clone();
-    let surface = WlSurface::from_id(&fixture.display.handle(), surface).unwrap();
-    let (buffer, layout) = with_states(&surface, |states| {
-        let data = states.data_map.get::<RendererSurfaceStateUserData>().unwrap().lock().unwrap();
-        (WlBuffer::clone(data.buffer().unwrap()), shm_layout(&data).unwrap())
-    });
+    let (buffer, layout) = fixture.buffer_and_layout();
+    let (_, image) = fixture.state.images.values().next().unwrap();
+    let damage = damage.map(|(x, y, width, height)| [Rectangle::new((x, y).into(), (width, height).into())]);
     let mut times: Vec<Duration> = (0..101)
         .map(|_| {
+            let previous = damage.as_ref().map(|damage| Previous { image, damage });
             let start = Instant::now();
-            let image = image_from_buffer(&buffer, &layout, None);
+            let image = image_from_buffer(&buffer, &layout, previous);
             let time = start.elapsed();
             assert!(image.is_some());
             time
