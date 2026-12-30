@@ -270,7 +270,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Client {
             "wl_seat" => client.seat = Some(registry.bind(name, 5, qh, ())),
             "wl_data_device_manager" => client.drags = Some(registry.bind(name, 3, qh, ())),
             "wp_fifo_manager_v1" => client.fifos = Some(registry.bind(name, 1, qh, ())),
-            "wp_cursor_shape_manager_v1" => client.shapes = Some(registry.bind(name, 1, qh, ())),
+            "wp_cursor_shape_manager_v1" => client.shapes = Some(registry.bind(name, 2, qh, ())),
             _ => {}
         }
     }
@@ -537,6 +537,19 @@ fn cursor_follows_the_client() {
     assert_eq!(cursor(&ui), MouseCursorInner::BuiltIn(BuiltInMouseCursor::Default));
 }
 
+/// The shapes that the cursor-shape protocol adds to those of CSS.
+fn cursor_shows_the_names_css_does_not_have() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    move_to(&ui, TEXT);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Text);
+    *client.now.lock().unwrap() = Some(Shape::AllResize);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Move);
+    *client.now.lock().unwrap() = Some(Shape::DndAsk);
+    wait_for_cursor(&ui, BuiltInMouseCursor::Copy);
+}
+
 fn cursor_follows_while_a_button_is_down() {
     let compositor = Compositor::new().unwrap();
     let client = Client::start(&compositor);
@@ -692,6 +705,7 @@ const TESTS: &[(&str, fn())] = &[
     ("scaled_item_keeps_the_pointer", scaled_item_keeps_the_pointer),
     ("item_with_a_twin_keeps_the_pointer", item_with_a_twin_keeps_the_pointer),
     ("cursor_follows_the_client", cursor_follows_the_client),
+    ("cursor_shows_the_names_css_does_not_have", cursor_shows_the_names_css_does_not_have),
     ("cursor_follows_while_a_button_is_down", cursor_follows_while_a_button_is_down),
     ("alternating_client_comes_to_rest", alternating_client_comes_to_rest),
     ("finger_brings_up_no_mouse", finger_brings_up_no_mouse),
