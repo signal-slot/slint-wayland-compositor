@@ -277,6 +277,7 @@ pub fn cursor_goes_on() {
 
 /// A subsurface of the window, with content that is applied, and its role.
 fn add_subsurface(fixture: &Fixture, client: &Client, desync: bool) -> (Queue, WlSubsurface) {
+    let before = fixture.toplevel("one").unwrap().views.len();
     let made = make(fixture, client, move |state, qh| {
         let (surface, role) = state.subsurface_in(qh, state.surface(), (10, 10));
         if desync {
@@ -287,7 +288,8 @@ fn add_subsurface(fixture: &Fixture, client: &Client, desync: bool) -> (Queue, W
         state.commit();
         (Queue::new(state, qh, &surface), role)
     });
-    fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    // It may be there already.
+    fixture.wait_for_toplevel("one", |t| t.views.len() == before + 1);
     made
 }
 
