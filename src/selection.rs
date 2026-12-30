@@ -303,7 +303,7 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
             let (id, version) = (device.id(), device.version());
             with_devices(manager, client.id(), |devices| devices.add_data_device(id, version));
             if state.client_has_keyboard(&device) {
-                state.offers.tell_data_device(display, &device);
+                state.offers.tell_data_device(display, &device, true);
                 limit_offers(client, manager, display);
             }
         }
@@ -338,7 +338,7 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
         }
         <DataDeviceState as Dispatch<_, _, Self>>::request(state, client, device, request, data, display, data_init);
         if is_selection && state.offers.is_focused(Some(client)) {
-            state.offers.tell_focused(display, SelectionTarget::Clipboard);
+            state.offers.tell_focused(display, SelectionTarget::Clipboard, true);
             limit_offers(client, device, display);
         }
     }
@@ -384,7 +384,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceManagerV1, ()> for State {
         if let Some(device) = made.and_then(|id| ZwpPrimarySelectionDeviceV1::from_id(display, id).ok()) {
             with_devices(manager, client.id(), |devices| devices.add_primary_device(device.id()));
             if state.client_has_keyboard(&device) {
-                state.offers.tell_primary_device(display, &device);
+                state.offers.tell_primary_device(display, &device, true);
                 limit_offers(client, manager, display);
             }
         }
@@ -413,7 +413,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, PrimaryDeviceUserData> for State {
             state, client, device, request, data, display, data_init,
         );
         if is_selection && state.offers.is_focused(Some(client)) {
-            state.offers.tell_focused(display, SelectionTarget::Primary);
+            state.offers.tell_focused(display, SelectionTarget::Primary, true);
             limit_offers(client, device, display);
         }
     }

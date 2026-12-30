@@ -43,6 +43,7 @@ mod hostile_requests;
 mod hostile_selection;
 mod hostile_sizes;
 mod input_region;
+mod kept_offers;
 mod key_levels;
 mod keypad_release;
 mod late_faults;
@@ -5180,6 +5181,8 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_piles_roles_that_are_gone_do_not_count", hostile_piles::roles_that_are_gone_do_not_count),
     ("hostile_piles_offers_that_are_kept", hostile_piles::offers_that_are_kept),
     ("hostile_piles_offers_that_are_gone_do_not_count", hostile_piles::offers_that_are_gone_do_not_count),
+    ("kept_offers_given_with_the_keyboard", kept_offers::given_with_the_keyboard),
+    ("kept_offers_given_by_the_menus_of_another_client", kept_offers::given_by_the_menus_of_another_client),
     ("hostile_piles_selections_with_many_objects", hostile_piles::selections_with_many_objects),
     ("hostile_piles_own_selections_are_told_at_once", hostile_piles::own_selections_are_told_at_once),
     ("hostile_piles_maps_after_a_client_that_left", hostile_piles::maps_after_a_client_that_left),
