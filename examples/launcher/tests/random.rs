@@ -607,10 +607,11 @@ impl World {
         items.map(middle).collect()
     }
 
-    /// Where the keyboard begins, if there is one: above one of the keys in its first row.
+    /// Where the keyboard begins, if there is one: above one of the keys in its first row. The page
+    /// to edit text with has no key for a space.
     fn keyboard_top(&self) -> Option<f32> {
-        self.find("Space").first()?;
-        let first = ["Esc", "q", "Q", "1"].iter().find_map(|label| self.find(label).first().copied());
+        self.find("Space").first().or(self.find("Undo").first())?;
+        let first = ["Esc", "q", "Q", "1", "Undo"].iter().find_map(|label| self.find(label).first().copied());
         Some(first.expect("a first row of keys").y - 30.0)
     }
 

@@ -483,7 +483,7 @@ component ClientWindow inherits Rectangle {
 
     // This one fills the area, be it because of the mode or because its client asked. The window
     // of an input method never does: it is there to type into the one that is below it.
-    property <bool> fill: !toplevel.input-method && (root.fill-mode || toplevel.maximized || toplevel.fullscreen);
+    out property <bool> fill: !toplevel.input-method && (root.fill-mode || toplevel.maximized || toplevel.fullscreen);
     // So its client is told that it does not get what it asked for, and goes on with a size and a
     // decoration of its own.
     property <bool> overreaches: toplevel.input-method && (toplevel.maximized || toplevel.fullscreen);
@@ -2181,6 +2181,10 @@ export component LauncherWindow inherits Window {
     // Where the windows end: above the keyboard while there is one.
     property <length> area-bottom: !keyboard.shown ? root.height
         : root.touch-keys-above && !root.fill-mode ? keyboard.y - 60px : keyboard.y;
+    // The same for a window that fills the area in either mode. `TouchKeys` are beside that. On a low
+    // screen the window therefore goes down to the keyboard: above the keys there would only be room for
+    // its title bar.
+    property <length> fill-bottom: root.touch-keys-above && root.area-bottom < 200px ? keyboard.y : root.area-bottom;
     // The windows take the whole space next to the list. Those of input methods do not.
     property <bool> windows-fill: root.fill-mode && filling-windows.preferred-height > 0;
     // Added to the z of an input method's window, for it to be above all others: more than windows
@@ -2672,7 +2676,7 @@ export component LauncherWindow inherits Window {
             area-x: root.area-x;
             area-y: root.fill-mode && !root.tabs-covered ? root.tab-height : 0;
             area-width: root.width - self.area-x;
-            area-height: root.area-bottom - self.area-y;
+            area-height: (self.fill ? root.fill-bottom : root.area-bottom) - self.area-y;
             full-height: root.height - self.area-y;
             typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
             keyboard-put-away: keyboard.put-away-by-user;

@@ -1850,6 +1850,29 @@ fn top_of_keys(fixture: &Fixture) -> f32 {
     fixture.ui.window().size().height as f32 - 276.0
 }
 
+/// A window that fills the area by request of its client is beside the keys for scrolling and right clicks,
+/// which are above the keyboard on a low screen. Above them there would be room for its title bar only.
+fn filling_window_is_beside_the_touch_keys() {
+    for maximized in [false, true] {
+        let fixture = Fixture::new();
+        fixture.ui.window().set_size(LogicalSize::new(640.0, 360.0));
+        fixture.change(1, |toplevel| {
+            toplevel.server_decorated = true;
+            (toplevel.maximized, toplevel.fullscreen) = (maximized, !maximized);
+        });
+        fixture.wait(A_WHILE);
+        fixture.take();
+        fixture.click_at(fixture.position_of("Keyboard"));
+        fixture.wait(A_WHILE);
+        let asked = fixture.size_asked_for(1);
+        let (left, top) = fixture.place(1);
+        // As wide as the screen beside the list, and as high as the keys leave below the title bar.
+        let room = (640.0 - left, top_of_keys(&fixture) - top);
+        assert_eq!(asked, Some(room), "maximized: {maximized}");
+        fixture.tap_window(1);
+    }
+}
+
 /// A menu that opens behind the keyboard that sends keys makes that go, until the menu is closed. Neither
 /// moves meanwhile.
 fn keyboard_gives_way_to_a_menu() {
@@ -4173,6 +4196,7 @@ const TESTS: &[(&str, fn())] = &[
     ("list_of_a_combo_box_is_not_behind_the_keyboard", list_of_a_combo_box_is_not_behind_the_keyboard),
     ("list_that_closes_does_not_end_hiding", list_that_closes_does_not_end_hiding),
     ("popup_is_seen_with_a_keyboard_that_was_called_up", popup_is_seen_with_a_keyboard_that_was_called_up),
+    ("filling_window_is_beside_the_touch_keys", filling_window_is_beside_the_touch_keys),
     ("keyboard_gives_way_to_a_menu", keyboard_gives_way_to_a_menu),
     ("popup_opened_by_keys_moves_above_the_keyboard", popup_opened_by_keys_moves_above_the_keyboard),
     ("popup_with_a_text_field_moves_above_the_keyboard", popup_with_a_text_field_moves_above_the_keyboard),
