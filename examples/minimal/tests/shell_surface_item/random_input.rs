@@ -510,7 +510,8 @@ impl World {
         let calls = self.without_repeated_press(self.fixture.take());
         let focused = matches!(op, Activated(_)).then_some(self.focus).filter(|_| self.active != active);
         self.listen(&calls)?;
-        if matches!(op, Move(..) | TouchMove(..)) {
+        // Slint follows a release and the wheel with a motion as well.
+        if matches!(op, Move(..) | Release(_) | Wheel | TouchDown(..) | TouchMove(..) | TouchUp(_)) {
             // An item that is moved tells nothing else.
             let moved = calls.iter().rev().find_map(|call| match *call {
                 PointerMoved(id, ..) | ResizeDragged(id, ..) | Dragged(id, ..) => Some(id),
