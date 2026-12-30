@@ -143,10 +143,12 @@ pub struct View {
     pub height: f32,
     /// What the client drew, usually larger than the logical size when the output is scaled.
     ///
-    /// Of video in a buffer on the GPU (NV12) it is a copy that has no more pixels, in either
-    /// direction, than the view takes on the output at its scale, nor more than the client drew.
-    /// An application that shows it larger than [`Self::width`] by [`Self::height`] gets a picture
-    /// that is less sharp than the video.
+    /// Of some buffers on the GPU it is a copy: of those a client has cropped, rotated or flipped
+    /// (with a viewport or a buffer transform), of video (NV12), and with OpenGL ES 2.0 also of
+    /// those in a format without alpha. Such a copy has no more pixels, in either direction, than
+    /// the view takes on the output at its scale, nor more than what is shown of the buffer. An
+    /// application that shows it larger than [`Self::width`] by [`Self::height`] gets a picture
+    /// that can be less sharp than what the client drew.
     ///
     /// It is empty for a moment when a subsurface or popup is new and its client drew it into a
     /// buffer on the GPU: that can be shown only from the next frame on. Another
@@ -1296,8 +1298,9 @@ impl Compositor {
     /// The memory is the clients' own, the limit keeps them from asking for all of it. Of a
     /// buffer that a client has cropped, rotated or flipped (with a viewport or a buffer
     /// transform), and of every buffer in NV12, up to two copies are made on the GPU for each
-    /// surface that shows it, of the size of what is shown. They count as well, and without room
-    /// for them the surface is not shown until there is, which [`Event::BufferRefused`] tells.
+    /// surface that shows it. They count as well, each with all the pixels of the buffer that the
+    /// surface shows, also where the copy has fewer because it is shown smaller. Without room for
+    /// them the surface is not shown until there is, which [`Event::BufferRefused`] tells.
     ///
     /// A client is refused the dmabuf that does not fit when it creates it. A buffer of a
     /// driver's own protocol (the `bind-wayland-display` feature) that does not fit is not

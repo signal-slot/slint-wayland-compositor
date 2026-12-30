@@ -332,15 +332,15 @@ fn a_paused_video_is_drawn_again_for_a_new_scale() {
     }
 }
 
-/// Only what is converted is drawn for the scale.
+/// A copy that is as large as its part already has nothing to gain from more pixels on the output.
 #[test]
-fn a_new_scale_leaves_the_copies_of_other_buffers_alone() {
+fn a_new_scale_leaves_copies_in_full_size_alone() {
     let Some(mut f) = Fixture::new() else { return };
     let buffer = f.buffer(1, false);
     f.commit(|attributes, viewport| {
         attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
         attributes.buffer_transform = WlTransform::_180;
-        viewport.dst = Some((4, 3).into());
+        viewport.dst = Some((WIDTH as i32, HEIGHT as i32).into());
     });
     f.frame();
     let copies = f.copies();

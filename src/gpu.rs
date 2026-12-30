@@ -1203,8 +1203,8 @@ impl GpuImporter {
     /// the image of the buffer is right for the surface, which it never is for NV12, nor for a
     /// format without alpha where OpenGL reads one nonetheless (see [`Self::gl_texture`]).
     ///
-    /// NV12 is drawn no larger than it is shown on an output with this scale: converting costs time
-    /// for each pixel, and Slint would sample a larger copy at the same points.
+    /// A copy is no larger than it is shown on an output with this scale: drawing it costs time for each
+    /// pixel, and Slint would sample a larger one at the same points.
     pub fn part_to_draw(
         &self,
         buffer: &ObjectId,
@@ -1212,13 +1212,12 @@ impl GpuImporter {
         scale: f64,
     ) -> Option<GpuPart> {
         let texture = self.textures.get(buffer)?;
-        match texture.content {
+        let part = match texture.content {
+            // Whether there is to be a copy does not depend on how large the surface is shown.
             Content::Rgb { reads_alpha: false, .. } => GpuPart::of(surface, texture.size),
-            Content::Rgb { reads_alpha: true, .. } => GpuPart::or_whole(surface, texture.size),
-            Content::Nv12 { .. } => {
-                GpuPart::or_whole(surface, texture.size).map(|part| part.as_large_as_shown(surface, scale))
-            }
-        }
+            Content::Rgb { reads_alpha: true, .. } | Content::Nv12 { .. } => GpuPart::or_whole(surface, texture.size),
+        };
+        part.map(|part| part.as_large_as_shown(surface, scale))
     }
 
     /// Draws what a surface shows of a buffer into a texture of the surface, and returns the image
@@ -1244,7 +1243,7 @@ impl GpuImporter {
         // SAFETY: the context is current, and `drop()` leaves the pass alone if it is not then.
         let drawn = match unsafe { ready_pass(pass, gl, is_nv12) } {
             Ok(pass) => {
-                // Counted as if it were shown in its full size: a video that grows would otherwise
+                // Counted as if it were shown in its full size: a surface that grows would otherwise
                 // vanish if others had taken the room meanwhile.
                 let targets = copies.reserve(count, surface, part.most_pixels()).map_err(Some)?;
                 // SAFETY: the context is current, `gl_texture()` made the textures in it, and all

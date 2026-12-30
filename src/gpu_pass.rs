@@ -1261,7 +1261,7 @@ pub mod tests {
     }
 
     impl Picture {
-        fn new((width, height): (u32, u32), color: impl Fn(u32, u32) -> [u8; 4]) -> Self {
+        pub fn new((width, height): (u32, u32), color: impl Fn(u32, u32) -> [u8; 4]) -> Self {
             let pixels = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| color(x, y)).collect();
             Self { size: (width, height), pixels }
         }
@@ -1279,7 +1279,7 @@ pub mod tests {
         }
 
         /// The colour at a point, interpolated between the pixels around it that are in `part`.
-        fn interpolated(&self, x: f64, y: f64, part: Part) -> [f64; 4] {
+        pub fn interpolated(&self, x: f64, y: f64, part: Part) -> [f64; 4] {
             let neighbours = |position: f64, first: f64, last: f64| {
                 let position = (position - 0.5).clamp(first.floor(), last.ceil() - 1.0);
                 let low = position.floor();
