@@ -1234,8 +1234,17 @@ impl Compositor {
     /// without `libEGL.so.1`, where Slint may render with GLX, the reason says that EGL cannot
     /// be loaded.
     ///
-    /// With a renderer that never calls the rendering notifier (Slint's software renderer,
-    /// Skia drawing in software), the reason stays what it was before the first frame.
+    /// [`Compositor::bind`] sets the rendering notifier of the window, through which this
+    /// finds out what Slint renders with:
+    ///
+    /// - Slint's software renderer and its Qt backend have no such notifier. The reason says so
+    ///   from `bind()` on.
+    /// - Skia drawing in software takes the notifier and never calls it, and so does Skia on
+    ///   wgpu unless Slint's `unstable-wgpu-29` or `unstable-wgpu-30` feature is on. The reason
+    ///   stays what it was before the first frame: that Slint has not told of rendering with
+    ///   OpenGL.
+    /// - A renderer that calls it for another API, like FemtoVG on wgpu, gets the reason that
+    ///   Slint does not render with OpenGL, once it has started to render.
     pub fn gpu_buffers_unavailable_reason(&self) -> Option<String> {
         self.inner.core.borrow().state.gpu_unavailable.clone()
     }
@@ -1865,11 +1874,13 @@ impl Compositor {
     ///   GPU get shown and how clients are paced by the frames of
     ///   Slint. Do not set one, before or after: depending on the renderer, the later one
     ///   replaces the earlier or is not installed, and `bind()` ignores the error Slint has
-    ///   for a second one. With a renderer that never calls it (Slint's software renderer,
-    ///   Skia drawing in software), `bind()` prints nothing about it: clients use shared
-    ///   memory, a timer of about 60 Hz gives them their frame callbacks (minimized
-    ///   toplevels get them more rarely), and none of their commits is said to have been
-    ///   shown.
+    ///   for a second one. Some renderers have no notifier (Slint's software renderer, its Qt
+    ///   backend), others take it and never call it (Skia drawing in software, and Skia on
+    ///   wgpu unless Slint's `unstable-wgpu-29` or `unstable-wgpu-30` feature is on). With
+    ///   any of them `bind()` prints nothing about it: clients use shared memory, a timer of
+    ///   about 60 Hz gives them their frame callbacks (minimized toplevels get them more
+    ///   rarely), and none of their commits is said to have been shown. See
+    ///   [`Compositor::gpu_buffers_unavailable_reason`].
     /// - The callbacks of the `WaylandCompositor` global and its properties: handlers set on
     ///   it by the application are replaced.
     /// - The size and scale of the output, which follow the window.
@@ -1917,8 +1928,12 @@ impl Compositor {
         if before != window {
             self.inner.needs_setup.set(true);
             if !before.is_null() {
-                // It has another OpenGL context, in which the textures there mean nothing.
-                self.inner.with(|_, state| state.rendering_teardown());
+                // It has another OpenGL context, in which the textures there mean nothing. Nor
+                // is what was found out about that window true of this one.
+                self.inner.with(|_, state| {
+                    state.rendering_teardown();
+                    state.gpu_unavailable = Some(State::NOT_TOLD_OF_RENDERING.into());
+                });
             }
         }
 
@@ -1976,6 +1991,11 @@ impl Compositor {
                     // SAFETY: Slint's context is current here and in `BeforeRendering`, and the
                     // function it passes resolves the functions of that context.
                     inner.with_deferred(|state| unsafe { state.rendering_setup(get_proc_address) });
+                } else {
+                    // FemtoVG and Skia on wgpu call the notifier, too.
+                    inner.with_deferred(|state| {
+                        state.gpu_unavailable = Some("Slint does not render with OpenGL".into())
+                    });
                 }
             }
             match rendering {
@@ -2169,9 +2189,13 @@ impl Compositor {
         C: slint::ComponentHandle + 'static,
         for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
     {
-        // Fails with renderers that have no notifier, with which there are no dmabufs then.
-        // Skia's software surface takes it and never calls it, which comes to the same.
-        let _ = component.window().set_rendering_notifier(notifier);
+        // Fails with renderers that have no notifier, with which there are no dmabufs then. Those
+        // that take it and never call it leave the reason at `State::NOT_TOLD_OF_RENDERING`.
+        if let Err(slint::SetRenderingNotifierError::Unsupported) = component.window().set_rendering_notifier(notifier)
+        {
+            self.inner.core.borrow_mut().state.gpu_unavailable =
+                Some("Slint's renderer has no rendering notifier, as with the software renderer and Qt".into());
+        }
 
         let global = component.global::<ui::WaylandCompositor>();
         let c = self.clone();
