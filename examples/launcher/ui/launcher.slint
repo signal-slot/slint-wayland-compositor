@@ -604,7 +604,14 @@ component ClientWindow inherits Rectangle {
         if !root.held-by-menu && root.part-waits {
             root.show-part-with-cursor();
         }
+        if !root.held-by-menu && root.growth-waits && root.fill {
+            root.apply-mode();
+        }
     }
+    // The keyboard has gone, but the window that fills the area is not asked to grow yet: Chromium closes
+    // a menu when its window is resized, gets its text field and with it the keyboard back, and so could
+    // not open its menu at all while it was typed into.
+    property <bool> growth-waits;
     // Closes a menu that has moved off the screen. A finger may be on a client, whose press that would end:
     // it waits until the finger is lifted. In a window that is not the active one there is no menu to
     // close: the compositor did that when the other became active. What is open there is its client's.
@@ -1086,6 +1093,7 @@ component ClientWindow inherits Rectangle {
     property <bool> leaving;
     function leave-fill() {
         root.keep-float-size();
+        root.squeezed = toplevel.width > root.area-width + 1px;
         root.leaving = true;
         leave.restart();
         root.resize-to-float();
@@ -1112,6 +1120,7 @@ component ClientWindow inherits Rectangle {
     }
 
     function apply-mode() {
+        root.growth-waits = false;
         root.tell-mode();
         if root.fill && root.leaving {
             return;
@@ -1200,6 +1209,26 @@ component ClientWindow inherits Rectangle {
             // The client may have stayed narrower than it was asked to be.
             if !root.fill {
                 root.float-x = max(root.float-x, root.least-x());
+                if root.squeezed && (toplevel.width != root.float-width || toplevel.height != root.float-height) {
+                    root.asks-again = true;
+                    WaylandCompositor.resize(toplevel.id, root.float-width, root.float-height - 1px);
+                }
+            }
+            root.squeezed = false;
+        }
+    }
+    // The client could not get as narrow as the area it was to fill. Firefox then floats with a size of its
+    // own instead of the one it is told on the way out. It takes that when it is asked once more, but the
+    // compositor tells no client the same size twice, so another one has to come in between.
+    property <bool> squeezed;
+    property <bool> asks-again;
+    Timer {
+        interval: 100ms;
+        running: root.asks-again;
+        triggered => {
+            root.asks-again = false;
+            if !root.fill && !root.being-resized {
+                root.resize-to-float();
             }
         }
     }
@@ -1301,6 +1330,7 @@ component ClientWindow inherits Rectangle {
 
     init => {
         root.place();
+        root.area-height-before = root.area-height;
         self.settled-fill = self.fill;
         self.appear = 1;
         root.decorated-before = toplevel.server-decorated;
@@ -1387,8 +1417,13 @@ component ClientWindow inherits Rectangle {
             root.apply-mode();
         }
     }
+    property <length> area-height-before;
     changed area-height => {
-        if root.fill {
+        let grows = root.area-height > root.area-height-before;
+        root.area-height-before = root.area-height;
+        if root.fill && root.held-by-menu && grows {
+            root.growth-waits = true;
+        } else if root.fill {
             root.apply-mode();
         }
         root.reveal-cursor();
