@@ -45,7 +45,7 @@ cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
   - The README's program starts `weston-terminal`: a script of that name in its `PATH` (needs `python3`) asks the compositor for a `wl_display.sync`, and the program has to be running 2 s after the answer.
   - As that program does not end by itself, a second binary of the crate (`src/bin/`, the script's own) uses `MainWindow` of the README's `.slint` file, quits the event loop at once and has to exit with status 0.
 - `ci.yml` also runs `cargo test --test second_window` and `cargo test --test rendered_frames`, with `REQUIRE_GPU_PASS_TESTS` as well. Of the tests of `examples/minimal` it does not run `random_input` (`tests/random_input.rs`).
-- `scripts/test-latest-slint.sh` builds the workspace and runs the protocol tests, the unit tests of the library and the tests of `examples/minimal` and `examples/launcher` against the newest published Slint, and puts `Cargo.lock` back afterwards. `.github/workflows/slint-latest.yml` runs it weekly. It needs `curl` and `jq`.
+- `scripts/test-latest-slint.sh` builds the workspace and runs the protocol tests, the unit tests of the library and the tests of `examples/minimal` and `examples/launcher` against the newest published Slint (not the unit tests of the client `nv12-window`), and puts `Cargo.lock` back afterwards. `.github/workflows/slint-latest.yml` runs it weekly. It needs `curl` and `jq`.
 
 ### Tests
 
