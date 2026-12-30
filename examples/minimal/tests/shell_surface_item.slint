@@ -1,5 +1,5 @@
 // The UI of shell_surface_item.rs: an item for every toplevel, the first at 100, 50 and the
-// others 300 to the right of the one before.
+// others 300 to the right of the one before, unless `apart` says otherwise.
 
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
 export { WaylandCompositor }
@@ -14,6 +14,10 @@ export component TestWindow inherits Window {
     // Cuts off what is outside of what the items are in, and moves all of them within it.
     in property <bool> clips;
     in property <length> shift;
+    // How far apart the items are: at zero the newest covers the others.
+    in property <length> apart: 300px;
+    // Hides the items of minimized toplevels, as an application does.
+    in property <bool> hides-minimized;
     // Scales what the items are in, around its top left corner.
     in property <float> zoom: 1;
     // Shows every toplevel in a second item, 300 below the first.
@@ -54,12 +58,13 @@ export component TestWindow inherits Window {
         transform-scale: root.zoom;
 
         for toplevel[index] in WaylandCompositor.toplevels: ShellSurfaceItem {
-            x: 100px + index * 300px + root.shift;
+            x: 100px + index * root.apart + root.shift;
             y: 50px;
             toplevel: toplevel;
             focus-on-create: root.focus-on-create;
             move-enabled: root.move-enabled;
             stacking: root.stacking;
+            visible: !root.hides-minimized || !toplevel.minimized;
             property <bool> asked: root.focus-asked == toplevel.id;
             changed asked => {
                 if self.asked {

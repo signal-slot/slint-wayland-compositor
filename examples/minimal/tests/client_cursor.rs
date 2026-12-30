@@ -12,7 +12,7 @@ mod resize_frames;
 mod resting_pointer;
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -90,6 +90,8 @@ struct Shared {
     /// Name this one now.
     now: Mutex<Option<Shape>>,
     heard: Mutex<Vec<Heard>>,
+    /// Take the content away now, or draw it again.
+    shown: Mutex<Option<bool>>,
     /// Draw in this size now.
     size: Mutex<Option<(i32, i32)>>,
     /// Draw in these sizes now, each to be applied once the one before had its frame.
@@ -103,6 +105,10 @@ struct Shared {
     ignores_configures: AtomicBool,
     /// Acknowledge what it asks for and draw nothing.
     only_acknowledges: AtomicBool,
+    /// Destroy the window now.
+    close: AtomicBool,
+    /// Destroy it when a button goes down on it.
+    closes_on_press: AtomicBool,
 }
 
 struct Client {
@@ -181,10 +187,28 @@ impl Client {
                     client.size = size;
                     client.draw(&qh);
                 }
+                let shown = client.shared.shown.lock().unwrap().take();
+                if let Some(shown) = shown {
+                    let surface = client.surface.as_ref().expect("a window");
+                    if !shown {
+                        surface.attach(None, 0, 0);
+                    }
+                    // Without content this asks for a configure, which `Client` answers by drawing.
+                    surface.commit();
+                }
+                if client.shared.close.swap(false, SeqCst) {
+                    client.close();
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
         shared
+    }
+
+    fn close(&self) {
+        self.toplevel.as_ref().expect("a window").destroy();
+        self.xdg_surface.as_ref().expect("a window").destroy();
+        self.surface.as_ref().expect("a window").destroy();
     }
 
     fn name(&self, shape: Shape) {
@@ -316,6 +340,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
             wl_pointer::Event::Button { serial, state, .. } => {
                 let pressed = state == WEnum::Value(wl_pointer::ButtonState::Pressed);
                 client.hears(Heard::Button(pressed));
+                if pressed && client.shared.closes_on_press.load(SeqCst) {
+                    client.close();
+                }
                 let grab = client.shared.grab.lock().unwrap().take();
                 match grab {
                     Some(Grab::Drag) => {
@@ -409,11 +436,25 @@ fn wait(what: &str, condition: impl Fn() -> bool) {
     assert!(holds_in_time(condition), "timed out waiting for {what}");
 }
 
+thread_local! {
+    /// The windows of the test that runs.
+    static SHOWN: RefCell<Vec<slint::Weak<TestWindow>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Hides the windows of a test that is over. One that is shown is kept by Slint, and with it its
+/// compositor, whose socket has one of 33 names.
+fn hide_windows() {
+    for ui in SHOWN.take().iter().filter_map(slint::Weak::upgrade) {
+        ui.hide().unwrap();
+    }
+}
+
 /// A window that shows the toplevels of the compositor.
 fn bound_window(compositor: &Compositor) -> TestWindow {
     let ui = TestWindow::new().unwrap();
     compositor.bind(&ui);
     ui.show().unwrap();
+    SHOWN.with_borrow_mut(|shown| shown.push(ui.as_weak()));
     wait("the window of the client", || {
         ui.global::<WaylandCompositor>().get_toplevels().iter().any(|toplevel| toplevel.width == WIDTH as f32)
     });
@@ -660,6 +701,27 @@ const TESTS: &[(&str, fn())] = &[
     ("window_that_moves_under_the_pointer", resting_pointer::window_that_moves_under_the_pointer),
     ("window_that_shrinks_under_the_pointer", resting_pointer::window_that_shrinks_under_the_pointer),
     ("another_window_comes_under_the_pointer", resting_pointer::another_window_comes_under_the_pointer),
+    ("window_that_opens_under_a_resting_pointer", resting_pointer::window_that_opens_under_a_resting_pointer),
+    ("window_that_closes_under_a_resting_pointer", resting_pointer::window_that_closes_under_a_resting_pointer),
+    (
+        "window_that_is_minimized_under_a_resting_pointer",
+        resting_pointer::window_that_is_minimized_under_a_resting_pointer,
+    ),
+    (
+        "window_that_hides_itself_under_a_resting_pointer",
+        resting_pointer::window_that_hides_itself_under_a_resting_pointer,
+    ),
+    ("window_that_comes_back_under_a_resting_pointer", resting_pointer::window_that_comes_back_under_a_resting_pointer),
+    ("window_that_closes_from_under_a_finger", resting_pointer::window_that_closes_from_under_a_finger),
+    ("window_that_closes_when_it_is_pressed", resting_pointer::window_that_closes_when_it_is_pressed),
+    ("pointer_that_left_is_not_looked_for", resting_pointer::pointer_that_left_is_not_looked_for),
+    (
+        "last_window_that_closes_leaves_nothing_to_look_for",
+        resting_pointer::last_window_that_closes_leaves_nothing_to_look_for,
+    ),
+    ("window_that_opens_while_a_button_is_down", resting_pointer::window_that_opens_while_a_button_is_down),
+    ("window_that_opens_during_a_drag", resting_pointer::window_that_opens_during_a_drag),
+    ("window_that_opens_without_a_frame", resting_pointer::window_that_opens_without_a_frame),
     ("nothing_for_a_finger", resting_pointer::nothing_for_a_finger),
     ("nothing_while_a_button_is_down", resting_pointer::nothing_while_a_button_is_down),
     ("nothing_during_a_drag", resting_pointer::nothing_during_a_drag),
@@ -697,7 +759,9 @@ fn main() {
             continue;
         }
         count += 1;
-        match std::panic::catch_unwind(test) {
+        let result = std::panic::catch_unwind(test);
+        hide_windows();
+        match result {
             Ok(()) => println!("test {name} ... ok"),
             Err(_) => {
                 println!("test {name} ... FAILED");

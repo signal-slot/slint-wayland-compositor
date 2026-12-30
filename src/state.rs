@@ -332,9 +332,13 @@ struct ToplevelEntry {
     frame: FrameWait,
     /// The surfaces of the views the UI knows, one for each row of its model.
     told_views: Vec<ObjectId>,
-    /// The window geometry and the size the UI was told last, while it shows the toplevel.
-    told_area: Option<(Rectangle<i32, Logical>, Size<i32, Logical>)>,
+    /// The window geometry, the size and whether it is minimized, as the UI was told last, while it
+    /// has the toplevel.
+    told_area: Option<ToldArea>,
 }
+
+/// See [`ToplevelEntry::told_area`].
+type ToldArea = (Rectangle<i32, Logical>, Size<i32, Logical>, bool);
 
 /// An event for the UI, with what only [`crate::Compositor::bind`] gets to know.
 pub struct QueuedEvent {
@@ -842,8 +846,12 @@ pub struct State {
     /// What is under the pointer may be something else although it did not move, as a surface of
     /// the window it is on has committed or is gone: it has to be looked up again.
     look_under_pointer: bool,
-    /// A toplevel the UI shows has another place or size than before, see `crate::resting_pointer`.
+    /// A toplevel the UI shows has another place or size than before, or there is one more or less
+    /// to show, see `crate::resting_pointer`.
     pub window_changed: bool,
+    /// The buttons were released for a toplevel that is gone, and the UI has told of none since: the
+    /// user may still hold one.
+    pub button_outlives_window: bool,
     /// The pointer is reported although it did not move, by `pointer_rests()`.
     at_rest: bool,
     /// The same by `follow_pointer()`.
@@ -1069,6 +1077,7 @@ impl State {
             pointer_origins: [None, None],
             look_under_pointer: false,
             window_changed: false,
+            button_outlives_window: false,
             at_rest: false,
             following: false,
             told_at_rest: 0,
@@ -1722,12 +1731,13 @@ impl State {
                     }
                 }
                 self.toplevels[index].told_views.clone_from(&surfaces);
-                let area = (self.toplevels[index].window.geometry(), self.toplevels[index].told_size());
-                let before = self.toplevels[index].told_area.replace(area);
-                self.window_changed |= before.is_some_and(|before| before != area);
+                let entry = &mut self.toplevels[index];
+                let area = (entry.window.geometry(), entry.told_size(), entry.minimized);
+                self.window_changed |= entry.told_area.replace(area) != Some(area);
                 self.queue_with_surfaces(QueuedEvent { event: Event::ToplevelChanged(info), surfaces });
             } else if std::mem::take(&mut self.toplevels[index].announced) {
                 self.toplevels[index].told_area = None;
+                self.window_changed = true;
                 self.toplevels[index].told_views.clear();
                 self.queue(Event::ToplevelRemoved(id));
             }
@@ -3084,6 +3094,11 @@ impl State {
     /// Whether no button is down, and nothing is moved or resized.
     pub fn is_pointer_free(&self) -> bool {
         self.buttons_down.is_empty() && self.resize.is_none() && !self.toplevels.iter().any(|entry| entry.moving)
+    }
+
+    /// Whether the UI shows no toplevel with this id anymore: it is closed, hidden or minimized.
+    pub fn is_put_away(&self, id: u32) -> bool {
+        !self.entry(id).is_some_and(|entry| entry.announced && !entry.minimized)
     }
 
     /// Whether a toplevel is about to change: its client has not answered yet or not drawn in the
@@ -4446,6 +4461,7 @@ impl State {
             pointer.frame(self);
         }
         if !is_drag {
+            self.button_outlives_window |= !self.buttons_down.is_empty();
             for button in self.buttons_down.clone() {
                 self.pointer_button(button, false);
             }
@@ -5005,6 +5021,7 @@ impl XdgShellHandler for State {
             self.resize = None;
         }
         if entry.announced {
+            self.window_changed = true;
             self.queue(Event::ToplevelRemoved(entry.id));
         }
         // What the compositor decided, whether or not the client has answered it.

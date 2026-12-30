@@ -76,16 +76,23 @@ impl Platform for Backend {
     }
 }
 
+/// Like [`bound_window`], for a window that renders only when it is told to.
+pub fn rendering_window(compositor: &Compositor) -> (TestWindow, Rc<RenderingWindow>) {
+    WANTED.set(true);
+    let ui = bound_window(compositor);
+    (ui, MADE.take().expect("a window that renders"))
+}
+
 /// Where the picture of the client is in the window.
 #[derive(Debug, PartialEq)]
-struct Shown {
+pub struct Shown {
     left: f32,
     top: f32,
     right: f32,
     bottom: f32,
 }
 
-struct RenderingWindow {
+pub struct RenderingWindow {
     window: slint::Window,
     this: Weak<Self>,
     notifier: RefCell<Option<Box<dyn RenderingNotifier>>>,
@@ -98,7 +105,7 @@ impl RenderingWindow {
     }
 
     /// The same for a frame that may show nothing.
-    fn render(&self) -> Option<Shown> {
+    pub fn render(&self) -> Option<Shown> {
         let window = WindowInner::from_pub(&self.window);
         let notify = |state| {
             let api = GraphicsAPI::NativeOpenGL { get_proc_address: &|_| std::ptr::null() };
