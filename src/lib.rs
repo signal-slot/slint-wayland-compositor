@@ -740,6 +740,13 @@ async fn readable(weak: &Weak<Inner>, source: fn(&Inner) -> &Async<std::os::fd::
 /// How long no client is accepted after accepting one failed.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
+/// How many descriptors have to be free beside that of its connection for a client to be
+/// accepted. A client takes several right away: with libwayland-server another one for its
+/// connection, and then one for its keymap and for each file it has its memory in.
+/// libwayland-server disconnects it when there is none left for that, so without room for them
+/// it is better left waiting.
+const SPARE_FOR_A_CLIENT: usize = if cfg!(feature = "bind-wayland-display") { 8 } else { 0 };
+
 /// Whether an error of `accept()` is about the connection that was next, so that the one
 /// after it can be tried right away. Others, like being out of file descriptors, last.
 fn is_of_one_connection(error: &std::io::Error) -> bool {
@@ -928,11 +935,9 @@ impl Compositor {
             let mut reported = false;
             while let Some(inner) = readable(&weak, |inner| &inner.socket_ready).await {
                 let error = inner.with(|_, state| loop {
-                    // libwayland-server watches a client through a duplicate of its descriptor.
-                    // Without room for that, the client is better left waiting than accepted.
-                    let spare = cfg!(feature = "bind-wayland-display")
-                        .then(|| duplicate(inner.socket_ready.get_ref().as_fd()))
-                        .transpose();
+                    // Held while accepting, and closed before the client gets to need them.
+                    let spare: std::io::Result<Vec<_>> =
+                        (0..SPARE_FOR_A_CLIENT).map(|_| duplicate(inner.socket_ready.get_ref().as_fd())).collect();
                     let spare = match spare {
                         Ok(spare) => spare,
                         Err(error) => break Some(error),

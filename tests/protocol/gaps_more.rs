@@ -40,8 +40,13 @@ pub fn run_accept_reports(compositor: &Compositor) {
     let several_attempts = || run_event_loop_for(std::time::Duration::from_millis(350));
     let first = waiting_client(compositor);
     let second = waiting_client(compositor);
-    // The lowest descriptor that is free, so that a limit just above it leaves only that one.
-    let free = std::os::fd::AsRawFd::as_raw_fd(&std::fs::File::open("/dev/null").unwrap());
+    // What the compositor wants free to accept a client: one for the connection, and with
+    // libwayland-server also `SPARE_FOR_A_CLIENT` of `src/lib.rs`.
+    let one_client = if cfg!(feature = "bind-wayland-display") { 9 } else { 1 };
+    // The lowest descriptors that are free, so that a limit just above one leaves those up to it.
+    let files: Vec<_> = (0..one_client).map(|_| std::fs::File::open("/dev/null").unwrap()).collect();
+    let free: Vec<_> = files.iter().map(|file| std::os::fd::AsRawFd::as_raw_fd(file) as libc::rlim_t).collect();
+    drop(files);
 
     eprintln!("step: none left");
     let none_left = NoDescriptors::new();
@@ -49,18 +54,16 @@ pub fn run_accept_reports(compositor: &Compositor) {
     assert!(!is_answered(&first));
 
     eprintln!("step: one left");
-    // What one client takes: libwayland-server watches it through a duplicate of its descriptor.
-    let one_client: libc::rlim_t = if cfg!(feature = "bind-wayland-display") { 2 } else { 1 };
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: the pointer is to a rlimit that lives for the call.
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
     if one_client > 1 {
         // Not enough for a client, which has to go on waiting rather than be turned away.
-        set_limit(&libc::rlimit { rlim_cur: free as libc::rlim_t + 1, ..limit });
+        set_limit(&libc::rlimit { rlim_cur: free[one_client - 2] + 1, ..limit });
         several_attempts();
         assert!(!is_answered(&first) && !is_closed(&first), "a client did not go on waiting");
     }
-    set_limit(&libc::rlimit { rlim_cur: free as libc::rlim_t + one_client, ..limit });
+    set_limit(&libc::rlimit { rlim_cur: free[one_client - 1] + 1, ..limit });
     wait_for_answer(&first);
     several_attempts();
     assert!(!is_answered(&second), "both were accepted with the descriptors of one");
