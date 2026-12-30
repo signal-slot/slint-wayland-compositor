@@ -48,6 +48,14 @@ pub enum PointerEvent {
     Axis(u32, f64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeyboardEvent {
+    /// Key code and whether it was pressed.
+    Key(u32, bool),
+    /// The modifiers that are depressed, latched and locked, and the layout.
+    Modifiers(u32, u32, u32, u32),
+}
+
 /// What the compositor told the client.
 #[derive(Default, Debug)]
 pub struct Log {
@@ -73,6 +81,8 @@ pub struct Log {
     /// The layout of the keymap that counted for each of them, and the one that counts now.
     pub key_layouts: Vec<u32>,
     pub layout: u32,
+    /// The keys with everything the client was told about modifiers and the layout in between.
+    pub keyboard: Vec<KeyboardEvent>,
     /// How many events of the pointer were there before each of them.
     pub pointer_before_keys: Vec<usize>,
     pub keyboard_focus: bool,
@@ -1677,11 +1687,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 log.keys.push((key, key_state == wl_keyboard::KeyState::Pressed));
                 let layout = log.layout;
                 log.key_layouts.push(layout);
+                log.keyboard.push(KeyboardEvent::Key(key, key_state == wl_keyboard::KeyState::Pressed));
                 let before = log.pointer.len();
                 log.pointer_before_keys.push(before);
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, group, .. } => {
+            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
                 log.layout = group;
+                log.keyboard.push(KeyboardEvent::Modifiers(mods_depressed, mods_latched, mods_locked, group));
                 // The first ones after `enter` belong to it.
                 if log.entered_with.len() < log.keyboard_entered.len() {
                     log.entered_with.push(mods_depressed);
