@@ -153,6 +153,9 @@ pub struct View {
     /// [`Event::ToplevelChanged`] just before that frame has the image, or leaves out the view if
     /// the buffer cannot be shown. A view that has an image keeps it until the next one is there.
     ///
+    /// An image of a buffer in shared memory is a copy: it stays valid for as long as it is
+    /// kept, also after the toplevel is gone.
+    ///
     /// If the client drew it into a buffer on the GPU, the image is only borrowed: it is good
     /// only as long as the compositor reports it, so until the next [`Event`] that says
     /// something else about the toplevel, and only in the window the compositor is bound to.
@@ -237,6 +240,10 @@ pub struct Toplevel {
     /// Height of that area, in logical pixels.
     pub input_height: f32,
     /// What to show, bottom most first.
+    ///
+    /// A UI that hands toplevels and their views to Slint in models keeps those and changes their
+    /// rows in place. For a model that is replaced Slint makes the items anew, and with that of
+    /// the toplevels a press that is going on is lost.
     pub views: Vec<View>,
 }
 
@@ -245,6 +252,9 @@ pub struct Toplevel {
 pub enum Event {
     /// A toplevel has appeared or changed. It is identified by [`Toplevel::id`]. A toplevel
     /// appears once it has something to show.
+    ///
+    /// A new toplevel is not activated, unless its client asks for that with xdg-activation:
+    /// call [`Compositor::activate`], or it gets no keys.
     ToplevelChanged(Toplevel),
     /// A toplevel with this id is gone: it was closed, or it has nothing to show anymore,
     /// because the client took its content away, its buffer is refused, or Slint stopped
@@ -255,7 +265,15 @@ pub enum Event {
     ToplevelRemoved(u32),
     /// The pointer is to look different while it is over a toplevel. While a client drags
     /// something with a data source, this tells whether it can be dropped where it is: the
-    /// cursor is `"copy"`, `"grabbing"` if it would be moved, or `"no-drop"`.
+    /// cursor is `"copy"`, `"grabbing"` if it would be moved, or `"no-drop"`. Until the first
+    /// of these events the cursor is `"default"`.
+    ///
+    /// Slint 1.19 applies a changed `mouse-cursor` only with the next pointer event, which
+    /// [`Compositor::bind`] sees to. Without it, when the name changes, dispatch a
+    /// `WindowEvent::PointerMoved` to where the pointer is, from a [`slint::Timer::single_shot`]
+    /// with a duration of zero, and do not pass that motion on to the compositor: a client that
+    /// changes its cursor with every motion would keep this going for good. Not for a finger,
+    /// for which Slint's linuxkms backend would then draw an arrow that stays.
     CursorChanged(Cursor),
     /// Whether a visible client inhibits idling is now different, see
     /// [`Compositor::idle_inhibited`].
@@ -337,7 +355,9 @@ pub enum RefusalReason {
 pub enum Cursor {
     /// No pointer at all.
     Hidden,
-    /// A pointer of the system, by its CSS name like `default` or `text`.
+    /// A pointer of the system, by a name of the CSS property `cursor` like `default` or
+    /// `text`, or `dnd-ask` or `all-resize`, which the cursor-shape protocol adds. Never
+    /// `none`, which is [`Cursor::Hidden`].
     Named(&'static str),
     /// A picture of the client.
     Image {
@@ -1160,7 +1180,13 @@ impl Compositor {
     /// The handler gets every [`Event`], not only those of toplevels, and there is one: this
     /// replaces the one set before. [`Compositor::bind`] sets one too, so calling this after
     /// `bind()` stops the updates of the UI.
-    /// It should not own a [`Compositor`], which would then never be dropped.
+    /// It should not own a [`Compositor`], which would then never be dropped: keep the compositor
+    /// in an `Rc` together with what else the handler works with, and give the handler a
+    /// [`std::rc::Weak`] to that.
+    ///
+    /// A method of [`Compositor`] that causes events calls the handler before it returns. Do not
+    /// hold a borrow of anything the handler uses while calling one: a `RefCell` that is borrowed
+    /// twice panics.
     ///
     /// The handler may call back into the compositor, also with the ids of toplevels that are
     /// gone. Such a call takes effect right away, but the handler is never called within itself:
@@ -1179,6 +1205,14 @@ impl Compositor {
     /// When one handler sets the next while it runs, and that one does the same, and so on,
     /// only 16 of them run one within another. From there on, a new handler gets the events
     /// that are left once the one that set it has returned.
+    ///
+    /// # Without `bind()`
+    ///
+    /// Nothing then tells the compositor what Slint renders. A timer of about 60 Hz gives clients
+    /// their frame callbacks, also when nothing changes or the window is hidden, and about once
+    /// per second while minimized. No commit of theirs is said to have been shown, and buffers on
+    /// the GPU are not available. The size and scale of the output are for the application to
+    /// set, with [`Compositor::set_output_size`] and [`Compositor::set_output_scale`].
     pub fn set_event_handler(&self, mut handler: impl FnMut(Event) + 'static) {
         self.set_queued_event_handler(Box::new(move |queued| {
             handler(queued.event);
@@ -1222,6 +1256,10 @@ impl Compositor {
     /// [`Compositor::bind`] keeps this and the scale what they are for the window, which
     /// replaces what is set here. Zero counts as one, and sizes are clamped to
     /// [`MAX_SIZE`].
+    ///
+    /// Without `bind()`, do not pass on the size of a window that is not shown yet, which Slint
+    /// may give as zero. Round a logical size to whole pixels rather than cutting it off, and
+    /// call this and [`Compositor::set_output_scale`] again when the window changes.
     pub fn set_output_size(&self, width: u32, height: u32) {
         // Clamped to [`MAX_SIZE`] by the state, like the size `bind()` takes from the window.
         let whole = |length: u32| i32::try_from(length).unwrap_or(i32::MAX);
@@ -1316,6 +1354,10 @@ impl Compositor {
     /// Makes a toplevel the active one, which is where key events go. One that is minimized
     /// is not anymore after that.
     ///
+    /// Keys that are down are released when the keyboard goes to another toplevel with this. A UI
+    /// that activates on a press presses the modifiers that are still held again, with
+    /// [`Compositor::key`], before it passes on the button.
+    ///
     /// When the client destroys the active toplevel or takes its content away, when the buffer
     /// of its window is refused, or when it is minimized, the compositor activates the one that
     /// was in use before, if there is one.
@@ -1408,6 +1450,11 @@ impl Compositor {
     /// toplevel is moved or resized at the request of its client. While a client drags
     /// something, the pointer goes to the toplevel it is over, if the positions of the
     /// items were told, see [`Compositor::set_item_position`].
+    ///
+    /// Slint reports no motion when a window opens, closes, moves or gets another size under a
+    /// mouse that rests. Unless a button is down, report the position again then, for what is
+    /// there now, or call [`Compositor::pointer_leave`] if no toplevel is. `bind()` does so for
+    /// a window that moves or gets another size while the pointer is on a toplevel.
     pub fn pointer_motion(&self, id: u32, x: f32, y: f32) {
         // A position that is not a number is no position.
         if x.is_finite() && y.is_finite() {
@@ -1419,11 +1466,15 @@ impl Compositor {
     }
 
     /// Tells clients that the pointer is not over any toplevel anymore.
+    ///
+    /// Slint may report that the pointer has left one item after it has reported it on the next:
+    /// leave this call out then.
     pub fn pointer_leave(&self) {
         self.inner.with(|_, state| state.pointer_leave());
     }
 
-    /// Presses or releases a button. `button` is a Linux input event code like `BTN_LEFT`.
+    /// Presses or releases a button. `button` is a Linux input event code like `BTN_LEFT`: 272
+    /// left, 273 right, 274 middle, 275 back (`BTN_SIDE`), 276 forward (`BTN_EXTRA`).
     /// It goes to what the pointer is over. Telling the same state twice does nothing.
     pub fn pointer_button(&self, button: u32, pressed: bool) {
         self.inner.with(|_, state| {
