@@ -689,7 +689,7 @@ impl World {
             return;
         }
         self.calls.push(call.clone());
-        if self.pointed_away && call != Call::PointerButton(LEFT, false) {
+        if self.pointed_away && !matches!(call, Call::PointerButton(_, false)) {
             self.broken("pointer", format!("{call:?} after the pointer was sent away, and no release"));
         }
         self.pointed_away = false;
@@ -767,7 +767,9 @@ impl World {
         }
         // Away from the place of a press that is given up.
         self.pointed_away = true;
-        if !self.buttons.contains(&LEFT) && !self.released_already.contains(&LEFT) {
+        // Slint cancels one of any button with these, the latter if it closes the menu it is on.
+        let cancelled = matches!(self.event, Some(Event::Exit | Event::Press { .. })) && !self.buttons.is_empty();
+        if !cancelled && !self.buttons.contains(&LEFT) && !self.released_already.contains(&LEFT) {
             self.broken("pointer", format!("on {id} at {x}, {y} by {:?}, with no press to give up", self.event));
         }
         if let Some(window) = self.window(id) {

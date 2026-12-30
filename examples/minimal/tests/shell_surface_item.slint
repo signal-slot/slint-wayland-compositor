@@ -14,6 +14,10 @@ export component TestWindow inherits Window {
     // Cuts off what is outside of what the items are in, and moves all of them within it.
     in property <bool> clips;
     in property <length> shift;
+    // Scales what the items are in, around its top left corner.
+    in property <float> zoom: 1;
+    // Shows every toplevel in a second item, 300 below the first.
+    in property <bool> twin;
     // Shown by themselves, in something that scrolls.
     in property <[WaylandToplevel]> in-a-list;
     out property <length> scrolled: list.content-y;
@@ -44,6 +48,8 @@ export component TestWindow inherits Window {
         width: 1000px;
         height: 600px;
         clip: root.clips;
+        transform-origin: { x: 0, y: 0 };
+        transform-scale: root.zoom;
 
         for toplevel[index] in WaylandCompositor.toplevels: ShellSurfaceItem {
             x: 100px + index * 300px + root.shift;
@@ -70,6 +76,15 @@ export component TestWindow inherits Window {
             }
             dragged(delta-x, delta-y) => {
                 root.dragged(toplevel.id, delta-x, delta-y);
+            }
+        }
+
+        for toplevel[index] in WaylandCompositor.toplevels: Rectangle {
+            if root.twin: ShellSurfaceItem {
+                x: 100px + index * 300px;
+                y: 350px;
+                toplevel: toplevel;
+                focus-on-create: false;
             }
         }
     }
