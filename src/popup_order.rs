@@ -15,7 +15,7 @@ use smithay::wayland::compositor::{
 };
 
 use crate::measured::MeasuredWindow;
-use crate::uncommitted::walk_downward;
+use crate::uncommitted::{is_placed, walk_downward};
 
 /// A popup, and where its window geometry is relative to that of its toplevel.
 type Placed = (PopupKind, Point<i32, Logical>);
@@ -115,7 +115,9 @@ fn bounds_of(
     with_surface_tree_upward(
         root,
         origin,
-        |_, states, location| match shown_area(states, *location) {
+        // Whether the surface itself is in is for `is_in` to say, but what is in one that is not placed
+        // never is.
+        |_, states, location| match shown_area(states, *location).filter(|_| is_placed(states)) {
             Some(area) => TraversalAction::DoChildren(area.loc),
             None => TraversalAction::SkipChildren,
         },

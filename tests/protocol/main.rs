@@ -4730,6 +4730,19 @@ const TESTS: &[(&str, fn())] = &[
     ("taken_out_role_makes_room_for_what_was_refused", taken_out::role_makes_room_for_what_was_refused),
     ("taken_out_nested_gives_its_memory_back", taken_out::nested_gives_its_memory_back),
     ("taken_out_shown_again_with_a_new_role", taken_out::shown_again_with_a_new_role),
+    ("taken_out_new_one_is_shown_with_a_commit_of_its_parent", taken_out::new_one_is_shown_with_a_commit_of_its_parent),
+    (
+        "taken_out_single_pixel_moves_with_the_commit_of_its_new_parent",
+        taken_out::single_pixel_moves_with_the_commit_of_its_new_parent,
+    ),
+    (
+        "taken_out_nested_moves_with_the_commit_of_its_new_parent",
+        taken_out::nested_moves_with_the_commit_of_its_new_parent,
+    ),
+    (
+        "taken_out_made_anew_waits_for_another_commit_of_its_parent",
+        taken_out::made_anew_waits_for_another_commit_of_its_parent,
+    ),
     ("pointer_order_subsurface_below_its_parent", pointer_order::subsurface_below_its_parent),
     ("pointer_order_subsurface_above_its_parent", pointer_order::subsurface_above_its_parent),
     ("look_under_pointer_when_the_role_is_destroyed", look_under::when_the_role_is_destroyed),
@@ -5232,6 +5245,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "fifo_subsurfaces_are_restacked_with_the_commit_that_waits",
         fifo::subsurfaces_are_restacked_with_the_commit_that_waits,
+    ),
+    (
+        "fifo_new_subsurface_is_shown_with_the_commit_that_waits",
+        fifo::new_subsurface_is_shown_with_the_commit_that_waits,
     ),
     ("fifo_damage_of_commits_that_waited", fifo::damage_of_commits_that_waited),
     ("fifo_destroyed_buffer_of_a_commit_that_waits_is_shown", fifo::destroyed_buffer_of_a_commit_that_waits_is_shown),

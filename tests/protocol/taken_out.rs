@@ -1,10 +1,11 @@
 //! Surfaces that are taken out of their window without a commit, as their role or the surface they
 //! were in is destroyed: a popup they were in may begin somewhere else, under a pointer that rests,
-//! and they give back what they took of the limit on shared memory.
+//! and they give back what they took of the limit on shared memory. What gets a parent, for the first
+//! time or again, is shown once a commit of that is applied.
 
 use std::sync::mpsc::channel;
 
-use wayland_client::protocol::{wl_subsurface::WlSubsurface, wl_surface::WlSurface};
+use wayland_client::protocol::{wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 
 use crate::client::PointerEvent::{Button, Enter, Motion};
 use crate::client::{Client, PointerEvent, State};
@@ -281,4 +282,160 @@ pub fn shown_again_with_a_new_role() {
         fixture.wait("the subsurface to be back", || color_on_top(&fixture) == Some(expected));
         assert!(fixture.refusals.borrow().is_empty());
     }
+}
+
+/// What the UI knows of the window: its size, its input area, and where its views are.
+#[derive(Debug, PartialEq)]
+struct Told {
+    size: (f32, f32),
+    input: (f32, f32, f32, f32),
+    views: Vec<(f32, f32)>,
+}
+
+/// The input area begins with the window.
+fn told_of(fixture: &Fixture, size: (f32, f32), views: &[(f32, f32)]) -> bool {
+    let toplevel = fixture.toplevel("one").unwrap();
+    let Toplevel { width, height, input_x, input_y, input_width, input_height, .. } = toplevel;
+    let told = Told {
+        size: (width, height),
+        input: (input_x, input_y, input_width, input_height),
+        views: toplevel.views.iter().map(|view| (view.x, view.y)).collect(),
+    };
+    told == Told { size, input: (0.0, 0.0, size.0, size.1), views: views.to_vec() }
+}
+
+fn assert_told(fixture: &Fixture, size: (f32, f32), views: &[(f32, f32)], when: &str) {
+    fixture.settle();
+    assert!(told_of(fixture, size, views), "{when}: {:?}", fixture.toplevel("one").unwrap());
+}
+
+/// A subsurface that reaches out of its window has content before the window has committed that it is
+/// there. It commits nothing itself when the window does.
+pub fn new_one_is_shown_with_a_commit_of_its_parent() {
+    let (fixture, client) = window_with_limit();
+    let id = fixture.toplevel("one").unwrap().id;
+    fixture.compositor.pointer_motion(id, 55.0, 55.0);
+    client.run(move |state, qh| {
+        let (surface, role) = state.subsurface_in(qh, state.surface(), (50, 50));
+        role.set_desync();
+        state.paint_on(qh, &surface, (LARGE, LARGE), |_, _| BLUE);
+    });
+    assert_told(&fixture, (60.0, 60.0), &[(0.0, 0.0)], "before the commit");
+    assert_eq!(client.log(|log| log.pointer.clone()), [Enter(55.0, 55.0)]);
+    // Nor does it take anything of the limit: there is room for one of them only.
+    let other = add_subsurface_of_popup(&fixture, &client);
+    assert!(fixture.refusals.borrow().is_empty());
+    Gone::Surface.destroy(&client, &other);
+    client.run(|state, _| state.close_popup());
+    fixture.wait("the popup to go", || views(&fixture, "one").len() == 1);
+
+    client.run(|state, _| state.commit());
+    assert_told(&fixture, (290.0, 290.0), &[(0.0, 0.0), (50.0, 50.0)], "after the commit");
+    assert_eq!(client.log(|log| log.pointer.last().cloned()), Some(Enter(5.0, 5.0)));
+    assert!(fixture.refusals.borrow().is_empty());
+}
+
+/// A popup with a large subsurface, which only the popup commits.
+fn add_subsurface_of_popup(fixture: &Fixture, client: &Client) -> Subsurface {
+    client.run(|state, qh| state.open_popup(qh, 0, 0, 10, 10, BLUE));
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 2);
+    let (sender, receiver) = channel();
+    client.run(move |state, qh| {
+        let parent = state.popup_surface().clone();
+        let (surface, role) = state.subsurface_in(qh, &parent, (0, 0));
+        state.paint_on(qh, &surface, (LARGE, LARGE), |_, _| BLUE);
+        parent.commit();
+        sender.send((surface, role)).unwrap();
+    });
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 3);
+    receiver.try_recv().expect("the client to be done")
+}
+
+/// Has a surface that has lost its role become a subsurface at 9,9.
+fn move_into(client: &Client, surface: &WlSurface, parent: &WlSurface) {
+    let (surface, parent) = (surface.clone(), parent.clone());
+    client.run(move |state, qh| {
+        let subcompositor = state.bind_again::<WlSubcompositor>(qh, 1);
+        subcompositor.get_subsurface(&surface, &parent, qh, ()).set_position(9, 9);
+    });
+}
+
+/// What it shows is in its new parent only once the window has committed, as that parent is
+/// synchronized. Until then other things change in the window.
+pub fn single_pixel_moves_with_the_commit_of_its_new_parent() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 60, 60, RED);
+    let parent = add_subsurface(&fixture, &client, (20, 20), 10, |state| state.surface().clone());
+    let (sender, receiver) = channel();
+    client.run(move |state, qh| {
+        let (surface, role) = state.subsurface_in(qh, state.surface(), (5, 6));
+        surface.attach(Some(&state.single_pixel_buffer(qh, BLUE)), 0, 0);
+        surface.commit();
+        state.commit();
+        sender.send((surface, role)).unwrap();
+    });
+    let size = (60.0, 60.0);
+    assert_told(&fixture, size, &[(0.0, 0.0), (20.0, 20.0), (5.0, 6.0)], "at first");
+    let single = receiver.try_recv().unwrap();
+
+    Gone::Role.destroy(&client, &single);
+    move_into(&client, &single.0, &parent.0);
+    let commits = parent.0.clone();
+    client.run(move |_, _| commits.commit());
+    client.run(|state, qh| state.open_popup(qh, 1, 2, 10, 10, BLUE));
+    fixture.wait_for_toplevel("one", |t| t.views.iter().any(|view| view.popup));
+    assert_told(&fixture, size, &[(0.0, 0.0), (20.0, 20.0), (1.0, 2.0)], "before the window commits");
+    client.run(|state, _| state.commit());
+    assert_told(&fixture, size, &[(0.0, 0.0), (20.0, 20.0), (29.0, 29.0), (1.0, 2.0)], "after it has");
+}
+
+/// The surface in between is desynchronized, so its commit is needed, and that of the window is not.
+/// It is as good if the new parent becomes desynchronized, which applies its commit.
+pub fn nested_moves_with_the_commit_of_its_new_parent() {
+    for desync in [false, true] {
+        let fixture = Fixture::new();
+        let (client, _) = fixture.client_with_window("one", 60, 60, RED);
+        let outer = add_subsurface(&fixture, &client, (10, 10), 10, |state| state.surface().clone());
+        let around = outer.0.clone();
+        let inner = add_subsurface(&fixture, &client, (10, 10), 10, move |_| around);
+        let role = outer.1.clone();
+        client.run(move |_, _| role.set_desync());
+        let moved = add_subsurface(&fixture, &client, (0, 0), 50, |state| state.surface().clone());
+        let size = (60.0, 60.0);
+        assert_told(&fixture, size, &[(0.0, 0.0), (10.0, 10.0), (20.0, 20.0), (0.0, 0.0)], "at first");
+
+        Gone::Role.destroy(&client, &moved);
+        move_into(&client, &moved.0, &inner.0);
+        let commits = inner.0.clone();
+        client.run(move |state, _| {
+            commits.commit();
+            state.commit();
+        });
+        assert_told(&fixture, size, &[(0.0, 0.0), (10.0, 10.0), (20.0, 20.0)], "before the outer one commits");
+        client.run(move |_, _| if desync { inner.1.set_desync() } else { outer.0.commit() });
+        let views = [(0.0, 0.0), (10.0, 10.0), (20.0, 20.0), (29.0, 29.0)];
+        assert_told(&fixture, (79.0, 79.0), &views, "after it has");
+    }
+}
+
+/// A commit that waits knows the surface as a subsurface at another place, which it is not anymore.
+pub fn made_anew_waits_for_another_commit_of_its_parent() {
+    let fixture = Fixture::new();
+    let (client, _) = fixture.client_with_window("one", 60, 60, RED);
+    let parent = add_subsurface(&fixture, &client, (20, 20), 10, |state| state.surface().clone());
+    let around = parent.0.clone();
+    let moved = add_subsurface(&fixture, &client, (1, 1), 5, move |_| around);
+    let size = (60.0, 60.0);
+    assert_told(&fixture, size, &[(0.0, 0.0), (20.0, 20.0), (21.0, 21.0)], "at first");
+    let commits = parent.0.clone();
+    client.run(move |_, _| commits.commit());
+    Gone::Role.destroy(&client, &moved);
+    move_into(&client, &moved.0, &parent.0);
+    client.run(|state, _| state.commit());
+    assert_told(&fixture, size, &[(0.0, 0.0), (20.0, 20.0)], "after the old commit");
+    client.run(move |state, _| {
+        parent.0.commit();
+        state.commit();
+    });
+    assert_told(&fixture, size, &[(0.0, 0.0), (20.0, 20.0), (29.0, 29.0)], "after the new one");
 }
