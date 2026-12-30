@@ -34,6 +34,19 @@ pub fn tick_after(due: Duration) -> Duration {
     }
 }
 
+/// How long until the next look at a client that has read nothing for some time, to tell it what is
+/// kept for it. One that is slow is looked at with every tick. One that hangs, maybe for good, is so
+/// more and more rarely, or it would keep a device awake that nobody uses.
+pub fn look_again(silent_for: Duration) -> Duration {
+    const AT_ONCE: Duration = Duration::from_secs(1);
+    const LONGEST: Duration = Duration::from_secs(2);
+    if silent_for < AT_ONCE {
+        Duration::ZERO
+    } else {
+        (silent_for / 8).min(LONGEST)
+    }
+}
+
 /// Why it may be time for callbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Occasion {
@@ -290,5 +303,15 @@ mod tests {
         assert_eq!(tick_after(STEP), Duration::from_millis(1));
         // What is overdue does not make the timer spin.
         assert_eq!(tick_after(Duration::ZERO), TICK);
+    }
+
+    #[test]
+    fn hanging_client_is_looked_at_more_and_more_rarely() {
+        assert_eq!(look_again(Duration::ZERO), Duration::ZERO);
+        assert_eq!(look_again(Duration::from_secs(1) - STEP), Duration::ZERO);
+        assert_eq!(look_again(Duration::from_secs(1)), Duration::from_millis(125));
+        assert_eq!(look_again(Duration::from_secs(8)), Duration::from_secs(1));
+        assert_eq!(look_again(Duration::from_secs(16)), Duration::from_secs(2));
+        assert_eq!(look_again(Duration::from_secs(3600)), Duration::from_secs(2));
     }
 }

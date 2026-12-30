@@ -578,8 +578,15 @@ impl Inner {
             let changed = std::mem::take(&mut state.window_changed);
             (result, std::mem::take(&mut state.needs_redraw), changed, state.frames_waiting())
         };
-        if let Some(due) = waiting {
-            self.plan_tick(due);
+        match waiting {
+            Some(due) => self.plan_tick(due),
+            // What it was to wake up for has happened, most often with a frame. At the rate of a
+            // display there is one more tick, see `tick()`.
+            None if self.frame_timer.running() && self.frame_timer.interval() > TICK => {
+                self.frame_timer.stop();
+                self.next_tick.set(None);
+            }
+            None => {}
         }
         self.deliver_events();
         if redraw {

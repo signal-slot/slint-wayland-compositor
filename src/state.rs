@@ -67,7 +67,7 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
-use crate::backlog::{is_behind, Backlog, HeldPointer, MAX_SCROLLED};
+use crate::backlog::{is_behind, next_look, Backlog, HeldPointer, MAX_SCROLLED};
 use crate::buffer::{
     attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, is_small_enough,
     note_transforms, shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
@@ -886,8 +886,6 @@ pub struct State {
     pointer_on_hidden: bool,
     /// What the client that has the pointer is told once it reads again.
     held_pointer: Option<HeldPointer>,
-    /// The last flush may have left something behind for a client whose socket was full.
-    unflushed: bool,
     /// The surface that was last told about the drag that is going on.
     drag_over: Option<WlSurface>,
     /// Where the last drag began, and its client.
@@ -1093,7 +1091,6 @@ impl State {
             pointer_taken_from: None,
             pointer_on_hidden: false,
             held_pointer: None,
-            unflushed: false,
             drag_over: None,
             drag_origin: None,
             dropping: false,
@@ -2818,26 +2815,29 @@ impl State {
 
     /// Has to be called before the clients are flushed. The backend does not tell when a socket
     /// takes no more, and does not try again by itself. The timer does, see `frames_waiting()`.
-    pub fn note_full_sockets(&mut self) {
+    pub fn note_full_sockets(&self) {
+        self.for_each_backlog(Backlog::before_flush);
+    }
+
+    fn for_each_backlog(&self, mut f: impl FnMut(&Backlog)) {
         let handle = self.display_handle.backend_handle();
-        self.unflushed = false;
         for client in &self.clients {
             let Ok(data) = handle.get_client_data(client.clone()) else { continue };
             let Some(data) = data.downcast_ref::<ClientState>() else { continue };
-            data.backlog.before_flush();
-            self.unflushed |= data.backlog.is_full();
+            f(&data.backlog);
         }
     }
 
     /// How long until there is something for the timer to do, if there is anything: flushing the
     /// clients again, or what `send_frames()` does. Zero is for what has to be looked at again and
-    /// again. This is also what notes since when callbacks are waiting.
+    /// again. What is kept for a client until it reads is looked at more and more rarely while it
+    /// reads nothing. This is also what notes since when callbacks are waiting, and clients silent.
     pub fn frames_waiting(&mut self) -> Option<Duration> {
         let now = self.start.elapsed();
         let follows = self.follows_rendering;
-        let again = self.unflushed || self.presentation.is_waiting() || self.held_pointer.is_some();
-        let mut next = again.then_some(Duration::ZERO);
+        let mut next = self.presentation.is_waiting().then_some(Duration::ZERO);
         let mut add = |due: Option<Duration>| next = next.into_iter().chain(due).min();
+        add(self.held_pointer.as_ref().map(|held| next_look(&held.surface, now)));
         for entry in &mut self.toplevels {
             let callbacks = has_callbacks(entry.surface())
                 || PopupManager::popups_for_surface(entry.surface())
@@ -2848,7 +2848,9 @@ impl State {
             let pending = entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
             let holding =
                 entry.resize_settling.is_some() || entry.size_before_filling.is_some() || entry.unanswered.is_some();
-            add((holding || pending).then_some(Duration::ZERO));
+            add(holding.then_some(Duration::ZERO));
+            // `send_frames()` sends it, unless the client is behind.
+            add(pending.then(|| next_look(entry.surface(), now)));
         }
         let callbacks = matches!(&self.cursor, CursorImageStatus::Surface(surface) if has_callbacks(surface));
         self.cursor_frame.note(callbacks, now);
@@ -2861,6 +2863,12 @@ impl State {
             let minimized = any_minimized && self.frame_of(surface).1;
             next = next.into_iter().chain(wait.due_in(now, follows, minimized)).min();
         }
+        self.for_each_backlog(|backlog| {
+            if backlog.is_unflushed() {
+                next = next.into_iter().chain([backlog.next_look(now)]).min();
+            }
+            backlog.forget_unless_kept();
+        });
         next
     }
 

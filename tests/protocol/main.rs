@@ -3583,6 +3583,8 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("idle_timers_slow_client_gets_the_rest", idle_timers::slow_client_gets_the_rest),
     ("idle_timers_slow_client_gets_its_last_size", idle_timers::slow_client_gets_its_last_size),
+    ("idle_timers_hanging_client_is_looked_at_rarely", idle_timers::hanging_client_is_looked_at_rarely),
+    ("idle_timers_hanging_client_does_not_delay_a_slow_one", idle_timers::hanging_client_does_not_delay_a_slow_one),
     ("idle_timers_sleep_ends_early_for_another_client", idle_timers::sleep_ends_early_for_another_client),
     ("idle_timers_sleep_is_not_put_off_by_other_things", idle_timers::sleep_is_not_put_off_by_other_things),
     ("idle_timers_window_is_followed_after_binding_twice", idle_timers::window_is_followed_after_binding_twice),
