@@ -290,7 +290,7 @@ pub fn actions_of_a_window_that_is_left() {
     let fixture = Fixture::new();
     let (source, target, one) = drag_over_second(&fixture);
     let busy = fixture.keep_busy(&source);
-    ask_at_length(&target, |state, _| state.change_drag_action(CHANGES));
+    change_action_in_parts(&fixture, &target);
     // Over the window of the source, which copies.
     fixture.compositor.pointer_motion(one.id, 30.0, 40.0);
     drop(busy);
@@ -303,6 +303,22 @@ pub fn actions_of_a_window_that_is_left() {
     drop_it(&fixture);
     fixture.wait("the drop", || source.log(|log| log.dropped == ["dragged"]));
     assert!(target.log(|log| log.dropped.is_empty()));
+}
+
+/// Like `change_drag_action(CHANGES)` with `ask_at_length()`, but with a limit on each part: all of
+/// it takes many round trips of the client, which take as long as the machine likes.
+fn change_action_in_parts(fixture: &Fixture, target: &Client) {
+    const PART: usize = 100;
+    let (send, done) = channel();
+    target.run(move |state, _| {
+        for _ in 0..CHANGES / PART {
+            state.change_drag_action(PART);
+            send.send(()).unwrap();
+        }
+    });
+    for _ in 0..CHANGES / PART {
+        fixture.wait("the client to change the action", || done.try_recv().is_ok());
+    }
 }
 
 /// Someone presses and releases a modifier, which some clients answer with every motion.

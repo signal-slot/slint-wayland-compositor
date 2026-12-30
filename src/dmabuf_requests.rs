@@ -815,6 +815,11 @@ pub mod tests {
                 client.send(PARAMS, 0, &[], None);
             }
             server.dispatch(&mut client);
+            // Not always at once: a test on another thread that starts a program has a copy of the
+            // writer until that program runs.
+            let mut end = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one structure, which lives for the call.
+            assert_eq!(unsafe { libc::poll(&mut end, 1, 30_000) }, 1, "the plane is still held, {disconnects}");
             assert_eq!(reader.read(&mut [0]).unwrap(), 0, "{disconnects}");
         }
     }
