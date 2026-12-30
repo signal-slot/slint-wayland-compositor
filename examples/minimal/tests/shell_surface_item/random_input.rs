@@ -161,6 +161,10 @@ struct World {
     given_up: bool,
     /// Toplevels that were removed.
     gone: BTreeSet<i32>,
+    /// A finger was lifted and the pointer has not left yet: how many milliseconds later it has to.
+    leaving: Option<u64>,
+    /// How often the pointer was told to have left.
+    left: usize,
 }
 
 /// The input area is the window with its popups.
@@ -229,6 +233,8 @@ impl World {
             down: BTreeSet::new(),
             keys_down: BTreeSet::new(),
             pointer: None,
+            leaving: None,
+            left: 0,
             on: None,
             pressed: 0,
             grip: Default::default(),
@@ -425,8 +431,15 @@ impl World {
                     }
                     (self.active, self.focus) = (id, id);
                 }
-                PointerMoved(id, x, y) => (self.pointer, self.on) = (Some((id, x, y)), Some(id)),
-                PointerLeft => (self.pointer, self.on) = (None, None),
+                PointerMoved(id, x, y) => {
+                    (self.pointer, self.on) = (Some((id, x, y)), Some(id));
+                    self.leaving = None;
+                }
+                PointerLeft => {
+                    (self.pointer, self.on) = (None, None);
+                    self.leaving = None;
+                    self.left += 1;
+                }
                 PointerButton(button, true) => {
                     let Some((id, x, y)) = self.pointer else { return Err("a press without a pointer".into()) };
                     if !matches!(calls[..index].last(), Some(PointerMoved(..))) || !self.down.insert(button) {
@@ -509,7 +522,20 @@ impl World {
         }
         let calls = self.without_repeated_press(self.fixture.take());
         let focused = matches!(op, Activated(_)).then_some(self.focus).filter(|_| self.active != active);
+        let leaving = self.leaving;
         self.listen(&calls)?;
+        // After a tap the pointer stays for the time of a double click, and no longer.
+        if let (Time(passed), Some(left)) = (op, leaving) {
+            if passed < left && calls.contains(&PointerLeft) {
+                return Err(format!("left {} ms too early: {calls:?}", left - passed));
+            } else if passed >= left && self.pointer.is_some() {
+                return Err(format!("the pointer is there {passed} ms after a tap: {calls:?}"));
+            }
+            self.leaving = self.leaving.map(|left| left.saturating_sub(passed));
+        }
+        if matches!(op, TouchUp(_) | TouchCancel) && self.fingers.is_empty() && self.down.is_empty() {
+            self.leaving = self.pointer.map(|_| 500);
+        }
         // Slint follows a release and the wheel with a motion as well.
         if matches!(op, Move(..) | Release(_) | Wheel | TouchDown(..) | TouchMove(..) | TouchUp(_)) {
             // An item that is moved tells nothing else.
@@ -653,7 +679,10 @@ impl World {
         let left = orphaned && calls.contains(&PointerLeft) && matches!(op, Move(..)) && hit.is_none();
 
         match op {
-            Move(..) if idle && self.pointer != hit => return wrong("not where the pointer is"),
+            // Beside the windows, a mouse does not end the wait for another tap.
+            Move(..) if idle && self.pointer != hit && (hit.is_some() || self.leaving.is_none()) => {
+                return wrong("not where the pointer is")
+            }
             Wheel if idle && hit.is_some() != told(&PointerScrolled(3.0, 60.0)) => return wrong("the wheel"),
             Press(button) if idle && hit.is_some() != told(&PointerButton(BUTTONS[button].1, true)) => {
                 return wrong("no press");
@@ -665,7 +694,7 @@ impl World {
             Move(..) | Wheel | KeyDown(_) | KeyUp(_) if !held && !let_go && !released && !left && self.down != down => {
                 return wrong("a button without a cause");
             }
-            Exit if !held && !let_go && gripped.is_none() && self.pointer.is_some() => {
+            Exit if !held && !let_go && gripped.is_none() && self.pointer.is_some() && self.leaving.is_none() => {
                 return wrong("the pointer is still there")
             }
             // A button of an item that is gone may be released by this.
@@ -777,7 +806,13 @@ impl World {
             if !self.down.contains(&LEFT) {
                 return Err(format!("{} got no tap", toplevel.id));
             }
-            self.step(TouchUp(0))?;
+            // Another tap comes without a leave, which the last one gets later.
+            let left = self.left;
+            [TouchUp(0), Time(450), TouchDown(0, x, y), TouchUp(0)].into_iter().try_for_each(|op| self.step(op))?;
+            if self.left != left && !self.rows().iter().any(|toplevel| toplevel.moving || toplevel.resizing) {
+                return Err(format!("{} was left between two taps", toplevel.id));
+            }
+            self.step(Time(500))?;
             if self.pointer.is_some() || !self.down.is_empty() {
                 return Err(format!("{} still has the finger", toplevel.id));
             }
