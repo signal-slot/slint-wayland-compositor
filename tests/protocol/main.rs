@@ -4393,6 +4393,7 @@ const TESTS: &[(&str, fn())] = &[
         "submenu_closed_before_a_press_elsewhere_closes_its_menu",
         submenu::closed_before_a_press_elsewhere_closes_its_menu,
     ),
+    ("submenu_repeated_menus_do_not_end_a_busy_client", submenu::repeated_menus_do_not_end_a_busy_client),
     ("menu_focus_is_not_taken_by_a_submenu_of_a_closed_menu", menu_focus::is_not_taken_by_a_submenu_of_a_closed_menu),
     (
         "menu_focus_is_not_taken_by_way_of_a_popup_without_a_grab",

@@ -361,3 +361,50 @@ pub fn menu_replaced_by_the_next_gives_the_keyboard_back_in_between() {
         menus.expect_keys_go_to(active);
     });
 }
+
+/// Where the UI activates no window for a press, each menu takes the keyboard from the window of
+/// another client, and gives it back when it is closed.
+pub fn repeated_menus_do_not_end_a_busy_client() {
+    let mut menus = Menus::new(Opening::AtOnce, OtherWindow);
+    menus.close(2);
+    menus.expect_keys_go_to(OtherWindow);
+    let held = menus.fixture.keep_busy(&menus.second);
+    let serial = menus.serial;
+    for _ in 0..10 {
+        menus.fixture.run_at_once(&menus.first, move |state, qh| {
+            for _ in 0..400 {
+                let (surface, xdg_surface) = state.new_xdg_surface(qh);
+                let popup = state.make_popup(qh, &xdg_surface, None);
+                state.grab_with(&popup, serial);
+                popup.destroy();
+                xdg_surface.destroy();
+                surface.destroy();
+            }
+        });
+        menus.sync();
+    }
+    drop(held);
+    menus.fixture.settle();
+    assert!(menus.fixture.toplevel("two").is_some(), "a client ended another one");
+    menus.expect_keys_go_to(OtherWindow);
+
+    // It has read everything, so menus open again.
+    let closed = menus.first.log(|log| log.popups_done);
+    menus.open(1);
+    menus.expect_keys_go_to(Menu);
+    let held = menus.fixture.keep_busy(&menus.second);
+    // Enough for it to be behind, and less than ends it.
+    for _ in 0..100 {
+        menus.fixture.compositor.close(menus.two.id);
+    }
+    // It is told nothing of a submenu, as the keyboard is with the menu already.
+    menus.open(1);
+    menus.expect_keys_go_to(Submenu);
+    menus.expect_closed_by_compositor(closed);
+    menus.close(2);
+    // The next menu would take the keyboard from it.
+    menus.open(1);
+    menus.expect_closed_by_compositor(closed + 1);
+    drop(held);
+    menus.expect_keys_go_to(OtherWindow);
+}

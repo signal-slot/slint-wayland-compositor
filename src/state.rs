@@ -4895,6 +4895,14 @@ impl XdgShellHandler for State {
         {
             return surface.send_popup_done();
         }
+        // The keyboard leaves another client for the menu, and comes back when it is closed, which can be
+        // repeated without end: one that does not read would be ended for being told. A submenu takes
+        // it from its menu, of which the other client hears nothing.
+        let is_kept_waiting =
+            |focus: WlSurface| !focus.id().same_client_as(&surface.wl_surface().id()) && is_behind(&focus);
+        if !for_typing && seat.get_keyboard().and_then(|it| it.current_focus()).is_some_and(is_kept_waiting) {
+            return surface.send_popup_done();
+        }
         // Both can be in use at once when one of them types into the other. There is one grab, and
         // smithay takes a second one for an error of the client, which would disconnect it.
         if self.popup_of_another_client_grabs(surface.wl_surface()) {
