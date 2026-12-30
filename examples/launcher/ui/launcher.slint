@@ -17,8 +17,24 @@ export struct LauncherEntry {
     description: string,
 }
 
+// Whether to end a program that did not close its window. There is none while the window is zero.
+export struct EndQuestion {
+    window: int,
+    program: string,
+}
+
 export global Launcher {
     in property <[LauncherEntry]> entries;
+    // For each of them whether the demo has a window, which is what can be closed.
+    in property <[bool]> closable;
+    // Windows appeared or went.
+    callback windows-changed();
+    // Asks all windows of a demo to close.
+    callback close-demo(index: int);
+
+    in property <EndQuestion> question;
+    callback answer(window: int, end: bool);
+
     in property <string> status;
     callback launch(int);
     // A toplevel became the active one, whoever activated it.
@@ -230,6 +246,8 @@ component EntryButton inherits Rectangle {
     in property <string> title;
     in property <string> description;
     in property <bool> selected;
+    // Leaves room for a button at the left end.
+    in property <bool> closable;
     callback activated;
 
     border-radius: 12px;
@@ -258,6 +276,7 @@ component EntryButton inherits Rectangle {
 
     HorizontalLayout {
         padding: 14px;
+        padding-left: root.closable ? 56px : 14px;
         spacing: 12px;
 
         VerticalLayout {
@@ -1689,6 +1708,103 @@ component ClientWindow inherits Rectangle {
     }
 }
 
+component AnswerButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled;
+    in property <color> pressed-color: Palette.accent-background;
+    callback clicked;
+
+    height: 48px;
+    border-radius: 6px;
+    background: touch.pressed ? root.pressed-color : Palette.background.mix(Palette.foreground, 0.7);
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Text {
+        text: root.text;
+        font-weight: 500;
+    }
+
+    touch := TapArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Asks whether to end a program. A program that asks something itself before it closes, as whether to
+// save, looks the same from outside: this must not be in the way of that, and takes no keys.
+component EndProgram inherits Rectangle {
+    // A tap that was under way to something else when this appeared answers nothing.
+    property <bool> ready;
+    Timer {
+        interval: 500ms;
+        running: !root.ready;
+        triggered => {
+            root.ready = true;
+        }
+    }
+
+    height: content.preferred-height;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Style.secondary-text;
+    background: Style.card;
+
+    // Nothing behind it is pressed.
+    TapArea { }
+
+    content := VerticalLayout {
+        padding: 9px;
+        spacing: 4px;
+
+        Text {
+            text: "End " + Launcher.question.program + "?";
+            font-weight: 500;
+            overflow: elide;
+        }
+
+        Text {
+            text: "It is still open. Unsaved work in it is lost.";
+            font-size: 0.82rem;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            AnswerButton {
+                text: "End program";
+                enabled: root.ready;
+                pressed-color: #ee6c4d;
+                clicked => {
+                    Launcher.answer(Launcher.question.window, true);
+                }
+            }
+
+            AnswerButton {
+                text: "Leave it";
+                enabled: root.ready;
+                clicked => {
+                    Launcher.answer(Launcher.question.window, false);
+                }
+            }
+        }
+    }
+
+    DragShield {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+    }
+}
+
 // Selects between two ways to show the windows.
 component ModeSwitch inherits Rectangle {
     in-out property <bool> fill;
@@ -2018,6 +2134,15 @@ export component LauncherWindow inherits Window {
     property <length> tab-height: 52px;
     // Grows with every window that appears.
     property <int> opened;
+    changed opened => {
+        Launcher.windows-changed();
+    }
+    property <int> window-count: WaylandCompositor.toplevels.length;
+    changed window-count => {
+        Launcher.windows-changed();
+    }
+    // The place of the window in question among the others.
+    property <int> question-order;
     // Where the windows end: above the keyboard while there is one.
     property <length> area-bottom: !keyboard.shown ? root.height
         : root.touch-keys-above && !root.fill-mode ? keyboard.y - 60px : keyboard.y;
@@ -2341,9 +2466,21 @@ export component LauncherWindow inherits Window {
                     title: entry.title;
                     description: entry.description;
                     selected: ListKeys.in-use && key-handler.has-focus && index == root.current-item;
+                    closable: Launcher.closable[index];
                     activated => {
                         root.select(index);
                         Launcher.launch(index);
+                    }
+
+                    // A window with a title bar of its own has no other button of the launcher while
+                    // it floats, and one that hangs does nothing about its own. At the left end, as on
+                    // a screen like 800x480 windows begin over the right part of the list.
+                    if self.closable: CloseButton {
+                        x: 4px;
+                        label: "Close " + entry.title;
+                        clicked => {
+                            Launcher.close-demo(index);
+                        }
                     }
                 }
 
@@ -2470,6 +2607,12 @@ export component LauncherWindow inherits Window {
 
         for toplevel[index] in WaylandCompositor.toplevels: ClientWindow {
             property <int> order;
+            property <int> in-question: Launcher.question.window == toplevel.id ? self.order : -1;
+            changed in-question => {
+                if self.in-question >= 0 {
+                    root.question-order = self.in-question;
+                }
+            }
             property <int> raises: root.raises;
             changed raises => {
                 if root.raised[index] > 0 {
@@ -2516,6 +2659,16 @@ export component LauncherWindow inherits Window {
                 root.top += 1;
                 self.order = root.top;
             }
+        }
+
+        // Over the heading of the list, where no keyboard and, in full screen mode, no window is. On a
+        // small screen floating windows are there. It is right above the one it is about, and below what
+        // was opened or used after that, like the program's own question.
+        if Launcher.question.window != 0: EndProgram {
+            x: 12px;
+            y: 6px;
+            z: root.question-order + 0.5;
+            width: min(root.list-width, root.width - 24px);
         }
 
         // Among the windows for its z: above all of them but those of input methods. These open at the

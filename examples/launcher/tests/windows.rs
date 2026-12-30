@@ -17,6 +17,8 @@
 
 slint::include_modules!();
 
+#[path = "../src/closing.rs"]
+mod closing;
 #[path = "../src/window_name.rs"]
 mod window_name;
 
@@ -3430,6 +3432,212 @@ fn title_bar_stays_on_the_screen() {
     }
 }
 
+/// What the launcher knows about its demos: the process 7 is one that is called `Puzzle`, 8 is one that is
+/// called `Notes`, and of the others it started none.
+struct Demos(Rc<RefCell<Vec<i32>>>);
+
+impl closing::Programs for Demos {
+    fn name(&self, toplevel: &WaylandToplevel) -> Option<SharedString> {
+        [(7, "Puzzle"), (8, "Notes")].iter().find(|(pid, _)| *pid == toplevel.pid).map(|(_, name)| (*name).into())
+    }
+
+    fn end(&self, toplevel: &WaylandToplevel) {
+        self.0.borrow_mut().push(toplevel.pid);
+    }
+}
+
+/// A launcher that asks whether to end programs, with a window for each of the processes, whose ids count
+/// from 1. The list has the processes that were ended.
+fn with_demos(pids: &[i32], server_decorated: bool) -> (Fixture, Rc<RefCell<Vec<i32>>>) {
+    let fixture = Fixture::new(&[]);
+    let ended = Rc::new(RefCell::new(Vec::new()));
+    let calls = fixture.calls.clone();
+    closing::Closing::connect(&fixture.ui, Demos(ended.clone()), move |id| calls.borrow_mut().push(Close(id)));
+    for (id, &pid) in (1..).zip(pids) {
+        fixture.open(WaylandToplevel { pid, server_decorated, ..toplevel(id) });
+        fixture.activate(id);
+    }
+    fixture.take();
+    (fixture, ended)
+}
+
+/// Lets time go by in steps that no timer of the launcher is shorter than.
+fn wait(fixture: &Fixture, milliseconds: u64) {
+    for _ in 0..milliseconds / 100 {
+        mock_elapsed_time(Duration::from_millis(100));
+    }
+    fixture.run_callbacks();
+}
+
+fn ask_to_close(fixture: &Fixture, id: i32) {
+    fixture.ui.global::<WaylandCompositor>().invoke_close(id);
+}
+
+/// In both modes, and only some seconds after the user asked. It goes with the window, or with an answer.
+fn program_that_does_not_close_can_be_ended() {
+    for mode in ["Windows", "Full screen"] {
+        for (answer, expected) in [(None, vec![]), (Some("Leave it"), vec![]), (Some("End program"), vec![7])] {
+            let (fixture, ended) = with_demos(&[7], true);
+            fixture.click(mode);
+            wait(&fixture, 10000);
+            assert!(fixture.find("End Puzzle?").is_none(), "{mode}: nobody asked it to close");
+            assert_eq!(fixture.click_now("Close"), [Close(1)]);
+            wait(&fixture, 3000);
+            // Impatience does not put it off.
+            assert_eq!(fixture.click_now("Close"), [Close(1)]);
+            assert!(fixture.find("End Puzzle?").is_none(), "{mode}: too early");
+            // `click_now()` lets two seconds go by before it clicks, in few steps.
+            wait(&fixture, 2000);
+            assert!(fixture.find("End Puzzle?").is_some(), "{mode}: no question");
+            assert!(ended.borrow().is_empty());
+            wait(&fixture, 500);
+            match answer {
+                Some(answer) => assert_eq!(fixture.click_now(answer), []),
+                None => drop(fixture.toplevels.remove(0)),
+            }
+            wait(&fixture, 200);
+            assert!(fixture.find("End Puzzle?").is_none(), "{mode}: still there after {answer:?}");
+            wait(&fixture, 10000);
+            assert!(fixture.find("End Puzzle?").is_none(), "{mode}: back after {answer:?}");
+            assert_eq!(*ended.borrow(), expected, "{mode}");
+        }
+    }
+}
+
+fn program_that_closes_in_time_is_not_in_question() {
+    let (fixture, _) = with_demos(&[7, 7], true);
+    ask_to_close(&fixture, 1);
+    wait(&fixture, 4000);
+    fixture.toplevels.remove(0);
+    for _ in 0..50 {
+        wait(&fixture, 200);
+        assert!(fixture.find("End Puzzle?").is_none());
+    }
+}
+
+fn program_of_somebody_else_is_not_in_question() {
+    let (fixture, _) = with_demos(&[9], true);
+    ask_to_close(&fixture, 1);
+    wait(&fixture, 10000);
+    assert_eq!(fixture.ui.global::<Launcher>().get_question().window, 0);
+}
+
+/// The question of the program itself is above that of the launcher and keeps the keys, wherever it is. With
+/// its answer the launcher's is gone.
+fn question_leaves_the_programs_own_dialog_alone() {
+    for mode in ["Windows", "Full screen"] {
+        let (fixture, ended) = with_demos(&[7], false);
+        fixture.click(mode);
+        ask_to_close(&fixture, 1);
+        wait(&fixture, 1000);
+        fixture.open(WaylandToplevel { pid: 7, ..toplevel(2) });
+        fixture.activate(2);
+        if mode == "Windows" {
+            // Over the whole question.
+            move_window(&fixture, 2, LogicalPosition::new(0.0, 0.0));
+        }
+        wait(&fixture, 5000);
+        assert!(fixture.find("End Puzzle?").is_some(), "{mode}");
+        fixture.assert_keys_go_to_a_window();
+        if mode == "Windows" {
+            fixture.take();
+            fixture.click_at(fixture.find("End program").unwrap());
+            assert!(fixture.take().contains(&PointerButton(true)), "the dialog did not get the click");
+        }
+        fixture.toplevels.remove(1);
+        wait(&fixture, 200);
+        assert!(fixture.find("End Puzzle?").is_none(), "{mode}: the program has got its answer");
+        wait(&fixture, 10000);
+        assert!(fixture.find("End Puzzle?").is_none(), "{mode}");
+        assert!(ended.borrow().is_empty(), "{mode}");
+    }
+}
+
+/// Above the window it is about, which is all over the list on a small screen, and with room for a finger.
+fn question_is_in_reach_on_small_screens() {
+    for (width, height) in [SCREEN, (800.0, 480.0), PORTRAIT, (320.0, 533.0)] {
+        for mode in ["Windows", "Full screen"] {
+            for keyboard in [false, true] {
+                let (fixture, ended) = with_demos(&[7], false);
+                fixture.ui.window().set_size(LogicalSize::new(width, height));
+                if mode == "Full screen" {
+                    fixture.click(mode);
+                } else {
+                    move_window(&fixture, 1, LogicalPosition::new(0.0, 0.0));
+                }
+                if keyboard {
+                    fixture.click("Keyboard");
+                }
+                ask_to_close(&fixture, 1);
+                wait(&fixture, 6000);
+                for label in ["End program", "Leave it"] {
+                    let what = format!("{label} at {width}x{height}, {mode}, keyboard: {keyboard}");
+                    let button = fixture.accessible(AccessibleRole::Button, label);
+                    let geometry = button.geometry();
+                    let (from, to) = (button.map_to_window(geometry.min()), button.map_to_window(geometry.max()));
+                    assert!(
+                        from.x >= 0.0 && from.y >= 0.0 && to.x <= width && to.y <= height,
+                        "{what}: {from:?} {to:?}"
+                    );
+                    assert!(to.x - from.x >= 48.0 && to.y - from.y >= 48.0, "{what}: {from:?} {to:?}");
+                }
+                fixture.click("End program");
+                assert_eq!(*ended.borrow(), [7], "{width}x{height}, {mode}, keyboard: {keyboard}");
+            }
+        }
+    }
+}
+
+/// A finger that is on its way to something else when a question appears.
+fn question_is_not_answered_by_a_tap_that_was_under_way() {
+    let (fixture, ended) = with_demos(&[7, 8], true);
+    let place = {
+        let (fixture, _) = with_demos(&[7], true);
+        ask_to_close(&fixture, 1);
+        wait(&fixture, 6000);
+        fixture.find("End program").unwrap()
+    };
+    ask_to_close(&fixture, 1);
+    ask_to_close(&fixture, 2);
+    while fixture.find("End Puzzle?").is_none() {
+        wait(&fixture, 100);
+    }
+    fixture.click_at(place);
+    assert!(ended.borrow().is_empty());
+    wait(&fixture, 600);
+    fixture.click_at(place);
+    assert_eq!(*ended.borrow(), [7]);
+    // The one for the other program comes a while later, and is as deaf at first.
+    wait(&fixture, 700);
+    assert!(fixture.find("End Notes?").is_none());
+    wait(&fixture, 500);
+    assert!(fixture.find("End Notes?").is_some());
+    fixture.click_at(place);
+    assert_eq!(*ended.borrow(), [7]);
+}
+
+/// The way for windows with a title bar of their own, in both modes.
+fn demo_is_closed_by_its_entry() {
+    let fixture = Fixture::new(&[]);
+    let changes = Rc::new(RefCell::new((0, Vec::new())));
+    let told = changes.clone();
+    fixture.ui.global::<Launcher>().on_windows_changed(move || told.borrow_mut().0 += 1);
+    let told = changes.clone();
+    fixture.ui.global::<Launcher>().on_close_demo(move |index| told.borrow_mut().1.push(index));
+    assert!(fixture.find("Close Second").is_none());
+    fixture.open(toplevel(1));
+    assert!(changes.take().0 > 0, "a window appeared");
+    fixture.ui.global::<Launcher>().set_closable(ModelRc::new(VecModel::from(vec![false, true])));
+    for mode in ["Windows", "Full screen"] {
+        fixture.click(mode);
+        assert_eq!(fixture.click("Close Second"), [], "{mode}: the demo was started or its window activated");
+        assert_eq!(changes.take().1, [1], "{mode}");
+        assert!(fixture.find("Close First").is_none());
+    }
+    fixture.remove(1);
+    assert!(changes.take().0 > 0, "a window went");
+}
+
 /// A window that fills the area while the others float has a title bar to end that with, unless it draws a
 /// control for it by itself. Dragging that title bar does not change where the window floats.
 fn restore_ends_filling() {
@@ -3738,6 +3946,13 @@ const TESTS: &[(&str, fn())] = &[
     ("finger_keys_are_above_windows_and_below_the_list", finger_keys_are_above_windows_and_below_the_list),
     ("title_bar_stays_on_the_screen", title_bar_stays_on_the_screen),
     ("restore_ends_filling", restore_ends_filling),
+    ("program_that_does_not_close_can_be_ended", program_that_does_not_close_can_be_ended),
+    ("program_that_closes_in_time_is_not_in_question", program_that_closes_in_time_is_not_in_question),
+    ("program_of_somebody_else_is_not_in_question", program_of_somebody_else_is_not_in_question),
+    ("question_leaves_the_programs_own_dialog_alone", question_leaves_the_programs_own_dialog_alone),
+    ("question_is_in_reach_on_small_screens", question_is_in_reach_on_small_screens),
+    ("question_is_not_answered_by_a_tap_that_was_under_way", question_is_not_answered_by_a_tap_that_was_under_way),
+    ("demo_is_closed_by_its_entry", demo_is_closed_by_its_entry),
     ("tab_of_the_activated_window_comes_into_sight", tab_of_the_activated_window_comes_into_sight),
     ("minimized_windows_leave_room_for_the_demos", minimized_windows_leave_room_for_the_demos),
     ("marked_demo_is_in_sight", marked_demo_is_in_sight),
