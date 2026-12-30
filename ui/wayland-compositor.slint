@@ -93,10 +93,11 @@ export global WaylandCompositor {
     // When one goes, those after it move up: a position bound to the index in a `for` moves
     // their windows then. Set it once, in `init`.
     in property <[WaylandToplevel]> toplevels;
-    // What clients want the pointer to look like while it is over a toplevel: the CSS
-    // name of a pointer ("none" for no pointer), or nothing when it is cursor-image. While a
-    // client drags something with a data source, it tells instead whether a drop would be
-    // accepted: "copy" (to copy or to ask), "grabbing" (to move), "no-drop" otherwise.
+    // What clients want the pointer to look like while it is over a toplevel: a name of the
+    // CSS property `cursor`, or "dnd-ask" or "all-resize", which the cursor-shape protocol
+    // adds ("none" for no pointer), or nothing when it is cursor-image. While a client drags
+    // something with a data source, it tells instead whether a drop would be accepted:
+    // "copy" (to copy or to ask), "grabbing" (to move), "no-drop" otherwise.
     in property <string> cursor-name: "default";
     // The pointer as the client draws it, in use while cursor-name is empty.
     in property <image> cursor-image;
@@ -579,7 +580,7 @@ export component ShellSurfaceItem {
         if name == "alias" {
             return MouseCursor.alias;
         }
-        if name == "copy" {
+        if name == "copy" || name == "dnd-ask" {
             return MouseCursor.copy;
         }
         if name == "move" || name == "all-scroll" || name == "all-resize" {
