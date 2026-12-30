@@ -23,6 +23,10 @@ use super::*;
 use crate::buffer::nv12_shm::{check, Factors, STAND_IN};
 use crate::gpu_pass::Matrix;
 
+/// The same with random buffers and damage. What runs its seeds is for other tests as well.
+#[path = "nv12_random_damage_tests.rs"]
+pub(super) mod nv12_random_damage_tests;
+
 /// What the client was told.
 #[derive(Default)]
 struct Told {
