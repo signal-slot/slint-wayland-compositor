@@ -1203,8 +1203,10 @@ impl GpuImporter {
     /// the image of the buffer is right for the surface, which it never is for NV12, nor for a
     /// format without alpha where OpenGL reads one nonetheless (see [`Self::gl_texture`]).
     ///
-    /// A copy is no larger than it is shown on an output with this scale: drawing it costs time for each
-    /// pixel, and Slint would sample a larger one at the same points.
+    /// A copy is no larger than the surface is on an output with this scale: drawing it costs time for each
+    /// pixel, and an item that shows the surface in that size has Slint sample a larger one at the same
+    /// points. One that the UI enlarges, as with `transform-scale`, gets no more detail than the copy has:
+    /// the compositor is not told at which size a surface is shown.
     pub fn part_to_draw(
         &self,
         buffer: &ObjectId,
