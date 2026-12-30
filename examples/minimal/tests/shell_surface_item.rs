@@ -220,6 +220,16 @@ fn drawn(fixture: &Fixture, width: u32) -> Option<(f32, f32, f32, f32)> {
     find(&ItemRc::new_root(WindowInner::from_pub(fixture.ui.window()).component()), width)
 }
 
+/// After a tap the pointer leaves by itself, once no other tap can make a double click of it.
+fn leaves_after_a_while(fixture: &Fixture) {
+    mock_elapsed_time(Duration::from_millis(499));
+    assert_eq!(fixture.take(), [], "too early");
+    mock_elapsed_time(Duration::from_millis(1));
+    assert_eq!(fixture.take(), [PointerLeft]);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), [], "left twice");
+}
+
 /// What a press of a button makes the item tell.
 fn press_calls(id: i32, x: f32, y: f32, button: i32) -> Vec<Call> {
     vec![Activate(id), Pressed(id), PointerMoved(id, x, y), PointerButton(button, true)]
@@ -918,7 +928,8 @@ fn second_finger_does_not_click() {
     fixture.touch(0, TouchPhase::Moved, FIRST, 31.0, 42.0);
     assert_eq!(fixture.take(), [PointerMoved(1, 31.0, 42.0)]);
     fixture.touch(0, TouchPhase::Ended, FIRST, 31.0, 42.0);
-    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 31.0, 42.0), PointerLeft]);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 31.0, 42.0)]);
+    leaves_after_a_while(&fixture);
 }
 
 /// The first finger is lifted while the second stays: its release comes before the new press.
@@ -930,7 +941,8 @@ fn first_finger_is_lifted() {
     expected.extend(press_calls(1, 150.0, 60.0, LEFT));
     assert_eq!(fixture.take(), expected);
     fixture.touch(1, TouchPhase::Ended, FIRST, 150.0, 60.0);
-    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 150.0, 60.0), PointerLeft]);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 150.0, 60.0)]);
+    leaves_after_a_while(&fixture);
 }
 
 /// Both fingers stay: after 500 ms the button is released, outside of the window for that not to
@@ -1761,6 +1773,246 @@ fn next_finger_after_a_closed_toplevel() {
     assert_eq!(fixture.take(), []);
 }
 
+/// Taps with a finger, and returns what is told then.
+fn tap(fixture: &Fixture, item: (f32, f32), x: f32, y: f32) -> Vec<Call> {
+    fixture.touch(0, TouchPhase::Started, item, x, y);
+    fixture.touch(0, TouchPhase::Ended, item, x, y);
+    fixture.take()
+}
+
+/// What a tap makes the item tell, without the leave that comes later.
+fn tap_calls(id: i32, x: f32, y: f32) -> Vec<Call> {
+    let mut calls = press_calls(id, x, y, LEFT);
+    calls.extend([PointerButton(LEFT, false), PointerMoved(id, x, y)]);
+    calls
+}
+
+/// Two taps within the time of a double click: the pointer does not leave between them, and once after
+/// the last, counted from there.
+fn double_tap_without_a_leave() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    assert_eq!(tap(&fixture, FIRST, 30.0, 40.0), tap_calls(1, 30.0, 40.0));
+    mock_elapsed_time(Duration::from_millis(400));
+    assert_eq!(tap(&fixture, FIRST, 32.0, 41.0), tap_calls(1, 32.0, 41.0));
+    leaves_after_a_while(&fixture);
+    // A second tap that comes too late is one of its own.
+    assert_eq!(tap(&fixture, FIRST, 30.0, 40.0), tap_calls(1, 30.0, 40.0));
+    leaves_after_a_while(&fixture);
+    // While the finger is down nothing leaves, however long that is.
+    tap(&fixture, FIRST, 30.0, 40.0);
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), press_calls(1, 30.0, 40.0, LEFT));
+}
+
+/// A client made with Slint that is told what the item tells takes two taps for a double click.
+fn double_tap_is_a_double_click_in_slint() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    let client = SlintClient::new().unwrap();
+    client.show().unwrap();
+    let mut position = LogicalPosition::default();
+    let mut tell = |calls: Vec<Call>| {
+        for call in calls {
+            let button = PointerEventButton::Left;
+            client.window().dispatch_event(match call {
+                PointerMoved(_, x, y) => {
+                    position = LogicalPosition::new(x, y);
+                    WindowEvent::PointerMoved { position }
+                }
+                PointerButton(LEFT, true) => WindowEvent::PointerPressed { position, button },
+                PointerButton(LEFT, false) => WindowEvent::PointerReleased { position, button },
+                PointerLeft => WindowEvent::PointerExited,
+                _ => continue,
+            });
+        }
+        client.get_double_clicks()
+    };
+    assert_eq!(tell(tap(&fixture, FIRST, 30.0, 40.0)), 0);
+    mock_elapsed_time(Duration::from_millis(200));
+    assert_eq!(tell(tap(&fixture, FIRST, 30.0, 40.0)), 1, "two taps are no double click");
+    // Too late for another one.
+    mock_elapsed_time(Duration::from_millis(600));
+    assert_eq!(tell(tap(&fixture, FIRST, 30.0, 40.0)), 1);
+    client.hide().unwrap();
+}
+
+/// Another window is tapped, or the place beside all windows, while the leave waits.
+fn tap_elsewhere_after_a_tap() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    tap(&fixture, FIRST, 30.0, 40.0);
+    let calls = tap(&fixture, SECOND, 5.0, 6.0);
+    assert_eq!(calls[0], PointerLeft, "{calls:?}");
+    assert!(!calls[1..].contains(&PointerLeft), "{calls:?}");
+    assert_eq!(calls.last(), Some(&PointerMoved(2, 5.0, 6.0)));
+    assert_eq!(buttons(calls), [PointerButton(LEFT, true), PointerButton(LEFT, false)]);
+    leaves_after_a_while(&fixture);
+
+    tap(&fixture, FIRST, 30.0, 40.0);
+    mock_elapsed_time(Duration::from_millis(100));
+    tap(&fixture, FIRST, 30.0, 300.0);
+    mock_elapsed_time(Duration::from_millis(399));
+    assert_eq!(fixture.take(), [], "too early");
+    mock_elapsed_time(Duration::from_millis(1));
+    assert_eq!(fixture.take(), [PointerLeft]);
+}
+
+/// The toplevel or the item with the timer goes while the leave waits, also the last one.
+fn window_goes_after_a_tap() {
+    for others in [vec![], vec![toplevel(2)]] {
+        let fixture = Fixture::new([vec![toplevel(1)], others.clone()].concat());
+        tap(&fixture, FIRST, 30.0, 40.0);
+        fixture.toplevels.remove(0);
+        if others.is_empty() {
+            // The compositor takes the pointer from a toplevel that is gone by itself.
+            leaves_after_a_while(&fixture);
+        } else {
+            assert!(fixture.take().contains(&PointerLeft));
+            mock_elapsed_time(Duration::from_secs(2));
+            assert_eq!(fixture.take(), []);
+        }
+    }
+
+    // Only the item goes, with another one that shows the same toplevel, or none.
+    for twin in [false, true] {
+        let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_twin(true));
+        fixture.take();
+        tap(&fixture, TWIN, 30.0, 40.0);
+        fixture.ui.set_twin(false);
+        if !twin {
+            // As many toplevels as before, so nobody asks for the one with the pointer.
+            fixture.ui.global::<WaylandCompositor>().set_toplevels(Default::default());
+        }
+        fixture.settle();
+        mock_elapsed_time(Duration::from_millis(500));
+        let calls = fixture.take();
+        assert_eq!(calls.iter().filter(|call| **call == PointerLeft).count(), 1, "{calls:?}");
+        mock_elapsed_time(Duration::from_secs(2));
+        assert_eq!(fixture.take(), []);
+    }
+}
+
+/// The window is minimized, and its item hidden, while the leave waits.
+fn window_is_minimized_after_a_tap() {
+    let fixture = Fixture::created(vec![toplevel(1), toplevel(2)], |ui| ui.set_hides_minimized(true));
+    fixture.take();
+    tap(&fixture, FIRST, 30.0, 40.0);
+    fixture.change(0, |toplevel| toplevel.minimized = true);
+    assert_eq!(fixture.take(), [KeysReleased]);
+    leaves_after_a_while(&fixture);
+}
+
+/// A mouse leaves at once, also where the pointer counts as a finger, on an item that is scaled.
+fn mouse_leaves_at_once() {
+    for zoom in [1.0, 0.5] {
+        let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_zoom(zoom));
+        let item = (FIRST.0 * zoom, FIRST.1 * zoom);
+        let (x, y) = (30.0 * zoom, 40.0 * zoom);
+        fixture.move_to(item, x, y);
+        fixture.press(item, x, y, PointerEventButton::Left);
+        fixture.release(item, x, y, PointerEventButton::Left);
+        fixture.take();
+        assert_eq!(fixture.ui.global::<WaylandCompositor>().get_pointer_is_finger(), zoom != 1.0);
+        fixture.send(WindowEvent::PointerExited);
+        assert_eq!(fixture.take(), [PointerLeft], "at {zoom}");
+
+        fixture.move_to(item, x, y);
+        fixture.take();
+        fixture.move_to(item, x, 300.0);
+        assert_eq!(fixture.take(), [PointerLeft], "at {zoom}");
+        mock_elapsed_time(Duration::from_secs(2));
+        assert_eq!(fixture.take(), []);
+    }
+}
+
+/// A mouse comes while the leave waits: the client hears that the finger is gone, and the mouse leaves
+/// at once. The wheel counts where the mouse is.
+fn mouse_after_a_tap() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    tap(&fixture, FIRST, 30.0, 40.0);
+    assert!(fixture.ui.global::<WaylandCompositor>().get_pointer_is_finger());
+    fixture.move_to(FIRST, 50.0, 60.0);
+    assert_eq!(fixture.take(), [PointerLeft, PointerMoved(1, 50.0, 60.0)]);
+    assert!(!fixture.ui.global::<WaylandCompositor>().get_pointer_is_finger());
+    // The time of the tap is over with it.
+    mock_elapsed_time(Duration::from_secs(1));
+    assert_eq!(fixture.take(), []);
+    fixture.send(WindowEvent::PointerExited);
+    assert_eq!(fixture.take(), [PointerLeft]);
+
+    tap(&fixture, FIRST, 30.0, 40.0);
+    fixture.move_to(SECOND, 5.0, 6.0);
+    assert_eq!(fixture.take(), [PointerLeft, PointerMoved(2, 5.0, 6.0)]);
+    mock_elapsed_time(Duration::from_secs(1));
+    assert_eq!(fixture.take(), []);
+
+    tap(&fixture, FIRST, 30.0, 40.0);
+    let position = LogicalPosition::new(FIRST.0 + 50.0, FIRST.1 + 60.0);
+    fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+    assert_eq!(fixture.take(), [PointerLeft, PointerMoved(1, 50.0, 60.0), PointerScrolled(0.0, 60.0)]);
+}
+
+/// A second finger with the second tap is held back as ever, and ends the press once.
+fn second_finger_after_a_tap() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    tap(&fixture, FIRST, 30.0, 40.0);
+    two_fingers(&fixture);
+    mock_elapsed_time(Duration::from_millis(500));
+    assert_eq!(fixture.take(), [PointerMoved(1, -10.0, 40.0), PointerButton(LEFT, false), PointerLeft]);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+}
+
+/// A gesture beside the window ends while the leave waits. If Slint puts a mouse between the fingers, on
+/// the window, that does not stay there.
+fn gesture_after_a_tap() {
+    let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_gestures(true));
+    tap(&fixture, FIRST, 30.0, 40.0);
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, -40.0);
+    fixture.touch(1, TouchPhase::Started, FIRST, 30.0, 120.0);
+    fixture.touch(1, TouchPhase::Moved, FIRST, 30.0, 160.0);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 30.0, 160.0);
+    fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, -40.0);
+    mock_elapsed_time(Duration::from_millis(500));
+    let calls = fixture.take();
+    assert_eq!(calls.last(), Some(&PointerLeft), "{calls:?}");
+    assert_eq!(buttons(calls), []);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+}
+
+/// What a finger dragged, moved or resized is no tap: the pointer leaves at once.
+fn no_tap_leaves_at_once() {
+    for what in ["drag", "move", "resize"] {
+        let fixture = Fixture::new(vec![toplevel(1)]);
+        fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+        fixture.take();
+        match what {
+            "drag" => fixture.ui.global::<WaylandCompositor>().set_drag_active(true),
+            "move" => fixture.change(0, |toplevel| toplevel.moving = true),
+            _ => fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10)),
+        }
+        fixture.settle();
+        fixture.touch(0, TouchPhase::Ended, FIRST, 30.0, 40.0);
+        assert_eq!(fixture.take().last(), Some(&PointerLeft), "{what}");
+        mock_elapsed_time(Duration::from_secs(2));
+        assert_eq!(fixture.take(), [], "{what}");
+    }
+}
+
+/// A menu opens or closes with a tap: the next one within the time comes without a leave.
+fn menu_and_a_double_tap() {
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    let main = view(0.0, 0.0, 200.0, 100.0, false);
+    let menu = view(20.0, 30.0, 80.0, 60.0, true);
+    tap(&fixture, FIRST, 30.0, 40.0);
+    fixture.change(0, |toplevel| toplevel.views = ModelRc::new(VecModel::from(vec![main.clone(), menu])));
+    assert_eq!(fixture.take(), []);
+    assert_eq!(tap(&fixture, FIRST, 30.0, 40.0), tap_calls(1, 30.0, 40.0));
+    fixture.change(0, |toplevel| toplevel.views = ModelRc::new(VecModel::from(vec![main])));
+    assert_eq!(fixture.take(), []);
+    leaves_after_a_while(&fixture);
+}
+
 /// One finger on the window and a second one beside it, both lifted, the first one first. The next
 /// tap is one of its own, although Slint gives its finger the same number.
 fn tap_after_a_second_finger_beside_the_window() {
@@ -1776,7 +2028,7 @@ fn tap_after_a_second_finger_beside_the_window() {
     assert_eq!(calls[..3], [PointerMoved(1, 150.0, 110.0), PointerButton(LEFT, false), PointerLeft]);
     assert_eq!(calls[3..], press_calls(1, 150.0, 60.0, LEFT));
     fixture.touch(0, TouchPhase::Ended, FIRST, 150.0, 60.0);
-    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 150.0, 60.0), PointerLeft]);
+    assert_eq!(fixture.take(), [PointerButton(LEFT, false), PointerMoved(1, 150.0, 60.0)]);
 }
 
 /// Two fingers on the window, the first of which the system takes away, and two more: the last has the
@@ -2530,6 +2782,17 @@ const TESTS: &[(&str, fn())] = &[
     ("held_press_with_many_popups_ends", held_press_with_many_popups_ends),
     ("second_finger_during_a_drag_a_move_and_a_resize", second_finger_during_a_drag_a_move_and_a_resize),
     ("fingers_after_a_gesture", fingers_after_a_gesture),
+    ("double_tap_without_a_leave", double_tap_without_a_leave),
+    ("double_tap_is_a_double_click_in_slint", double_tap_is_a_double_click_in_slint),
+    ("tap_elsewhere_after_a_tap", tap_elsewhere_after_a_tap),
+    ("window_goes_after_a_tap", window_goes_after_a_tap),
+    ("window_is_minimized_after_a_tap", window_is_minimized_after_a_tap),
+    ("mouse_leaves_at_once", mouse_leaves_at_once),
+    ("mouse_after_a_tap", mouse_after_a_tap),
+    ("second_finger_after_a_tap", second_finger_after_a_tap),
+    ("gesture_after_a_tap", gesture_after_a_tap),
+    ("no_tap_leaves_at_once", no_tap_leaves_at_once),
+    ("menu_and_a_double_tap", menu_and_a_double_tap),
     ("random_input", random_input::random_input),
 ];
 
