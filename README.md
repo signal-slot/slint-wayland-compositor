@@ -121,7 +121,15 @@ compositor on X11 also runs without `libEGL.so.1`, with Slint rendering with GLX
 libEGL themselves, and a compositor does not start without it. On X11 it also needs `libx11-6`,
 `libx11-xcb1`, `libxcursor1`, `libxi6` and `libxkbcommon-x11-0`, in a Wayland session
 `libwayland-client0` and `libwayland-egl1`, and with `bind-wayland-display` `libwayland-server0`.
-These are what Slint's winit backend was seen to load; the linuxkms backend was not looked at.
+These are what Slint's winit backend was seen to load.
+
+A launcher on the linuxkms backend, on the reTerminal, is linked to `libinput10`, `libxkbcommon0`,
+`libudev1`, `libgbm1`, `libfontconfig1`, `libc6` and `libgcc-s1`, and with Skia to `libfreetype6`
+and `libstdc++6`. While it runs it loads `libegl1`, `libx11-6` and `libx11-xcb1`, and through EGL
+`libegl-mesa0`; these and Mesa bring in more (FemtoVG and
+Skia alike, 2026-12-30, commit 20782ec, Slint 1.19.0, ten entries in its list). A font is needed
+there too: with an empty font configuration a program without a font of its own ran, drew no text
+and said nothing (the launcher brings one).
 
 In a Wayland session whose compositor does not offer the cursor-shape protocol, install a cursor
 theme, such as `adwaita-icon-theme` of Debian and Ubuntu: without one, the pointer can stay
@@ -173,9 +181,14 @@ On 32-bit targets, where a process has few addresses, the shared memory pools of
 take 512 MiB and those of all connections 1 GiB, and one that asks for more is disconnected (so two
 can take all of it, and others that then ask are disconnected while the compositor goes on); the
 default of `Compositor::set_shm_memory_limit()` is 512 MiB instead of 1 GiB, and an application
-that raises it can still run out of addresses. Of these targets only i686 was run, on a 64-bit
-kernel, with the unit and protocol tests of the library, without a Slint renderer, a GPU driver or
-`bind-wayland-display`; armv7 was only type-checked, and nothing was run on 32-bit hardware.
+that raises it can still run out of addresses. i686 was run on a 64-bit kernel, with the unit and
+protocol tests of the library, without a Slint renderer, a GPU driver or `bind-wayland-display`.
+32-bit ARM (`armv7-unknown-linux-gnueabihf`) ran on the reTerminal, as a 32-bit process on its
+64-bit kernel: the unit and protocol tests of the library, and the launcher on linuxkms with Skia
+and with FemtoVG, whose clients used dmabufs at about 60 frames per second (2026-12-30, commit
+88e9d8e, Slint 1.19.0, ten entries in the launcher's list). The test faults this showed are in
+[docs/releasing.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/releasing.md#ci-and-tests).
+Nothing was run on 32-bit hardware or a 32-bit kernel.
 
 ## Slint versions
 
@@ -276,9 +289,13 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   the buffer that is shown. On the
   Raspberry Pi 5 (V3D 7.1) cropped and turned dmabufs were right with the launcher on Skia and on
   FemtoVG, at 60 fps for a 1920x1080 picture, the copy taking about 2.2 ms of GPU time per frame
-  (2026-12-25, commit ba9950e, Slint 1.19.0). Drivers with a protocol of their own were not tried, nor
-  was the reTerminal. If OpenGL cannot draw the copy, the buffer is shown whole and the way it is, and
-  that is reported once.
+  (2026-12-25, commit ba9950e, Slint 1.19.0). They were right on the reTerminal (V3D 4.2) and, with
+  the protocol of its driver, on the STM32MP257F-DK, too, with both renderers
+  ([figures](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/gpu-buffer-geometry.md#on-the-other-boards)).
+  The copy costs that board frames: for a 1280x720 picture shown cropped or turned in 902x668 on a
+  1280x720 output in full screen mode, use Skia and expect 46 to 49 frames per second, not 60 (2026-12-30, commit a2a6a0b,
+  Slint 1.19.0, ten entries in the launcher's list). If OpenGL cannot draw the copy, the buffer is
+  shown whole and the way it is, and that is reported once.
 - Video in NV12 (two planes of YUV), where buffers on the GPU are offered and the GPU can take each
   plane as a texture: in linear dmabufs, which are drawn into a copy in RGB on the GPU (nothing is
   shown if that fails), and, while those are offered, in shared memory, which the CPU converts. A
@@ -287,7 +304,8 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   otherwise, whatever the video says. See [Video](#video) for what was played.
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
-  are not whole numbers (fractional-scale and viewporter).
+  are not whole numbers (fractional-scale and viewporter), and learn the output's logical position
+  and size (xdg-output).
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
@@ -454,8 +472,6 @@ HEVC decoder gives a format that is not taken (see below).
   puts above that window covers it.
 - With Slint's linuxkms backend, every cursor a client asks for by name, like that of a text field,
   is drawn as the same arrow (seen on the STM32MP257F-DK).
-- Cursors of GTK 4 programs can look blurred on a scaled output, because the compositor does not
-  offer xdg-output yet (seen with GTK 4.14.5).
 - Media keys do not reach clients, as Slint has no name for them, and neither do F13 to F24: the
   keymap clients get has no key for them with the US layout.
 - With Slint's winit backend, a keypad 5 that is held while Num Lock is switched off is not released
