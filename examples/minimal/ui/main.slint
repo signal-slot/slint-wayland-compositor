@@ -284,6 +284,12 @@ component Frame inherits Rectangle {
             border-radius: 9px;
             background: control.has-hover ? #98c1d9 : #ffffff40;
 
+            accessible-role: AccessibleRole.button; // `button` is the loop variable here
+            accessible-label: (index == 0 ? "Minimize " : "Maximize ") + surface.accessible-label;
+            accessible-action-default => {
+                control.clicked();
+            }
+
             Text {
                 text: button;
                 color: white;
@@ -306,6 +312,12 @@ component Frame inherits Rectangle {
             height: 18px;
             border-radius: 9px;
             background: close.has-hover ? #ee6c4d : #ffffff40;
+
+            accessible-role: AccessibleRole.button;
+            accessible-label: "Close " + surface.accessible-label;
+            accessible-action-default => {
+                close.clicked();
+            }
 
             Text {
                 text: "×";
@@ -419,6 +431,12 @@ export component MainWindow inherits Window {
                     border-radius: 4px;
                     background: launch.has-hover ? #ffffff40 : #ffffff20;
 
+                    accessible-role: AccessibleRole.button;
+                    accessible-label: "Start " + command;
+                    accessible-action-default => {
+                        launch.clicked();
+                    }
+
                     label := Text {
                         text: command;
                         color: white;
@@ -443,6 +461,12 @@ export component MainWindow inherits Window {
                     border-color: #98c1d9;
                     background: activate.has-hover ? #ffffff40 : #ffffff20;
                     opacity: toplevel.minimized ? 0.6 : 1;
+
+                    accessible-role: AccessibleRole.button;
+                    accessible-label: task.text;
+                    accessible-action-default => {
+                        activate.clicked();
+                    }
 
                     task := Text {
                         width: parent.width - 16px;

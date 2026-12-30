@@ -1644,6 +1644,14 @@ component ModeSwitch inherits Rectangle {
             border-radius: 24px;
             background: touch.pressed ? Palette.foreground.transparentize(0.7) : transparent;
 
+            accessible-role: radio-button;
+            accessible-label: label;
+            accessible-checkable: true;
+            accessible-checked: (index == 1) == root.fill;
+            accessible-action-default => {
+                touch.clicked();
+            }
+
             Text {
                 text: label;
                 font-size: 0.82rem;
@@ -1726,6 +1734,14 @@ component WindowTab inherits Rectangle {
             WaylandCompositor.activate(toplevel.id);
             Launcher.give-keys(toplevel.id);
         }
+    }
+
+    accessible-role: tab;
+    accessible-label: label.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => {
+        touch.clicked();
     }
 
     if toplevel.minimized: MinimizedMark {

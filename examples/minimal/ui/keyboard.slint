@@ -124,6 +124,12 @@ component KeyCap inherits Rectangle {
         font-size: 18px;
     }
 
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.tapped();
+    }
+
     touch := KeyArea { }
 }
 
