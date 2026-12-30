@@ -795,6 +795,8 @@ pub struct State {
     /// The toplevel the pointer was taken from for a move or resize, until the pointer is
     /// reported anywhere again.
     pointer_taken_from: Option<u32>,
+    /// The pointer was last reported to a toplevel that is minimized, hidden or refused.
+    pointer_on_hidden: bool,
     /// What the client that has the pointer is told once it reads again.
     held_pointer: Option<HeldPointer>,
     /// The last flush may have left something behind for a client whose socket was full.
@@ -996,6 +998,7 @@ impl State {
             press_serial: None,
             used_with_pointer: Default::default(),
             pointer_taken_from: None,
+            pointer_on_hidden: false,
             held_pointer: None,
             unflushed: false,
             drag_over: None,
@@ -2902,6 +2905,7 @@ impl State {
 
     pub fn pointer_motion(&mut self, mut id: u32, mut x: f32, mut y: f32) {
         self.kept_from_drag = None;
+        self.pointer_on_hidden = false;
         self.pointer_position = self.item_positions.get(&id).map(|(left, top)| (left + x, top + y));
         // What is dragged stays where it is when only what is below it is looked up again.
         // Nor is the same position told again, or a UI that reports it in answer never comes to rest.
@@ -2931,7 +2935,9 @@ impl State {
         }
         // An application may go on reporting the pointer for a window that is gone from the UI.
         if !entry.mapped || entry.minimized || self.is_out_of_sight(entry.surface()) {
-            return self.pointer_leave();
+            self.pointer_leave();
+            self.pointer_on_hidden = true;
+            return;
         }
         // Popups and subsurfaces are of the same client.
         if self.is_kept_from_drag(entry.surface()) {
@@ -3087,6 +3093,7 @@ impl State {
 
     pub fn pointer_leave(&mut self) {
         self.pointer_over = None;
+        self.pointer_on_hidden = false;
         let Some(pointer) = self.seat.get_pointer() else { return };
         let held = self.held_pointer.as_ref().and_then(|held| held.motion.as_ref());
         let location = held.map_or_else(|| pointer.current_location(), |(_, location)| *location);
@@ -3460,9 +3467,10 @@ impl State {
 
     pub fn pointer_button(&mut self, button: u32, pressed: bool) {
         let Some(pointer) = self.seat.get_pointer() else { return };
-        // The button of a drag goes down again whose window is gone, with the item that would have
-        // told that it was up: this must not have the next click end in a drop.
-        if pressed && self.pressed_toplevel.is_none() && self.buttons_down.contains(&button) {
+        // The button of a drag goes down again. The item that would have told that it was up is gone,
+        // with the window of the press or with one the drag went on to: this must not have the next
+        // click end in a drop. Without a drag this does nothing.
+        if pressed && self.buttons_down.contains(&button) {
             self.give_up_drag();
         }
         // Nobody tells when the button of a drag that was given up goes up if its window is gone, with
@@ -3543,6 +3551,11 @@ impl State {
             if let Some((id, x, y)) = self.kept_from_drag.take() {
                 self.pointer_motion(id, x, y);
             }
+        }
+        // The UI can minimize a window for a press before it tells of that. It was given to nobody, and
+        // ends as if it had come first, see end_pointer_use(): nobody may tell that the button is up.
+        if pressed && self.pointer_on_hidden && self.buttons_down.len() == 1 {
+            self.pointer_button(button, false);
         }
     }
 

@@ -3963,6 +3963,7 @@ const TESTS: &[(&str, fn())] = &[
         "drag_goes_on_until_the_next_press_if_nobody_tells_of_the_release",
         drag_goes_on::until_the_next_press_if_nobody_tells_of_the_release,
     ),
+    ("drag_goes_on_until_the_next_press_if_its_target_closes", drag_goes_on::until_the_next_press_if_its_target_closes),
     (
         "drag_goes_on_not_without_a_source_when_its_client_disconnects",
         drag_goes_on::not_without_a_source_when_its_client_disconnects,
@@ -4506,6 +4507,7 @@ const TESTS: &[(&str, fn())] = &[
     ("minimized_window_ends_a_move", minimized_use::ends_a_move),
     ("minimized_window_ends_a_resize", minimized_use::ends_a_resize),
     ("minimized_window_is_not_scrolled", minimized_use::is_not_scrolled),
+    ("minimized_window_leaves_no_press_when_it_closes", minimized_use::leaves_no_press_when_it_closes),
     ("minimized_window_leaves_its_drag_going", minimized_use::leaves_its_drag_going),
     ("minimized_window_gets_no_pointer_after_a_drag_over_it", minimized_use::gets_no_pointer_after_a_drag_over_it),
     (
