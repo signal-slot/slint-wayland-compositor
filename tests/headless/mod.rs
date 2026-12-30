@@ -90,6 +90,7 @@ unsafe impl OpenGLInterface for Context {
 pub struct Adapter {
     window: Window,
     renderer: FemtoVGRenderer,
+    size: Cell<PhysicalSize>,
     /// Somebody has asked for a frame.
     redraw: Cell<bool>,
 }
@@ -100,7 +101,7 @@ impl WindowAdapter for Adapter {
     }
 
     fn size(&self) -> PhysicalSize {
-        PhysicalSize::new(32, 32)
+        self.size.get()
     }
 
     fn renderer(&self) -> &dyn Renderer {
@@ -124,6 +125,7 @@ impl Platform for Headless {
         let adapter = Rc::new_cyclic(|this: &Weak<Adapter>| Adapter {
             window: Window::new(this.clone()),
             renderer,
+            size: Cell::new(PhysicalSize::new(32, 32)),
             redraw: Cell::new(false),
         });
         NEWEST.set(Some(adapter.clone()));
@@ -175,10 +177,16 @@ impl Shown {
         let component = ui::DragIcon::new().unwrap();
         component.show().unwrap();
         let adapter = NEWEST.take().expect("a window");
-        adapter
-            .window
-            .dispatch_event(slint::platform::WindowEvent::Resized { size: slint::LogicalSize::new(32., 32.) });
-        Self { component, adapter }
+        let shown = Self { component, adapter };
+        shown.resize(32, 32);
+        shown
+    }
+
+    /// Gives the window another size, at a scale of 1.
+    pub fn resize(&self, width: u32, height: u32) {
+        self.adapter.size.set(PhysicalSize::new(width, height));
+        let size = slint::LogicalSize::new(width as f32, height as f32);
+        self.adapter.window.dispatch_event(slint::platform::WindowEvent::Resized { size });
     }
 
     /// Renders a frame, and nothing else: no timer runs.
