@@ -566,7 +566,9 @@ names what it needs at its top.
 MIT, see [LICENSE](LICENSE). Slint is not under this license: you choose between GPL-3.0-only,
 [Slint's royalty-free license](https://github.com/slint-ui/slint/blob/v1.19.0/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md),
 which requires attribution and does not permit use in embedded systems, and a
-[commercial license](https://slint.dev/pricing).
+[commercial license](https://slint.dev/pricing). Slint's royalty-free and commercial licences also
+say that they do not permit distributing an application that exposes Slint's APIs, which may matter
+to a compositor whose users can extend it with `.slint` code.
 
 `examples/launcher` is derived from `demos/launcher` of Slint (MIT) and contains the Inter font
 (OFL-1.1) and two background images that are brand material of Slint (CC-BY-ND-4.0, unmodified);
