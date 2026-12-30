@@ -1032,6 +1032,10 @@ component ClientWindow inherits Rectangle {
     property <bool> being-resized: toplevel.resize-edges != 0;
     changed being-resized => {
         if root.fill {
+            // A client that draws its own edges can be resized by them all the same.
+            if !root.being-resized {
+                root.apply-mode();
+            }
             return;
         }
         if root.being-resized {
