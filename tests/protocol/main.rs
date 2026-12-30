@@ -59,6 +59,7 @@ mod menu_focus;
 mod menu_other_window;
 mod menu_pointer;
 mod menu_switch;
+mod menu_without_grab;
 mod minimized_use;
 mod old_drags;
 mod opaque;
@@ -4579,6 +4580,29 @@ const TESTS: &[(&str, fn())] = &[
         menu_focus::is_with_a_menu_after_activating_a_window_of_no_other_program,
     ),
     ("menu_focus_leaves_the_submenu_of_an_input_method_open", menu_focus::leaves_the_submenu_of_an_input_method_open),
+    ("menu_without_grab_is_left_by_a_press_on_nothing", menu_without_grab::is_left_by_a_press_on_nothing),
+    ("menu_without_grab_does_not_change_those_with_a_grab", menu_without_grab::does_not_change_those_with_a_grab),
+    ("menu_without_grab_keeps_the_text_field", menu_without_grab::keeps_the_text_field),
+    (
+        "menu_without_grab_does_not_tell_of_a_cursor_that_was_unknown",
+        menu_without_grab::does_not_tell_of_a_cursor_that_was_unknown,
+    ),
+    ("menu_without_grab_text_field_is_gone_with_the_keyboard", menu_without_grab::text_field_is_gone_with_the_keyboard),
+    (
+        "menu_without_grab_keeps_the_text_field_of_the_old_protocol",
+        menu_without_grab::keeps_the_text_field_of_the_old_protocol,
+    ),
+    ("menu_without_grab_input_method_goes_on", menu_without_grab::input_method_goes_on),
+    ("menu_without_grab_keys_that_are_held", menu_without_grab::keys_that_are_held),
+    ("menu_without_grab_selections_are_told_once", menu_without_grab::selections_are_told_once),
+    (
+        "menu_without_grab_click_from_before_is_good_for_a_token",
+        menu_without_grab::click_from_before_is_good_for_a_token,
+    ),
+    (
+        "menu_without_grab_does_not_fill_the_connection_of_a_busy_client",
+        menu_without_grab::does_not_fill_the_connection_of_a_busy_client,
+    ),
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
     ("menu_focus_is_not_held_by_a_menu_that_was_refused", menu_focus::is_not_held_by_a_menu_that_was_refused),
