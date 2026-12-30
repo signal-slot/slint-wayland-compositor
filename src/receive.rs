@@ -165,20 +165,26 @@ impl Source {
         Self { client, id, gone: false, types }
     }
 
-    /// Makes an offer of this selection for the client of a device, and tells its types.
+    /// Makes an offer of this selection for the client of a device, and tells its types. `counts` says
+    /// whether it is for something that client did, see [`SelectionDevices::check_offers`]. One that is
+    /// not is not made if the client keeps too many of those.
     fn offer_to<Offer: Resource>(
         &self,
         display: &DisplayHandle,
         device: &impl Resource,
+        counts: bool,
     ) -> Option<(Offer, Vec<String>)> {
         let types = self.types.clone().filter(|_| !self.gone)?;
         let mime_types = types.mime_types();
         let offer = Arc::new(SelectionOffer { source: self.id.clone(), types });
-        let checked = Arc::new(CheckedOffer { offer, source: self.client.clone(), drag: None });
+        let checked = Arc::new(CheckedOffer { offer, source: self.client.clone(), drag: None, counts });
         let client = device.client()?.id();
         let handle = display.backend_handle();
+        if !counts && !with_devices(&handle, client.clone(), |devices| devices.can_be_given_offer())? {
+            return None;
+        }
         let id = handle.create_object::<State>(client.clone(), Offer::interface(), device.version(), checked).ok()?;
-        with_devices(&handle, client, SelectionDevices::add_offer);
+        with_devices(&handle, client, |devices| devices.add_offer(counts));
         Some((Offer::from_id(display, id).ok()?, mime_types))
     }
 }
@@ -269,7 +275,9 @@ impl Offers {
     pub fn focus_changed(&mut self, display: &DisplayHandle, client: Option<&Client>) {
         self.focused = client.map(|client| client.id());
         self.primary_untold = client.is_some();
-        self.tell_focused(display, SelectionTarget::Clipboard);
+        // Not counted, and neither is the primary selection below: a client cannot help being given
+        // the keyboard, and must not be ended for how often it was.
+        self.tell_focused(display, SelectionTarget::Clipboard, false);
     }
 
     /// Tells the client that was given to [`Offers::focus_changed`] about the primary selection, if
@@ -277,13 +285,14 @@ impl Offers {
     /// primary selection it is told while it does not have the keyboard.
     pub fn keyboard_entered(&mut self, display: &DisplayHandle) {
         if std::mem::take(&mut self.primary_untold) {
-            self.tell_focused(display, SelectionTarget::Primary);
+            self.tell_focused(display, SelectionTarget::Primary, false);
         }
     }
 
     /// Tells all devices of the client that has the keyboard what a selection is now. To be called
-    /// after every change of one, as nobody else does.
-    pub fn tell_focused(&self, display: &DisplayHandle, target: SelectionTarget) {
+    /// after every change of one, as nobody else does. `counts` is that of [`Source::offer_to`], here
+    /// and below: false only where the client is told because it gets the keyboard.
+    pub fn tell_focused(&self, display: &DisplayHandle, target: SelectionTarget, counts: bool) {
         let Some(client) = self.focused.clone() else { return };
         let ids = with_devices(&display.backend_handle(), client, |devices| -> Vec<ObjectId> {
             match target {
@@ -295,12 +304,12 @@ impl Offers {
             match target {
                 SelectionTarget::Clipboard => {
                     if let Ok(device) = WlDataDevice::from_id(display, id) {
-                        self.tell_data_device(display, &device);
+                        self.tell_data_device(display, &device, counts);
                     }
                 }
                 SelectionTarget::Primary => {
                     if let Ok(device) = ZwpPrimarySelectionDeviceV1::from_id(display, id) {
-                        self.tell_primary_device(display, &device);
+                        self.tell_primary_device(display, &device, counts);
                     }
                 }
             }
@@ -310,8 +319,8 @@ impl Offers {
     /// Tells a device what the clipboard is. To be called for one that was made while its client has
     /// the keyboard: the others know it already, and to tell all of them again is, for a client that
     /// makes many, more than its connection holds.
-    pub fn tell_data_device(&self, display: &DisplayHandle, device: &WlDataDevice) {
-        let offer = self.clipboard.as_ref().and_then(|source| source.offer_to::<WlDataOffer>(display, device));
+    pub fn tell_data_device(&self, display: &DisplayHandle, device: &WlDataDevice, counts: bool) {
+        let offer = self.clipboard.as_ref().and_then(|source| source.offer_to::<WlDataOffer>(display, device, counts));
         let Some((offer, mime_types)) = offer else { return device.selection(None) };
         device.data_offer(&offer);
         mime_types.into_iter().for_each(|mime_type| offer.offer(mime_type));
@@ -319,8 +328,8 @@ impl Offers {
     }
 
     /// The same for the primary selection.
-    pub fn tell_primary_device(&self, display: &DisplayHandle, device: &ZwpPrimarySelectionDeviceV1) {
-        let offer = self.primary.as_ref().and_then(|source| source.offer_to(display, device));
+    pub fn tell_primary_device(&self, display: &DisplayHandle, device: &ZwpPrimarySelectionDeviceV1, counts: bool) {
+        let offer = self.primary.as_ref().and_then(|source| source.offer_to(display, device, counts));
         let Some((offer, mime_types)): Option<(ZwpPrimarySelectionOfferV1, _)> = offer else {
             return device.selection(None);
         };
@@ -480,10 +489,10 @@ fn check_offers<Offer: Resource>(
         if offer.is::<CheckedOffer>() {
             return false;
         }
-        let checked = Arc::new(CheckedOffer { offer, source: source.clone(), drag: drag.cloned() });
+        let checked = Arc::new(CheckedOffer { offer, source: source.clone(), drag: drag.cloned(), counts: true });
         handle.set_object_data::<State>(id.clone(), checked).is_ok()
     });
-    with_devices(handle, client.id(), |devices| offers.iter().for_each(|_| devices.add_offer()));
+    with_devices(handle, client.id(), |devices| offers.iter().for_each(|_| devices.add_offer(true)));
     offers
 }
 
@@ -856,6 +865,9 @@ struct CheckedOffer {
     source: ClientId,
     /// If it was made for a drag.
     drag: Option<Arc<DragActions>>,
+    /// It is one of those `SelectionDevices::check_offers()` counts, and not one the client was given
+    /// with the keyboard.
+    counts: bool,
 }
 
 impl CheckedOffer {
@@ -916,7 +928,7 @@ impl ObjectData<State> for CheckedOffer {
 
     fn destroyed(self: Arc<Self>, handle: &Handle, state: &mut State, client: ClientId, offer: ObjectId) {
         self.offer.clone().destroyed(handle, state, client.clone(), offer);
-        with_devices(handle, client.clone(), SelectionDevices::remove_offer);
+        with_devices(handle, client.clone(), |devices| devices.remove_offer(self.counts));
         if let Some(drag) = &self.drag {
             drag.offer_gone(&client);
         }

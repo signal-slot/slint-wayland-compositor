@@ -156,10 +156,18 @@ const MAX_CONFIGURES: usize = 4096;
 const MAX_SELECTION_DEVICES: usize = 256;
 
 /// How many offers of selections and drags a client can have that it did not destroy. It is made one
-/// per device for each selection it sets, for each time it gets the keyboard and for each of its
-/// surfaces a drag gets to, and wayland-backend searches all of them for a free id. Toolkits destroy
-/// an offer as soon as another takes its place.
+/// per device for each change of a selection while it has the keyboard, one for each device it makes
+/// then, and one per device for each of its surfaces a drag gets to. Toolkits destroy an offer as soon
+/// as another takes its place. Those it is made only because it gets the keyboard do not count, but see
+/// [`MAX_GIVEN_OFFERS`].
 const MAX_OFFERS: usize = 4096;
+
+/// How many of the offers a client is made because it gets the keyboard it can keep. Beyond that it is
+/// told that there is nothing to paste, until it destroys some: it cannot help getting the keyboard, so
+/// it is not disconnected. Clients can pass the keyboard to and fro without the user, though, with menus
+/// or activation tokens, and wayland-backend searches all objects it made for a client for a free id.
+/// GTK 3 kept one each time while it was told the primary selection too early.
+const MAX_GIVEN_OFFERS: usize = 16384;
 
 /// `wl_display.error.no_memory`. There is no Rust type for the interface on the server side.
 const NO_MEMORY: u32 = 2;
@@ -650,6 +658,8 @@ pub struct SelectionDevices {
     primary_devices: Vec<ObjectId>,
     /// How many offers there are that the client did not destroy, see [`MAX_OFFERS`].
     offers: usize,
+    /// The same for those that do not count for that, see [`MAX_GIVEN_OFFERS`].
+    given_offers: usize,
 }
 
 impl SelectionDevices {
@@ -702,18 +712,35 @@ impl SelectionDevices {
         self.primary_devices.iter()
     }
 
-    /// Counts an offer that was made for the client.
-    pub fn add_offer(&mut self) {
-        self.offers += 1;
+    /// The number of offers that count for [`Self::check_offers`], or of the others.
+    fn offers_that_count(&mut self, counts: bool) -> &mut usize {
+        if counts {
+            &mut self.offers
+        } else {
+            &mut self.given_offers
+        }
     }
 
-    /// Forgets an offer that is gone.
-    pub fn remove_offer(&mut self) {
-        self.offers = self.offers.saturating_sub(1);
+    /// Notes an offer that was made for the client. It does not count if the client is told only
+    /// because it gets the keyboard.
+    pub fn add_offer(&mut self, counts: bool) {
+        *self.offers_that_count(counts) += 1;
     }
 
-    /// Whether the client has destroyed enough of its offers. To be asked only for what the client
-    /// itself does, as others can have it told about selections and drags.
+    /// Forgets an offer that is gone, with what it was noted with.
+    pub fn remove_offer(&mut self, counts: bool) {
+        let offers = self.offers_that_count(counts);
+        *offers = offers.saturating_sub(1);
+    }
+
+    /// Whether the client can be made another offer because it gets the keyboard.
+    pub fn can_be_given_offer(&self) -> bool {
+        self.given_offers < MAX_GIVEN_OFFERS
+    }
+
+    /// Whether the client has destroyed enough of its offers, without those it was made because it got
+    /// the keyboard. To be asked only for what the client itself does, as others can have it told about
+    /// selections and drags.
     pub fn check_offers(&self) -> Result<(), &'static str> {
         if self.offers > MAX_OFFERS {
             return Err("too many offers that were not destroyed");

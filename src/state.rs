@@ -3274,11 +3274,11 @@ impl State {
         }
         if self.offers.take_lost_selection(SelectionTarget::Clipboard) {
             clear_data_device_selection(&self.display_handle, &self.seat);
-            self.offers.tell_focused(&self.display_handle, SelectionTarget::Clipboard);
+            self.offers.tell_focused(&self.display_handle, SelectionTarget::Clipboard, true);
         }
         if self.offers.take_lost_selection(SelectionTarget::Primary) {
             clear_primary_selection(&self.display_handle, &self.seat);
-            self.offers.tell_focused(&self.display_handle, SelectionTarget::Primary);
+            self.offers.tell_focused(&self.display_handle, SelectionTarget::Primary, true);
         }
     }
 
