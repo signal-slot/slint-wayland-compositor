@@ -285,13 +285,12 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   whole ones.
 - Buffer transforms: what a client has drawn rotated or flipped, and says so with
   `wl_surface.set_buffer_transform`, is shown upright.
-- For buffers on the GPU, such a part or transform takes a copy on the GPU: up to two textures of the
-  size of what is shown for each such surface, which count towards `set_gpu_memory_limit()`. Those of
-  video in NV12 are drawn no larger than they are on the output, but count with the size of the part of
-  the buffer that is shown. On the
+- For buffers on the GPU, such a part or transform takes a copy on the GPU: up to two textures for each
+  such surface, no larger than it is shown on the output (nor than the part of the buffer that is shown).
+  They count towards `set_gpu_memory_limit()` with the size of that part, however small they are. On the
   Raspberry Pi 5 (V3D 7.1) cropped and turned dmabufs were right with the launcher on Skia and on
   FemtoVG, at 60 fps for a 1920x1080 picture, the copy taking about 2.2 ms of GPU time per frame
-  (2026-12-25, commit ba9950e, Slint 1.19.0). They were right on the reTerminal (V3D 4.2) and, with
+  (2026-12-25, commit ba9950e, Slint 1.19.0, when the copy still had the size of the part). They were right on the reTerminal (V3D 4.2) and, with
   the protocol of its driver, on the STM32MP257F-DK, too, with both renderers
   ([figures](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/gpu-buffer-geometry.md#on-the-other-boards)).
   The copy costs that board frames: for a 1280x720 picture shown cropped or turned in 902x668 on a

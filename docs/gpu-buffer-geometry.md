@@ -23,7 +23,7 @@ dmabuf, no `EGLImage`, no real driver. Files named below are of version 1.19.0 o
 | Fractional source | with a clipping parent | yes | no crop at all | no |
 | Both together | yes | yes | no | no |
 | Cost per frame | no extra drawing | a quad per shown commit of such a surface | none | none |
-| Memory | none | two textures of the source's size | none | none |
+| Memory | none | up to two textures no larger than shown | none | none |
 | Public API | new fields and properties | none | none | none |
 
 ## (a) Cropping and turning in `.slint`
@@ -55,9 +55,10 @@ one of our own, which Slint gets. Only surfaces with a partial source or a trans
   transforms were right with a whole and with a fractional source (tried). Slint cannot mix in pixels
   from outside, as the texture ends there. A fractional source is rounded to whole pixels of the buffer
   like for shared memory (half a pixel outwards, at least the one in the middle), so both kinds of buffer
-  look alike and nothing is resampled in the pass.
-- **Texture:** per surface, as two can show one buffer differently. Its size is that of the rounded
-  source in buffer pixels, turned with the transform. RGBA8, without blending:
+  look alike. The pass resamples only where the copy is smaller than that.
+- **Texture:** per surface, as two can show one buffer differently. In each direction it is as large as the
+  smaller of the rounded source in buffer pixels, turned with the transform, and what the surface takes on
+  the output (see [As built](#as-built)). RGBA8, without blending:
   premultiplied colours stay as they are, and are not to be corrected here.
 - **Drawn** once for each commit with a buffer that is shown, as clients draw into the same buffer again, and when
   only source or transform changed.
@@ -65,9 +66,10 @@ one of our own, which Slint gets. Only surfaces with a partial source or a trans
   `graphics/image.rs`). One that is drawn again is the same image, and cached layers keep the old
   picture: `cache-rendering-hint` with both renderers, `opacity` with FemtoVG (tried).
   `examples/launcher` has windows below `opacity`. With two the layers follow (tried).
-- **Cost:** reading and writing each pixel of the source once, and a change of the render target. Two
-  textures of 1920x1080 are 16.6 MB. The effect on a weak GPU is **open**.
-- **Memory limit:** both count towards `Compositor::set_gpu_memory_limit()`. If they do not fit, the
+- **Cost:** writing each pixel of the copy once, reading the source for it, and a change of the render
+  target. Two textures of 1920x1080 are 16.6 MB. The effect on a weak GPU is **open**.
+- **Memory limit:** both count towards `Compositor::set_gpu_memory_limit()`, each with all the pixels of
+  the rounded source, however small it is. If they do not fit, the
   surface is refused with the existing `RefusalReason::MemoryLimit`, and tried again when there is room.
 - **Freed** when the surface is gone, needs no pass or another size, and at teardown. This needs the
   context, so it is queued like `dead_buffers`.
@@ -120,6 +122,12 @@ worth a proposal to Slint.
 - `src/gpu_pass.rs`: `Pass` draws and puts the state of OpenGL back, `Targets` are the two textures.
 - `src/gpu.rs`: `GpuImporter::draw_copy()` and `forget_copies()`, and `Copies` with what they count. Both
   textures count from the first copy on, but not towards `MAX_GPU_BUFFERS`.
+- **Size of the copy**, RGB and NV12 alike: no larger than the surface is on the output
+  (`GpuPart::as_large_as_shown()`). In each direction it is the smaller of the part, turned with the transform,
+  and the destination times the output scale, at least 1. It is drawn again when the viewport or the scale
+  changes, also while the client is paused. It counts towards the GPU memory limit with the size of the part
+  (`GpuPart::most_pixels()`), so that a surface that grows is not refused; smaller copies therefore free no
+  room for others. A surface that needs no pass gets no copy just because it is shown smaller.
 - `src/state.rs`: `Source::drawn` has what was drawn. `update_image()` sends a surface that needs the pass
   through `pending_imports` even if its buffer has a texture. `retry_refused()` also runs when something on
   the GPU was freed or its limit raised.
@@ -130,6 +138,8 @@ worth a proposal to Slint.
   pixels with Mesa's software rasterizer, with an ordinary texture in place of a dmabuf.
 
 ### On the Raspberry Pi 5
+
+The copies had the size of the part then; the smaller ones of today were not measured on this board.
 
 Confirmed on 2026-12-25 at commit ba9950e, compared with its parent e858d10, which has no pass: V3D 7.1,
 Mesa 26.2.2, Slint 1.19.0, 1920x1080 at 60 Hz, the launcher on Skia and on FemtoVG. The buffers were
@@ -157,7 +167,8 @@ XRGB8888, except the translucent ones below.
 ### On the other boards
 
 Both on 2026-12-30, with Slint 1.19.0, the launcher on Skia and on FemtoVG, ten entries in its list and
-scale 1. The copies had the size of the source then. The frame rates are in full screen mode (`--fill`), of a client whose pictures are shown in
+scale 1. The copies had the size of the source then
+([smaller ones](#smaller-copies-on-the-stm32mp257f-dk) were measured on the STM32MP257F-DK only). The frame rates are in full screen mode (`--fill`), of a client whose pictures are shown in
 902x668 of a 1280x720 output, or in 1542x1028 of a 1920x1080 one.
 
 **reTerminal** (V3D 4.2, Mesa 25.0.7), commit 20782ec, DSI panel rotated to 1280x720, dmabufs:
@@ -194,6 +205,29 @@ scale 1. The copies had the size of the source then. The frame rates are in full
 Not tried on either board: translucent buffers with the pass, and popups, cursors or drag icons beside such a
 surface.
 
+### Smaller copies on the STM32MP257F-DK
+
+2026-12-30, commit a2a6a0b (copies no larger than shown) against its parent f0e28e3 (copies of the size of the
+part), `wl_viv` buffers, full screen mode (`--fill`), ten entries in the launcher's list: nine placeholder
+scripts and `weston-terminal`. Flips per second, f0e28e3 → a2a6a0b, means of two counts:
+
+| Launcher, output | Picture's part → shown | cropped | turned 90° | both |
+|---|---|---|---|---|
+| Skia, 1280x720 | 1280x720 → 902x668 | 45.6 → 48.8 | 45.6 → 46.2 | 45.5 → 45.9 |
+| FemtoVG, 1280x720 | 1280x720 → 902x668 | 32.6 → 33.2 | 32.8 → 33.0 | 32.8 → 33.0 |
+| Skia, 1920x1080 | 1920x1080 → 1542x1028 | 28.5 → 30.0 | 28.2 → 29.9 | 28.3 → 29.7 |
+| Skia, 1280x720 | 1920x1080 → 902x668 | 33.1 → 44.6 | 32.2 → 40.3 | not measured |
+
+- **Speed:** the gain depends on how much a picture is reduced. Pictures that are neither cropped nor turned
+  ran as before, and no measured case got slower. Cropped and turned ones stay well below those: 46 to 49
+  instead of 60 on Skia at 1280x720.
+- **Pixels:** with Skia and with FemtoVG, pictures reduced to 0.7 and 0.47 of their size differed from those
+  of f0e28e3 by at most 4 of 255, and only in noise. Full-size ones and ones of plain colours and gradients
+  did not differ.
+- **Changes of size:** with a surface cropped and turned that went through 120 destinations, every frame was
+  right with both renderers, with the client drawing and paused.
+- **Memory:** no noticeable saving, and descriptors came back.
+
 ## NV12
 
 Video in NV12 goes through the same pass. It was added after all of the above, which is about RGB.
@@ -210,12 +244,8 @@ Video in NV12 goes through the same pass. It was added after all of the above, w
   (`Matrix::for_size()`), as clients cannot say. The copy is opaque RGB.
 - **Every surface with NV12** takes the pass, also one that shows its buffer whole and the way it is
   (`GpuPart::or_whole()`), so it has two copies. Crop, transform and the rounding of a source are those of RGB.
-- **Size of the copy.** Unlike that of RGB, it is no larger than the surface is on the output
-  (`GpuPart::as_large_as_shown()`): converting costs time for each pixel, and Slint would sample a larger
-  copy at the same points. In each direction it is the smaller of the part and the destination times the
-  output scale. It is drawn again when the viewport or the scale changes, also while the client is paused.
-  It counts towards the GPU memory limit with the size of the part (`GpuPart::most_pixels()`), so that a
-  video that grows is not refused; smaller copies therefore free no room for others.
+- **Size of the copy.** As that of RGB ([As built](#as-built)): converting costs time for each pixel, and
+  Slint would sample a larger copy at the same points.
 - **No way around it.** If the pass cannot be made or fails, nothing is shown, as Slint could not show the
   planes. The program is part of what decides whether NV12 is offered at all.
 - **Shared memory** does not take the pass: `src/nv12_shm.rs` converts it on the CPU, with the same matrix
