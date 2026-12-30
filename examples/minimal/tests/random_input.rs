@@ -27,13 +27,11 @@
 //!
 //! - Of two buttons that are down, the one released last stays down if that happens beside all
 //!   items: Slint lets go of the item with the first release.
-//! - After a move or resize that ended with the second of two buttons, the wheel is not for a client
-//!   until the pointer moves: the item tells no motion before it (`World::pointer_taken`).
 //! - When the toplevel of a press goes, the compositor ends the press by itself.
-//! - A press on a toplevel is given up by the item of another one at -10, -10, which can be on a menu
-//!   that reaches out of its window to the top left (`World::pointer_moved()`).
-//! - A press that is held back when yet another finger lands is held anew: another tap whose finger
-//!   has the same number can then go on with it, wherever it is (`World::held_again`).
+//! - When a toplevel goes that is resized, and one of two buttons went up over another one before, the
+//!   wheel is not for that one until the pointer moves: the compositor took no notice of the pointer
+//!   during the resize, and nothing tells it again (`World::untold`). For a move, only this model is
+//!   like that.
 //! - A mouse that moves or scrolls while a press is held back is ignored, as the item cannot tell it
 //!   from the end of a gesture of two fingers. The mouse here waits until the press is given up.
 //! - An item that is wholly off the screen loses the focus.
@@ -539,8 +537,8 @@ struct World {
 
     /// What the item told, last of each kind.
     pointer: Option<(i32, f32, f32)>,
-    /// A move or resize took the pointer from its client, which nothing gave back since.
-    pointer_taken: bool,
+    /// The toplevel the pointer was reported to in vain, while another one was moved or resized.
+    untold: Option<i32>,
     /// The buttons that are down for the compositor, and those it released by itself, for which a
     /// release may still come.
     buttons: Vec<i32>,
@@ -570,8 +568,6 @@ struct World {
     pressed_finger: Option<i32>,
     finger_lifted: bool,
     held_at: Option<(f32, f32)>,
-    /// Yet another finger landed while the press was held back.
-    held_again: bool,
     /// The item that is to tell when the left button goes up.
     left_in: i32,
     /// The events are those of a finger.
@@ -722,10 +718,9 @@ impl World {
                 Some(Event::Wheel { .. }) if self.in_hand() => (),
                 Some(Event::Wheel { at, .. }) => {
                     let on = self.pointer.map(|(id, ..)| Target::Item(id));
-                    if !self.grab_cancelled
-                        && !self.pointer_taken
-                        && on != Some(self.grab.unwrap_or_else(|| self.item_at(at)))
-                    {
+                    let expected = self.grab.unwrap_or_else(|| self.item_at(at));
+                    let untold = on.is_none() && self.untold.map(Target::Item) == Some(expected);
+                    if !self.grab_cancelled && !untold && on != Some(expected) {
                         self.broken("wheel", format!("scrolled with the pointer on {on:?}"));
                     }
                 }
@@ -755,8 +750,9 @@ impl World {
     fn pointer_moved(&mut self, id: i32, x: f32, y: f32) {
         // The compositor takes no notice while a window is moved or resized.
         if !self.in_hand() {
-            self.pointer_taken = false;
-            self.pointer = Some((id, x, y));
+            (self.pointer, self.untold) = (Some((id, x, y)), None);
+        } else if !self.window(id).is_some_and(|window| window.moving || window.resizing) {
+            self.untold = Some(id);
         }
         let at = match self.event {
             Some(
@@ -770,15 +766,15 @@ impl World {
         // Away from the place of a press that is given up.
         self.pointed_away = true;
         // Slint cancels one of any button with these, the latter if it closes the menu it is on.
-        let cancelled = matches!(self.event, Some(Event::Exit | Event::Press { .. })) && !self.buttons.is_empty();
+        // The item does not know which ones the compositor has released by itself.
+        let may_be_down = !self.buttons.is_empty() || !self.released_already.is_empty();
+        let cancelled = matches!(self.event, Some(Event::Exit | Event::Press { .. })) && may_be_down;
         if !cancelled && !self.buttons.contains(&LEFT) && !self.released_already.contains(&LEFT) {
             self.broken("pointer", format!("on {id} at {x}, {y} by {:?}, with no press to give up", self.event));
         }
         if let Some(window) = self.window(id) {
             let on_window = Rect { x: 0.0, y: 0.0, width: window.width, height: window.height }.contains((x, y));
-            // Another item than that of the toplevel does not know where its menu is.
-            let by_another = (x, y) == (-10.0, -10.0);
-            if window.menu.map_or(on_window, |menu| menu.contains((x, y))) && !by_another {
+            if window.menu.map_or(on_window, |menu| menu.contains((x, y))) {
                 self.broken("click", format!("a press that is given up clicks {id} at {x}, {y}"));
             }
         }
@@ -823,6 +819,8 @@ impl World {
         }
         self.buttons.retain(|down| *down != button);
         if self.buttons.is_empty() {
+            // From here on the item can tell where the pointer is, and has to.
+            self.untold = None;
             self.end_press();
         }
     }
@@ -863,6 +861,16 @@ impl World {
             let (from, _) = window.pressed_at;
             window.own_place = Some((x - desk + within.0 - from.0, y + within.1 - from.1));
         }
+    }
+
+    /// A toplevel that was being moved follows the pointer once more. Whether that takes it from under
+    /// the pointer, as when it became smaller: its item then lets go of the buttons, which ends the move.
+    fn moves_away(&mut self, id: i32, at: (f32, f32)) -> bool {
+        // The model has ended the move if the item has let go already.
+        let moving = std::mem::replace(&mut self.window_mut(id).unwrap().moving, true);
+        self.motion(id, at);
+        self.window_mut(id).unwrap().moving = moving;
+        self.target_at(at) != Target::Item(id)
     }
 
     /// Slint looks for what is under the pointer, which no item has taken.
@@ -937,7 +945,7 @@ impl Fixture {
             keyboard_lost: false,
             give_back: None,
             pointer: None,
-            pointer_taken: false,
+            untold: None,
             buttons: vec![],
             released_already: HashSet::new(),
             pressed: None,
@@ -955,7 +963,6 @@ impl Fixture {
             pressed_finger: None,
             finger_lifted: false,
             held_at: None,
-            held_again: false,
             left_in: 0,
             is_finger: false,
             pointed_away: false,
@@ -1081,14 +1088,14 @@ impl Fixture {
                 let near = world.held_at.is_some_and(|(x, y)| (at.0 - x).abs() < 40.0 && (at.1 - y).abs() < 40.0);
                 if same && near && !world.finger_lifted && before.pressed == Some(id) && told_button {
                     world.broken("button", format!("{button} is told again on {id} after a second finger"));
-                } else if goes_on && world.finger_lifted && !near && !world.drag && !world.held_again {
+                } else if goes_on && world.finger_lifted && !near && !world.drag {
                     // Slint gives the number of a finger that was lifted to the next one.
                     world.broken("button", format!("{button} goes on {id} with another tap, at {at:?}"));
                 } else if presses != 1 && !goes_on {
                     world.broken("button", format!("{button} goes down on {id} and is told {presses} times"));
                 }
                 if button == LEFT {
-                    (world.pressed_finger, world.finger_lifted, world.held_again) = (finger, false, false);
+                    (world.pressed_finger, world.finger_lifted) = (finger, false);
                     world.left_in = id;
                 }
                 let within = world.within(id, at);
@@ -1127,7 +1134,6 @@ impl Fixture {
                     // A second finger landed. Slint says that the first was lifted.
                     if on_item && world.pressed.map(Target::Item) == Some(target) {
                         world.held_at = Some(at);
-                        world.held_again |= before.buttons.contains(&button) && world.grab.is_none();
                     }
                     let was_down = before.buttons.contains(&button) && world.grab.is_some() && on_item;
                     if was_down && !is_down && !world.grab_cancelled && !before.in_hand {
@@ -1150,13 +1156,7 @@ impl Fixture {
                 let moved = before
                     .moving
                     .filter(|id| grabbed && others && target == Target::Item(*id) && world.target_at(at) == target);
-                let left = moved.filter(|id| {
-                    // The model has ended the move if the item has let go already.
-                    let moving = std::mem::replace(&mut world.window_mut(*id).unwrap().moving, true);
-                    world.motion(*id, at);
-                    world.window_mut(*id).unwrap().moving = moving;
-                    world.target_at(at) != target
-                });
+                let left = moved.filter(|id| world.moves_away(*id, at));
                 if left.is_some() {
                     if !world.buttons.is_empty() {
                         world.broken("button", format!("{:?} stay down on a window that moved away", world.buttons));
@@ -1181,6 +1181,11 @@ impl Fixture {
             Event::Move { at } => {
                 if world.grab.is_none() || world.grab_cancelled {
                     (world.grab, world.grab_cancelled) = (None, false);
+                    let moved = before.moving.filter(|id| target == Target::Item(*id));
+                    if moved.is_some_and(|id| world.moves_away(id, at)) {
+                        world.hovered = Target::Nothing;
+                        return world.expect_no_pointer();
+                    }
                     return world.look_anew(at, last);
                 }
                 let Target::Item(id) = target else { return };
@@ -1467,7 +1472,7 @@ impl Fixture {
                     (window.moving, window.edges) = (true, 0);
                 }
                 // Afterwards no client has the pointer until it moves.
-                (world.pointer, world.pointer_taken) = (None, true);
+                world.pointer = None;
                 world.show();
                 // The way the pointer went since the press counts at once, like a motion to where it is.
                 let at = world.last_at;
