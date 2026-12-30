@@ -87,13 +87,17 @@ impl Screen {
 
     /// A client with a window of 50 by 50 pixels, which has had its first callback.
     fn client_with_window(&self) -> (Client, i32) {
+        self.client_with_window_called("one")
+    }
+
+    fn client_with_window_called(&self, title: &'static str) -> (Client, i32) {
         let client = self.client();
-        client.run(|state, qh| state.show(qh, "one", 50, 50, RED));
-        wait("the window", || !self.toplevels().is_empty());
+        client.run(move |state, qh| state.show(qh, title, 50, 50, RED));
+        let id = || self.toplevels().iter().find(|toplevel| toplevel.title == title).map(|toplevel| toplevel.id);
+        wait("the window", || id().is_some());
         self.shown.render();
         wait("the first callback", || client.log(|log| log.frames) == 1);
-        let id = self.toplevels()[0].id;
-        (client, id)
+        (client, id().unwrap())
     }
 
     /// Handles what the clients have been told to do, and lets them read what came of it. No timer
@@ -659,6 +663,37 @@ fn compositor_sleeps_while_nothing_is_due() {
     assert!(next_timer().is_some_and(|next| next <= WITHOUT_FRAME), "the next timer is due in {:?}", next_timer());
 }
 
+/// A frame that answers a callback leaves no timer behind that was to answer it without one, while
+/// one that somebody still needs stays.
+fn frame_ends_the_wait_for_it() {
+    let screen = Screen::new();
+    let (client, _) = screen.client_with_window();
+    let (other, minimized) = screen.client_with_window_called("two");
+    let ask_for = |client: &Client, label| {
+        client.run(move |state, qh| {
+            ask(qh, state.surface(), label);
+            state.commit();
+        });
+        screen.catch_up();
+    };
+    wait_with_timers("no timer", || next_timer().is_none());
+    ask_for(&client, 0);
+    assert!(next_timer().is_some(), "nobody would answer without a frame");
+    screen.frame();
+    assert_eq!(told(&client), [(0, true)]);
+    assert_eq!(next_timer(), None);
+
+    screen.compositor.set_minimized(minimized as u32, true);
+    wait_with_timers("no timer for a minimized window", || next_timer().is_none());
+    ask_for(&other, 0);
+    ask_for(&client, 1);
+    screen.frame();
+    assert_eq!(told(&client).len(), 2);
+    assert_eq!(told(&other), []);
+    assert!(next_timer().is_some(), "the minimized window is forgotten");
+    wait_with_timers("the callback while minimized", || told(&other).len() == 1);
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("callbacks_come_with_the_frame", callbacks_come_with_the_frame),
     ("barriers_are_cleared_with_the_frame", barriers_are_cleared_with_the_frame),
@@ -671,6 +706,7 @@ const TESTS: &[(&str, fn())] = &[
     ("another_ui_or_handler_gets_its_frames", another_ui_or_handler_gets_its_frames),
     ("frames_do_not_answer_for_the_ui", frames_do_not_answer_for_the_ui),
     ("compositor_sleeps_while_nothing_is_due", compositor_sleeps_while_nothing_is_due),
+    ("frame_ends_the_wait_for_it", frame_ends_the_wait_for_it),
 ];
 
 fn main() {
