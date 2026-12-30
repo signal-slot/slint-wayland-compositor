@@ -543,7 +543,13 @@ fn nothing_from_outside_of_the_part_gets_into_a_reduced_copy() {
                 viewport.dst = Some(size.into());
             });
             f.frame();
-            f.assert_shows((size.0 as u32, size.1.min(30) as u32), |_, _| inside);
+            // V3D 4.2 lets a step of 1/256 of the neighbour in, which is one of these colours.
+            let copy = f.copy();
+            assert_eq!(copy.size, (size.0 as u32, size.1.min(30) as u32));
+            for color in copy.pixels {
+                let is_inside = color.iter().zip(inside).all(|(color, inside)| color.abs_diff(inside) <= 1);
+                assert!(is_inside, "{color:?}, {transform:?}, {size:?}");
+            }
         }
     }
 }
