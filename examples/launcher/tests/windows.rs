@@ -1187,6 +1187,136 @@ fn tabs_stay_in_reach_while_typing_with_a_popup() {
     assert!(calls.contains(&Activate(1)), "{calls:?}");
 }
 
+/// Changes where the topmost view of a toplevel is and how large, as when a popup opens somewhere else.
+fn place_popup(fixture: &Fixture, id: i32, (x, y): (f32, f32), (width, height): (f32, f32)) {
+    let views = fixture.toplevels.row_data(fixture.row(id)).unwrap().views;
+    let views = views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap();
+    let last = views.row_count() - 1;
+    views.set_row_data(last, WaylandView { x, y, width, height, ..views.row_data(last).unwrap() });
+    fixture.settle();
+}
+
+fn close_popup(fixture: &Fixture, id: i32) {
+    let views = fixture.toplevels.row_data(fixture.row(id)).unwrap().views;
+    let views = views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap();
+    views.remove(views.row_count() - 1);
+    fixture.settle();
+}
+
+/// A submenu that opens to the left would lie under the keys below the list, or above the keyboard on a
+/// narrow screen. They go until it is closed, and one that is beside them leaves them.
+fn menu_over_the_keys_hides_them() {
+    let labels = ["Keyboard", "Scroll", "Right click"];
+    for (screen, mode) in
+        [(LOW_SCREEN, "Windows"), (LOW_SCREEN, "Full screen"), (PORTRAIT, "Windows"), (PORTRAIT, "Full screen")]
+    {
+        let fixture = Fixture::new(&[1]);
+        fixture.ui.window().set_size(LogicalSize::new(screen.0, screen.1));
+        fixture.click(mode);
+        let start = fixture.at(1, 0.0, 0.0);
+        let keys = || labels.map(|key| fixture.find(key).is_some());
+        let case = |what: &str| format!("{screen:?}, {mode}, {what}");
+        // Above the keys, right of them, on them, and on the Keyboard button alone.
+        let low = screen.1 - 60.0;
+        for (x, y, there) in [(200.0, 300.0, true), (360.0, low, true), (200.0, low, false), (30.0, low, false)] {
+            open_menu(&fixture, 1, y - start.y);
+            place_popup(&fixture, 1, (x - start.x, y - start.y), (100.0, 30.0));
+            assert_eq!(keys(), [there; 3], "{}", case(&format!("a menu at {x}, {y}")));
+            close_popup(&fixture, 1);
+            assert_eq!(keys(), [true; 3], "{}", case(&format!("the menu at {x}, {y} is closed")));
+        }
+
+        // A popup that stays in a window that is not in use does not keep them away, nor does one that
+        // goes with its window.
+        open_menu(&fixture, 1, low - start.y);
+        place_popup(&fixture, 1, (200.0 - start.x, low - start.y), (100.0, 30.0));
+        assert_eq!(keys(), [false; 3], "{}", case("before another window opens"));
+        fixture.open(toplevel(2));
+        fixture.activate(2);
+        assert_eq!(keys(), [true; 3], "{}", case("another window is in use"));
+        fixture.activate(1);
+        assert_eq!(keys(), [false; 3], "{}", case("back in the window with the menu"));
+        fixture.remove(1);
+        fixture.activate(2);
+        assert_eq!(keys(), [true; 3], "{}", case("the window is gone"));
+    }
+
+    // Above the keyboard on a narrow screen.
+    let fixture = Fixture::new(&[1]);
+    fixture.ui.window().set_size(LogicalSize::new(PORTRAIT.0, PORTRAIT.1));
+    fixture.click("Keyboard");
+    let start = fixture.at(1, 0.0, 0.0);
+    let key = fixture.find("Scroll").unwrap();
+    assert!(key.y < fixture.find("Esc").unwrap().y, "not above the keyboard");
+    // A window moves up for a menu to end above them. This one is too high for that.
+    open_menu(&fixture, 1, 0.0);
+    place_popup(&fixture, 1, (key.x - 20.0 - start.x, 0.0), (100.0, 1000.0));
+    assert!(fixture.find("Scroll").is_none() && fixture.find("Right click").is_none(), "above the keyboard");
+    assert!(fixture.find("Esc").is_some(), "the keyboard is gone as well");
+}
+
+/// The content of a window is cut off while it is moved up for a text field. A popup that has that field, as
+/// for a new name, has to be in there as a whole. A list of completions beside the field moves nothing.
+fn popup_with_a_text_field_is_not_cut_off_at_the_left() {
+    let moved_up = || {
+        let fixture = Fixture::new(&[1, 2]);
+        fixture.ui.window().set_size(LogicalSize::new(LOW_SCREEN.0, LOW_SCREEN.1));
+        fixture.click("Full screen");
+        let place = fixture.at(2, 0.0, 0.0);
+        (fixture, place)
+    };
+    let field_at = |fixture: &Fixture, y: f32, height: f32| {
+        let global = fixture.ui.global::<WaylandCompositor>();
+        global.set_text_input_toplevel(2);
+        global.set_text_input_y(y);
+        global.set_text_input_height(height);
+        global.set_text_input_active(true);
+        fixture.settle();
+    };
+
+    // The client tells where the cursor is in the popup.
+    let (fixture, place) = moved_up();
+    open_menu(&fixture, 2, 330.0);
+    place_popup(&fixture, 2, (-50.0, 330.0), (200.0, 60.0));
+    assert_eq!(fixture.at(2, 0.0, 0.0), place, "without a text field");
+    field_at(&fixture, SIZE.1 - 50.0, 20.0);
+    assert!(fixture.at(2, 0.0, 0.0).y < place.y, "not moved up");
+    assert_eq!(fixture.at(2, 0.0, 0.0).x, place.x + 50.0);
+    // It stays there while a list opens from the field, further to the left.
+    open_menu(&fixture, 2, 380.0);
+    place_popup(&fixture, 2, (-80.0, 380.0), (200.0, 15.0));
+    assert_eq!(fixture.at(2, 0.0, 0.0).x, place.x + 50.0, "with a list");
+    close_popup(&fixture, 2);
+    close_popup(&fixture, 2);
+    assert_eq!(fixture.at(2, 0.0, 0.0).x, place.x, "the popup is closed");
+
+    // It does not tell, and the popup opened after a press in the window. Typing changes nothing.
+    let (fixture, place) = moved_up();
+    fixture.click_at(fixture.at(2, 50.0, 50.0));
+    open_menu(&fixture, 2, 330.0);
+    place_popup(&fixture, 2, (-50.0, 330.0), (200.0, 60.0));
+    field_at(&fixture, 0.0, 0.0);
+    assert!(fixture.at(2, 0.0, 0.0).y < place.y, "not moved up without a cursor");
+    assert_eq!(fixture.at(2, 0.0, 0.0).x, place.x + 50.0, "without a cursor");
+    fixture.click("a");
+    assert_eq!(fixture.at(2, 0.0, 0.0).x, place.x + 50.0, "after a letter");
+
+    // The text field is in the window, and the list of completions below it.
+    let (fixture, place) = moved_up();
+    fixture.click_at(fixture.at(2, 50.0, 50.0));
+    field_at(&fixture, SIZE.1 - 50.0, 20.0);
+    let moved = fixture.at(2, 0.0, 0.0);
+    assert!(moved.y < place.y, "not moved up for the window's own field");
+    for letter in ["a", "b"] {
+        fixture.click(letter);
+        open_menu(&fixture, 2, SIZE.1 - 30.0);
+        place_popup(&fixture, 2, (-50.0, SIZE.1 - 30.0), (200.0, 30.0));
+        assert_eq!(fixture.at(2, 0.0, 0.0), moved, "with a list of completions");
+        close_popup(&fixture, 2);
+        assert_eq!(fixture.at(2, 0.0, 0.0), moved, "without the list");
+    }
+}
+
 /// Its title bar would be below the tabs. A client that leaves again and again gets its way.
 fn client_that_leaves_full_screen_is_sent_back() {
     let fixture = Fixture::new(&[]);
@@ -3765,6 +3895,77 @@ fn restore_ends_filling() {
     assert_eq!(fixture.at(1, width, height), LogicalPosition::new(SCREEN.0, SCREEN.1));
 }
 
+/// A client that draws its own title bar asks for a move when that is dragged. If it is maximized, it floats
+/// again with the size it had, under the pointer all the way. A tap that trembles changes nothing.
+fn dragging_a_maximized_window_restores_it() {
+    let button = PointerEventButton::Left;
+    let go_to = |fixture: &Fixture, x: f32, y: f32| {
+        fixture.send(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+        fixture.run_callbacks();
+    };
+    let press = |fixture: &Fixture, position: LogicalPosition| {
+        go_to(fixture, position.x, position.y);
+        fixture.send(WindowEvent::PointerPressed { position, button });
+        fixture.change_now(1, |toplevel| toplevel.moving = true);
+        fixture.calls.take();
+    };
+    let release = |fixture: &Fixture, x: f32, y: f32| {
+        fixture.send(WindowEvent::PointerReleased { position: LogicalPosition::new(x, y), button });
+        fixture.change_now(1, |toplevel| toplevel.moving = false);
+    };
+
+    let fixture = Fixture::new(&[1]);
+    let area = switch(&fixture, 1, Fill::Maximized, true);
+    fixture.change(1, |toplevel| resize(toplevel, area));
+    // Where three quarters of the title bar are left of the pointer, which is beyond the floating size.
+    let from = fixture.at(1, area.0 * 0.75, 10.0);
+    assert!(area.0 * 0.75 > SIZE.0);
+    press(&fixture, from);
+    go_to(&fixture, from.x - 5.0, from.y + 5.0);
+    assert_eq!(requests(fixture.calls.take()), [], "a tap");
+
+    go_to(&fixture, from.x - 40.0, from.y + 30.0);
+    let calls = requests(fixture.calls.take());
+    // The size first, as whenever a window begins to float.
+    assert_eq!(calls, [Resize(1, SIZE.0, SIZE.1), SetFullscreen(1, false), SetMaximized(1, false)]);
+    fixture.change_now(1, |toplevel| toplevel.maximized = false);
+    let assert_held = |fixture: &Fixture, x: f32, y: f32, when: &str| {
+        let corner = fixture.at(1, 0.0, 0.0);
+        let held = (x - corner.x, y - corner.y);
+        // Windows float on whole pixels.
+        assert!((held.0 - SIZE.0 * 0.75).abs() <= 1.0 && (held.1 - 10.0).abs() <= 1.0, "{when}: held at {held:?}");
+    };
+    assert_held(&fixture, from.x - 40.0, from.y + 30.0, "at once");
+    // The client takes a moment to draw in its size.
+    for step in 1..5 {
+        let (x, y) = (from.x - 40.0 - 20.0 * step as f32, from.y + 30.0 + 10.0 * step as f32);
+        go_to(&fixture, x, y);
+        mock_elapsed_time(Duration::from_millis(20));
+        assert_held(&fixture, x, y, "while the client is slow");
+    }
+    fixture.change_now(1, |toplevel| resize(toplevel, SIZE));
+    fixture.settle();
+    let (x, y) = (from.x - 200.0, from.y + 200.0);
+    go_to(&fixture, x, y);
+    assert_held(&fixture, x, y, "in its size");
+    release(&fixture, x, y);
+    fixture.settle();
+    assert_held(&fixture, x, y, "let go");
+    // From here on it is dragged like any other.
+    let corner = fixture.at(1, 0.0, 0.0);
+    move_window(&fixture, 1, LogicalPosition::new(corner.x + 30.0, corner.y + 20.0));
+    assert_eq!(fixture.at(1, 0.0, 0.0), LogicalPosition::new(corner.x + 30.0, corner.y + 20.0));
+
+    // Not in full screen mode, where every such window is maximized.
+    let calls = fixture.click("Full screen");
+    follow_states(&fixture, &calls);
+    let from = fixture.at(1, 100.0, 10.0);
+    press(&fixture, from);
+    go_to(&fixture, from.x - 40.0, from.y + 30.0);
+    assert_eq!(states(fixture.take()), [], "full screen mode");
+    release(&fixture, from.x - 40.0, from.y + 30.0);
+}
+
 /// Whoever activates it, and in either direction.
 fn tab_of_the_activated_window_comes_into_sight() {
     let fixture = Fixture::new(&[1, 2, 3, 4, 5, 6]);
@@ -3880,6 +4081,9 @@ const TESTS: &[(&str, fn())] = &[
         "slow_client_keeps_its_size_when_it_fills_during_a_resize",
         slow_client_keeps_its_size_when_it_fills_during_a_resize,
     ),
+    ("menu_over_the_keys_hides_them", menu_over_the_keys_hides_them),
+    ("popup_with_a_text_field_is_not_cut_off_at_the_left", popup_with_a_text_field_is_not_cut_off_at_the_left),
+    ("dragging_a_maximized_window_restores_it", dragging_a_maximized_window_restores_it),
     ("slow_client_keeps_its_size_when_maximized", slow_client_keeps_its_size_when_maximized),
     (
         "slow_client_keeps_its_size_in_full_screen_after_maximized",
