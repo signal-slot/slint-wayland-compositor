@@ -46,7 +46,7 @@ Then look:
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
 are all the warnings it prints (`a3ca3b7`, 2026-12-30, clean checkout, in no fixed order;
-`scripts/check-package.sh` prints the same six):
+`scripts/check-package.sh` prints the same six; `cargo package` did again at `e3b53dd`):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -322,8 +322,9 @@ It does not have these:
 - 32-bit targets: one connection may have 512 MiB of shared memory pools and all together 1 GiB, so
   two can take all of it and others that then ask are disconnected, while the compositor goes on. An
   application that raises `set_shm_memory_limit()` (512 MiB by default there) can still have Slint
-  panic for want of addresses. On i686 only the unit and protocol tests of the library were run,
-  without a Slint renderer or a GPU driver. armv7 ran those and the launcher on linuxkms with dmabuf
+  panic for want of addresses. On i686, on a 64-bit kernel, only the unit and protocol tests of the
+  library were run, without a Slint renderer or a GPU driver; all 978 protocol tests passed with
+  the change of `2cf4cb8`. armv7 ran those and the launcher on linuxkms with dmabuf
   clients on the reTerminal (2026-12-30, commit `88e9d8e`, Slint 1.19.0, Skia and FemtoVG, ten
   entries in the list): a 32-bit process on a 64-bit kernel. No 32-bit hardware or kernel was tried,
   nor, on either target, a driver with a buffer protocol of its own.
@@ -339,9 +340,16 @@ It does not have these:
   button is pressed.
 - fcitx5 and phosh-osk-stub do not become the input method without virtual-keyboard. Do not add
   that global on its own.
-- Several clients that are pasted from while they do not read can together reach the system's
-  limit of file descriptors in flight; `mpv --vo=wlshm` may hit the limit of 512 pools after a
-  stall of about 11 seconds (extrapolated).
+- Linux limits the file descriptors in flight (sent and not read yet) per user, over all processes,
+  to the sender's open-file limit, often 1024. One connection can leave at most 128 keymaps and
+  dmabuf feedback tables unread, but the limit is per connection, so several together still reach
+  1024, and so can several clients that are pasted from while they do not read. Clients that are
+  then sent a descriptor stall or are disconnected. Any program of the same user can cause the same
+  without the compositor, so it cannot be prevented here. It is over once those programs read or
+  end, but clients that were disconnected meanwhile stay gone. Measured for keymaps at commit
+  `7464fd3` on Ubuntu 24.04 with kernel 6.8: with a trial limit of 128 per connection, seven
+  connections were harmless and nine were not. `wl_seat` versions 5, 7 and 9 are affected alike.
+- `mpv --vo=wlshm` may hit the limit of 512 pools after a stall of about 11 seconds (extrapolated).
 
 ### Not tried
 
@@ -364,8 +372,8 @@ It does not have these:
   `slint-latest.yml` has.
 - CI does not run the protocol tests in a release build. By hand at `18f8187` (2026-12-25,
   rustc 1.100.1): `cargo test --release --test protocol`, three runs, 756 passed each.
-- CI lints no 32-bit target. On i686, `cargo clippy --all-targets` reported three
-  `useless_conversion` warnings in the protocol tests (`db93af5`), which `-D warnings` would fail.
+- CI neither lints nor tests a 32-bit target. On i686, clippy over the workspace and all targets
+  was clean with the change of `2cf4cb8`.
 - CI does not run `examples/minimal/tests/random_input.rs` (random input to `ShellSurfaceItem`);
   `cargo test -p minimal` in section 2 does.
 - The client that sends random requests found nothing in 16268 seeds with wayland-backend's own
