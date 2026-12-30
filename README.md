@@ -426,8 +426,9 @@ HEVC decoder gives a format that is not taken (see below).
   click activates no other window; a click on a window of another client closes it, unless that
   client is an input method. Until there is a call for this, a user interface can do it on such a
   press with
-  `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
-  a click of the left button (272) on nothing.
+  `WaylandCompositor.pointer-left()`, `pointer-button(272, false)`, `pointer-left()` once more,
+  `pointer-button(272, true)` and `pointer-button(272, false)`: a click of the left button (272) on
+  nothing, after the end of a press that may count as going on for a finger that was lifted.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
 - A compositor that runs as a client has a clipboard of its own: Weston 13 and cage 0.1.5 make no
   `wl_data_device` on the compositor they run in, so what is copied outside cannot be pasted inside
