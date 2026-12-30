@@ -1270,6 +1270,102 @@ fn client_that_was_maximized_stays_so_after_full_screen_mode() {
     assert_eq!(switch(&fixture, 1, Fill::Maximized, false), SIZE);
 }
 
+/// A browser does this for a video. Its window has the size for that already, and is maximized again when the
+/// page is done, also if the mode ends meanwhile.
+fn client_goes_full_screen_by_itself_in_full_screen_mode() {
+    let fixture = Fixture::new(&[1]);
+    let calls = fixture.click("Full screen");
+    let area = size_asked_for(&calls, 1);
+    follow_states(&fixture, &calls);
+    fixture.change(1, |toplevel| resize(toplevel, area));
+    let place = fixture.at(1, 0.0, 0.0);
+    fixture.take();
+    // More often than a client is sent back that leaves its state.
+    for _ in 0..5 {
+        for on in [true, false] {
+            fixture.change(1, |toplevel| toplevel.fullscreen = on);
+            let calls = requests(fixture.take());
+            assert_eq!(states(calls.clone()), [], "full screen: {on}");
+            assert!(calls.iter().all(|call| *call == Resize(1, area.0, area.1)), "{calls:?}");
+            assert_eq!(fixture.at(1, 0.0, 0.0), place, "full screen: {on}");
+            assert!(fixture.shows(1) && fixture.find("Restore").is_none(), "full screen: {on}");
+        }
+    }
+
+    fixture.change(1, |toplevel| toplevel.fullscreen = true);
+    let calls = fixture.click_now("Windows");
+    assert_eq!(size_asked_for(&calls, 1), SIZE);
+    assert_eq!(follow_states(&fixture, &calls), []);
+    let toplevel = fixture.toplevels.row_data(fixture.row(1)).unwrap();
+    assert!(!toplevel.maximized && !toplevel.fullscreen, "{calls:?}");
+}
+
+/// The compositor does not maximize a window that cannot change its size, so nothing comes of what it is asked.
+fn window_of_a_fixed_size_keeps_it_in_full_screen_mode() {
+    let fixture = Fixture::new(&[1]);
+    let floating = fixture.at(1, 0.0, 0.0);
+    let calls = fixture.click("Full screen");
+    assert_eq!(states(calls), [SetMaximized(1, true)]);
+    let tab = fixture.find(&title(1)).expect("no tab");
+    assert!(fixture.shows(1) && fixture.at(1, 0.0, 0.0).y > tab.y, "not below its tab");
+    fixture.assert_keys_go_to_a_window();
+    assert_eq!(requests(fixture.take()), [], "asked again");
+
+    let calls = fixture.click("Windows");
+    assert_eq!(size_asked_for(&calls, 1), SIZE);
+    assert!(calls.contains(&SetMaximized(1, false)), "maximized as soon as it can be: {calls:?}");
+    assert_eq!(fixture.at(1, 0.0, 0.0), floating);
+}
+
+/// Chromium closes a menu when its window is resized, and has its text field and the keyboard back then.
+fn menu_that_takes_the_keyboard_does_not_resize_its_window() {
+    let fixture = Fixture::new(&[1]);
+    let calls = fixture.click("Full screen");
+    let area = size_asked_for(&calls, 1);
+    follow_states(&fixture, &calls);
+    fixture.change(1, |toplevel| resize(toplevel, area));
+    fixture.take();
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_text_input_toplevel(1);
+    global.set_text_input_height(20.0);
+    global.set_text_input_active(true);
+    let above = size_asked_for(&fixture.take(), 1);
+    assert!(above.1 < area.1, "{above:?} with the keyboard, {area:?} without");
+    fixture.change(1, |toplevel| resize(toplevel, above));
+    fixture.take();
+
+    open_menu(&fixture, 1, 100.0);
+    global.set_text_input_active(false);
+    assert_eq!(requests(fixture.take()), [], "while the menu is open");
+    let views = fixture.toplevels.row_data(fixture.row(1)).unwrap().views;
+    views.as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().remove(1);
+    assert_eq!(size_asked_for(&fixture.take(), 1), area, "after the menu");
+}
+
+/// Firefox passes over the size it is told on the way out of an area that is narrower than it can get. The
+/// compositor does not tell it the same size twice.
+fn client_wider_than_the_area_is_asked_again_for_its_floating_size() {
+    // What is asked for after the client has drawn in this size on its way out.
+    let asked_again = |filling: f32, floating: (f32, f32)| {
+        let fixture = Fixture::new(&[1]);
+        let calls = fixture.click("Full screen");
+        let area = size_asked_for(&calls, 1);
+        follow_states(&fixture, &calls);
+        fixture.change(1, |toplevel| resize(toplevel, (area.0 + filling, area.1)));
+        fixture.take();
+        let calls = fixture.click_now("Windows");
+        assert_eq!(size_asked_for(&calls, 1), SIZE);
+        follow_states(&fixture, &calls);
+        fixture.change_now(1, |toplevel| resize(toplevel, floating));
+        requests(fixture.take())
+    };
+    let (width, height) = SIZE;
+    let ignored = (width + 52.0, height + 28.0);
+    assert_eq!(asked_again(25.0, ignored), [Resize(1, width, height - 1.0), Resize(1, width, height)]);
+    assert_eq!(asked_again(25.0, SIZE), [], "it did as it was told");
+    assert_eq!(asked_again(0.0, ignored), [], "a size the client has chosen");
+}
+
 /// The state follows who draws the title bar, but not without an end: a client may change that
 /// whenever it is put in another state.
 fn state_follows_the_decoration_in_full_screen_mode() {
@@ -3869,6 +3965,16 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("client_that_fills_the_area_again_at_once_gets_its_size", client_that_fills_the_area_again_at_once_gets_its_size),
     ("state_follows_the_decoration_in_full_screen_mode", state_follows_the_decoration_in_full_screen_mode),
+    ("client_goes_full_screen_by_itself_in_full_screen_mode", client_goes_full_screen_by_itself_in_full_screen_mode),
+    ("window_of_a_fixed_size_keeps_it_in_full_screen_mode", window_of_a_fixed_size_keeps_it_in_full_screen_mode),
+    (
+        "menu_that_takes_the_keyboard_does_not_resize_its_window",
+        menu_that_takes_the_keyboard_does_not_resize_its_window,
+    ),
+    (
+        "client_wider_than_the_area_is_asked_again_for_its_floating_size",
+        client_wider_than_the_area_is_asked_again_for_its_floating_size,
+    ),
     ("windows_do_not_make_the_launcher_grow", windows_do_not_make_the_launcher_grow),
     ("minimized_window_is_hidden", minimized_window_is_hidden),
     ("minimized_window_comes_back", minimized_window_comes_back),
