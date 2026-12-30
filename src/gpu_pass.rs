@@ -1931,6 +1931,12 @@ pub mod tests {
     /// be off by one each. The conversion makes at most 1.2 and 2.1 of that, and rounds again.
     pub const NV12_INTERPOLATED: f64 = 3.8;
 
+    /// What may be seen of the pixels around a part. The bounds are the centres of its outermost
+    /// pixels, which `f32` cannot always hold, and V3D 4.2 cuts such a point down to a step of
+    /// 1/256: that much of the neighbour gets in. With outside colours at the far ends, Y, Cb and
+    /// Cr are off by one each, which is up to 2.1 after the conversion.
+    const NV12_NEIGHBOUR_STEP: f64 = 2.1;
+
     #[test]
     fn nv12_colours() {
         let Some(context) = Context::new() else { return };
@@ -2072,7 +2078,7 @@ pub mod tests {
             );
             let Some(context) = Context::new() else { return };
             let source = context.nv12_source(&picture);
-            let check = |color, _, what: &str| assert_close(color, expected, 0.6, what);
+            let check = |color, _, what: &str| assert_close(color, expected, NV12_NEIGHBOUR_STEP, what);
             let copy = |pass: &Pass, corners: &Corners, size| context.copy_nv12(pass, &source, corners, size);
             check_copies(&context, source.size, part, (30, 24), check, copy);
         }
@@ -2112,7 +2118,7 @@ pub mod tests {
                     );
                     let source = context.nv12_source(&picture);
                     let check = |color, _, what: &str| {
-                        assert_close(color, expected, 0.6, &format!("{size:?}, {part:?}, {what}"))
+                        assert_close(color, expected, NV12_NEIGHBOUR_STEP, &format!("{size:?}, {part:?}, {what}"))
                     };
                     let copy = |pass: &Pass, corners: &Corners, size| context.copy_nv12(pass, &source, corners, size);
                     check_copies(&context, size, part, (30, 24), check, copy);
@@ -2121,7 +2127,8 @@ pub mod tests {
         }
     }
 
-    /// The program for whole pictures leaves the clamps to the textures.
+    /// The program for whole pictures leaves the clamps to the textures. The two programs need not
+    /// round alike, and do not on V3D 4.2.
     #[test]
     fn nv12_whole_picture_is_the_same_without_clamps() {
         let Some(context) = Context::new() else { return };
@@ -2138,7 +2145,11 @@ pub mod tests {
                     for (width, height) in [size, (25, 20), (5, 4)] {
                         let copy = if turned { (height, width) } else { (width, height) };
                         let expected = context.copy_nv12(&clamping, &source, &corners, copy);
-                        assert_eq!(context.copy_nv12(&pass, &source, &corners, copy), expected, "{name}, {size:?}");
+                        let got = context.copy_nv12(&pass, &source, &corners, copy);
+                        assert_eq!(got.size, expected.size);
+                        let pairs = got.pixels.as_flattened().iter().zip(expected.pixels.as_flattened());
+                        let off = pairs.map(|(got, expected)| got.abs_diff(*expected)).max().unwrap();
+                        assert!(off <= 1, "off by {off}: {name}, {size:?}");
                     }
                 }
             }

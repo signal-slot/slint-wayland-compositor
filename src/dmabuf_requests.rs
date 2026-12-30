@@ -421,6 +421,13 @@ pub mod tests {
         state: State,
     }
 
+    impl Drop for Server {
+        /// As a compositor does: EGL takes back what it offered in the display while there still is one.
+        fn drop(&mut self) {
+            self.state.drop_importer();
+        }
+    }
+
     struct TestClient {
         stream: UnixStream,
         client: Client,
