@@ -499,6 +499,59 @@ fn floating_size_of_a_slow_client() {
     assert_eq!(fixture.last_resize(), (1, 400.0, 300.0));
 }
 
+/// A client that draws its own edges may ask to be resized by them although it fills the screen.
+fn window_that_fills_the_screen_fills_it_again_after_a_resize() {
+    let (before, place) = ((400.0, 300.0), (48.0, 48.0));
+    for (fullscreen, area, bar) in [(false, (DESK.0, DESK.1 - BAR), BAR), (true, SCREEN, 0.0)] {
+        // Smaller by the bottom right corner, and larger by the top left one.
+        for (edges, drag) in [(10, (-300.0, -200.0)), (5, (100.0, 60.0))] {
+            let what = format!("full screen {fullscreen}, dragged by {drag:?}");
+            let fixture = Fixture::new();
+            let set = |filling: bool| {
+                fixture.change(1, |toplevel| {
+                    if fullscreen {
+                        toplevel.fullscreen = filling;
+                    } else {
+                        toplevel.maximized = filling;
+                    }
+                });
+            };
+            fixture.open(toplevel(1, before.0, before.1));
+            set(true);
+            fixture.draw(1, area.0, area.1);
+
+            fixture.resizes.borrow_mut().clear();
+            fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, edges));
+            // More sizes on the way than are remembered of filling the screen.
+            for step in 1..=10 {
+                let part = step as f32 / 10.0;
+                fixture.draw(1, area.0 + drag.0 * part, area.1 + drag.1 * part);
+            }
+            // The button is up, and the client has not drawn in the last size yet.
+            fixture.change(1, |toplevel| toplevel.resizing = false);
+            assert_eq!(*fixture.resizes.borrow(), [], "{what}");
+            fixture.change(1, |toplevel| toplevel.resize_edges = 0);
+            assert_eq!(*fixture.resizes.borrow(), [(1, area.0, area.1)], "{what}");
+            assert_eq!(fixture.positions.borrow()[&1], (0.0, bar), "{what}");
+
+            // Left while the client still shows the size of the drag, and once more like that.
+            for _ in 0..2 {
+                set(false);
+                assert_eq!(fixture.last_resize(), (1, before.0, before.1), "{what}");
+                assert_eq!(fixture.frame(1), place, "{what}");
+                set(true);
+                assert_eq!(fixture.last_resize(), (1, area.0, area.1), "{what}");
+            }
+            // And after the client has done as asked.
+            fixture.draw(1, area.0, area.1);
+            set(false);
+            assert_eq!(fixture.last_resize(), (1, before.0, before.1), "{what}");
+            fixture.draw(1, before.0, before.1);
+            assert_eq!(fixture.frame(1), place, "{what}");
+        }
+    }
+}
+
 /// The buttons take the right end of the title bar.
 fn dragged_window_stays_in_reach() {
     let fixture = Fixture::new();
@@ -818,6 +871,10 @@ const TESTS: &[(&str, fn())] = &[
     ("maximized_window_that_changes_its_decoration", maximized_window_that_changes_its_decoration),
     ("window_that_starts_maximized_and_is_slow", window_that_starts_maximized_and_is_slow),
     ("resize_of_a_slow_client", resize_of_a_slow_client),
+    (
+        "window_that_fills_the_screen_fills_it_again_after_a_resize",
+        window_that_fills_the_screen_fills_it_again_after_a_resize,
+    ),
     ("task_bar_has_room_for_all_windows", task_bar_has_room_for_all_windows),
     ("second_finger_beside_the_keyboard", second_finger_beside_the_keyboard),
     ("press_beside_the_windows_closes_a_menu", press_beside_the_windows_closes_a_menu),
