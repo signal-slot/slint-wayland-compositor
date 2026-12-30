@@ -791,7 +791,9 @@ the UI draws, so the menu stays open and keeps the keyboard. Since `eed9382`, `a
 toplevel closes it (not a menu of an input method), and so does `set_minimized()` of its own;
 `activate()` of its own toplevel leaves it open. The only way
 found to close it and leave the windows as they are is to fake a press that hits nothing:
-`pointer-left()`, `pointer-button(272, true)`, `pointer-button(272, false)` (tried).
+`pointer-left()`, `pointer-button(272, false)`, `pointer-left()`, `pointer-button(272, true)`,
+`pointer-button(272, false)` (tried). The first release ends a press that may still count as going
+on for a finger that was lifted; a `dismiss_popups()` would not depend on the state of the button.
 
 **Proposal.** `Compositor::dismiss_popups()` and `callback dismiss-popups();` in
 `WaylandCompositor`. The application calls it, as only it knows which presses count: one on an

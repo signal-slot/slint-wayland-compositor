@@ -14,6 +14,11 @@ global Menus {
     // A press with the pointer on no window.
     public function close() {
         if root.open {
+            // The press of a finger that was lifted from a window while another one was down may count
+            // as going on. It has to end first, or the press below is none. The pointer leaves once
+            // more after that: during a press it stays on a window or a popup without a grab.
+            WaylandCompositor.pointer-left();
+            WaylandCompositor.pointer-button(272, false);
             WaylandCompositor.pointer-left();
             WaylandCompositor.pointer-button(272, true);
             WaylandCompositor.pointer-button(272, false);
