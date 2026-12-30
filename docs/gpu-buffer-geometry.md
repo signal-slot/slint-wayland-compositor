@@ -171,12 +171,18 @@ Video in NV12 goes through the same pass. It was added after all of the above, w
 - **Colours.** Limited range, BT.709 for a buffer from 1280 wide or more than 576 high and BT.601 otherwise
   (`Matrix::for_size()`), as clients cannot say. The copy is opaque RGB.
 - **Every surface with NV12** takes the pass, also one that shows its buffer whole and the way it is
-  (`GpuPart::or_whole()`), so it has two copies, which count towards the GPU memory limit. Crop, transform
-  and the rounding of a source are those of RGB.
+  (`GpuPart::or_whole()`), so it has two copies. Crop, transform and the rounding of a source are those of RGB.
+- **Size of the copy.** Unlike that of RGB, it is no larger than the surface is on the output
+  (`GpuPart::as_large_as_shown()`): converting costs time for each pixel, and Slint would sample a larger
+  copy at the same points. In each direction it is the smaller of the part and the destination times the
+  output scale. It is drawn again when the viewport or the scale changes, also while the client is paused.
+  It counts towards the GPU memory limit with the size of the part (`GpuPart::most_pixels()`), so that a
+  video that grows is not refused; smaller copies therefore free no room for others.
 - **No way around it.** If the pass cannot be made or fails, nothing is shown, as Slint could not show the
   planes. The program is part of what decides whether NV12 is offered at all.
 - **Shared memory** does not take the pass: `src/nv12_shm.rs` converts it on the CPU, with the same matrix
-  and range, but with the colour of a pair of pixels repeated, not interpolated.
+  and range, but with the colour of a pair of pixels repeated, not interpolated. For an upright picture only
+  what is damaged is converted.
 - **Tests:** `src/gpu_pass.rs` for the program, `src/nv12_tests.rs` and the files beside it from the commit
   to the pixels, with ordinary textures in place of the planes.
 
@@ -185,6 +191,13 @@ Video in NV12 goes through the same pass. It was added after all of the above, w
 - **STM32MP257F-DK** (Vivante), with video from the hardware decoder, commit bc59e82, Slint 1.19.0, ten
   entries in the launcher's list, on Skia and FemtoVG: the test client's patches were exact and decoded
   clips at most 2 of 255 off.
+- **STM32MP257F-DK**, commit 20782ec, Slint 1.19.0, 2026-12-30, ten entries, Skia and FemtoVG, with copies
+  no larger than shown: the patches of a 1920x1080 picture shown at 1280x720, 960x540 and 640x360 had the
+  expected values, and 101 resizes by the client and six by
+  dragging left no wrong picture. Frame rates are in `CLAUDE.md`; against `a0569fc`, with copies in full
+  size, FemtoVG showed a 1080p clip in full screen mode at 1280x720 at 23.6 instead of 21.6 pictures per
+  second.
 - **Raspberry Pi 5** (V3D 7.1, Mesa 26.2.2), commit 7bced24, Slint 1.19.0, ten entries, on Skia and
   FemtoVG: the patches were within 1 of 255, and the pass and the launcher's own drawing took 6.4 to 9.9 ms
-  of GPU time per frame for a 1920x1080 picture at 60 fps.
+  of GPU time per frame for a 1920x1080 picture at 60 fps. That was before copies were drawn no larger than
+  shown, which was not measured on this board.
