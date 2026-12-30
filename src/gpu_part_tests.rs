@@ -1112,6 +1112,10 @@ impl Window {
         let client = compositor.create_surface(&qh, ());
         subcompositor.get_subsurface(&client, parent, &qh, ()).set_position(x, y);
         parent.commit();
+        if *parent != self.main.client {
+            // The parent is synchronized.
+            self.main.client.commit();
+        }
         self.dispatch();
         let owner = self.main.server.client().unwrap();
         let server = owner.object_from_protocol_id(&self.f.display.handle(), client.id().protocol_id()).unwrap();
@@ -1419,6 +1423,133 @@ fn copies_go_when_a_surface_is_taken_out_of_its_window() {
     assert_eq!(surfaces(&views), [w.main.server.id(), inner.server.id()]);
     assert!(views[1].1.image != Image::default(), "shows nothing");
     assert_eq!(w.f.importer().counted().0, 2 * PIXELS);
+}
+
+/// A buffer that is shown without a copy goes from the views as well, but not its texture, which the UI
+/// may still have, also if the client destroys the buffer. The surface is shown again where its new
+/// parent has it once that has committed, and not when something else changes in the window.
+#[test]
+fn a_texture_waits_for_the_commit_of_a_new_parent() {
+    for destroyed in [false, true] {
+        let Some(mut w) = Window::new() else { return };
+        let (main, qh) = (w.main.client.clone(), w.queue.handle());
+        let (parent, outer) = (w.subsurface(&main, 0, 0), w.subsurface(&main, 5, 0));
+        let moved = w.subsurface(&outer.client, 0, 0);
+        let whole = w.f.buffer(3, false);
+        for (surface, buffer) in [(&parent, w.f.buffer(1, false)), (&outer, w.f.buffer(2, false))] {
+            w.put(&surface.server, &buffer);
+        }
+        w.put(&moved.server, &whole);
+        w.commit();
+        assert_eq!(w.frame().len(), 4);
+        let size = |w: &Window| w.f.state.toplevels[0].window.geometry().size.w;
+        assert_eq!(size(&w), WIDTH as i32 + 5);
+
+        // It has no parent anymore, and gets another one.
+        outer.client.destroy();
+        let subcompositor: wl_subcompositor::WlSubcompositor = w.globals.bind(&qh, 1..=1, ()).unwrap();
+        subcompositor.get_subsurface(&moved.client, &parent.client, &qh, ()).set_position(2, 0);
+        parent.client.commit();
+        w.dispatch();
+        if destroyed {
+            w.f.state.buffer_destroyed(&whole);
+        }
+        let texture = w.f.importer().image(&whole.id()).unwrap();
+        w.f.state.mark_all_dirty();
+        for _ in 0..2 {
+            assert_eq!(surfaces(&w.frame()), [w.main.server.id(), parent.server.id()], "destroyed: {destroyed}");
+            assert_eq!(size(&w), WIDTH as i32);
+            assert!(w.f.importer().image(&whole.id()).is_some_and(|image| image == texture), "the texture is gone");
+            w.f.state.mark_all_dirty();
+        }
+
+        main.commit();
+        w.dispatch();
+        let views = w.frame();
+        assert_eq!(surfaces(&views), [w.main.server.id(), parent.server.id(), moved.server.id()]);
+        w.assert_shows(&views[2], &moved.server, &whole);
+        assert_eq!((views[2].1.x, size(&w)), (2.0, WIDTH as i32 + 2));
+    }
+}
+
+/// Its parent does not know a new subsurface yet, whose client destroys the buffer meanwhile. Of a
+/// driver's own buffer nothing could be had again.
+#[test]
+fn a_texture_waits_for_the_first_commit_of_a_parent() {
+    let Some(mut w) = Window::new() else { return };
+    let (main, qh) = (w.main.client.clone(), w.queue.handle());
+    let compositor: wl_compositor::WlCompositor = w.globals.bind(&qh, 1..=1, ()).unwrap();
+    let subcompositor: wl_subcompositor::WlSubcompositor = w.globals.bind(&qh, 1..=1, ()).unwrap();
+    let client = compositor.create_surface(&qh, ());
+    let role = subcompositor.get_subsurface(&client, &main, &qh, ());
+    role.set_position(3, 0);
+    role.set_desync();
+    w.dispatch();
+    let owner = w.main.server.client().unwrap();
+    let new: WlSurface = owner.object_from_protocol_id(&w.f.display.handle(), client.id().protocol_id()).unwrap();
+    let buffer = w.f.buffer(1, false);
+    w.put(&new, &buffer);
+    assert_eq!(surfaces(&w.told()), [w.main.server.id()]);
+    w.f.state.buffer_destroyed(&buffer);
+    for _ in 0..2 {
+        w.f.state.mark_all_dirty();
+        assert_eq!(surfaces(&w.frame()), [w.main.server.id()]);
+    }
+
+    main.commit();
+    w.dispatch();
+    let views = w.frame();
+    assert_eq!(surfaces(&views), [w.main.server.id(), new.id()]);
+    w.assert_shows(&views[1], &new, &buffer);
+}
+
+/// A surface without a role has a picture already, of a buffer that is shown as it is or drawn into a
+/// copy, when it becomes a subsurface. The picture goes until the parent commits, but not the texture.
+#[test]
+fn a_picture_from_before_the_role_waits_for_the_parent() {
+    for turned in [false, true] {
+        let Some(mut w) = Window::new() else { return };
+        let (main, qh) = (w.main.client.clone(), w.queue.handle());
+        let compositor: wl_compositor::WlCompositor = w.globals.bind(&qh, 1..=1, ()).unwrap();
+        let subcompositor: wl_subcompositor::WlSubcompositor = w.globals.bind(&qh, 1..=1, ()).unwrap();
+        let client = compositor.create_surface(&qh, ());
+        w.dispatch();
+        let owner = w.main.server.client().unwrap();
+        let new: WlSurface = owner.object_from_protocol_id(&w.f.display.handle(), client.id().protocol_id()).unwrap();
+        let buffer = w.f.buffer(1, false);
+        w.f.commit_to(&new, |attributes, _| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+            attributes.buffer_transform = if turned { WlTransform::_180 } else { WlTransform::Normal };
+        });
+        w.f.frame();
+        assert!(w.f.state.images.contains_key(&new.id()), "turned: {turned}");
+        let copies = if turned { 2 * PIXELS } else { 0 };
+        assert_eq!(w.f.importer().counted().0, copies);
+        let texture = w.f.importer().image(&buffer.id()).unwrap();
+
+        let role = subcompositor.get_subsurface(&client, &main, &qh, ());
+        role.set_position(3, 0);
+        // The commit of the parent would otherwise bring what the client knows, which is no transform.
+        role.set_desync();
+        w.dispatch();
+        w.f.state.buffer_destroyed(&buffer);
+        for _ in 0..2 {
+            assert!(!w.f.state.images.contains_key(&new.id()), "turned: {turned}");
+            w.f.state.mark_all_dirty();
+            assert_eq!(surfaces(&w.frame()), [w.main.server.id()], "turned: {turned}");
+            assert_eq!(w.f.importer().counted().0, 0);
+            assert!(w.f.importer().image(&buffer.id()).is_some_and(|image| image == texture), "the texture is gone");
+        }
+
+        main.commit();
+        w.dispatch();
+        let views = w.frame();
+        assert_eq!(surfaces(&views), [w.main.server.id(), new.id()], "turned: {turned}");
+        assert_eq!(w.f.importer().counted().0, copies);
+        if !turned {
+            w.assert_shows(&views[1], &new, &buffer);
+        }
+    }
 }
 
 #[test]

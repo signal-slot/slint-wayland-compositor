@@ -173,6 +173,7 @@ pub fn position_of_one_below_goes_with_its_parent() {
     }
 }
 
+/// Its content is applied, but it is shown only once the window has committed that it is there.
 pub fn new_one_is_shown_where_it_is_going_to_be() {
     let window = Window::new();
     let toplevel = window.after(|state, qh, _, _| {
@@ -181,6 +182,8 @@ pub fn new_one_is_shown_where_it_is_going_to_be() {
         new.surface.commit();
         new.role.set_desync();
     });
+    assert_eq!(toplevel.views.len(), 3, "before the window commits");
+    let toplevel = window.after(|state, _, _, _| state.commit());
     let new = &toplevel.views[3];
     assert_eq!((new.x, new.y, new.width), (20.0, 21.0, 40.0));
 }

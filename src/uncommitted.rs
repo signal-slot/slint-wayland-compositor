@@ -21,6 +21,9 @@
 //! of its list with the request. That list is what the next commit of the parent says, and
 //! [`Positions`] takes it along. What is shown, and what has the pointer, goes by the order of the
 //! last commit that was applied: [`walk_upward()`] and [`walk_downward()`] go through a tree in it.
+//!
+//! That a surface is a subsurface at all takes effect with the commit of its parent, too. Until one
+//! that knows it is applied, it is not shown, and neither is what is in it: see [`is_placed()`].
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -34,9 +37,9 @@ use smithay::reexports::wayland_server::protocol::wl_surface::{self, WlSurface};
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle, Resource, Weak};
 use smithay::utils::{Logical, Point};
 use smithay::wayland::compositor::{
-    add_pre_commit_hook, get_children, get_parent, is_sync_subsurface, with_states, with_surface_tree_upward,
+    add_pre_commit_hook, get_children, get_parent, get_role, is_sync_subsurface, with_states, with_surface_tree_upward,
     Cacheable, CompositorState, SubsurfaceCachedState, SubsurfaceUserData, SurfaceAttributes, SurfaceData,
-    SurfaceUserData, TraversalAction,
+    SurfaceUserData, TraversalAction, SUBSURFACE_ROLE,
 };
 use smithay::wayland::fifo::FifoCachedState;
 use smithay::wayland::presentation::PresentationFeedbackCachedState;
@@ -134,7 +137,8 @@ struct Role {
     /// position is state of the parent, but smithay has it go along with the commits of the
     /// subsurface.
     position: Option<Point<i32, Logical>>,
-    /// The same for the last commit of the parent that was applied.
+    /// The same for the last commit of the parent that was applied. None until there is one that
+    /// knows this role.
     applied: Option<Point<i32, Logical>>,
 }
 
@@ -158,6 +162,29 @@ pub fn note_role(surface: &WlSurface, subsurface: &WlSubsurface) {
 
 fn with_role<T>(surface: &WlSurface, f: impl FnOnce(&mut Role) -> T) -> Option<T> {
     with_states(surface, |states| states.data_map.get::<Mutex<Option<Role>>>()?.lock().unwrap().as_mut().map(f))
+}
+
+/// Whether a surface is where its parent has it: a commit of the parent was applied since it is a
+/// subsurface of that. Always true for a surface that never was one. Before that, neither the surface
+/// nor what is in it may be shown or count for anything.
+///
+/// This is about the surface alone. Those it is in may not be placed either, see [`is_shown_in_root()`].
+pub fn is_placed(states: &SurfaceData) -> bool {
+    let Some(role) = states.data_map.get::<Mutex<Option<Role>>>() else { return true };
+    role.lock().unwrap().as_ref().is_none_or(|role| role.applied.is_some())
+}
+
+/// Whether a surface and all it is in are placed, up to one that is no subsurface. It is false for a
+/// surface that was taken out of its window, and for those in it.
+pub fn is_shown_in_root(surface: &WlSurface) -> bool {
+    let mut part = surface.clone();
+    while let Some(parent) = get_parent(&part) {
+        if !with_states(&part, is_placed) {
+            return false;
+        }
+        part = parent;
+    }
+    get_role(&part) != Some(SUBSURFACE_ROLE)
 }
 
 fn with_position<T>(surface: &WlSurface, f: impl FnOnce(&mut SubsurfaceCachedState) -> T) -> T {
@@ -219,7 +246,8 @@ type Visit<'a, T> = &'a mut dyn FnMut(&WlSurface, &SurfaceData, &T) -> ControlFl
 /// Visits a surface and its subsurfaces from the bottom to the top, in the order they are shown in.
 /// smithay's `with_surface_tree_upward()` does so in the order the client wants after its next
 /// commit: that is for what does not depend on the order. Each surface is visited with what
-/// `descend` gave for its parent. `crate::limits` bounds how deep this goes.
+/// `descend` gave for its parent. Subsurfaces that are not placed are left out with all that is in
+/// them. `crate::limits` bounds how deep this goes.
 pub fn walk_upward<T>(root: &WlSurface, initial: &T, descend: Descend<T>, visit: Visit<T>) {
     let _ = walk(root, initial, false, descend, visit);
 }
@@ -240,7 +268,7 @@ fn walk<T>(surface: &WlSurface, given: &T, downward: bool, descend: Descend<T>, 
     for child in &order {
         if child == surface {
             with_states(surface, |states| visit(surface, states, given))?;
-        } else {
+        } else if with_states(child, is_placed) {
             walk(child, &inner, downward, descend, visit)?;
         }
     }
@@ -331,13 +359,17 @@ pub fn place_subsurfaces(surface: &WlSurface) {
         let Some(child) = child.upgrade().ok().filter(|child| get_parent(child).as_ref() == Some(surface)) else {
             continue;
         };
+        // One that has become a subsurface anew is unknown to this commit, and stays on top and out
+        // of sight until the parent says something else.
         let was_it = with_role(&child, |role| {
-            role.applied = Some(position);
-            noted == Some(role.number)
+            let was_it = noted == Some(role.number);
+            if was_it {
+                role.applied = Some(position);
+            }
+            was_it
         });
-        with_position(&child, |state| state.location = position);
-        // One that has become a subsurface anew is on top until the parent says something else.
         if was_it == Some(true) {
+            with_position(&child, |state| state.location = position);
             order.push(child);
         }
     }
@@ -440,8 +472,7 @@ fn commit_again(
         };
     let swap_all = || with_states(surface, |states| STATES.iter().for_each(|state| (state.swap)(states)));
     // The parent has not committed, so the surface stays where that has put it. One that the
-    // parent does not know yet is shown nevertheless, as with any commit of its own, and then
-    // rather where it is going to be.
+    // parent does not know yet is nowhere, and is placed with the commit that does.
     let was_placed = with_role(surface, |role| role.position.is_some()).unwrap_or(false);
     let position = was_placed.then(|| with_position(surface, |state| state.location));
 

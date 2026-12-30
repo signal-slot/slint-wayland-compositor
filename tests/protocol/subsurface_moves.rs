@@ -528,7 +528,7 @@ pub fn restacked_next_to_one_that_is_gone() {
 }
 
 /// A new subsurface is on top, wherever the surface was before in the same parent, and what a commit
-/// from before says when it is applied is not about it.
+/// from before says when it is applied is not about it: it is not even shown then.
 pub fn made_anew_begins_on_top() {
     let stack = Stack::nested(&[(10, 10), (30, 20)]);
     let (parent, (surface, role)) = (stack.parent.clone(), stack.subsurfaces[0].clone());
@@ -545,7 +545,7 @@ pub fn made_anew_begins_on_top() {
     });
     stack.fixture.settle();
     let _role = receiver.recv().unwrap();
-    stack.wait_for(&[(30, 20), (10, 10)]);
+    stack.wait_for(&[(30, 20)]);
     stack.commit(&stack.parent);
     stack.client.run(|state, _| state.commit());
     stack.fixture.settle();
