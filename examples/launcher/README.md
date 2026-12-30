@@ -81,6 +81,11 @@ away while an input method client is connected. `--input-method <command>` start
 line as such a client, which learns what is typed into text fields, passwords included:
 `cargo run --release -p launcher -- --input-method my-keyboard`.
 
+Browsers do not tell where the text cursor is before the first letter. The place that was tapped stands
+in for it, and the window moves up for that to be in sight. A window that fills the area keeps its height
+then instead of getting lower, as browsers do not scroll to the text field, and stays moved up until the
+keyboard goes: to reach a text field at the top of the page, tap Hide first.
+
 Its Hide key puts it away and gives the windows their space back, to reach what it covers. The
 text field stays in use. The Keyboard button at the bottom left brings the keyboard back, and it
 comes back by itself with the next text field, be it because the client says so or because a
