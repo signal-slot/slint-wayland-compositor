@@ -2124,11 +2124,16 @@ fn read_into(log: Arc<Mutex<Log>>, store: impl FnOnce(&mut Log, String) + Send +
         assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC), 0, "pipe2 failed");
         (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
     };
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = std::io::Read::read_to_string(&mut std::fs::File::from(read), &mut text);
-        store(&mut log.lock().unwrap(), text);
-    });
+    // A small stack: thousands of these can be waiting at once, and with the default of 2 MiB each
+    // they would use up the addresses of a 32-bit process.
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::fs::File::from(read), &mut text);
+            store(&mut log.lock().unwrap(), text);
+        })
+        .expect("a thread that reads a selection");
     write
 }
 

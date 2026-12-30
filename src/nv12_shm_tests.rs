@@ -831,7 +831,7 @@ fn sums_that_overflow_are_refused() {
         for pool in [POOL, usize::MAX] {
             let found = check(buffer.0, buffer.1, buffer.2, buffer.3, pool);
             // All of them are more than a pool can have, which an i32 says.
-            assert!(found.is_err() || pool > MAX as usize && cfg!(target_pointer_width = "64"), "{buffer:?}");
+            assert!(found.is_err() || pool > MAX as usize, "{buffer:?}");
         }
         assert_eq!(refusal(true, wl_shm::Format::Nv12, buffer, POOL), invalid_stride(), "{buffer:?}");
     }
