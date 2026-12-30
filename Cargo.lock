@@ -2494,6 +2494,7 @@ version = "0.1.0"
 dependencies = [
  "i-slint-backend-testing",
  "i-slint-core",
+ "rustix 1.1.6",
  "slint",
  "slint-build",
  "slint-wayland-compositor",

@@ -22,6 +22,16 @@ Arguments name demos to start right away, `--fill` starts in full screen mode:
 cargo run --release -p launcher -- --fill printerdemo
 ```
 
+The × at the entry of a demo asks its windows to close, for those that have no Close button of the
+launcher: the ones that draw their own title bar, while they float. If a window is still there five
+seconds after any × of the launcher, the launcher asks at the top left whether to end the program, whose
+unsaved work is then lost. Until that is answered with End program, nothing is ended. The question goes with the
+window, and when a dialog of the program is answered. It is below such a dialog and does not take the
+keys. Only a program whose process the launcher started itself is in question, not one that a script
+or a terminal started. It is sent SIGTERM, to clean up behind itself, and SIGKILL a second later, as a
+program that is stopped or hangs may do nothing about the former. After that its entry starts it again. On
+a small screen, a floating window without a title bar of the launcher can cover the list with that ×.
+
 The switch above the demos chooses between floating windows and full screen mode, where one
 window at a time fills the space beside the list and the tabs above it switch between windows
 and close them. A minimized window comes back by its entry below the switch, or in full screen

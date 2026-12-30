@@ -26,6 +26,7 @@
 
 slint::include_modules!();
 
+mod closing;
 mod window_name;
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -226,6 +227,76 @@ impl Process {
             return own;
         }
         of(&|pid| self.began(pid))
+    }
+}
+
+impl Process {
+    /// How long the program has to clean up behind itself.
+    const GRACE: Duration = Duration::from_secs(1);
+
+    /// Ends this process, and no other that has its id by now.
+    ///
+    /// SIGTERM comes first: programs that wait for it remove their temporary files and locks, and
+    /// for the others it is as good. One that is stopped or hangs in what it does about the
+    /// signal, as the driver of the STM32MP257F-DK can, is left to SIGKILL.
+    fn end(self) -> std::io::Result<()> {
+        use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+        let Some(pid) = Pid::from_raw(self.pid as i32) else { return Ok(()) };
+        // Stands for whichever process has the id now, also after that is gone. So what is found
+        // out about the id from here on is true for the signals.
+        let process = pidfd_open(pid, PidfdFlags::empty())?;
+        if !self.is_running() {
+            return Ok(());
+        }
+        pidfd_send_signal(&process, Signal::TERM)?;
+        slint::Timer::single_shot(Self::GRACE, move || {
+            // Fails if it is gone, as it should be.
+            let _ = pidfd_send_signal(&process, Signal::KILL);
+        });
+        Ok(())
+    }
+}
+
+/// All demos that were started, by their titles. More than `Launching::running` has: a demo can be
+/// started again while a process of it is left.
+#[derive(Default)]
+struct Started(RefCell<Vec<(&'static str, Process)>>);
+
+impl Started {
+    fn add(&self, title: &'static str, process: Process) {
+        let mut started = self.0.borrow_mut();
+        started.retain(|(_, process)| process.is_alive());
+        started.push((title, process));
+    }
+
+    /// The demo that has this window by itself. Not one whose script or terminal started the
+    /// program of the window.
+    fn find(&self, toplevel: &WaylandToplevel) -> Option<(&'static str, Process)> {
+        let has_window = |process: Process| process.pid == toplevel.pid as u32 && process.is_running();
+        self.0.borrow().iter().copied().find(|&(_, process)| has_window(process))
+    }
+
+    /// The ids of the toplevels of a demo.
+    fn windows(&self, title: &str, toplevels: &impl Model<Data = WaylandToplevel>) -> Vec<i32> {
+        let started = self.0.borrow();
+        started
+            .iter()
+            .filter(|(other, _)| *other == title)
+            .flat_map(|(_, process)| process.windows(toplevels))
+            .collect()
+    }
+}
+
+impl closing::Programs for Rc<Started> {
+    fn name(&self, toplevel: &WaylandToplevel) -> Option<slint::SharedString> {
+        self.find(toplevel).map(|(title, _)| title.into())
+    }
+
+    fn end(&self, toplevel: &WaylandToplevel) {
+        let Some((title, process)) = self.find(toplevel) else { return };
+        if let Err(error) = process.end() {
+            eprintln!("launcher: cannot end {title}: {error}");
+        }
     }
 }
 
@@ -436,6 +507,7 @@ struct Launching {
     starting: Rc<Starting>,
     /// The process each entry was started as, to switch to it instead of starting another.
     running: RefCell<HashMap<&'static str, Process>>,
+    started: Rc<Started>,
     client_backend: String,
     /// How many demos were started.
     starts: Cell<u32>,
@@ -461,6 +533,7 @@ impl Launching {
             Ok(pid) => {
                 let process = Process::new(pid, start);
                 self.running.borrow_mut().insert(entry.binary, process);
+                self.started.add(entry.title, process);
                 self.starting.add(ui, entry.title, process);
             }
             Err(error) => {
@@ -624,8 +697,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let starting = Rc::new(Starting::default());
     let starting_input_method = starting.clone();
-    let launching =
-        Launching { windows, starting, running: Default::default(), client_backend, starts: Default::default() };
+    let started = Rc::new(Started::default());
+    let closer = compositor.clone();
+    closing::Closing::connect(&ui, started.clone(), move |id| closer.close(id as u32));
+    let titles: Vec<&'static str> = installed.iter().map(|(entry, _)| entry.title).collect();
+    let (demos, weak) = (started.clone(), ui.as_weak());
+    launcher.on_close_demo(move |index| {
+        let ui = weak.unwrap();
+        let compositor = ui.global::<WaylandCompositor>();
+        for id in demos.windows(titles[index as usize], &compositor.get_toplevels()) {
+            compositor.invoke_close(id);
+        }
+    });
+    let titles: Vec<&'static str> = installed.iter().map(|(entry, _)| entry.title).collect();
+    let (demos, weak) = (started.clone(), ui.as_weak());
+    launcher.on_windows_changed(move || {
+        let ui = weak.unwrap();
+        let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+        let closable = titles.iter().map(|title| !demos.windows(title, &toplevels).is_empty());
+        ui.global::<Launcher>().set_closable(ModelRc::new(closable.collect::<VecModel<_>>()));
+    });
+    let launching = Launching {
+        windows,
+        starting,
+        running: Default::default(),
+        started,
+        client_backend,
+        starts: Default::default(),
+    };
 
     let mut starts = Vec::new();
     for argument in arguments {
@@ -917,6 +1016,76 @@ mod tests {
         windows_the_compositor_activates_are_noted_as_used(&compositor);
         a_tap_on_a_demo_that_runs_or_starts_starts_no_other(&compositor);
         a_demo_that_a_script_starts_is_told_apart_by_what_it_inherits(&compositor);
+        a_program_that_is_stopped_is_ended_and_no_other();
+    }
+
+    /// Whether the child ends within the time.
+    fn ends(child: &mut std::process::Child, time: Duration) -> bool {
+        let deadline = Instant::now() + time;
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// SIGTERM is enough for a program that runs, and one that is stopped is ended a second later. With an
+    /// id that was given to another process nothing is ended.
+    fn a_program_that_is_stopped_is_ended_and_no_other() {
+        let start = || std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let (mut running, mut stopped, mut other) = (start(), start(), start());
+        let process = |child: &std::process::Child| Process::new(child.id(), 1);
+        std::process::Command::new("kill").args(["-STOP", &stopped.id().to_string()]).status().unwrap();
+        let successor = Process { started_at: process(&other).started_at.map(|time| time - 1), ..process(&other) };
+
+        for process in [process(&running), process(&stopped), successor] {
+            process.end().unwrap();
+        }
+        let by_sigterm = [ends(&mut running, Duration::from_secs(5)), ends(&mut stopped, Duration::from_millis(100))];
+        i_slint_backend_testing::mock_elapsed_time(Process::GRACE);
+        let by_sigkill = ends(&mut stopped, Duration::from_secs(5));
+        let other_ended = ends(&mut other, Duration::from_millis(100));
+        for child in [&mut running, &mut stopped, &mut other] {
+            let _ = child.kill();
+            child.wait().unwrap();
+        }
+        assert_eq!((by_sigterm, by_sigkill, other_ended), ([true, false], true, false));
+    }
+
+    /// Only the process itself, as long as it is the one that was started, has a window that puts it in question.
+    #[test]
+    fn the_program_of_a_window_is_the_process_that_was_started() {
+        use closing::Programs;
+        let mut child = std::process::Command::new("env").args([&mark(41), "sleep", "60"]).spawn().unwrap();
+        let mut from_it = std::process::Command::new("env").args([&mark(41), "sleep", "60"]).spawn().unwrap();
+        let process = Process::new(child.id(), 41);
+        let window = |id, pid: u32| WaylandToplevel { id, pid: pid as i32, ..Default::default() };
+        let name = |process, pid| {
+            let started = Rc::new(Started::default());
+            started.add("Puzzle", process);
+            started.name(&window(1, pid))
+        };
+        let own = name(process, child.id());
+        let inherited = name(process, from_it.id());
+        let stranger = name(process, std::process::id());
+        let successor = name(Process { started_at: process.started_at.map(|time| time - 1), ..process }, child.id());
+        // What is closed by the entry is all that belongs to the demo, also of an earlier start of it.
+        let started = Started::default();
+        started.add("Puzzle", process);
+        started.add("Puzzle", Process::new(std::process::id(), 42));
+        started.add("Carousel", CAROUSEL);
+        let toplevels = VecModel::from(vec![window(1, child.id()), window(2, std::process::id()), window(3, 1)]);
+        let windows = started.windows("Puzzle", &toplevels);
+        for child in [&mut child, &mut from_it] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(own.as_deref(), Some("Puzzle"));
+        assert_eq!((inherited, stranger, successor), (None, None, None));
+        assert_eq!(windows, [1, 2]);
+        assert_eq!(name(process, process.pid), None, "after it has ended");
     }
 
     /// A window of the launcher, and the model that stands for the windows of its clients.
@@ -992,6 +1161,7 @@ mod tests {
             windows: Rc::new(Windows::new(compositor.clone())),
             starting: Default::default(),
             running: Default::default(),
+            started: Default::default(),
             client_backend: "winit".into(),
             starts: Default::default(),
         };
@@ -1033,6 +1203,7 @@ mod tests {
                 windows: Rc::new(Windows::new(compositor.clone())),
                 starting: Default::default(),
                 running: Default::default(),
+                started: Default::default(),
                 client_backend: "winit".into(),
                 starts: Default::default(),
             };
