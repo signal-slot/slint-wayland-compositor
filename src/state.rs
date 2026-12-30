@@ -104,6 +104,12 @@ pub struct ClientState {
     pub unread: Mutex<crate::receive::Unread>,
     /// The application lets this client be an input method, see `crate::input_method`.
     input_method: bool,
+    /// The program that was started for this connection as an input method.
+    started: Option<Process>,
+    /// This is another connection of a program that was started as an input method, see
+    /// [`State::is_beside_input_method`]. It may not be one, but its windows are treated like
+    /// those of one. That stays so for as long as the connection lasts.
+    beside_input_method: bool,
     /// The process, zero if it is not known. Whoever wants to know has to ask this and never
     /// `Client::get_credentials()`, see [`pid_of_peer`].
     pid: u32,
@@ -130,15 +136,76 @@ impl ClientState {
     }
 
     /// For a client that may be an input method, and its process if the connection would name
-    /// another one.
+    /// another one, as for a program that was just started.
     pub fn for_input_method(stream: &UnixStream, pid: Option<u32>) -> Self {
         let data = Self::new(stream);
-        Self { input_method: true, pid: pid.unwrap_or(data.pid), ..data }
+        Self { input_method: true, started: pid.map(Process::new), pid: pid.unwrap_or(data.pid), ..data }
     }
 
-    pub fn is_input_method(client: &Client) -> bool {
+    /// Whether the client may be an input method, and so learn what is typed.
+    pub fn may_be_input_method(client: &Client) -> bool {
         client.get_data::<Self>().is_some_and(|data| data.input_method)
     }
+
+    /// Whether the windows of the client are there to type into others.
+    pub fn is_input_method(client: &Client) -> bool {
+        client.get_data::<Self>().is_some_and(|data| data.input_method || data.beside_input_method)
+    }
+}
+
+/// A process, told apart from a later one with the same number.
+#[derive(Clone, Copy, PartialEq)]
+struct Process {
+    pid: u32,
+    /// When it started, in ticks since the system did. `None` if /proc does not tell, as for one
+    /// that is gone.
+    start: Option<u64>,
+}
+
+impl Process {
+    fn new(pid: u32) -> Self {
+        Self::with_parent(pid).0
+    }
+
+    /// The process with this number, and the number of its parent.
+    fn with_parent(pid: u32) -> (Self, Option<u32>) {
+        // The name in there can have any bytes. Unlike the command line, this can be read without
+        // waiting for the memory of the process.
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let (parent, start) = parent_and_start(&String::from_utf8_lossy(&stat)).unzip();
+        (Self { pid, start }, parent)
+    }
+
+    /// Whether this is one of `others`, or was started by one or by what one started, as by the
+    /// shell that runs a command. The parent of a process whose own is gone is another one, so
+    /// one in between that has ended hides those before it.
+    fn descends_from(mut pid: u32, others: &[Self]) -> bool {
+        for _ in 0..MAX_ANCESTORS {
+            // The compositor starts input methods and is never started by one, so there is no need
+            // to look further up. Clients on a thread of the application end here at once.
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+            let (process, parent) = Self::with_parent(pid);
+            if others.contains(&process) {
+                return true;
+            }
+            let Some(parent) = parent else { return false };
+            pid = parent;
+        }
+        false
+    }
+}
+
+/// How many processes are looked at to find out whether a client belongs to an input method.
+const MAX_ANCESTORS: usize = 32;
+
+/// The parent and the start of a process, from its `stat` in /proc.
+fn parent_and_start(stat: &str) -> Option<(u32, u64)> {
+    // The name is in parentheses and can have some itself. After it come the state, the parent
+    // and, as the 22nd field of all, the start.
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    Some((fields.nth(1)?.parse().ok()?, fields.nth(17)?.parse().ok()?))
 }
 
 impl ClientData for ClientState {
@@ -208,8 +275,8 @@ struct ToplevelEntry {
     /// The process on the other end of the connection the toplevel came through.
     pid: u32,
     window: MeasuredWindow,
-    /// The client may be an input method. Its toplevels are used while typing into others,
-    /// so they never get the keyboard focus and never are the active one.
+    /// The client may be an input method, or belongs to one. Its toplevels are used
+    /// while typing into others, so they never get the keyboard focus and never are the active one.
     input_method: bool,
     /// The surface has a buffer, as of its last commit. Without one there is nothing to use, be
     /// it that the client has not drawn yet or that it has hidden the toplevel.
@@ -2030,13 +2097,35 @@ impl State {
     }
 
     /// Takes our end of the connection to a client. All clients have to come in here.
-    pub fn add_client(&mut self, stream: UnixStream, data: ClientState) -> std::io::Result<()> {
+    pub fn add_client(&mut self, stream: UnixStream, mut data: ClientState) -> std::io::Result<()> {
         let handle = self.display_handle.backend_handle();
         self.clients.retain(|client| handle.get_client_data(client.clone()).is_ok());
+        data.beside_input_method = !data.input_method && self.is_beside_input_method(data.pid);
         self.shm_pools.drop_released();
         let client = self.display_handle.insert_client(stream, Arc::new(data))?;
         self.clients.push(client.id());
         Ok(())
+    }
+
+    /// Whether a client that connects belongs to a program that was started as an input method.
+    ///
+    /// `WAYLAND_SOCKET` is good for one connection, so a program that types through that one and
+    /// shows its window through another makes the other like any client. That window must not take
+    /// the keyboard from the text field that is typed into, or nothing can be typed. The connection
+    /// is still not offered the protocol: this goes by the process, which is no proof of anything.
+    ///
+    /// Whatever else the input method starts is taken for a part of it too, as nothing tells a
+    /// helper that draws its keys from an ordinary program: a window for its settings, say, gets
+    /// the pointer but no keys.
+    ///
+    /// This counts only while the connection the program was started with is there, and nothing is
+    /// read from /proc without one. A process of another PID namespace that this one cannot see
+    /// (zero) belongs to none.
+    fn is_beside_input_method(&self, pid: u32) -> bool {
+        let handle = self.display_handle.backend_handle();
+        let data = self.clients.iter().filter_map(|client| handle.get_client_data(client.clone()).ok());
+        let started: Vec<Process> = data.filter_map(|data| data.downcast_arc::<ClientState>().ok()?.started).collect();
+        !started.is_empty() && Process::descends_from(pid, &started)
     }
 
     /// Ends all connections and returns one of those that were ended, if there were any. The
@@ -5438,5 +5527,48 @@ mod tests {
         // What is no socket cannot be asked.
         let file = std::fs::File::open("/dev/null").unwrap();
         assert_eq!(pid_of_peer(&UnixStream::from(OwnedFd::from(file))), 0);
+    }
+
+    #[test]
+    fn the_name_of_a_process_does_not_hide_its_parent_and_start() {
+        let rest = "S 41 5 5 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 987654 10 11";
+        for name in ["sh", "a) R 1 (b", "\n) "] {
+            assert_eq!(parent_and_start(&format!("42 ({name}) {rest}")), Some((41, 987654)), "{name:?}");
+        }
+        assert_eq!(parent_and_start(""), None);
+        assert_eq!(parent_and_start("42 (sh) S 41"), None);
+    }
+
+    #[test]
+    fn a_process_belongs_to_those_it_descends_from() {
+        // The shell waits for its child, which is the process that is asked about.
+        let mut shell = std::process::Command::new("sh")
+            .args(["-c", "sh -c 'echo $$; read line'; true"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(shell.stdout.take().unwrap()), &mut line).unwrap();
+        let child: u32 = line.trim().parse().unwrap();
+        let started = Process::new(shell.id());
+        assert!(started.start.is_some());
+        let before = Process { start: started.start.map(|start| start - 1), ..started };
+        let gone = Process { start: None, ..started };
+        let found = [
+            Process::descends_from(child, &[started]),
+            Process::descends_from(shell.id(), &[started]),
+            // The number is that of a process that is gone, and was used again.
+            Process::descends_from(child, &[before]),
+            Process::descends_from(shell.id(), &[gone]),
+            // The application has started both, and is not an input method for that.
+            Process::descends_from(child, &[Process::new(std::process::id())]),
+            // The kernel says zero for a process of another PID namespace.
+            Process::descends_from(0, &[started, Process::new(0)]),
+        ];
+        drop(shell.stdin.take());
+        shell.wait().unwrap();
+        assert_ne!(child, started.pid);
+        assert_eq!(found, [true, true, false, false, false, false]);
     }
 }

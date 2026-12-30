@@ -1086,11 +1086,10 @@ impl Compositor {
     /// An input method learns what is in the text fields the user types into, passwords
     /// included, and can type anything. Clients therefore cannot be one just by asking: the
     /// protocol is offered only on the connection the program gets here (in `WAYLAND_SOCKET`)
-    /// and to clients added with [`Compositor::add_input_method`]. Further connections it
-    /// opens by itself are clients like any other. The programs it starts before it connects
-    /// inherit the connection, which is how a wrapper script can start the input method.
-    /// libwayland keeps it to the program once it has connected; other implementations of
-    /// the protocol may not.
+    /// and to clients added with [`Compositor::add_input_method`]. The programs it starts
+    /// before it connects inherit the connection, which is how a wrapper script can start the
+    /// input method. libwayland keeps it to the program once it has connected; other
+    /// implementations of the protocol may not.
     ///
     /// One input method is in use at a time, the first one that asks for it. Others are told
     /// that they are unavailable. [`Compositor::commit_text`] and its neighbours work with
@@ -1102,6 +1101,14 @@ impl Compositor {
     /// on them does not close a popup of another client that grabs the pointer, as the text
     /// field may be in there. Until that popup is gone, menus of the input method that ask
     /// for a grab as well are closed right away.
+    ///
+    /// The same goes for the toplevels of further connections that the program opens by itself
+    /// while the one it gets here is there, as it may type through one and show its keys
+    /// through another. These connections are not offered the protocol. Programs it has started
+    /// count as well, as far as /proc shows that they descend from it: a window for its
+    /// settings, for example, gets the pointer but no keys. What a connection counts as is
+    /// decided when it is made and stays so until it ends. One that is made after the first is
+    /// gone is a client like any other.
     ///
     /// Popups made for input methods (`zwp_input_popup_surface_v2`) are not shown, and an
     /// input method that grabs the keyboard gets no keys: they go on to the client with the
@@ -1143,6 +1150,8 @@ impl Compositor {
     /// Adds a client that may be the input method, by our end of the connection to it. This
     /// is for clients that are not started with [`Compositor::spawn_input_method`], which
     /// says what such a client can do, such as one that runs on a thread of the application.
+    /// Unlike there, this is only about the one connection: others that the same program opens
+    /// are clients like any other.
     ///
     /// Only pass on the other end of the connection to what may read everything that is typed.
     pub fn add_input_method(&self, stream: UnixStream) -> std::io::Result<()> {
