@@ -470,6 +470,42 @@ pub fn subsurface_moves_with_the_commit_that_waits() {
     }
 }
 
+/// So does which of them is above the other.
+pub fn subsurfaces_are_restacked_with_the_commit_that_waits() {
+    for desync in [true, false] {
+        let (fixture, client, window) = window();
+        let (first, role) = add_subsurface(&fixture, &client, desync);
+        let first_role = role.clone();
+        client.run(move |state, _| {
+            first_role.set_position(50, 0);
+            state.commit();
+        });
+        let (second, _second_role) = add_subsurface(&fixture, &client, desync);
+        fixture.wait_for_toplevel("one", |t| t.views.len() == 3 && t.views[1].x == 50.0);
+        // Where the first one is in the order: 0 is below the window.
+        let told = record(&fixture, |t| (t.width as i32, t.views.iter().position(|view| view.x == 50.0)));
+        fixture.run_at_once(&client, move |state, qh| {
+            window.draw(state, qh, 101);
+            role.place_above(&second.surface);
+            window.draw(state, qh, 102);
+            // None of them has the parent committed yet.
+            role.place_below(&window.surface);
+            first.surface.commit();
+            window.draw(state, qh, 103);
+            role.place_above(&window.surface);
+            window.draw(state, qh, 104);
+            role.place_above(&second.surface);
+            first.surface.commit();
+        });
+        fixture.wait("the last commit", || told.borrow().last().is_some_and(|(_, (width, _))| *width == 104));
+        fixture.settle();
+        let expected = [(101, Some(1)), (102, Some(2)), (103, Some(0)), (104, Some(1))];
+        assert_eq!(values(&told), expected, "desynchronized: {desync}");
+        client.run(|state, _| state.commit());
+        fixture.wait("the last order", || told.borrow().last().is_some_and(|(_, (_, place))| *place == Some(2)));
+    }
+}
+
 /// Damage counts from the commit before, also of those that waited.
 pub fn damage_of_commits_that_waited() {
     let (fixture, client, queue) = window();

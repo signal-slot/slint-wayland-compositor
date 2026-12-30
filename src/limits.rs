@@ -75,7 +75,7 @@ const MAX_DAMAGE_RECTANGLES: usize = 4096;
 
 /// How many copies of rectangles of regions, and of positions of subsurfaces, a client can have the
 /// compositor keep, all its surfaces together: smithay copies both regions of a surface with every
-/// commit, and `crate::uncommitted` where all of its subsurfaces are. Each takes 20 to 50 bytes.
+/// commit, and `crate::uncommitted` where all of its subsurfaces are. Each takes 20 to 72 bytes.
 /// This is four times what the commits of a single surface can wait with.
 const MAX_KEPT: usize = 4 * MAX_WAITING_RECTANGLES as usize;
 

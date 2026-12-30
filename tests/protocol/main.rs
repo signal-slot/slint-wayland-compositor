@@ -4576,6 +4576,10 @@ const TESTS: &[(&str, fn())] = &[
         "hostile_stacking_on_itself_ends_only_the_client",
         hostile_requests::hostile_stacking_on_itself_ends_only_the_client,
     ),
+    (
+        "hostile_stacking_on_no_sibling_ends_only_the_client",
+        hostile_requests::hostile_stacking_on_no_sibling_ends_only_the_client,
+    ),
     ("hostile_negative_damage_is_ignored", hostile_requests::hostile_negative_damage_is_ignored),
     (
         "hostile_empty_damage_with_a_viewport_does_no_harm",
@@ -4664,6 +4668,24 @@ const TESTS: &[(&str, fn())] = &[
     ("subsurface_moves_window_shrinks_without_a_surface", subsurface_moves::window_shrinks_without_a_surface),
     ("subsurface_moves_window_shrinks_without_nested_ones", subsurface_moves::window_shrinks_without_nested_ones),
     ("subsurface_moves_popup_moves_back_without_one", subsurface_moves::popup_moves_back_without_one),
+    (
+        "subsurface_moves_placed_above_only_with_a_commit_of_the_parent",
+        subsurface_moves::placed_above_only_with_a_commit_of_the_parent,
+    ),
+    (
+        "subsurface_moves_placed_below_only_with_a_commit_of_the_parent",
+        subsurface_moves::placed_below_only_with_a_commit_of_the_parent,
+    ),
+    (
+        "subsurface_moves_restacked_in_a_synchronized_one_only_with_the_window",
+        subsurface_moves::restacked_in_a_synchronized_one_only_with_the_window,
+    ),
+    (
+        "subsurface_moves_restacked_several_times_before_a_commit",
+        subsurface_moves::restacked_several_times_before_a_commit,
+    ),
+    ("subsurface_moves_restacked_next_to_one_that_is_gone", subsurface_moves::restacked_next_to_one_that_is_gone),
+    ("subsurface_moves_made_anew_begins_on_top", subsurface_moves::made_anew_begins_on_top),
     ("subsurface_moves_smaller_window_is_asked_for", subsurface_moves::smaller_window_is_asked_for),
     ("subsurface_moves_pointer_follows_the_smaller_window", subsurface_moves::pointer_follows_the_smaller_window),
     ("commit_cost_size_as_a_window_is_maximized", commit_cost::size_as_a_window_is_maximized),
@@ -5175,6 +5197,10 @@ const TESTS: &[(&str, fn())] = &[
         fifo::child_goes_on_by_itself_when_its_parent_is_destroyed,
     ),
     ("fifo_subsurface_moves_with_the_commit_that_waits", fifo::subsurface_moves_with_the_commit_that_waits),
+    (
+        "fifo_subsurfaces_are_restacked_with_the_commit_that_waits",
+        fifo::subsurfaces_are_restacked_with_the_commit_that_waits,
+    ),
     ("fifo_damage_of_commits_that_waited", fifo::damage_of_commits_that_waited),
     ("fifo_destroyed_buffer_of_a_commit_that_waits_is_shown", fifo::destroyed_buffer_of_a_commit_that_waits_is_shown),
     ("fifo_feedback_of_commits_that_wait", fifo::feedback_of_commits_that_wait),

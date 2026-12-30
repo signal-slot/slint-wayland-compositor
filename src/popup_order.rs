@@ -1,7 +1,7 @@
 //! Which popup is above which, and which surface is on top at a position.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
@@ -11,10 +11,11 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{Logical, Point, Rectangle};
 use smithay::wayland::compositor::{
-    with_states, with_surface_tree_downward, with_surface_tree_upward, SurfaceAttributes, SurfaceData, TraversalAction,
+    with_states, with_surface_tree_upward, SurfaceAttributes, SurfaceData, TraversalAction,
 };
 
 use crate::measured::MeasuredWindow;
+use crate::uncommitted::walk_downward;
 
 /// A popup, and where its window geometry is relative to that of its toplevel.
 type Placed = (PopupKind, Point<i32, Logical>);
@@ -159,34 +160,22 @@ fn surface_in_tree(
     origin: Point<i32, Logical>,
     is_shown: &dyn Fn(&WlSurface) -> bool,
 ) -> Option<(WlSurface, Point<i32, Logical>)> {
-    let found = RefCell::new(None);
-    with_surface_tree_downward(
+    let mut found = None;
+    walk_downward(
         root,
-        origin,
-        |_, states, location| {
-            // Smithay asks after a surface and all of its children whether to go on, but what is
-            // below a surface can be among its children.
-            if found.borrow().is_some() {
-                return TraversalAction::Break;
-            }
-            match shown_area(states, *location) {
-                Some(area) => TraversalAction::DoChildren(area.loc),
-                // Nothing that is in a surface without content is shown.
-                None => TraversalAction::SkipChildren,
-            }
-        },
-        |surface, states, location| {
-            if found.borrow().is_some() {
-                return;
-            }
-            let Some(area) = shown_area(states, *location) else { return };
+        &origin,
+        // Nothing that is in a surface without content is shown.
+        &mut |_, states, location| shown_area(states, *location).map(|area| area.loc),
+        &mut |surface, states, location| {
+            let Some(area) = shown_area(states, *location) else { return ControlFlow::Continue(()) };
             if area.to_f64().contains(point) && takes_input(states, point - area.loc.to_f64()) && is_shown(surface) {
-                *found.borrow_mut() = Some((surface.clone(), area.loc));
+                found = Some((surface.clone(), area.loc));
+                return ControlFlow::Break(());
             }
+            ControlFlow::Continue(())
         },
-        |_, _, _| found.borrow().is_none(),
     );
-    found.into_inner()
+    found
 }
 
 /// Where a surface is, given where its parent is (or itself, if it has none), if it has content.
