@@ -1,7 +1,7 @@
 # Publishing 0.1.0
 
-The owner's list. On 2026-12-29 `cargo package` and the lock file commands were run at commit
-`e7fed9d` with Rust 1.100.1. The known faults of section 3 were compared with the
+The owner's list. On 2026-12-30 `cargo package` and the lock file commands were run at commit
+`a3ca3b7` with Rust 1.100.1. The known faults of section 3 were compared with the
 code of `6f09a93` on 2026-12-28, as far as reading it can tell (none was reproduced). A statement
 with an older commit or date was not checked again.
 
@@ -45,7 +45,8 @@ Then look:
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
-are all the warnings it prints (`e7fed9d`, clean checkout, in no fixed order):
+are all the warnings it prints (`a3ca3b7`, 2026-12-30, clean checkout, in no fixed order;
+`scripts/check-package.sh` prints the same six):
 
 ```text
 warning: package `serde_core v1.0.229` in Cargo.lock is yanked in registry `crates-io`
@@ -65,9 +66,10 @@ The choice is yours, and no agent updates the lock file:
   `owned_ttf_parser`, the fourth those about all three `serde` packages, the second and third one
   each. `prettyplease` has to stay at 0.3 (see `CLAUDE.md`).
 
-Run in a scratch clone at `e7fed9d`, the commands left `cargo package` without a warning. The
-checks below passed after them at `20f27f8`, and were not repeated for this list. Run them in this
-order:
+Run in a scratch clone at `a3ca3b7` (2026-12-30), the commands left `cargo package --no-verify`
+without a warning; nothing was built on the result. At `8d91459` (2026-12-28, Rust 1.100.1) the
+build, fmt, clippy, the unit and protocol tests, those of `minimal` and `launcher`, rustdoc,
+`cargo package` and both scripts passed on the updated lock file. Run them in this order:
 
 ```sh
 git switch main && git pull --ff-only
@@ -83,8 +85,10 @@ grep -A1 '^name = "prettyplease"$' Cargo.lock             # 0.3.0
 git commit -m "Update yanked dependencies in Cargo.lock" Cargo.lock
 ```
 
-The `bindgen` update prints no "Updating" line but is needed: the others move bindgen to `syn` 2,
-which does not compile with `prettyplease` 0.3. Do not update `owned_ttf_parser` alone:
+The `bindgen` command names no package in its output but is needed: the `serde` command moves
+bindgen to `syn` 2, which does not compile with `prettyplease` 0.3. Each run of the `bindgen`
+command switches between `syn` 2 and 3, so run it once; if the `sed` line then prints `syn` 2, run
+it once more, and commit only when it prints `syn` 3. Do not update `owned_ttf_parser` alone:
 `ab_glyph` 0.2.32 stays and does not compile with it.
 
 ### Do: check
@@ -97,19 +101,23 @@ at their top. `cargo package` refuses uncommitted changes.
 cargo build --workspace
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --lib
-cargo test --lib --features bind-wayland-display
+REQUIRE_GPU_PASS_TESTS=1 cargo test --lib     # as CI does, which fails what would be skipped
+REQUIRE_GPU_PASS_TESTS=1 cargo test --lib --features bind-wayland-display   # as CI does
 cargo test --test protocol                     # takes five to eight minutes
 cargo test --test protocol --features bind-wayland-display   # as CI does
 cargo test -p minimal
 cargo test -p minimal --example nv12-window
 cargo test -p launcher
 cargo test --test second_window
+cargo test --test rendered_frames
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p slint-wayland-compositor
 cargo package -p slint-wayland-compositor      # no "warning:" lines if you updated the lock file
 scripts/check-package.sh
 scripts/smoke-test.sh
 ```
+
+The protocol tests with files that can block need `/dev/fuse` and `fusermount3` (Debian: `fuse3`);
+without them they print `SKIPPED` and count as passed.
 
 ### Do: push and see GitHub pass
 
@@ -134,10 +142,11 @@ gh workflow run slint-latest.yml --ref main
 - The name is free if <https://index.crates.io/sl/in/slint-wayland-compositor> answers 404 (it did
   on 2026-12-27).
 - A new release of any dependency can raise the minimum Rust version. Without a lock file, this
-  built on 1.96 on 2026-12-27 (Slint 1.19.1, smithay 0.7.1). In a clone that is thrown away:
+  built on 1.96 on 2026-12-28 (Slint 1.19.1, smithay 0.7.1). In a clone that is thrown away, outside
+  your checkout, where `git status` would list it:
 
 ```sh
-git clone https://github.com/signal-slot/slint-wayland-compositor fresh && cd fresh
+git clone https://github.com/signal-slot/slint-wayland-compositor ../fresh && cd ../fresh
 rm Cargo.lock
 rustup toolchain install 1.96
 cargo +1.96 build -p slint-wayland-compositor -p minimal
@@ -282,6 +291,11 @@ It does not have these:
   Qt 6.4 arrives garbled in GTK (Qt's fault).
 - Ctrl held during a drag does not make it a copy: with Thunar, a file dragged onto a folder with
   Ctrl held was still moved.
+- From reading only: with two `wl_data_device` objects a client gets two offers for one drag, and
+  the source may then be told `cancelled` twice, or `cancelled` and then `dnd_finished`.
+- With `bind-wayland-display`, wayland-backend 0.3.17 keeps 88 bytes for every `Compositor` that was
+  made, as it does not remove a timer of its event loop (valgrind, commit `7464fd3`, which found no
+  memory error).
 - After a drag that ends where no window is, the pointer can keep the shape it had until it moves.
 - A compositor once stopped answering as a drag started. An agent's handoff note puts it down to
   waiting for pages of memory (`filemap_fault` in `/proc/<pid>/stack`) on a machine short of memory
@@ -334,13 +348,19 @@ It does not have these:
   `slint-latest.yml` has.
 - CI does not run the protocol tests in a release build. By hand at `18f8187` (2026-12-25,
   rustc 1.100.1): `cargo test --release --test protocol`, three runs, 756 passed each.
+- CI lints no 32-bit target. On i686, `cargo clippy --all-targets` reported three
+  `useless_conversion` warnings in the protocol tests (`db93af5`), which `-D warnings` would fail.
 - CI does not run `examples/minimal/tests/random_input.rs` (random input to `ShellSurfaceItem`);
   `cargo test -p minimal` in section 2 does.
+- The client that sends random requests found nothing in 16268 seeds with wayland-backend's own
+  implementation and 14694 with libwayland-server (`525d441`, 30 minutes each, four processes). It
+  reaches neither buffers on the GPU nor rendered frames.
 - `target/smoke-test` could be uploaded after a failure.
 - When the window is not drawn, `scripts/smoke-test.sh` takes about 90 s after the build to fail: it
   waits that long for the window.
 - No scheduled run resolves the dependencies afresh, so nothing notices a broken resolution, an
-  advisory, a yanked version or a higher minimum Rust version.
+  advisory, a yanked version or a higher minimum Rust version. Nor does any check build with Skia
+  from a fresh resolution.
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
 - The end of `cursor_follows_the_client` (`examples/minimal/tests/client_cursor.rs`) waits only
   100 ms before it checks that the cursor did not change. *Holds up: no* (on a stalled machine it
