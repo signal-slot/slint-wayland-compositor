@@ -3757,6 +3757,10 @@ const TESTS: &[(&str, fn())] = &[
         "key_levels_a_menu_and_another_window_get_the_modifiers_of_the_user",
         key_levels::a_menu_and_another_window_get_the_modifiers_of_the_user,
     ),
+    (
+        "key_levels_menus_and_submenus_are_entered_with_the_modifiers_of_the_user",
+        key_levels::menus_and_submenus_are_entered_with_the_modifiers_of_the_user,
+    ),
     ("key_levels_escape_in_a_drag_leaves_a_held_key_alone", key_levels::escape_in_a_drag_leaves_a_held_key_alone),
     ("keypad_release_after_num_lock_went_off", keypad_release::keypad_release_after_num_lock_went_off),
     ("keypad_release_after_num_lock_went_on", keypad_release::keypad_release_after_num_lock_went_on),

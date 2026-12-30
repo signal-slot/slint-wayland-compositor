@@ -3,7 +3,12 @@
 //!
 //! What a client makes of the keys is worked out the way clients do it, with the keymap.
 
+use std::sync::{Arc, Mutex};
+
 use smithay::input::keyboard::{xkb, Keycode};
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
+use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 
 use super::client::PointerEvent;
 use super::{drag_with_icon, Client, Fixture, BLUE, BTN_LEFT, RED};
@@ -541,6 +546,79 @@ pub fn a_menu_and_another_window_get_the_modifiers_of_the_user() {
     let before = typist.log().len();
     typist.keys(&[("@", false)]);
     assert_eq!(typist.log()[before..], [(KEY_2, false)]);
+}
+
+/// A menu that was opened: the serial its grab names, and what it is made of.
+type Opened = (u32, WlSurface, XdgSurface, XdgPopup);
+
+/// The keys of the UI, each with whether it goes down.
+type Held = &'static [(&'static str, bool)];
+
+/// A menu and its submenu, both with a grab, while a character is held for which Shift and AltGr
+/// are not as the user holds them. The submenu that opens and the menu that is left when it is
+/// closed are told with `enter` what the user holds.
+pub fn menus_and_submenus_are_entered_with_the_modifiers_of_the_user() {
+    // As xkb names them in every keymap.
+    const SHIFT_MASK: u32 = 1;
+    // The clients' layout, what the user holds, the character, and the modifiers the user holds.
+    let cases: [(&str, Held, &str, u32); 3] = [
+        ("", &[], "@", 0),
+        // Both are borrowed for it.
+        ("de", &[], "Ω", 0),
+        // Shift is lifted for it.
+        ("", &[(SHIFT, true)], "2", SHIFT_MASK),
+    ];
+    for (layout, held, character, expected) in cases {
+        let typist = Typist::new(layout);
+        typist.fixture.compositor.pointer_motion(typist.window, 10.0, 10.0);
+        typist.fixture.compositor.pointer_button(BTN_LEFT, true);
+        typist.fixture.compositor.pointer_button(BTN_LEFT, false);
+        typist.fixture.settle();
+
+        let entered = || typist.client.log(|log| log.entered_with.len());
+        let menus = Arc::new(Mutex::new(Vec::<Opened>::new()));
+        let open = || {
+            let before = entered();
+            let menus = menus.clone();
+            typist.client.run(move |state, qh| {
+                let mut menus = menus.lock().unwrap();
+                let serial = menus.first().map_or_else(|| state.button_serial(), |(serial, ..)| *serial);
+                let (surface, xdg_surface) = state.new_xdg_surface(qh);
+                let parent = menus.last().map(|(_, _, parent, _)| parent);
+                let popup = state.make_popup(qh, &xdg_surface, parent);
+                state.grab_with(&popup, serial);
+                surface.commit();
+                menus.push((serial, surface, xdg_surface, popup));
+            });
+            typist.fixture.wait("the menu", || entered() > before);
+        };
+        open();
+        typist.keys(held);
+        typist.keys(&[(character, true)]);
+        assert_eq!(typist.typed().repeats, character);
+        open();
+        assert_eq!(typist.client.log(|log| log.entered_with.last().copied()), Some(expected), "{character}: submenu");
+        typist.keys(&[(character, false)]);
+
+        typist.keys(&[(character, true)]);
+        assert_eq!(typist.typed().repeats, character);
+        let before = entered();
+        let closed = menus.clone();
+        typist.client.run(move |_, _| {
+            let (_, surface, xdg_surface, popup) = closed.lock().unwrap().pop().expect("a submenu");
+            popup.destroy();
+            xdg_surface.destroy();
+            surface.destroy();
+        });
+        typist.fixture.wait("the menu", || entered() > before);
+        typist.fixture.settle();
+        assert_eq!(typist.client.log(|log| log.entered_with.last().copied()), Some(expected), "{character}: menu");
+
+        // What is down is as the user holds it, but for the key of the character.
+        typist.keys(&[(character, false)]);
+        let down = if held.is_empty() { vec![] } else { vec![KEY_LEFTSHIFT] };
+        assert_eq!(typist.typed().down, down, "{character}");
+    }
 }
 
 /// No client gets the Escape that gives up a drag, so the key that is held goes on as before.

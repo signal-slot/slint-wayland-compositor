@@ -3418,10 +3418,16 @@ impl State {
         if !keyboard.is_grabbed() {
             return;
         }
-        let Some(menu) = self.open_menu().and_then(|popup| popup.current_grab()) else { return };
+        let Some(popup) = self.open_menu() else { return };
+        let Some(menu) = popup.current_grab() else { return };
         if keyboard.current_focus().as_ref() != Some(&menu) && self.popups.find_popup(&menu).is_some() {
+            // With the grab on, the first key that goes back would already take the keyboard to the
+            // menu, which would be told of the others as down.
+            keyboard.unset_grab(self);
+            self.give_back_modifiers();
             self.tell_selections(menu.client());
             keyboard.set_focus(self, Some(menu), SERIAL_COUNTER.next_serial());
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&popup), popup.serial());
         }
     }
 
@@ -4963,6 +4969,9 @@ impl XdgShellHandler for State {
         }
         if let Some(keyboard) = keyboard {
             let focus = grab.current_grab();
+            // The grab of the menu this one opens in would take the keyboard here with the first
+            // key that goes back.
+            keyboard.unset_grab(self);
             self.give_back_modifiers();
             self.tell_selections(focus.as_ref().and_then(Resource::client));
             keyboard.set_focus(self, focus, serial);
