@@ -372,6 +372,23 @@ export component MainWindow inherits Window {
     property <int> asked-id;
     property <int> asked-count;
 
+    // There is a text field, or there was one a moment ago. The compositor tells that there is none on the way
+    // from one to the next, and the keyboard is not to go for that.
+    property <bool> text-input-active: WaylandCompositor.text-input-active;
+    property <bool> had-text-input;
+    changed text-input-active => {
+        if root.text-input-active {
+            root.had-text-input = true;
+        }
+    }
+    Timer {
+        interval: 250ms;
+        running: root.had-text-input && !root.text-input-active;
+        triggered => {
+            root.had-text-input = false;
+        }
+    }
+
     title: "Slint Wayland Compositor (" + WaylandCompositor.socket-name + ")";
     preferred-width: 1280px;
     preferred-height: 800px;
@@ -506,7 +523,7 @@ export component MainWindow inherits Window {
     }
 
     // Above fullscreen windows as well. An input method client brings its own keyboard.
-    if WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected: Keyboard {
+    if (root.text-input-active || root.had-text-input) && !WaylandCompositor.input-method-connected: Keyboard {
         x: (parent.width - self.width) / 2;
         y: parent.height - 44px - self.height;
         z: 2500000;

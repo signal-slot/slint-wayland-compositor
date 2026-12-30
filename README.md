@@ -224,8 +224,10 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 [`examples/minimal`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/minimal)
 shows a small on-screen keyboard while a text field of a client has the focus:
 [`keyboard.slint`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/examples/minimal/ui/keyboard.slint)
-is all there is to it. It stays away while an input method client is connected, which is expected to
-bring a keyboard of its own: `--input-method <command>` starts one.
+has its keys, and `main.slint` next to it shows it, also for a quarter of a second after the text
+field is gone, as there is none for a moment on the way from one to the next. It stays away while an
+input method client is connected, which is expected to bring a keyboard of its own:
+`--input-method <command>` starts one.
 
 It is a small example. The windows it decorates cannot be resized by their borders, its task bar
 covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too. The
@@ -249,6 +251,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
+  When the user goes from one text field straight to another, `text-input-active` can be false for a
+  few hundredths of a second, so that a keyboard that was put away can come back: one that is shown
+  should outlast that.
   Programs that only know the older text-input-v1, like those of Qt 6.4 to 6.6, are served as well.
   GTK 3 and GTK 4 use text-input-v3 by default, and Qt from 6.7 on (6.12.1 was run, 6.4.2 does not
   have it). A client whose `GTK_IM_MODULE` or `QT_IM_MODULE` selects another input method may use
