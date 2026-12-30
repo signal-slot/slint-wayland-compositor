@@ -198,10 +198,15 @@ component Frame inherits Rectangle {
         }
     }
     changed being-resized => {
-        // Who drags an edge of a floating window chooses its size, whatever it was before. Until
-        // that is over, a slow client may still draw in a size of filling the screen.
-        if !root.being-resized && !root.filling {
-            root.filled = [];
+        if !root.being-resized {
+            if root.filling {
+                // A client that draws its own edges can be resized by them all the same.
+                root.fill();
+            } else {
+                // Who drags an edge of a floating window chooses its size, whatever it was before.
+                // Until that is over, a slow client may still draw in a size of filling the screen.
+                root.filled = [];
+            }
         }
         root.keep-in-reach();
     }
