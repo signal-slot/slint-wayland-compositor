@@ -2509,6 +2509,44 @@ fn drags_do_not_go_through_the_title_bar_of_an_input_method() {
     assert!(!is_kept_off(&fixture, LogicalPosition::new(corner.x + 20.0, corner.y + 10.0)), "in the window");
 }
 
+/// The same for a title bar of the launcher over another window, while the windows float.
+fn drags_do_not_go_through_title_bars() {
+    let fixture = Fixture::new(&[]);
+    record_pointer_left(&fixture);
+    for id in [1, 2] {
+        fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(id) });
+    }
+    let raise = |id| {
+        fixture.activate(id);
+        fixture.settle();
+    };
+    // Out of the way first, for each press to land on the window that is moved.
+    move_window(&fixture, 2, LogicalPosition::new(900.0, 300.0));
+    move_window(&fixture, 1, LogicalPosition::new(300.0, 100.0));
+    move_window(&fixture, 2, LogicalPosition::new(340.0, 200.0));
+    assert_eq!(fixture.at(1, 0.0, 0.0), LogicalPosition::new(300.0, 100.0));
+    assert_eq!(fixture.at(2, 0.0, 0.0), LogicalPosition::new(340.0, 200.0));
+    raise(2);
+    // The title bar of the second window is over the content of the first.
+    let bar = fixture.at(2, 20.0, -24.0);
+    let content = fixture.at(2, 20.0, 20.0);
+    let behind = fixture.at(1, 20.0, 20.0);
+    for _ in 0..2 {
+        assert!(is_kept_off(&fixture, bar), "on a title bar over a window");
+        assert!(!is_kept_off(&fixture, content), "in the window");
+        assert!(!is_kept_off(&fixture, behind), "in the window behind");
+    }
+    // With the first window on top, its content is over that title bar.
+    end_drag(&fixture);
+    raise(1);
+    assert!(!is_kept_off(&fixture, bar), "the title bar is below a window");
+    // Its own title bar is over nothing but the launcher.
+    assert!(is_kept_off(&fixture, fixture.at(1, 20.0, -24.0)), "on a title bar over nothing");
+    end_drag(&fixture);
+    raise(2);
+    assert!(is_kept_off(&fixture, bar), "on top again");
+}
+
 /// The area a window takes input in is one rectangle around it and its menu.
 fn drags_do_not_go_between_an_input_method_and_its_menu() {
     let fixture = Fixture::new(&[1]);
@@ -3690,6 +3728,7 @@ const TESTS: &[(&str, fn())] = &[
         "drags_do_not_go_through_the_title_bar_of_an_input_method",
         drags_do_not_go_through_the_title_bar_of_an_input_method,
     ),
+    ("drags_do_not_go_through_title_bars", drags_do_not_go_through_title_bars),
     ("drags_do_not_go_between_an_input_method_and_its_menu", drags_do_not_go_between_an_input_method_and_its_menu),
     ("finger_scrolls_to_the_side", finger_scrolls_to_the_side),
     ("mouse_beside_a_finger_that_scrolls", mouse_beside_a_finger_that_scrolls),

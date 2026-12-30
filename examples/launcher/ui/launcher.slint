@@ -126,7 +126,10 @@ global Drags {
     property <length> taken-x;
     property <length> taken-y;
     out property <bool> taken: WaylandCompositor.drag-x == root.taken-x && WaylandCompositor.drag-y == root.taken-y;
-    public function take() {
+    // The z of the highest window that takes it there.
+    out property <int> taken-z;
+    public function take(z: int) {
+        root.taken-z = root.taken ? max(root.taken-z, z) : z;
         root.taken-x = WaylandCompositor.drag-x;
         root.taken-y = WaylandCompositor.drag-y;
     }
@@ -175,6 +178,8 @@ component DragShield inherits DragCover {
 // and leaves alone what is there: the windows of input methods, and the tabs that a drag can open.
 component DragLimit inherits Rectangle {
     in property <bool> enabled;
+    // What a window with a lower z takes is covered here.
+    in property <int> above;
     property <bool> active: root.enabled && WaylandCompositor.drag-active;
     property <length> drag-x: WaylandCompositor.drag-x;
     property <length> drag-y: WaylandCompositor.drag-y;
@@ -191,7 +196,7 @@ component DragLimit inherits Rectangle {
         root.movements += 1;
     }
     changed movements => {
-        if root.active && !Drags.taken {
+        if root.active && (!Drags.taken || Drags.taken-z < root.above) {
             WaylandCompositor.pointer-left();
         }
     }
@@ -1635,7 +1640,7 @@ component ClientWindow inherits Rectangle {
         width: root.width;
         height: root.height - self.y;
         covers => {
-            Drags.take();
+            Drags.take(root.stacking);
         }
     }
 
@@ -1656,8 +1661,24 @@ component ClientWindow inherits Rectangle {
         width: view.width;
         height: view.height;
         covers => {
-            Drags.take();
+            Drags.take(root.stacking);
         }
+    }
+
+    // The title bar of the launcher takes nothing and covers the windows below this one, which the
+    // compositor finds there.
+    bar-drag := DragArea {
+        enabled: root.visible && root.bar-height > 0;
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.bar-height;
+    }
+    DragLimit {
+        enabled: bar-drag.over;
+        above: root.stacking;
+        width: 0;
+        height: 0;
     }
 
     // The parts of the window that are under the list and the tabs.
