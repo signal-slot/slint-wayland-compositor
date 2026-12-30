@@ -1,6 +1,7 @@
 //! Tests of what a client hears of the pointer when windows change under it while it rests.
 
 use std::sync::atomic::Ordering::SeqCst;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use i_slint_core::input::TouchPhase;
@@ -9,6 +10,7 @@ use slint::{ComponentHandle, LogicalPosition, Model};
 use slint_wayland_compositor::Compositor;
 use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 
+use super::resize_frames::rendering_window;
 use super::{bound_window, count_mouse_motions, move_to, run_event_loop_for, touch, wait};
 use super::{Client, Grab, Heard, Shape, Shared, TestWindow, WaylandCompositor, HEIGHT, ITEM, WIDTH};
 
@@ -48,7 +50,7 @@ fn resize_client(ui: &TestWindow, client: &Shared, width: i32, height: i32) {
 }
 
 /// A client with the pointer at `PLACE`, which it knows.
-fn entered(compositor: &Compositor) -> (std::sync::Arc<Shared>, TestWindow) {
+fn entered(compositor: &Compositor) -> (Arc<Shared>, TestWindow) {
     let client = Client::start(compositor);
     let ui = bound_window(compositor);
     move_to(&ui, place());
@@ -98,6 +100,204 @@ pub fn another_window_comes_under_the_pointer() {
     ui.set_desk_x(-310.0);
     hears(&second, &[Heard::Motion(PLACE.0 + 10.0, PLACE.1)]);
     hears_only(&first, &[]);
+}
+
+fn wait_for_windows(ui: &TestWindow, count: usize) {
+    wait(&format!("{count} windows"), || ui.global::<WaylandCompositor>().get_toplevels().row_count() == count);
+}
+
+/// Two windows at the same place, with the pointer on the upper one, which is the second.
+fn covered(compositor: &Compositor) -> (Arc<Shared>, Arc<Shared>, TestWindow) {
+    let lower = Client::start(compositor);
+    let ui = bound_window(compositor);
+    ui.set_apart(0.0);
+    ui.set_hides_minimized(true);
+    let upper = Client::start(compositor);
+    wait_for_windows(&ui, 2);
+    run_event_loop_for(LONG);
+    move_to(&ui, place());
+    hears(&upper, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&lower, &[]);
+    (lower, upper, ui)
+}
+
+/// Slint is given no motion anymore.
+fn is_at_rest() {
+    let motions = count_mouse_motions();
+    run_event_loop_for(LONG);
+    assert_eq!(motions.get(), 0, "a motion is still made up");
+}
+
+pub fn window_that_opens_under_a_resting_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (first, ui) = entered(&compositor);
+    ui.set_apart(0.0);
+    let motions = count_mouse_motions();
+    let second = Client::start(&compositor);
+    hears(&second, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&first, &[Heard::Leave]);
+    // One for the window and up to one for each cursor that is named.
+    assert!((1..=4).contains(&motions.get()), "{} motions", motions.get());
+    is_at_rest();
+}
+
+pub fn window_that_closes_under_a_resting_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    upper.close.store(true, SeqCst);
+    wait_for_windows(&ui, 1);
+    hears(&lower, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    is_at_rest();
+}
+
+pub fn window_that_is_minimized_under_a_resting_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    let id = ui.global::<WaylandCompositor>().get_toplevels().row_data(1).unwrap().id;
+    compositor.set_minimized(id as u32, true);
+    hears(&lower, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&upper, &[Heard::Leave]);
+    // And back: its item has been there all the time.
+    compositor.set_minimized(id as u32, false);
+    hears(&upper, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&lower, &[Heard::Leave]);
+    is_at_rest();
+}
+
+pub fn window_that_hides_itself_under_a_resting_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    *upper.shown.lock().unwrap() = Some(false);
+    wait_for_windows(&ui, 1);
+    hears(&lower, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&upper, &[Heard::Leave]);
+    is_at_rest();
+}
+
+/// The same toplevel, with a new item where the one before was.
+pub fn window_that_comes_back_under_a_resting_pointer() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    *upper.shown.lock().unwrap() = Some(false);
+    wait_for_windows(&ui, 1);
+    // The user moves on to the lower one.
+    move_to(&ui, place());
+    hears(&lower, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&upper, &[Heard::Leave]);
+    *upper.shown.lock().unwrap() = Some(true);
+    wait_for_windows(&ui, 2);
+    hears(&upper, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&lower, &[Heard::Leave]);
+}
+
+/// Neither while it is down nor after it was lifted.
+pub fn window_that_closes_from_under_a_finger() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    let motions = count_mouse_motions();
+    touch(&ui, TouchPhase::Started, place());
+    wait("the press", || heard(&upper).contains(&Heard::Button(true)));
+    upper.close.store(true, SeqCst);
+    wait_for_windows(&ui, 1);
+    hears_only(&lower, &[]);
+    touch(&ui, TouchPhase::Ended, place());
+    let third = Client::start(&compositor);
+    wait_for_windows(&ui, 2);
+    run_event_loop_for(LONG);
+    assert_eq!(motions.get(), 0);
+    assert!(!heard(&third).iter().any(|heard| matches!(heard, Heard::Enter(..))));
+}
+
+/// The compositor releases the button for the client that is gone, but the user still holds it.
+pub fn window_that_closes_when_it_is_pressed() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    upper.closes_on_press.store(true, SeqCst);
+    press(&ui);
+    wait_for_windows(&ui, 1);
+    hears_only(&lower, &[]);
+    release(&ui, place());
+    hears(&lower, &[Heard::Enter(PLACE.0, PLACE.1)]);
+}
+
+pub fn window_that_opens_while_a_button_is_down() {
+    let compositor = Compositor::new().unwrap();
+    let (first, ui) = entered(&compositor);
+    ui.set_apart(0.0);
+    press(&ui);
+    hears(&first, &[Heard::Button(true)]);
+    let motions = count_mouse_motions();
+    let second = Client::start(&compositor);
+    wait_for_windows(&ui, 2);
+    hears_only(&second, &[]);
+    hears_only(&first, &[]);
+    assert_eq!(motions.get(), 0);
+    // Slint looks again by itself.
+    release(&ui, place());
+    hears(&second, &[Heard::Enter(PLACE.0, PLACE.1)]);
+}
+
+pub fn window_that_opens_during_a_drag() {
+    let compositor = Compositor::new().unwrap();
+    let (first, ui) = entered(&compositor);
+    ui.set_apart(0.0);
+    *first.grab.lock().unwrap() = Some(Grab::Drag);
+    press(&ui);
+    wait("the drag", || ui.global::<WaylandCompositor>().get_drag_active());
+    run_event_loop_for(LONG);
+    let motions = count_mouse_motions();
+    let _second = Client::start(&compositor);
+    wait_for_windows(&ui, 2);
+    run_event_loop_for(LONG);
+    assert_eq!(motions.get(), 0);
+}
+
+/// The item of a new row is made for the next frame, unless Slint handles something before: that has
+/// to find it although nothing was rendered.
+pub fn window_that_opens_without_a_frame() {
+    let compositor = Compositor::new().unwrap();
+    let first = Client::start(&compositor);
+    let (ui, window) = rendering_window(&compositor);
+    window.render();
+    ui.set_apart(0.0);
+    move_to(&ui, place());
+    hears(&first, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    let second = Client::start(&compositor);
+    wait_for_windows(&ui, 2);
+    hears(&second, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    hears_only(&first, &[Heard::Leave]);
+    // Nor does the frame change anything.
+    window.render();
+    hears_only(&second, &[]);
+}
+
+/// Where the mouse went after it left the windows is not known, so nothing is made up there.
+pub fn pointer_that_left_is_not_looked_for() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    move_to(&ui, super::NOWHERE);
+    hears(&upper, &[Heard::Leave]);
+    let motions = count_mouse_motions();
+    upper.close.store(true, SeqCst);
+    wait_for_windows(&ui, 1);
+    hears_only(&lower, &[]);
+    assert_eq!(motions.get(), 0);
+}
+
+/// Once nothing is under the pointer it can move without anybody hearing of it, so a window that opens
+/// later, where it was, is not told.
+pub fn last_window_that_closes_leaves_nothing_to_look_for() {
+    let compositor = Compositor::new().unwrap();
+    let (first, ui) = entered(&compositor);
+    ui.set_apart(0.0);
+    first.close.store(true, SeqCst);
+    wait_for_windows(&ui, 0);
+    run_event_loop_for(LONG);
+    let motions = count_mouse_motions();
+    let second = Client::start(&compositor);
+    wait_for_windows(&ui, 1);
+    hears_only(&second, &[]);
+    assert_eq!(motions.get(), 0);
 }
 
 /// A window that changes under a finger, or just before it is lifted, has no mouse made up. For

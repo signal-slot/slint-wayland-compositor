@@ -1,6 +1,7 @@
 //! Tells clients where the pointer is when windows change under it while it does not move.
 //!
-//! Slint reports the pointer when it moves, not when an item moves or gets another size below it.
+//! Slint reports the pointer when it moves, not when an item moves or gets another size below it, nor
+//! when one appears there or goes.
 //! A client then goes on with the last position it was told, in a window that is elsewhere by now:
 //! it shows the cursor of a border the pointer is not on anymore, or a tooltip of something it
 //! has left. Slint therefore gets another motion to where the pointer already is, as for the
@@ -9,7 +10,8 @@
 //!
 //! What that leads to is told to the clients, unless it is what they know already. If the pointer
 //! is not on any toplevel anymore, that is all: it may move from there on without anybody hearing
-//! of it, so nothing is known about it until it is on one again.
+//! of it, so nothing is known about it until it is on one again. For the same reason, where it was on
+//! a toplevel that is gone is only good for one look.
 //!
 //! A finger does not rest: it is down, or it is gone, and Slint tells so at once. Nothing is made up
 //! for one, as that would be the motion of a mouse, see `CursorNudge`.
@@ -37,12 +39,15 @@ pub(crate) struct RestingPointer {
     timer: slint::Timer,
     /// How often the timer has found that a client has not answered.
     waits: Cell<u32>,
+    /// Where in the window the pointer was on a toplevel that was put away since, until it was looked
+    /// for there. The item goes as well, and then tells that the pointer has left.
+    left_behind: Cell<Option<(f32, f32)>>,
     /// Slint handles the motion that is made up.
     looking: Cell<bool>,
 }
 
 impl RestingPointer {
-    /// A window has another place or size.
+    /// A window has another place or size, appeared or is gone.
     pub fn look_later<C>(self: &Rc<Self>, nudge: &Rc<CursorNudge>, inner: &Weak<Inner>, component: &slint::Weak<C>)
     where
         C: slint::ComponentHandle + 'static,
@@ -50,7 +55,13 @@ impl RestingPointer {
     {
         // Also after `MAX_TOLD` times: only looking tells whether another window is there by now,
         // which is to hear of the pointer. `State::move_pointer()` keeps it from the one that knows.
-        if nudge.pointer.get().is_none() {
+        if let (Some((id, position)), Some(inner)) = (nudge.pointer.get(), inner.upgrade()) {
+            if inner.core.borrow().state.is_put_away(id) {
+                self.left_behind.set(Some(position));
+                nudge.pointer.set(None);
+            }
+        }
+        if nudge.pointer.get().is_none() && self.left_behind.get().is_none() {
             return;
         }
         self.waits.set(0);
@@ -71,8 +82,8 @@ impl RestingPointer {
         C: slint::ComponentHandle,
         for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
     {
-        let position = nudge.position_in(&inner, component);
-        if let Some((id, _)) = position {
+        let on_toplevel = nudge.position_in(&inner, component);
+        if let Some((id, _)) = on_toplevel {
             let waits = self.waits.get();
             if waits < MAX_WAITS && inner.core.borrow().state.is_changing(id) {
                 self.waits.set(waits + 1);
@@ -81,9 +92,16 @@ impl RestingPointer {
         }
         // Before the motion, which can lead to the next change.
         self.timer.stop();
+        // The user still holds a button that went down in a window that is gone. Nobody has that press,
+        // so Slint does not report the pointer with the release: that is when to look.
+        if inner.core.borrow().state.button_outlives_window {
+            return;
+        }
+        let left_behind = self.left_behind.take().filter(|_| nudge.is_mouse_in(&inner, component));
+        let position = on_toplevel.map(|(_, position)| position).or(left_behind);
         // While a button is down, the pointer belongs to what got the press. Slint reports it
         // again by itself with the release.
-        let Some((_, (x, y))) = position.filter(|_| inner.core.borrow().state.is_pointer_free()) else { return };
+        let Some((x, y)) = position.filter(|_| inner.core.borrow().state.is_pointer_free()) else { return };
         // The UI may drop the compositor while it handles the motion.
         drop(inner);
 
@@ -102,6 +120,7 @@ impl RestingPointer {
     /// What `WaylandCompositor.pointer-moved` does.
     pub fn pointer_moved(&self, nudge: &CursorNudge, compositor: &Compositor, id: u32, x: f32, y: f32) {
         if !self.looking.get() {
+            self.left_behind.set(None);
             nudge.pointer_moved(compositor, id, x, y);
         } else if x.is_finite() && y.is_finite() {
             compositor.inner.with(|_, state| state.pointer_rests(id, x, y));

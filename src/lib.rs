@@ -506,7 +506,7 @@ struct Inner {
     delivered: std::cell::Cell<bool>,
     /// Makes the window the compositor is bound to render again.
     redraw: RefCell<Option<Box<dyn Fn()>>>,
-    /// Called when a toplevel has another place or size, see `resting_pointer`.
+    /// Called when a toplevel has another place or size, appears or goes, see `resting_pointer`.
     window_changed: RefCell<Option<Box<dyn Fn()>>>,
     socket_name: String,
     socket: ListeningSocket,
@@ -1479,13 +1479,14 @@ impl Compositor {
     ///
     /// Slint reports no motion when a window opens, closes, moves or gets another size under a
     /// mouse that rests. Unless a button is down, report the position again then, for what is
-    /// there now, or call [`Compositor::pointer_leave`] if no toplevel is. `bind()` does so for
-    /// a window that moves or gets another size while the pointer is on a toplevel.
+    /// there now, or call [`Compositor::pointer_leave`] if no toplevel is. `bind()` does so by
+    /// itself if the pointer was on a toplevel before the change.
     pub fn pointer_motion(&self, id: u32, x: f32, y: f32) {
         // A position that is not a number is no position.
         if x.is_finite() && y.is_finite() {
             self.inner.with(|_, state| {
                 state.told_at_rest = 0;
+                state.button_outlives_window = false;
                 state.pointer_motion(id, x, y);
             });
         }
@@ -1509,6 +1510,8 @@ impl Compositor {
     pub fn pointer_button(&self, button: u32, pressed: bool) {
         self.inner.with(|_, state| {
             state.catch_up_with_pointer();
+            // The pointer was not looked for until now, see `resting_pointer`.
+            state.window_changed |= std::mem::take(&mut state.button_outlives_window);
             state.pointer_button(button, pressed);
         });
     }
@@ -1819,16 +1822,23 @@ impl CursorNudge {
         C: slint::ComponentHandle,
         for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
     {
-        // The callbacks of a component that was bound before keep this alive.
-        if !std::ptr::eq(inner.bound_window.get(), component.window()) {
-            return None;
-        }
-        if component.global::<ui::WaylandCompositor>().get_pointer_is_finger() {
+        if !self.is_mouse_in(inner, component) {
             return None;
         }
         // Not during a move or a resize, which take the pointer from the client.
         let on_item = inner.core.borrow().state.pointer_on_item();
         self.pointer.get().filter(|(id, _)| on_item.map(|(on, _)| on) == Some(*id))
+    }
+
+    /// Whether this is the window the compositor is bound to and the pointer is no finger.
+    fn is_mouse_in<C>(&self, inner: &Inner, component: &C) -> bool
+    where
+        C: slint::ComponentHandle,
+        for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
+    {
+        // The callbacks of a component that was bound before keep this alive.
+        std::ptr::eq(inner.bound_window.get(), component.window())
+            && !component.global::<ui::WaylandCompositor>().get_pointer_is_finger()
     }
 
     /// Runs `motion`, and keeps what it reports for the toplevel from its client. That ends
