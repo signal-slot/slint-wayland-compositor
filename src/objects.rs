@@ -11,7 +11,8 @@
 //!
 //! Surfaces are counted by `State::new_surface()` and `crate::requests`. The other interfaces
 //! are dispatched by hand below, which is what `delegate_seat!` and `delegate_output!` stand
-//! for, without xdg-output, for which there is no global.
+//! for. What `delegate_output!` has for xdg-output is in [`xdg_output`], which counts its objects
+//! as well.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -30,6 +31,9 @@ use smithay::wayland::seat::{KeyboardUserData, PointerUserData, SeatGlobalData, 
 
 use crate::limits::{count_sent_descriptor, end_client_of, identify, MAX_LISTED_OBJECTS, MAX_ROLES};
 use crate::state::{ClientState, State};
+
+#[path = "xdg_output.rs"]
+pub mod xdg_output;
 
 /// How many objects in smithay's lists a client has.
 #[derive(Default)]
