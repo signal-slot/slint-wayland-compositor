@@ -216,6 +216,8 @@ export component Keyboard inherits Rectangle {
 
     // The toplevel that keys go to, zero if there is none.
     in property <int> active-toplevel;
+    // How high its client draws that.
+    in property <length> active-height;
     // Whether there is a menu, or another popup, of any window.
     in property <bool> popup-open;
     // There is a window to type into, so there can be a keyboard: the moment for a control that
@@ -255,9 +257,55 @@ export component Keyboard inherits Rectangle {
     property <bool> dismissed;
     changed told => {
         if root.told {
-            root.dismissed = false;
+            root.dismissed = root.put-away-over-list && root.toplevel == WaylandCompositor.text-input-toplevel;
+            root.see-to-dismissed();
         }
         root.called-over-list = false;
+    }
+    // What was typed opened a popup that took the keys, like the list of names that go with it in a
+    // file dialog of Qt, and there is no text field while it is open. Typing goes on with keys then:
+    // without the keyboard, the next tap would be one on whatever is behind it.
+    //
+    // The list comes and goes with what is typed, so nothing else changes: neither the page and the number
+    // of rows, or the next tap would hit another key, nor the place of the window. See `keeps-form`.
+    property <bool> typed-popup: root.popup-open && !root.told && root.typed-last && root.toplevel != 0 && root.toplevel == root.active-toplevel;
+    property <bool> called-for-popup;
+    property <bool> keeps-form: root.called-for-popup && !root.by-keys-shown;
+    // Keys are sent, and the keyboard is the one for that, to which the windows adapt.
+    out property <bool> by-keys-only: root.by-keys && !root.keeps-form;
+    // The user pressed a key here, and nothing in a window since. Not Return: what that opens is asked for,
+    // like what a press opens. While the popup is there, neither changes anything: a finger may use the list.
+    property <bool> typed-last;
+    changed typed-popup => {
+        if root.typed-popup && root.shown && root.called-for == 0 {
+            root.called-for = root.active-toplevel;
+            root.called-for-popup = true;
+        } else if !root.typed-popup && root.called-for-popup {
+            root.called-for = 0;
+            root.called-for-popup = false;
+        }
+    }
+    // Put away while such a list was open: the text field it belongs to is told anew when it closes, and is
+    // known by the row of its cursor, which can come some time after the text field. A window that fills the
+    // area gets higher without the keyboard: the row then keeps its distance from the top or the bottom.
+    property <bool> put-away-over-list;
+    property <length> put-away-row;
+    property <length> put-away-height;
+    pure function is-put-away-row(row: length) -> bool {
+        return row == root.put-away-row || abs(row - root.put-away-row - (root.active-height - root.put-away-height)) < 2px;
+    }
+    function see-to-dismissed() {
+        if root.put-away-over-list && root.told && root.knows-cursor() {
+            root.dismissed = root.dismissed && root.is-put-away-row(WaylandCompositor.text-input-y);
+            root.put-away-over-list = false;
+        }
+    }
+    Timer {
+        interval: 400ms;
+        running: root.put-away-over-list && !root.popup-open;
+        triggered => {
+            root.put-away-over-list = false;
+        }
     }
     changed text-field => {
         if root.text-field {
@@ -284,7 +332,7 @@ export component Keyboard inherits Rectangle {
     // The keys are there for the active window, which may take the place of the tabs for that. A terminal
     // tells of no text field while it has a menu open: that menu is not to move, so this lasts as long as
     // it, and for the moment until the keyboard is back.
-    property <bool> keys-there: root.by-keys && (root.shown || root.making-room);
+    property <bool> keys-there: root.by-keys-only && (root.shown || root.making-room);
     property <bool> keys-were-there;
     out property <bool> keeps-low: root.keys-there || (root.keys-were-there && root.toplevel == root.active-toplevel);
     changed keys-there => {
@@ -303,6 +351,9 @@ export component Keyboard inherits Rectangle {
     function put-away-now() {
         root.keys-were-there = false;
         root.let-go();
+        root.put-away-over-list = root.called-for-popup;
+        root.put-away-row = root.cursor-row;
+        root.put-away-height = root.active-height;
         root.dismissed = root.told;
         root.called-for = 0;
         root.put-away-by-user = true;
@@ -312,6 +363,7 @@ export component Keyboard inherits Rectangle {
         root.window-pressed-last = false;
         root.making-room = false;
         root.dismissed = false;
+        root.put-away-over-list = false;
         if !root.text-field && !root.terminal {
             root.called-for = root.active-toplevel;
             root.called-over-list = root.told;
@@ -347,11 +399,19 @@ export component Keyboard inherits Rectangle {
     changed text-input-y => {
         root.follow-cursor();
     }
+    // Nothing is known about the cursor for a moment after a client has gone from one text field to
+    // another with text-input-v1, for instance.
+    pure function knows-cursor() -> bool {
+        return WaylandCompositor.text-input-x != 0 || WaylandCompositor.text-input-y != 0 || WaylandCompositor.text-input-width != 0 || WaylandCompositor.text-input-height != 0;
+    }
     function follow-cursor() {
-        // Nothing is known about the cursor, as for a moment after a client has gone from one text
-        // field to another with text-input-v1. That is no place it moved to.
-        if WaylandCompositor.text-input-x == 0 && WaylandCompositor.text-input-y == 0 && WaylandCompositor.text-input-width == 0 && WaylandCompositor.text-input-height == 0 {
+        // That is no place it moved to.
+        if !root.knows-cursor() {
             return;
+        }
+        // Not before it is known that there is a text field again: both can come in either order.
+        if root.dismissed {
+            root.see-to-dismissed();
         }
         // Both change at once.
         if root.cursor-x != WaylandCompositor.text-input-x || root.cursor-y != WaylandCompositor.text-input-y {
@@ -367,6 +427,7 @@ export component Keyboard inherits Rectangle {
     public function window-pressed(toplevel: int) {
         Fingers.forget();
         root.window-pressed-last = true;
+        root.typed-last = root.typed-last && root.popup-open;
         if root.put-away && toplevel == root.toplevel {
             root.follow-cursor();
             root.cursor-moves = 0;
@@ -428,7 +489,9 @@ export component Keyboard inherits Rectangle {
         if !root.wanted {
             return;
         }
-        root.by-keys-shown = root.by-keys;
+        if !root.keeps-form {
+            root.by-keys-shown = root.by-keys;
+        }
         let toplevel = root.by-keys && !root.terminal ? root.called-for : WaylandCompositor.text-input-toplevel;
         if root.toplevel != toplevel {
             root.let-go();
@@ -438,7 +501,7 @@ export component Keyboard inherits Rectangle {
             root.control = false;
         }
         let purpose = root.by-keys ? "normal" : WaylandCompositor.text-input-purpose;
-        if root.purpose != purpose {
+        if root.purpose != purpose && !root.keeps-form {
             root.purpose = purpose;
             root.start();
         }
@@ -450,15 +513,15 @@ export component Keyboard inherits Rectangle {
         root.page = root.purpose == "digits" || root.purpose == "number" || root.purpose == "phone" || root.purpose == "pin" || root.purpose == "date" || root.purpose == "time" || root.purpose == "datetime" ? "digits" : "letters";
     }
     changed wanted => {
-        root.let-go();
+        root.let-go-for-change();
         root.follow();
     }
     // Also when another window becomes the active one.
     changed by-keys => {
-        root.let-go();
+        root.let-go-for-change();
         root.control = false;
         // What sends keys has Ctrl and the arrows on every page with letters.
-        if root.by-keys && root.page == "edit" {
+        if root.by-keys-only && root.page == "edit" {
             root.show-page("letters");
         }
         // It can begin with the menu that room was just made for.
@@ -485,12 +548,13 @@ export component Keyboard inherits Rectangle {
         }
     }
 
-    // A character with variants, from when its key is pressed in a text field until the finger is
-    // lifted or slides off the key: only then is it known which of them is meant. Slint tells that the
+    // A character with variants, from when its key is pressed in a text field or a terminal until the
+    // finger is lifted or slides off the key: only then is it known which of them is meant. Slint tells that the
     // first finger is lifted before it tells about the key of a second one, so letters stay in order.
     //
-    // Not for what sends keys: a client gets a character only if its keymap has a key for it, which
+    // Not where only keys are sent: a client gets a character only if its keymap has a key for it, which
     // nothing here can know. The usual one has none for any of these.
+    property <bool> takes-text: root.text-field || (root.terminal && !root.control);
     property <string> waiting;
     property <Variants> variants;
     // The finger was held, and what it chooses from is shown above the key.
@@ -501,7 +565,7 @@ export component Keyboard inherits Rectangle {
     property <length> waiting-y;
     Timer {
         interval: 500ms;
-        running: root.waiting != "" && !root.choosing;
+        running: root.waiting != "" && !root.choosing && root.takes-text;
         triggered => {
             root.chosen = root.variants.at;
             root.choosing = true;
@@ -510,8 +574,9 @@ export component Keyboard inherits Rectangle {
     function type-character(character: string, x: length, y: length) {
         root.type-waiting();
         let variants = Accents.of(character);
-        if root.text-field && variants.characters.length > 1 {
+        if root.takes-text && variants.characters.length > 1 {
             root.window-pressed-last = false;
+            root.typed-last = true;
             root.variants = variants;
             root.waiting-x = x - root.absolute-position.x;
             root.waiting-y = y - root.absolute-position.y;
@@ -555,7 +620,8 @@ export component Keyboard inherits Rectangle {
 
     function type(text: string) {
         root.window-pressed-last = false;
-        if root.text-field || (root.terminal && !root.control) {
+        root.typed-last = true;
+        if root.takes-text {
             // Also what the keymap has no key for.
             WaylandCompositor.commit-text(text);
         } else {
@@ -569,6 +635,7 @@ export component Keyboard inherits Rectangle {
     // them know these keys.
     function press(key: string) {
         root.window-pressed-last = false;
+        root.typed-last = root.popup-open ? root.typed-last : key != Key.Return;
         if root.wanted {
             // A capital says nothing with Ctrl: the client goes by the Shift that is down.
             let with-shift = root.control && root.shift && root.page == "letters" && key != key.to-lowercase();
@@ -606,6 +673,7 @@ export component Keyboard inherits Rectangle {
     function hold(key: string) {
         root.let-go();
         root.window-pressed-last = false;
+        root.typed-last = true;
         if root.control {
             // Ctrl is for one key press, not for as many as the client makes of it.
             root.press(key);
@@ -618,6 +686,20 @@ export component Keyboard inherits Rectangle {
     // Also of a character that waits: what it was meant for is gone.
     function let-go() {
         root.forget-waiting();
+        root.release-held();
+    }
+    // The text field or terminal is gone, or there is one. If what was typed before opens a list that takes the
+    // keys, a character that waits is for that, as it is: there are no variants for keys. The list can be there
+    // only some time after the text field went. Until then the character is kept, and typed into nothing.
+    function let-go-for-change() {
+        if root.called-for-popup || (!root.wanted && root.typed-last && root.toplevel == root.active-toplevel) {
+            root.choosing = false;
+            root.release-held();
+        } else {
+            root.let-go();
+        }
+    }
+    function release-held() {
         if root.held != "" {
             WaylandCompositor.key(root.held, false);
             root.held = "";

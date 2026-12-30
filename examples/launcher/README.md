@@ -77,6 +77,10 @@ comes back by itself with the next text field, be it because the client says so 
 tap moves the text cursor. Opening a popup, like the list of a combo box, does not bring it back,
 although Qt then tells of a text field in the popup, and neither does closing the list.
 
+A list that opens for what was typed, like the names in a file dialog of Qt, can take the text field away
+until it closes. The keyboard then stays as it is, but what it types arrives as keys, so characters the
+keymap has no key for, like €, type nothing meanwhile. Hide counts for the text field as well.
+
 The list of a Qt combo box is not taken for a text field: the keyboard goes while it is open, or does
 not come, so as not to cover it, and is back after it unless it was put away. The Keyboard button calls
 up the keyboard that sends keys over such a list. The list is told by the text cursor Qt reports, which
@@ -98,11 +102,11 @@ On a low screen in full screen mode the window covers the tabs while keys are ty
 like a terminal to have its prompt above the keyboard. Hide brings the tabs back.
 
 Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the
-other keys, and an arrow or Backspace after Ctrl, type once. In a text field, holding a letter offers
-its accents: after half a second they are shown above the key, and the finger slides sideways to one and
+other keys, and an arrow or Backspace after Ctrl, type once. In a text field or a terminal, holding a letter
+offers its accents: after half a second they are shown above the key, and the finger slides sideways to one and
 lifts (`?` and `!` offer `¿` and `¡`). Without sliding it types the plain letter. Keys that offer
-something this way therefore type when the finger is lifted, not when it lands. The keyboard that sends
-keys offers none.
+something this way therefore type when the finger is lifted, not when it lands. Where only keys
+are sent there are none.
 
 To its clients a finger is the left button of a mouse, with which most programs neither scroll nor open
 a context menu. Two keys at the bottom left change that. While Scroll is on, a drag over a window
