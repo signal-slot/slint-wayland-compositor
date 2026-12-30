@@ -1968,8 +1968,7 @@ impl Compositor {
             let (size, scale) = (window.size(), window.scale_factor());
             if size.width > 0 && size.height > 0 && scale > 0.0 {
                 let logical = size.to_logical(scale);
-                state.set_output_size(logical.width.round() as i32, logical.height.round() as i32);
-                state.set_output_scale(scale as f64);
+                state.set_output(logical.width.round() as i32, logical.height.round() as i32, scale as f64);
             }
         });
         self.inner.with(|_, state| follow_window(state));

@@ -163,3 +163,27 @@ pub fn keeps_the_order_the_windows_appeared_in() {
     fixture.wait("the window to be back", || titles(&ui).len() == 2);
     bind(&fixture.compositor, &ui, &["early", "late"]);
 }
+
+/// The size and the scale of a window change together when its host changes the scale. Clients
+/// are never told the new size along with the old scale.
+pub fn scale_and_size_are_told_together() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 50, 50, RED);
+    let ui = component(300, 200);
+    bind(&fixture.compositor, &ui, &["one"]);
+    let outputs = || client.log(|log| (log.output_sizes.clone(), log.output_scale));
+    fixture.wait("the size of the window", || outputs().0.last() == Some(&(300, 200)));
+
+    let told = outputs().0.len();
+    ui.window().dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+    fixture.wait("the new scale", || outputs().1 == 2);
+    fixture.settle();
+    // In pixels, which are as many as before.
+    assert!(outputs().0[told..].iter().all(|size| *size == (300, 200)), "{:?}", &outputs().0[told..]);
+
+    // The bounds of a window are in logical pixels, of which there are half as many.
+    fixture.compositor.resize(toplevel.id, 120.0, 80.0);
+    fixture.wait("the bounds of the new size", || {
+        client.log(|log| log.bounds.last().is_some_and(|&(_, width, height)| (width, height) == (150, 100)))
+    });
+}
