@@ -13,6 +13,10 @@ numbers in Slint and wayland-rs are of 1.19.0 and 0.3.17 unless another is named
 Entries 10 to 14 were added later the same day, with the same Slint and rustc. For them "master" is
 `8f3b324291` (2026-12-29).
 
+Entry 15, the one of smithay, was added on 2026-12-30, with the same rustc and Linux. Its program ran
+with smithay 0.7.0 and the same Wayland crates, and with the `master` of smithay that it names. Line
+numbers in smithay are of 0.7.0 unless another is named.
+
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
 Their entries here have facts and programs only: **write the text yourself**, and do not paste what
@@ -26,11 +30,12 @@ of an earlier task, and a wayland-backend fault with incomplete messages. Older 
 (commit `f18744b`) also name two points for Slint, which were not run for this file (generated code
 ignores a renamed dependency; "Cannot find requested import" does not mention a missing direct
 dependency), and [slint#15233](https://github.com/slint-ui/slint/issues/15233), the late cursor, still
-open. None of the faults named for this file is one of smithay's.
+open. Of smithay's faults only the one of entry 15 is here; the drafts of `releasing.md` are about
+others.
 
 | # | Project | Fault | Importance for this crate |
 |---|---|---|---|
-| 1 | wayland-rs (cause in rustix) | Panic over a client of another PID namespace | **high** |
+| 1 | wayland-rs (cause in rustix) | Panic over a client of another PID namespace | **high** (worked around here) |
 | 2 | Slint | Panic when `init` removes rows of the model | medium to high |
 | 3 | Slint | A cancelled touch press is pressed again and can click | medium (touch) |
 | 4 | Slint | With two buttons down, the second release can be lost | medium |
@@ -44,6 +49,7 @@ open. None of the faults named for this file is one of smithay's.
 | 12 | Slint | Qt backend: one notch of the wheel is 120, with winit 60 | low (Qt backend) |
 | 13 | Slint | Qt backend: `Window` tells a logical size and scale 1 | low (Qt backend) |
 | 14 | Slint | Qt backend: a `FocusScope` does not get letters composed with dead keys | low (Qt backend) |
+| 15 | smithay | A client with many surfaces leaves slowly, more so when others have many | low to medium (partly worked around) |
 
 ## 1. wayland-rs: panic over a client of another PID namespace
 
@@ -107,13 +113,14 @@ open. No wayland-rs issue or pull request was found (searched on 2026-12-28).
 **Hint for a fix.** Reading `SO_PEERCRED` with `libc` instead of rustix worked when an earlier task
 tried it.
 
-**This crate.** Affected at commit `316e111`: `src/state.rs` calls `get_credentials()` for every new
-toplevel of a client it did not start as an input method. The crate itself was not run in this set-up.
-The planned fix (item `pid-namespace`) is to read the credentials with `libc`; catching the panic is
-not one.
+**This crate.** Worked around since commit `a90477c` (item `pid-namespace`): `pid_of_peer()` in
+`src/state.rs` reads `SO_PEERCRED` with `libc` when a client is added, and the crate does not call
+`get_credentials()`. A process id that is not known is zero. `tests/protocol/pid_namespace.rs` tests
+it; not run again for this file.
 
-**Importance: high.** One ordinary client ends the compositor and all its clients, if the compositor
-runs in a container or sandbox and the client outside of it.
+**Importance: high** for a compositor that asks for credentials, this crate no longer among them. One
+ordinary client ends the compositor and all its clients, if the compositor runs in a container or
+sandbox and the client outside of it.
 
 ## 2. Slint: repeater panics when `init` removes a row of its model
 
@@ -611,8 +618,8 @@ run).
 different fault.
 
 **This crate.** It cannot fix this. An earlier task looked at what else makes leaving slow (item
-`leave-cost`) and changed nothing: it found most of it in smithay and in this crate, not in
-wayland-backend. A change to this crate is planned (item `surface-lists`).
+`leave-cost`) and found most of it in smithay and in this crate, not in wayland-backend. The part for
+surfaces in smithay is entry 15, which has what the crate does about it (item `surface-lists`).
 
 **Importance: low to medium.** It takes a hostile client, and it delays the others without ending
 anything.
@@ -1332,3 +1339,194 @@ on several backends.
 `e` without the accent (seen by an earlier task with `examples/minimal`, not run again).
 
 **Importance: low.** Only with the Qt backend; accented letters are lost there.
+
+## 15. smithay: a client with many surfaces leaves slowly, more so when others have many
+
+**Versions.** smithay 0.7.0, with either implementation of wayland-server. `master` at `0bb29c0e67`
+(2026-12-29) does the same (read, and the program run).
+
+**What happens.** `CompositorState` keeps the surfaces of all clients in one `Vec`. When a
+`wl_surface` is destroyed, `src/wayland/compositor/handlers.rs:359` (`master` 372) goes through all of
+it: `surfaces.retain(|s| s.id() != surface.id())`. A client that leaves with n surfaces costs n times
+the surfaces of all clients, and nothing else is dispatched meanwhile. As far as the source shows,
+the list is used for nothing else: the field is private, and only `handlers.rs` adds to it (line 87)
+and removes from it.
+
+The dispatch in which a client with 4000 surfaces goes, release build, best of 5 (virtual machine,
+8 cores; the other clients have 4000 surfaces each):
+
+| Other clients | 0 | 1 | 3 |
+|---|---|---|---|
+| wayland-backend's own | 8.5 ms | 13 ms | 25 ms |
+| `system` (libwayland 1.22) | 145 ms | 442 ms | 1.0 s |
+
+**Expected.** The time to leave grows with what the client has, not with what other clients hold.
+
+**Program** (`smithay` with `default-features = false` and the feature `wayland_frontend`,
+`wayland-server`, `wayland-client`, and a feature `system = ["wayland-server/system"]`; build with
+`--release`):
+
+```rust
+//! Times the dispatch in which a smithay compositor lets go of a client with SURFACES surfaces that
+//! has closed its connection, while a number of other clients have as many.
+use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use wayland_client::protocol::{wl_compositor, wl_registry, wl_surface};
+use wayland_server::backend::ClientData;
+use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{Client, Display};
+
+const SURFACES: usize = 4000;
+
+struct Server {
+    compositor: CompositorState,
+    destroyed: usize,
+}
+
+#[derive(Default)]
+struct PerClient(CompositorClientState);
+impl ClientData for PerClient {}
+
+impl CompositorHandler for Server {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<PerClient>().unwrap().0
+    }
+    fn commit(&mut self, _: &WlSurface) {}
+    fn destroyed(&mut self, _: &WlSurface) {
+        self.destroyed += 1;
+    }
+}
+smithay::delegate_compositor!(Server);
+
+struct App;
+macro_rules! ignore {
+    ($($t:ty),*) => {$(
+        impl wayland_client::Dispatch<$t, ()> for App {
+            fn event(_: &mut Self, _: &$t, _: <$t as wayland_client::Proxy>::Event, _: &(),
+                     _: &wayland_client::Connection, _: &wayland_client::QueueHandle<Self>) {}
+        }
+    )*};
+}
+ignore!(wl_registry::WlRegistry, wl_compositor::WlCompositor, wl_surface::WlSurface);
+
+/// Connects a client that makes SURFACES surfaces on another thread, serves it until it is done
+/// and hands its connection back.
+fn client(display: &mut Display<Server>, server: &mut Server) -> wayland_client::Connection {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    display.handle().insert_client(theirs, Arc::new(PerClient::default())).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    let thread = std::thread::spawn(move || {
+        let connection = wayland_client::Connection::from_socket(ours).unwrap();
+        let mut queue = connection.new_event_queue::<App>();
+        let qh = queue.handle();
+        let registry = connection.display().get_registry(&qh, ());
+        // wl_compositor is the first of the two globals: name 1.
+        let compositor: wl_compositor::WlCompositor = registry.bind(1, 1, &qh, ());
+        for i in 0..SURFACES {
+            compositor.create_surface(&qh, ());
+            if i % 100 == 99 {
+                queue.roundtrip(&mut App).unwrap();
+            }
+        }
+        queue.roundtrip(&mut App).unwrap();
+        flag.store(true, Ordering::SeqCst);
+        connection
+    });
+    while !done.load(Ordering::SeqCst) {
+        display.dispatch_clients(server).unwrap();
+        display.flush_clients().unwrap();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    thread.join().unwrap()
+}
+
+fn time_to_leave(others: usize) -> Duration {
+    let mut display = Display::<Server>::new().unwrap();
+    let compositor = CompositorState::new::<Server>(&display.handle());
+    let mut server = Server { compositor, destroyed: 0 };
+
+    let others: Vec<_> = (0..others).map(|_| client(&mut display, &mut server)).collect();
+    let leaving = client(&mut display, &mut server);
+    assert_eq!(server.destroyed, 0);
+
+    drop(leaving);
+    let start = Instant::now();
+    display.dispatch_clients(&mut server).unwrap();
+    let took = start.elapsed();
+    assert_eq!(server.destroyed, SURFACES, "not all surfaces went in one dispatch");
+    drop(others);
+    took
+}
+
+fn main() {
+    for others in [0, 1, 3] {
+        let mut times: Vec<_> = (0..5).map(|_| time_to_leave(others)).collect();
+        times.sort();
+        println!(
+            "{others} other clients with {SURFACES} surfaces each: {SURFACES} surfaces left in {:.1?} (best of 5), {:.1?} (median)",
+            times[0], times[2]
+        );
+    }
+}
+```
+
+For `master`, the line `smithay::delegate_compositor!(Server);` becomes
+`smithay::delegate_dispatch2!(Server);`.
+
+Its output with smithay 0.7.0, first as it is and then with `--features system`:
+
+```text
+0 other clients with 4000 surfaces each: 4000 surfaces left in 8.5ms (best of 5), 8.6ms (median)
+1 other clients with 4000 surfaces each: 4000 surfaces left in 12.8ms (best of 5), 13.0ms (median)
+3 other clients with 4000 surfaces each: 4000 surfaces left in 25.1ms (best of 5), 26.1ms (median)
+```
+
+```text
+0 other clients with 4000 surfaces each: 4000 surfaces left in 145.4ms (best of 5), 151.8ms (median)
+1 other clients with 4000 surfaces each: 4000 surfaces left in 441.5ms (best of 5), 448.8ms (median)
+3 other clients with 4000 surfaces each: 4000 surfaces left in 1.0s (best of 5), 1.1s (median)
+```
+
+With `master`, best of 5: 9.3, 14 and 25 ms, and with `system` 155 and 451 ms and 1.2 s.
+
+**Measured with a compositor made with this crate**, not with the program above, by an earlier task
+(item `leave-cost`) at commit `3667c2a`, release build, virtual machine with 8 cores, not run again.
+The figures are the longest gap in the event loop when a client with 4000 plain surfaces closes its
+connection. By itself: about 26 ms with wayland-backend's own implementation and 104 ms with
+libwayland-server. In a separate series with 0, 1 and 3 other clients holding 4000 surfaces each:
+29, 45 and 80 ms with the former, 107, 307 and 669 ms with the latter.
+
+**Hint for a fix.** In the same task, with smithay patched to keep the surfaces in a hash set, and
+with `swap_remove` for the two lists named below, the case with libwayland-server and no other
+clients went from 109 to 9 ms.
+
+**Smaller, of the same kind.** `known_toplevels.remove()`
+(`src/wayland/shell/xdg/handlers/surface/toplevel.rs:171`, `master` 190) and `known_popups.remove()`
+(`popup.rs:79` there, `master` 85) move the rest of their lists. `swap_remove` is probably no good
+answer for these two, as a client's objects tend to go in the order they were made, and the search
+for the next one would then go further (inferred, not measured by itself). The program above makes
+no toplevels or popups.
+
+**Known upstream?** No report found in smithay's issues and pull requests (searched by keywords on
+2026-12-30).
+
+**This crate.** Worked around in part since commit `2119b93` (item `surface-lists`): the surfaces are
+spread over 64 `CompositorState`, so over 64 of these lists. `State::use_list_of()` in `src/state.rs`,
+called from `src/requests.rs`, picks one by the protocol id of the surface right before smithay makes
+or destroys it. The comment on `MAX_LISTED_OBJECTS` in `src/limits.rs`, which limits a client to 4096
+surfaces and some other objects together, has its figures (release build, virtual machine): with three
+other clients, 4000 surfaces take 10 ms with wayland-backend's own implementation and 27 ms with
+libwayland-server, where one list took 1.1 s with the latter. A client that makes 63 other objects
+between any two surfaces has them all in one list, and then 4000 take 62 and 265 ms by themselves.
+Nothing is done about the lists of toplevels and popups.
+
+**Importance: low to medium.** It takes thousands of surfaces to notice, and it delays the other
+clients without ending anything. With the workaround, mostly a client that spaces its ids on purpose
+still gets a long stall.
