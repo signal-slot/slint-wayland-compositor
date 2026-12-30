@@ -901,6 +901,8 @@ struct Before {
     pointer: Option<(i32, f32, f32)>,
     /// A window was moved or resized, which a second finger ends.
     in_hand: bool,
+    /// The one that was moved.
+    moving: Option<i32>,
 }
 
 /// A window on the testing backend, and the hands of the user.
@@ -1035,6 +1037,7 @@ impl Fixture {
                 pressed: world.pressed,
                 pointer: world.pointer,
                 in_hand: world.in_hand(),
+                moving: world.windows.iter().find(|window| window.moving).map(|window| window.id),
             }
         };
         let calls_before = self.world.borrow().calls.len();
@@ -1139,7 +1142,31 @@ impl Fixture {
                 }
                 let grabbed = world.grab.take().is_some();
                 world.grab_cancelled = false;
-                if grabbed {
+                // The window follows once more. If that takes it from under the pointer, its item lets
+                // go of the buttons that are left, which ends the move.
+                let others = before.buttons.iter().any(|down| *down != button);
+                let moved = before
+                    .moving
+                    .filter(|id| grabbed && others && target == Target::Item(*id) && world.target_at(at) == target);
+                let left = moved.filter(|id| {
+                    // The model has ended the move if the item has let go already.
+                    let moving = std::mem::replace(&mut world.window_mut(*id).unwrap().moving, true);
+                    world.motion(*id, at);
+                    world.window_mut(*id).unwrap().moving = moving;
+                    world.target_at(at) != target
+                });
+                if left.is_some() {
+                    if !world.buttons.is_empty() {
+                        world.broken("button", format!("{:?} stay down on a window that moved away", world.buttons));
+                    }
+                    world.hovered = Target::Nothing;
+                    world.expect_no_pointer();
+                } else if grabbed {
+                    if moved.is_some()
+                        && told.iter().any(|c| matches!(c, Call::PointerButton(b, false) if *b != button))
+                    {
+                        world.broken("button", format!("a button is released with {button} on a window that stays"));
+                    }
                     world.look_anew(at, last);
                 } else {
                     // Without a motion after the release, no item is told where the pointer is.
