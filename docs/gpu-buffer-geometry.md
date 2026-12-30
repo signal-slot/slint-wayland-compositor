@@ -246,6 +246,10 @@ Video in NV12 goes through the same pass. It was added after all of the above, w
   (`GpuPart::or_whole()`), so it has two copies. Crop, transform and the rounding of a source are those of RGB.
 - **Size of the copy.** As that of RGB ([As built](#as-built)): converting costs time for each pixel, and
   Slint would sample a larger copy at the same points.
+- **An enlarged item.** The compositor is not told at which size the UI shows a surface: the item works out
+  its scale for the pointer, but only positions and distances reach Rust. A UI that enlarges a surface with
+  a copy, RGB or NV12, as with `transform-scale`, therefore gets no more detail than the surface's size and
+  the output scale give. Buffers shown without a copy, and those in shared memory, are not affected.
 - **No way around it.** If the pass cannot be made or fails, nothing is shown, as Slint could not show the
   planes. The program is part of what decides whether NV12 is offered at all.
 - **Shared memory** does not take the pass: `src/nv12_shm.rs` converts it on the CPU, with the same matrix
