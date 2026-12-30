@@ -175,6 +175,49 @@ pub fn until_the_next_press_if_nobody_tells_of_the_release() {
     assert_eq!(scene.source.log(|log| log.drag_ends.clone()), ["cancelled"]);
 }
 
+/// The same if the window that goes is the one the drag has moved on to, as with the finger that
+/// drags after a second one came and went: its item would have told of the release. The window of the
+/// press is still there. The next press is in that one, or in a third.
+pub fn until_the_next_press_if_its_target_closes() {
+    for in_third in [true, false] {
+        let scene = Scene::dragging();
+        let Scene { fixture, source, one, target, two } = &scene;
+        let compositor = &fixture.compositor;
+        let (third, three) = fixture.client_with_window("three", 200, 100, RED);
+        compositor.set_item_position(three.id, 600.0, 0.0);
+        compositor.pointer_motion(two.id, 51.0, 60.0);
+        fixture.wait("the motion", || target.log(|log| log.drag.len() == 2));
+        target.run(|state, _| state.close());
+        fixture.wait("the window to go", || fixture.toplevel("two").is_none());
+        fixture.settle();
+        assert!(fixture.drag.borrow().active);
+
+        let (client, window) = if in_third { (&third, &three) } else { (source, one) };
+        let before = client.log(|log| log.pointer.len());
+        compositor.pointer_motion(window.id, 20.0, 30.0);
+        // The client takes what is dragged, so a release now would be a drop.
+        fixture.wait("the drag over the window", || client.log(|log| !log.drag.is_empty()));
+        fixture.settle();
+        compositor.pointer_button(BTN_LEFT, true);
+        fixture.settle();
+        assert!(!fixture.drag.borrow().active);
+        compositor.pointer_button(BTN_LEFT, false);
+        fixture.settle();
+        let click = [
+            PointerEvent::Enter(20.0, 30.0),
+            PointerEvent::Button(BTN_LEFT, true),
+            PointerEvent::Button(BTN_LEFT, false),
+        ];
+        assert_eq!(client.log(|log| log.pointer[before..].to_vec()), click, "in the third: {in_third}");
+        assert_eq!(client.log(|log| log.drag.clone()), ["enter 20 30", "leave"]);
+        assert_eq!(target.log(|log| log.drag.clone()), ["enter 50 60", "motion 51 60", "leave"]);
+        for client in [source, target, &third] {
+            assert!(client.log(|log| log.dropped.is_empty()) && client.is_connected());
+        }
+        assert_eq!(source.log(|log| log.drag_ends.clone()), ["cancelled"]);
+    }
+}
+
 /// Nothing is left to say that such a drag is over, as it has no source that could go.
 pub fn not_without_a_source_when_its_client_disconnects() {
     let scene = Scene::new();

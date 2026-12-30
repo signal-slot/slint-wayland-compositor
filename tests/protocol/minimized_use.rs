@@ -10,6 +10,7 @@ use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
 use crate::client::{Client, PointerEvent};
 use crate::{Fixture, Toplevel, BLUE, BTN_LEFT, KEY_A, RED, STATE_RESIZING};
 
+const BTN_RIGHT: u32 = 0x111;
 const PRESS: PointerEvent = PointerEvent::Button(BTN_LEFT, true);
 const RELEASE: PointerEvent = PointerEvent::Button(BTN_LEFT, false);
 const TYPED: [(u32, bool); 2] = [(KEY_A, true), (KEY_A, false)];
@@ -155,6 +156,49 @@ pub fn ends_a_resize() {
 
 pub fn is_not_scrolled() {
     ends(false, |_| {});
+}
+
+/// The UI minimizes the window for a press in it, and the window closes before the button is up, so
+/// no item tells of the release. `ShellSurfaceItem` tells of the press after its `pressed` callback,
+/// and so for a window that is minimized by then. The next press is one like any other.
+pub fn leaves_no_press_when_it_closes() {
+    for pressed_first in [true, false] {
+        for next in [BTN_LEFT, BTN_RIGHT] {
+            let two = Two::new();
+            let compositor = &two.fixture.compositor;
+            let mut expected = vec![PointerEvent::Enter(10.0, 10.0)];
+            if pressed_first {
+                two.press_on(&two.second, &two.two);
+                expected.push(PRESS);
+                two.hide_second(MinimizedByUi);
+            } else {
+                compositor.pointer_motion(two.two.id, 10.0, 10.0);
+                two.fixture.wait("the pointer", || two.second.log(|log| log.pointer == expected));
+                two.hide_second(MinimizedByUi);
+                compositor.pointer_motion(two.two.id, 10.0, 10.0);
+                compositor.pointer_button(BTN_LEFT, true);
+            }
+            two.fixture
+                .wait("the pointer to leave", || two.second.log(|log| log.pointer.contains(&PointerEvent::Leave)));
+            two.second.run(|state, _| state.close());
+            two.fixture.wait("the window to go", || two.fixture.toplevel("two").is_none());
+            two.fixture.settle();
+
+            compositor.pointer_motion(two.one.id, 20.0, 20.0);
+            compositor.pointer_button(next, true);
+            compositor.pointer_button(next, false);
+            two.fixture.settle();
+            let click =
+                [PointerEvent::Enter(20.0, 20.0), PointerEvent::Button(next, true), PointerEvent::Button(next, false)];
+            let case = format!("pressed first: {pressed_first}, next button: {next:#x}");
+            assert_eq!(two.first.log(|log| log.pointer.clone()), click, "{case}");
+            // See `ends()` for the motion.
+            expected.push(PointerEvent::Leave);
+            let mut told = two.second.log(|log| log.pointer.clone());
+            told.retain(|event| *event != PointerEvent::Motion(10.0, 10.0));
+            assert_eq!(told, expected, "{case}");
+        }
+    }
 }
 
 /// The drag needs the release of the button that went down in the window.
