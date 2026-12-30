@@ -2,8 +2,10 @@
 //!
 //! smithay 0.7.0 has lists of the surfaces, seats, pointers, keyboards, touches and outputs of
 //! all clients, and searches a whole list for each object that is to be removed. When a client
-//! leaves with n of them, that takes n² steps, and nobody else is served meanwhile. Whoever has
-//! far more than a proper client is therefore disconnected, `crate::limits` has the number.
+//! leaves with n of them, that takes n times as many steps as all clients have objects in that list,
+//! and nobody else is served meanwhile. Whoever has far more than a proper client is therefore
+//! disconnected, `crate::limits` has the number. The surfaces are spread over several lists, see
+//! `State::use_list_of()`.
 //!
 //! Toplevels and popups have a number of their own. smithay lists and searches them as well, and so
 //! does `State`, but `crate::xdg_requests` counts them: any number can be made for one surface, or
