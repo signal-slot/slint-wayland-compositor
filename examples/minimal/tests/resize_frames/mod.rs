@@ -354,13 +354,13 @@ fn rendered() -> (Compositor, std::sync::Arc<Shared>, TestWindow, Rc<RenderingWi
 /// Presenting a frame can take longer than the compositor waits for one, and Slint runs its timers
 /// before it renders the next. The commit that is to be in that must not be replaced there.
 pub fn queued_commits_survive_slow_frames() {
-    let (_compositor, client, ui, window) = rendered();
-    let queued = sizes(10);
+    let (_compositor, client, _ui, window) = rendered();
+    let mut queued = sizes(10);
     *client.queue.lock().unwrap() = queued.clone();
-    let mut shown = Vec::new();
+    // What the first frame shows if the client is slower.
+    queued.insert(0, (WIDTH, HEIGHT));
+    let mut shown = vec![(WIDTH, HEIGHT)];
     let deadline = Instant::now() + PATIENCE;
-    let width = || ui.global::<WaylandCompositor>().get_toplevels().row_data(0).unwrap().width as i32;
-    wait("the first commit", || width() > WIDTH);
     while shown.last() != queued.last() {
         assert!(Instant::now() < deadline, "only {shown:?} were shown");
         let frame = window.frame();
@@ -370,8 +370,10 @@ pub fn queued_commits_survive_slow_frames() {
         }
         // As long as it takes to present the frame, nothing else runs.
         std::thread::sleep(Duration::from_millis(120));
-        // What is due by now does, but there is not enough time for another tick of the timer.
-        run_event_loop_for(Duration::ZERO);
+        // What is due by now does, once, as in Slint's event loops before they render. That of the
+        // testing backend looks at the timers again before it quits: on a busy machine the time for
+        // another tick can have passed by then, and the compositor rightly waits no longer.
+        slint::platform::update_timers_and_animations();
     }
     assert_eq!(shown, queued);
 }
