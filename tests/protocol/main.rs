@@ -18,6 +18,7 @@ mod client_size;
 mod commit_cost;
 mod cursor_scale;
 mod damage_limit;
+mod dialog_parent;
 mod drag_escape;
 mod drag_feedback;
 mod drag_goes_on;
@@ -4332,6 +4333,26 @@ const TESTS: &[(&str, fn())] = &[
         "activation_order_activates_nothing_after_a_window_put_aside_closes_without_answering",
         activation_order::activates_nothing_after_a_window_put_aside_closes_without_answering,
     ),
+    ("dialog_parent_follows_a_destroyed_dialog", dialog_parent::follows_a_destroyed_dialog),
+    ("dialog_parent_follows_a_hidden_dialog", dialog_parent::follows_a_hidden_dialog),
+    ("dialog_parent_does_not_follow_a_minimized_dialog", dialog_parent::does_not_follow_a_minimized_dialog),
+    ("dialog_parent_that_is_minimized_stays_so", dialog_parent::that_is_minimized_stays_so),
+    (
+        "dialog_parent_that_went_before_the_dialog_is_passed_over",
+        dialog_parent::that_went_before_the_dialog_is_passed_over,
+    ),
+    ("dialog_parent_of_a_dialog_is_a_dialog", dialog_parent::of_a_dialog_is_a_dialog),
+    (
+        "dialog_parent_that_cannot_be_active_gives_way_to_its_own",
+        dialog_parent::that_cannot_be_active_gives_way_to_its_own,
+    ),
+    (
+        "dialog_parent_that_goes_along_with_the_dialog_gives_way_to_its_own",
+        dialog_parent::that_goes_along_with_the_dialog_gives_way_to_its_own,
+    ),
+    ("dialog_parent_that_is_made_again_counts", dialog_parent::that_is_made_again_counts),
+    ("dialog_parent_in_a_circle_ends_the_search", dialog_parent::in_a_circle_ends_the_search),
+    ("dialog_parent_in_a_plain_circle_is_an_error", dialog_parent::in_a_plain_circle_is_an_error),
     ("activation_timing_menu_opens_after_a_drop", activation_timing::menu_opens_after_a_drop),
     ("activation_timing_next_menu_opens_after_a_press", activation_timing::next_menu_opens_after_a_press),
     ("activation_timing_menu_opens_after_a_press_elsewhere", activation_timing::menu_opens_after_a_press_elsewhere),
