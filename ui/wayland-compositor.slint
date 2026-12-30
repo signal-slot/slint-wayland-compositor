@@ -955,6 +955,14 @@ export component ShellSurfaceItem {
     height: toplevel.height;
     forward-focus: scope;
 
+    // One node for the window in the accessibility tree: its content is the client's and not in
+    // there. Slint tells it as the focused one while the window has the keys.
+    accessible-role: groupbox;
+    accessible-label: toplevel.title != "" ? toplevel.title : toplevel.app-id;
+    accessible-action-default => {
+        root.activate();
+    }
+
     init => {
         root.last-width = root.width;
         root.last-height = root.height;
@@ -1049,6 +1057,8 @@ export component ShellSurfaceItem {
     }
 
     for view in root.toplevel.views: Image {
+        // Pictures without a name, one for every surface, tell a screen reader nothing.
+        accessible-role: none;
         x: view.x;
         y: view.y;
         width: view.width;
@@ -1202,6 +1212,7 @@ export component ShellSurfaceItem {
 
     // The pointer as the client draws it. It stays where the pointer is when the item moves.
     if input.has-hover && WaylandCompositor.cursor-name == "" && !root.toplevel.moving && !root.toplevel.resizing: Image {
+        accessible-role: none;
         x: root.pointer-x + root.pointer-window-x - root.window-x - WaylandCompositor.cursor-hotspot-x;
         y: root.pointer-y + root.pointer-window-y - root.window-y - WaylandCompositor.cursor-hotspot-y;
         width: WaylandCompositor.cursor-width;
@@ -1225,6 +1236,7 @@ export component DragIcon {
     height: 0;
 
     if WaylandCompositor.drag-active && WaylandCompositor.drag-icon-width > 0: Image {
+        accessible-role: none;
         x: WaylandCompositor.drag-x + WaylandCompositor.drag-icon-offset-x - root.absolute-position.x;
         y: WaylandCompositor.drag-y + WaylandCompositor.drag-icon-offset-y - root.absolute-position.y;
         width: WaylandCompositor.drag-icon-width;

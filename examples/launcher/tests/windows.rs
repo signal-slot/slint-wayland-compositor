@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use i_slint_backend_testing::mock_elapsed_time;
-use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::accessibility::{AccessibilityAction, AccessibleStringProperty};
 use i_slint_core::input::TouchPhase;
 use i_slint_core::item_tree::ItemRc;
 use i_slint_core::items::{AccessibleRole, BasicBorderRectangle, ImageItem};
@@ -313,12 +313,31 @@ impl Fixture {
     /// The middle of what is labelled like this and to be seen, if there is such a thing.
     fn find(&self, label: &str) -> Option<LogicalPosition> {
         let items = self.visible_items();
-        let item = items
-            .iter()
-            .find(|item| item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label))?;
+        // The node of a window's content carries the title too, and is not a label.
+        let item = items.iter().find(|item| {
+            item.accessible_role() != AccessibleRole::Groupbox
+                && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+        })?;
         let geometry = item.geometry();
         let middle = item.map_to_window(geometry.center());
         Some(LogicalPosition::new(middle.x, middle.y))
+    }
+
+    /// Does what a screen reader does with the thing that is to be seen with this role and label,
+    /// and returns what that made the launcher call.
+    fn accessible_action(&self, role: AccessibleRole, label: &str) -> Vec<Call> {
+        let item = self.accessible(role, label);
+        self.take();
+        item.accessible_action(&AccessibilityAction::Default);
+        self.take()
+    }
+
+    fn accessible(&self, role: AccessibleRole, label: &str) -> ItemRc {
+        let found = self.visible_items().into_iter().find(|item| {
+            item.accessible_role() == role
+                && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+        });
+        found.unwrap_or_else(|| panic!("no {role:?} \"{label}\" is to be seen"))
     }
 
     fn send(&self, event: WindowEvent) {
@@ -385,6 +404,32 @@ impl Fixture {
 /// The calls that are neither about the pointer nor about keys.
 fn requests(calls: Vec<Call>) -> Vec<Call> {
     calls.into_iter().filter(|call| !matches!(call, PointerMoved(_) | PointerButton(_) | Key(..))).collect()
+}
+
+fn screen_reader_finds_and_activates_windows() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.click_background();
+    // The window itself, named by its title, gets the keys.
+    assert_eq!(fixture.accessible_action(AccessibleRole::Groupbox, &title(1)), [Activate(1)]);
+    fixture.activate(1);
+    fixture.assert_on_top(1);
+    fixture.assert_keys_go_to_a_window();
+
+    let checked = |label| {
+        let item = fixture.accessible(AccessibleRole::RadioButton, label);
+        item.accessible_string_property(AccessibleStringProperty::Checked).unwrap()
+    };
+    assert_eq!((checked("Windows"), checked("Full screen")), ("true".into(), "false".into()));
+    fixture.accessible_action(AccessibleRole::RadioButton, "Full screen");
+    assert_eq!((checked("Windows"), checked("Full screen")), ("false".into(), "true".into()));
+
+    // Its tab.
+    assert_eq!(requests(fixture.accessible_action(AccessibleRole::Tab, &title(2))), [Activate(2)]);
+    fixture.activate(2);
+    fixture.assert_keys_go_to_a_window();
+
+    fixture.accessible_action(AccessibleRole::RadioButton, "Windows");
+    assert_eq!((checked("Windows"), checked("Full screen")), ("true".into(), "false".into()));
 }
 
 fn new_window_is_activated() {
@@ -3363,6 +3408,7 @@ fn window_dragged_while_moved_up_stays_where_it_is_let_go() {
 }
 
 const TESTS: &[(&str, fn())] = &[
+    ("screen_reader_finds_and_activates_windows", screen_reader_finds_and_activates_windows),
     ("keys_while_a_window_is_out_of_its_frame", keys_while_a_window_is_out_of_its_frame),
     ("pointer_while_a_window_is_out_of_its_frame", pointer_while_a_window_is_out_of_its_frame),
     ("list_keeps_the_keys_while_a_window_is_out_of_its_frame", list_keeps_the_keys_while_a_window_is_out_of_its_frame),

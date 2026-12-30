@@ -10,6 +10,7 @@ use i_slint_backend_testing::mock_elapsed_time;
 use i_slint_core::accessibility::AccessibleStringProperty;
 use i_slint_core::input::TouchPhase::{Cancelled, Ended, Moved, Started};
 use i_slint_core::item_tree::ItemRc;
+use i_slint_core::items::AccessibleRole;
 use i_slint_core::window::WindowInner;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, SharedString};
@@ -91,7 +92,9 @@ impl Typing {
     /// The labels of the keys, row by row. They are the only texts in the lower half of the desk.
     fn rows(&self) -> Vec<Vec<String>> {
         fn collect(item: ItemRc, found: &mut Vec<(i32, i32, String)>) {
-            if let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label) {
+            // A key is a button with its label and has a text that shows it: only texts count.
+            let label = item.accessible_string_property(AccessibleStringProperty::Label);
+            if let Some(label) = label.filter(|_| item.accessible_role() == AccessibleRole::Text) {
                 let middle = item.map_to_window(item.geometry().center());
                 if (DESK.1 / 2.0..DESK.1).contains(&middle.y) && !label.is_empty() {
                     found.push((middle.y as i32, middle.x as i32, label.into()));

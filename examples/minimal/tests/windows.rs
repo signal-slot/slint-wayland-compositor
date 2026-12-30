@@ -19,9 +19,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use i_slint_backend_testing::mock_elapsed_time;
-use i_slint_core::accessibility::AccessibleStringProperty;
+use i_slint_core::accessibility::{AccessibilityAction, AccessibleStringProperty};
 use i_slint_core::input::TouchPhase;
 use i_slint_core::item_tree::ItemRc;
+use i_slint_core::items::AccessibleRole;
 use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
@@ -208,10 +209,72 @@ impl Fixture {
         find(root, label, bottom).unwrap_or_else(|| panic!("there is no {label:?}"))
     }
 
+    /// Does what a screen reader does with the thing that is shown with this role and label.
+    fn accessible_action(&self, role: AccessibleRole, label: &str) {
+        fn find(item: ItemRc, role: AccessibleRole, label: &str) -> Option<ItemRc> {
+            if item.is_visible()
+                && item.accessible_role() == role
+                && item.accessible_string_property(AccessibleStringProperty::Label).as_deref() == Some(label)
+            {
+                return Some(item);
+            }
+            std::iter::successors(item.first_child(), ItemRc::next_sibling).find_map(|child| find(child, role, label))
+        }
+        let root = ItemRc::new_root(WindowInner::from_pub(self.ui.window()).component());
+        let item = find(root, role, label).unwrap_or_else(|| panic!("there is no {role:?} {label:?}"));
+        item.accessible_action(&AccessibilityAction::Default);
+        self.settle();
+    }
+
     fn above(&self, upper: i32, lower: i32) -> bool {
         let stacking = self.stacking.borrow();
         stacking[&upper] > stacking[&lower]
     }
+}
+
+fn screen_reader_finds_and_activates_windows() {
+    let fixture = Fixture::new();
+    let calls = pressed_buttons(&fixture);
+    let global = fixture.ui.global::<WaylandCompositor>();
+    let told = calls.clone();
+    global.on_activate(move |id| told.borrow_mut().push(("activate", id)));
+    let told = calls.clone();
+    global.on_launch_program(move |_, _| told.borrow_mut().push(("launch", 0)));
+    let told = calls.clone();
+    global.on_commit_text(move |text| told.borrow_mut().push(("type", i32::from(text == "q"))));
+    let told = calls.clone();
+    global.on_key(move |_, pressed| told.borrow_mut().push(("key", i32::from(pressed))));
+    fixture.open(toplevel(1, 320.0, 240.0));
+    fixture.open(toplevel(2, 320.0, 240.0));
+    let act = |role, label: &str| {
+        calls.borrow_mut().clear();
+        fixture.accessible_action(role, label);
+        calls.take()
+    };
+
+    // The window itself, named by its title. It gets the keys, and is raised once it is active.
+    assert_eq!(act(AccessibleRole::Groupbox, "Client 1"), [("activate", 1)]);
+    fixture.change(2, |toplevel| toplevel.activated = false);
+    fixture.change(1, |toplevel| toplevel.activated = true);
+    assert!(fixture.above(1, 2));
+    calls.borrow_mut().clear();
+    fixture.send(WindowEvent::KeyPressed { text: "a".into() });
+    assert_eq!(calls.take(), [("key", 1)]);
+
+    // Its entry in the task bar and the buttons of the title bar.
+    assert_eq!(act(AccessibleRole::Button, "Client 2"), [("activate", 2)]);
+    for (label, call) in [("Minimize", "minimize"), ("Maximize", "maximize"), ("Close", "close")] {
+        assert_eq!(act(AccessibleRole::Button, &format!("{label} Client 1")), [(call, 1)]);
+    }
+    assert_eq!(act(AccessibleRole::Button, "Start weston-terminal"), [("launch", 0)]);
+
+    fixture.ui.global::<WaylandCompositor>().set_text_input_active(true);
+    fixture.settle();
+    assert_eq!(act(AccessibleRole::Button, "q"), [("type", 1)]);
+
+    // Without a title the application id is the name.
+    fixture.change(1, |toplevel| (toplevel.title, toplevel.app_id) = ("".into(), "org.example.App".into()));
+    assert_eq!(act(AccessibleRole::Groupbox, "org.example.App"), [("activate", 1)]);
 }
 
 /// scripts/smoke-test.sh goes by this place.
@@ -684,6 +747,7 @@ fn press_beside_the_windows_closes_a_menu() {
 }
 
 const TESTS: &[(&str, fn())] = &[
+    ("screen_reader_finds_and_activates_windows", screen_reader_finds_and_activates_windows),
     ("small_first_window", small_first_window),
     ("large_window_is_moved_inside", large_window_is_moved_inside),
     ("window_larger_than_the_desk", window_larger_than_the_desk),
