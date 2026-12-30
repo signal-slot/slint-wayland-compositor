@@ -541,6 +541,261 @@ fn tapped_text_field_without_a_cursor() {
     }
 }
 
+/// A window that is high enough to reach behind the keyboard in both modes, and where it is.
+fn window_to_tap(fill: bool) -> (Fixture, (f32, f32)) {
+    let fixture = in_mode(fill);
+    let place = fixture.place(1);
+    (fixture, place)
+}
+
+/// Clicks into the first window, this far below its top.
+fn tap_at(fixture: &Fixture, y: f32) {
+    let (left, top) = fixture.place(1);
+    fixture.take();
+    fixture.click_at(LogicalPosition::new(left + 30.0, top + y));
+    assert_eq!(fixture.take(), [PointerButton(true), PointerButton(false)], "the tap did not reach the window");
+}
+
+/// Where a text field is behind the keyboard, and where one is that is not.
+const LOW: f32 = 650.0;
+const HIGH: f32 = 60.0;
+
+/// A browser says nothing about the cursor of a text field that is tapped. The tapped place is in sight, and a
+/// window that fills the area keeps its height, as a browser that gets lower does not scroll to the field.
+fn tapped_low_field_without_a_cursor_is_in_sight() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_tap(fill);
+        tap_at(&fixture, LOW);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, "after the tap");
+        let height = fixture.size_asked_for(1).map(|size| size.1);
+        assert!(
+            height.is_none_or(|height| fill && height == SCREEN.1 - 52.0),
+            "made {height:?} high, full screen: {fill}"
+        );
+        // The tap does not count any longer than it takes to tell of the field, but the place stays.
+        fixture.wait(2 * A_WHILE);
+        assert_in_sight(&fixture, LOW, "later");
+        assert_eq!(fixture.typed(), "");
+        assert_eq!(fixture.sent("a"), [text("a")]);
+
+        // Put away and called up again, it is still that text field.
+        fixture.tap("Hide");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "after Hide");
+        fixture.tap("Keyboard");
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, "after the button");
+
+        // The first letter has the client tell its cursor, which changes nothing.
+        let lifted = fixture.place(1);
+        fixture.move_cursor(LOW - 8.0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), lifted, "after the first letter");
+        fixture.take();
+
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "after the text field");
+        // A field that needs no room has the window as low as any other.
+        tap_at(&fixture, HIGH);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown());
+        assert_eq!(fixture.place(1), place, "moved for a field at the top");
+        assert_eq!(fixture.size_asked_for(1).is_some(), fill);
+    }
+}
+
+/// While Scroll is on, another area takes the finger and tells the client of the tap.
+fn tapped_low_field_is_in_sight_while_fingers_scroll() {
+    for fill in [false, true] {
+        let (fixture, _) = window_to_tap(fill);
+        fixture.tap("Scroll");
+        tap_at(&fixture, LOW);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, "after the tap");
+    }
+}
+
+/// The client tells the cursor of the text field that was in use before, until the first letter.
+fn tapped_low_field_with_the_cursor_of_the_field_before() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_tap(fill);
+        fixture.move_cursor(HIGH);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.tap("Hide");
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place);
+
+        tap_at(&fixture, LOW);
+        fixture.leave_field();
+        fixture.wait(A_MOMENT);
+        fixture.enter_field(1, "normal");
+        fixture.wait(2 * A_WHILE);
+        assert_in_sight(&fixture, LOW, "with the old cursor");
+        fixture.move_cursor(LOW - 8.0);
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW - 8.0, "with the new cursor");
+
+        // The user goes back to the field at the top, whose cursor is told.
+        fixture.move_cursor(HIGH);
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, HIGH, "with a cursor at the top");
+    }
+}
+
+/// What the client tells about the cursor counts more than the tap, also when it comes late: the tap can have
+/// been for a button that leads to a text field somewhere else.
+fn cursor_told_after_the_tap_counts() {
+    for fill in [false, true] {
+        for late in [Duration::ZERO, A_MOMENT, 2 * A_WHILE] {
+            for (tapped, cursor) in [(LOW, HIGH), (HIGH, LOW), (LOW, LOW - 100.0)] {
+                let (fixture, _) = window_to_tap(fill);
+                tap_at(&fixture, tapped);
+                enter_field_without_a_cursor(&fixture, 1, "normal");
+                fixture.wait(late);
+                fixture.move_cursor(cursor);
+                fixture.wait(A_WHILE);
+                assert_in_sight(&fixture, cursor, &format!("{late:?} after a tap at {tapped}, full screen: {fill}"));
+            }
+        }
+    }
+}
+
+/// Firefox is asked where the cursor is and tells it a moment after the text field. It does not scroll to the
+/// field either when its window gets lower.
+fn tapped_low_field_whose_cursor_comes_late_keeps_the_height() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_tap(fill);
+        // The second time its cursor is where it was, which makes no difference.
+        for _ in 0..2 {
+            tap_at(&fixture, LOW);
+            enter_field_without_a_cursor(&fixture, 1, "normal");
+            fixture.wait(Duration::from_millis(20));
+            fixture.move_cursor(LOW - 8.0);
+            fixture.wait(A_WHILE);
+            assert_in_sight(&fixture, LOW - 8.0, "after the tap");
+            let height = fixture.size_asked_for(1).map(|size| size.1);
+            assert!(height.is_none_or(|height| fill && height == SCREEN.1 - 52.0), "made {height:?} high");
+            fixture.leave_field();
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.place(1), place, "after the text field");
+            fixture.take();
+        }
+
+        // Most clients tell it at once, and lay out a lower window themselves.
+        tap_at(&fixture, LOW);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown());
+        let height = fixture.size_asked_for(1).map(|size| size.1);
+        assert_eq!(height.is_some_and(|height| height < 600.0), fill, "asked to be {height:?} high");
+    }
+}
+
+/// A tap beside the text field in use, of which the client tells nothing new, says nothing about its cursor.
+fn tap_beside_a_text_field_does_not_stand_for_its_cursor() {
+    for fill in [false, true] {
+        let (fixture, _) = window_to_tap(fill);
+        fixture.move_cursor(LOW - 200.0);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        tap_at(&fixture, LOW - 400.0);
+        // The window has to move up further, right after the tap.
+        fixture.ui.window().set_size(LogicalSize::new(SCREEN.0, SCREEN.1 - 150.0));
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW - 200.0, "on a lower screen");
+    }
+}
+
+/// A search field that is opened with a button is where it was the last time. That is no old cursor.
+fn cursor_at_the_place_of_last_time_counts() {
+    for fill in [false, true] {
+        let (fixture, _) = window_to_tap(fill);
+        for _ in 0..2 {
+            tap_at(&fixture, HIGH);
+            fixture.move_cursor(LOW);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            assert_in_sight(&fixture, LOW, "after the button");
+            fixture.leave_field();
+            fixture.wait(A_WHILE);
+        }
+    }
+}
+
+/// The press that makes a window the active one is not for the text field that is in use there again.
+fn tap_that_activates_a_window_does_not_stand_for_its_cursor() {
+    let fixture = Fixture::new();
+    fixture.move_cursor(LOW);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    fixture.go_to(2, None);
+    fixture.wait(A_WHILE);
+    // The second window has moved to the front, and lies over most of the first.
+    fixture.tap_window(1);
+    fixture.go_to(1, Some("normal"));
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, LOW, "after going back");
+}
+
+/// A tap that opens a menu, or a popup beside a text field, does not move the window under it. Nor does
+/// one in the popup once that is closed.
+fn tap_that_opens_a_popup_moves_no_window() {
+    for fill in [false, true] {
+        for field in [false, true] {
+            // The popup and the text field can come in either order.
+            for popup_first in [false, true] {
+                let (fixture, place) = window_to_tap(fill);
+                tap_at(&fixture, LOW);
+                if popup_first {
+                    fixture.open_popup(1);
+                }
+                if field {
+                    enter_field_without_a_cursor(&fixture, 1, "normal");
+                }
+                if !popup_first {
+                    fixture.wait(A_MOMENT);
+                    fixture.open_popup(1);
+                }
+                fixture.wait(A_WHILE);
+                assert_eq!(fixture.shown(), field);
+                assert_eq!(fixture.place(1), place, "moved, full screen: {fill}, text field: {field}");
+
+                // An entry is chosen, and there is a text field again at the top.
+                tap_at(&fixture, 300.0);
+                fixture.close_popup(1);
+                fixture.move_cursor(HIGH);
+                fixture.enter_field(1, "normal");
+                fixture.wait(A_WHILE);
+                assert_eq!(fixture.place(1), place, "moved after the popup");
+            }
+        }
+    }
+}
+
+/// The text field that is back after a menu is not where an entry of the menu was.
+fn tap_in_a_menu_does_not_stand_for_the_cursor() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_tap(fill);
+        tap_at(&fixture, HIGH);
+        fixture.open_popup(1);
+        fixture.wait(A_WHILE);
+        tap_at(&fixture, LOW);
+        fixture.close_popup(1);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown());
+        assert_eq!(fixture.place(1), place, "moved, full screen: {fill}");
+    }
+}
+
 /// A terminal says itself what it is.
 fn terminal_without_a_cursor_gets_keys_by_itself() {
     for fill in [false, true] {
@@ -4117,6 +4372,22 @@ const TESTS: &[(&str, fn())] = &[
         press_that_activates_a_window_is_no_tap_on_a_text_field,
     ),
     ("tapped_text_field_without_a_cursor", tapped_text_field_without_a_cursor),
+    ("tapped_low_field_without_a_cursor_is_in_sight", tapped_low_field_without_a_cursor_is_in_sight),
+    ("tapped_low_field_is_in_sight_while_fingers_scroll", tapped_low_field_is_in_sight_while_fingers_scroll),
+    ("tapped_low_field_with_the_cursor_of_the_field_before", tapped_low_field_with_the_cursor_of_the_field_before),
+    ("cursor_told_after_the_tap_counts", cursor_told_after_the_tap_counts),
+    (
+        "tapped_low_field_whose_cursor_comes_late_keeps_the_height",
+        tapped_low_field_whose_cursor_comes_late_keeps_the_height,
+    ),
+    ("tap_beside_a_text_field_does_not_stand_for_its_cursor", tap_beside_a_text_field_does_not_stand_for_its_cursor),
+    ("cursor_at_the_place_of_last_time_counts", cursor_at_the_place_of_last_time_counts),
+    (
+        "tap_that_activates_a_window_does_not_stand_for_its_cursor",
+        tap_that_activates_a_window_does_not_stand_for_its_cursor,
+    ),
+    ("tap_that_opens_a_popup_moves_no_window", tap_that_opens_a_popup_moves_no_window),
+    ("tap_in_a_menu_does_not_stand_for_the_cursor", tap_in_a_menu_does_not_stand_for_the_cursor),
     ("terminal_without_a_cursor_gets_keys_by_itself", terminal_without_a_cursor_gets_keys_by_itself),
     ("popup_that_tells_only_its_corner_has_a_text_field", popup_that_tells_only_its_corner_has_a_text_field),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),

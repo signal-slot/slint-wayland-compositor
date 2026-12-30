@@ -586,7 +586,7 @@ component ClientWindow inherits Rectangle {
     // and it is made as low as the area.
     in property <length> full-height;
     property <length> fill-limit: 440px;
-    property <length> fill-height: root.typed-by-keys ? root.area-height : max(root.area-height, min(root.full-height, root.fill-limit));
+    property <length> fill-height: root.typed-by-keys ? root.area-height : root.keeps-height ? root.full-height : max(root.area-height, min(root.full-height, root.fill-limit));
     // Where the content ends, with a popup that has the text field, or was moved above the keyboard, and
     // hangs below the window. Not with any other: the window would move up with a menu that opens.
     property <length> content-bottom: root.menu-open
@@ -874,6 +874,7 @@ component ClientWindow inherits Rectangle {
     }
     changed has-text-field => {
         root.cursor-said = false;
+        root.told-since = root.tapped;
         root.reveal-cursor();
         root.reveal-sideways();
         root.show-part-with-cursor();
@@ -928,10 +929,74 @@ component ClientWindow inherits Rectangle {
     // is asked to be as low as that is, but may have a minimum size.
     property <bool> follows-cursor: !root.menu-open && root.has-text-field && root.cursor-height > 0;
 
+    // Browsers do not tell where the text cursor is before the first letter: Chromium says nothing about it,
+    // and Firefox that it is at 0,0 without a size. The place that was tapped stands in for the cursor of
+    // a text field that is told within a second, until the client tells it. A client may also tell the cursor
+    // of the text field that was in use when the other was tapped.
+    property <length> tapped-y;
+    property <bool> tapped;
+    property <bool> stands-in;
+    // The client told of a text field after the tap.
+    property <bool> told-since;
+    // The cursor by the time of the tap, with a height of zero if there was none.
+    property <length> tapped-with-x;
+    property <length> tapped-with-y;
+    property <length> tapped-with-height;
+    // The cursor of this text field was told some time after the text field itself.
+    property <bool> told-late;
+    // A browser that is made lower does not scroll to its text field. So where the cursor was not known at
+    // once, a window that fills the area keeps its height and moves up, until the keyboard goes: another
+    // size meanwhile would move the text field again.
+    property <bool> keeps-height;
+    tap-counts := Timer {
+        interval: 1s;
+        running: root.tapped;
+        triggered => {
+            root.tapped = false;
+        }
+    }
+    // The user pressed what is at `y` in the window.
+    function note-tap(y: length) {
+        // What is tapped in a menu says nothing about the text field that is back after it.
+        if root.menu-open {
+            root.tapped = false;
+            return;
+        }
+        root.tapped-y = y;
+        if !root.stands-in {
+            root.told-since = false;
+            root.tapped-with-x = root.drawn-x;
+            root.tapped-with-y = root.drawn-y;
+            root.tapped-with-height = root.has-text-field ? root.cursor-height : 0px;
+        }
+        root.tapped = true;
+        tap-counts.restart();
+    }
+    function see-to-tap() {
+        if !root.has-text-field {
+            root.stands-in = false;
+            root.told-late = false;
+        } else if root.cursor-height > 0 && !(root.told-since && root.cursor-height == root.tapped-with-height
+            && root.drawn-x == root.tapped-with-x && root.drawn-y == root.tapped-with-y) {
+            root.told-late = root.told-late || root.stands-in;
+            root.tapped = false;
+            root.stands-in = false;
+        } else if root.tapped && !root.menu-open {
+            root.stands-in = true;
+        }
+    }
+    // With room for the rest of the text field around the place.
+    function reveal-tap() {
+        let top = (root.fill ? 0px : root.float-y) + root.bar-height + root.tapped-y - 24px;
+        let bottom = (root.fill ? root.area-y : root.float-y) + root.bar-height + root.tapped-y + 32px;
+        root.lift = lift-for(root.lift, top, bottom);
+    }
+
     // Moves the window no more than it takes, so that it stays where it is while the user goes
     // from one text field to the next.
     function reveal-cursor() {
         root.note-cursor();
+        root.see-to-tap();
         if !root.liftable {
             if !root.held-by-menu {
                 root.lift = 0;
@@ -950,6 +1015,11 @@ component ClientWindow inherits Rectangle {
             }
             if root.is-behind-keyboard() {
                 root.reveal-menu();
+            }
+        } else if root.stands-in {
+            // The tap may have been for the popup, which is not to move.
+            if !root.menu-open {
+                root.reveal-tap();
             }
         } else if root.has-text-field && root.cursor-height > 0 {
             // The window may have another size since the client said where the cursor is. Then it is
@@ -995,6 +1065,9 @@ component ClientWindow inherits Rectangle {
         if !root.typed-by-keys && !root.window-pressed-last && root.has-text-field && root.cursor-height <= 0
             && root.is-behind-keyboard() {
             root.reveal-menu();
+        }
+        if !root.liftable {
+            root.keeps-height = false;
         }
         root.reveal-cursor();
         root.reveal-sideways();
@@ -1439,6 +1512,11 @@ component ClientWindow inherits Rectangle {
     property <length> area-height-before;
     changed area-height => {
         let grows = root.area-height > root.area-height-before;
+        // The keyboard has come. Whether the window has to move up for it is known before it is asked for a height.
+        if root.liftable && (root.stands-in || root.told-late) && root.area-height-before == root.full-height {
+            root.reveal-cursor();
+            root.keeps-height = root.fill && root.lift > 0;
+        }
         root.area-height-before = root.area-height;
         if root.fill && root.held-by-menu && grows {
             root.growth-waits = true;
@@ -1543,7 +1621,7 @@ component ClientWindow inherits Rectangle {
     // this area, so nothing else happens here. A finger that is lifted takes the hover with it.
     property <length> surface-x: root.out-of-the-way ? -100000px : -root.pan-x;
     property <length> surface-y: root.bar-height - root.content-lift;
-    TouchArea {
+    content := TouchArea {
         x: root.surface-x + toplevel.input-x;
         y: root.surface-y + toplevel.input-y;
         width: toplevel.input-width;
@@ -1580,6 +1658,7 @@ component ClientWindow inherits Rectangle {
             }
             pressed => {
                 root.raise();
+                root.note-tap(toplevel.input-y + content.mouse-y);
                 root.pressed();
             }
         }
@@ -1653,6 +1732,7 @@ component ClientWindow inherits Rectangle {
                     // What a press on the item does, which does not get this one.
                     surface.activate();
                     root.raise();
+                    root.note-tap(self.press-y);
                     root.pressed();
                     self.point-at(self.press-x, self.press-y);
                     WaylandCompositor.pointer-button(button, true);
