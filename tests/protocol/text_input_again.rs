@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint_wayland_compositor::Event;
 use wayland_protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1;
@@ -15,7 +15,7 @@ use crate::client::Client;
 use crate::text_input_old::{ask, client_with_old_field, in_one_turn, say};
 use crate::{
     client_with_text_field, input_method_client, run_event_loop_for, take_text_input, wait_for_input_method, Fixture,
-    BLUE, RED,
+    BLUE, BTN_LEFT, RED,
 };
 
 /// What a client says when another text field gets the focus, and also when it is asked.
@@ -107,6 +107,178 @@ pub fn is_asked_where_the_cursor_is() {
     assert_eq!(top(&fixture), Some(15.0));
 }
 
+/// Has the events about text fields noted, each with whether there is one and when it came.
+fn note_told(fixture: &Fixture) -> Rc<RefCell<Vec<(bool, Instant)>>> {
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let events = told.clone();
+    fixture.compositor.set_event_handler(move |event| {
+        if let Event::TextInputChanged(text_input) = event {
+            events.borrow_mut().push((text_input.enabled, Instant::now()));
+        }
+    });
+    told
+}
+
+/// Whether there was a text field, by the events since the last call.
+fn take_told(told: &RefCell<Vec<(bool, Instant)>>) -> Vec<bool> {
+    told.take().into_iter().map(|(enabled, _)| enabled).collect()
+}
+
+/// The user presses something in a window.
+fn press(fixture: &Fixture) {
+    for pressed in [true, false] {
+        fixture.compositor.pointer_button(BTN_LEFT, pressed);
+    }
+}
+
+/// What Chromium says when another text field is pressed, which looks like the one before.
+fn go_straight_on(client: &Client) {
+    client.run(|state, _| {
+        go_on(&state.text_inputs[0], &[]);
+        state.text_inputs[0].commit();
+    });
+}
+
+/// The UI is told that there is no text field for a moment, or a keyboard that was put away would stay
+/// away.
+pub fn another_field_is_told() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let told = note_told(&fixture);
+    go_straight_on(&client);
+    fixture.settle_for_ticks();
+    let events = told.borrow().clone();
+    assert!(matches!(events[..], [(false, _), (true, _)]), "{events:?}");
+    let between = events[1].1 - events[0].1;
+    assert!(between >= Duration::from_millis(16), "there was no text field for {between:?} only");
+    told.take();
+    // Once for each press, whatever the client does.
+    for _ in 0..3 {
+        go_straight_on(&client);
+        fixture.settle_for_ticks();
+    }
+    assert_eq!(take_told(&told), []);
+    press(&fixture);
+    for _ in 0..3 {
+        go_straight_on(&client);
+        fixture.settle_for_ticks();
+    }
+    assert_eq!(take_told(&told), [false, true]);
+
+    // It is over when the text field is left.
+    press(&fixture);
+    go_straight_on(&client);
+    fixture.wait("no text field", || !told.borrow().is_empty());
+    client.run(|state, _| {
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+    });
+    fixture.settle_for_ticks();
+    assert_eq!(take_told(&told), [false]);
+    client.run(|state, _| {
+        state.text_inputs[0].enable();
+        state.text_inputs[0].commit();
+    });
+    fixture.settle_for_ticks();
+    assert_eq!(take_told(&told), [true]);
+}
+
+/// GTK 4 and Firefox enable the text field that is in use once more when it is clicked, and GTK 4 is asked
+/// where the cursor is then, as it is in the same row.
+pub fn same_field_is_not_told_as_another() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    say_text(&fixture, &client, 15, "abc");
+    fixture.settle_for_ticks();
+    client.log.lock().unwrap().text_input.clear();
+    let told = note_told(&fixture);
+    for _ in 0..3 {
+        press(&fixture);
+        client.run(|state, _| {
+            let field = &state.text_inputs[0];
+            field.enable();
+            field.set_surrounding_text("abc".into(), 3, 3);
+            field.set_text_change_cause(ChangeCause::Other);
+            field.set_cursor_rectangle(9, 15, 10, 15);
+            field.commit();
+        });
+        fixture.settle();
+        take_text_input(&fixture, &client, &["leave", "enter"]);
+        say_text(&fixture, &client, 15, "abc");
+        fixture.settle_for_ticks();
+        take_text_input(&fixture, &client, &[]);
+    }
+    let told = take_told(&told);
+    assert!(told.iter().all(|enabled| *enabled), "the text field is gone meanwhile: {told:?}");
+}
+
+/// A keyboard that is typed on does not go for a moment, not even if the client starts anew with every
+/// letter. A press in a window ends that.
+pub fn another_field_is_not_told_while_typing() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let told = note_told(&fixture);
+    let compositor = &fixture.compositor;
+    let key = || {
+        for pressed in [true, false] {
+            compositor.key("a", pressed);
+        }
+    };
+    let text = || compositor.commit_text("a");
+    let ways: [&dyn Fn(); 2] = [&text, &key];
+    for type_letter in ways {
+        press(&fixture);
+        for _ in 0..3 {
+            type_letter();
+            go_straight_on(&client);
+            fixture.settle_for_ticks();
+        }
+        let while_typing = take_told(&told);
+        assert!(while_typing.iter().all(|enabled| *enabled), "the text field is gone meanwhile: {while_typing:?}");
+        press(&fixture);
+        go_straight_on(&client);
+        fixture.settle_for_ticks();
+        assert_eq!(take_told(&told), [false, true]);
+    }
+}
+
+/// While the UI is told of no text field, what it types is for the new one all the same. So is what an
+/// input method types, which hears of the new one once.
+pub fn typed_between_two_fields() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    let told = note_told(&fixture);
+    let go = || {
+        client.run(|state, _| go_on(&state.text_inputs[0], &[1]));
+        fixture.wait("no text field", || !told.borrow().is_empty());
+    };
+    go();
+    fixture.compositor.commit_text("a");
+    assert_eq!(take_told(&told), [false], "it was not typed in between");
+    fixture.compositor.commit_text("b");
+    // The commits of the client, the last of which is of the new text field.
+    take_text_input(&fixture, &client, &["commit a", "done 3", "commit b", "done 3"]);
+    fixture.settle_for_ticks();
+    assert_eq!(take_told(&told), [true]);
+
+    press(&fixture);
+    let typist = input_method_client(&fixture);
+    wait_for_input_method(&fixture, &typist, &["activate", "type 0 Normal", "done"]);
+    // In another row, or the client would be asked for its place.
+    let input_method = ask(&fixture, &typist, |state| state.input_methods[0].clone());
+    client.run(|state, _| go_on(&state.text_inputs[0], &[70]));
+    fixture.wait("no text field", || !told.borrow().is_empty());
+    fixture.wait("the text field", || typist.log(|log| log.input_method.len() == 5));
+    // Its third `done`.
+    input_method.commit_string("c".into());
+    input_method.commit(3);
+    typist.connection.flush().unwrap();
+    take_text_input(&fixture, &client, &["commit c", "done 5"]);
+    fixture.settle_for_ticks();
+    assert_eq!(take_told(&told), [false, true]);
+    wait_for_input_method(&fixture, &typist, &["deactivate", "done", "activate", "type 0 Normal", "done"]);
+}
+
 /// What Qt 6.12 says when a text field gets the focus. It leaves out the purpose while that is the same
 /// as in the text field before, except for the first one after an `enter`.
 fn enable_as_qt(field: &ZwpTextInputV3, y: i32, purpose: bool) {
@@ -178,7 +350,8 @@ pub fn first_field_of_qt_is_asked_for() {
     }
 
     // Another one right after it. Where Qt believes it to be is what it said last, so it has nothing to
-    // commit. The UI does not hear that there is no text field, or its keyboard would go for a moment.
+    // commit. After a press the UI hears that there is no text field for a moment, and while somebody types
+    // it does not, or its keyboard would go.
     let told = Rc::new(RefCell::new(Vec::new()));
     let events = told.clone();
     fixture.compositor.set_event_handler(move |event| {
@@ -186,24 +359,32 @@ pub fn first_field_of_qt_is_asked_for() {
             events.borrow_mut().push((text_input.enabled, text_input.cursor.map(|cursor| cursor.y)));
         }
     });
-    client.run(|state, _| {
-        state.text_inputs[0].disable();
-        state.text_inputs[0].commit();
-        state.text_inputs[0].enable();
-    });
-    fixture.settle();
-    take_text_input(&fixture, &client, &["leave", "enter"]);
-    client.run(|state, _| {
-        state.text_inputs[0].disable();
-        state.text_inputs[0].commit();
-        enable_as_qt(&state.text_inputs[0], 70, true);
-    });
-    fixture.settle();
-    take_text_input(&fixture, &client, &[]);
+    let go = || {
+        client.run(|state, _| {
+            state.text_inputs[0].disable();
+            state.text_inputs[0].commit();
+            state.text_inputs[0].enable();
+        });
+        fixture.settle();
+        take_text_input(&fixture, &client, &["leave", "enter"]);
+        client.run(|state, _| {
+            state.text_inputs[0].disable();
+            state.text_inputs[0].commit();
+            enable_as_qt(&state.text_inputs[0], 70, true);
+        });
+        fixture.settle_for_ticks();
+        take_text_input(&fixture, &client, &[]);
+    };
+    press(&fixture);
+    go();
+    assert_eq!(told.borrow().first(), Some(&(false, None)));
+    assert!(told.borrow()[1..].iter().all(|(enabled, _)| *enabled), "it is gone again: {told:?}");
+    assert_eq!(told.take().last(), Some(&(true, Some(70.0))));
+    fixture.compositor.commit_text("a");
+    take_text_input(&fixture, &client, &["commit a", "done 22"]);
+    go();
     assert!(told.borrow().iter().all(|(enabled, _)| *enabled), "the text field is gone meanwhile: {told:?}");
     assert_eq!(told.borrow().last(), Some(&(true, Some(70.0))));
-    fixture.compositor.commit_text("a");
-    fixture.wait("the text", || client.log(|log| log.text_input.contains(&(0, "commit a".into()))));
 }
 
 /// Nobody else is asked, wherever the cursor is.

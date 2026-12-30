@@ -282,9 +282,18 @@ pub enum Event {
     IdleInhibitedChanged(bool),
     /// A text field of the client with the keyboard focus takes text from now on, does not
     /// anymore, is a different one, or something about it changed, like where its cursor
-    /// is. There is no event if the [`TextInput`] stays the same, as when the client goes at
-    /// once from one text field to another that looks like it. [`Compositor::commit_text`]
-    /// types into it.
+    /// is. There is no event if the [`TextInput`] stays the same.
+    ///
+    /// When a client goes straight from one text field to another, the first of two events tells
+    /// that there is none, and the second, a few hundredths of a second later, of the new one,
+    /// even if that looks the same: an on-screen keyboard that the user has put away can come
+    /// back. One that is shown should outlast such a moment. This happens once for each press in
+    /// a window at the most, and not once something was typed after it, by the user or an input
+    /// method. Nor does it for clients that do not say that they leave the first text field, like
+    /// those that only know text-input-v1.
+    ///
+    /// [`Compositor::commit_text`] types into the text field, which in between already is the
+    /// new one.
     TextInputChanged(TextInput),
     /// An input method that is a client is now there to type, or is gone, see
     /// [`Compositor::input_method_connected`].
