@@ -1742,6 +1742,25 @@ fn pinch_with_a_finger_beside_the_window() {
     assert_eq!(fixture.take(), [PointerMoved(1, 30.0, 40.0), PointerButton(LEFT, true)]);
 }
 
+/// The application has a handler for gestures. When one ends, Slint moves a mouse to between the
+/// fingers: the client, for which the first finger is still down, hears nothing of that.
+fn gesture_ends_without_a_motion() {
+    for (lifted, phase) in
+        [(1, TouchPhase::Ended), (0, TouchPhase::Ended), (1, TouchPhase::Cancelled), (0, TouchPhase::Cancelled)]
+    {
+        let fixture = Fixture::created(vec![toplevel(1)], |ui| ui.set_gestures(true));
+        fixture.take();
+        two_fingers(&fixture);
+        fixture.touch(1, TouchPhase::Moved, FIRST, 170.0, 60.0);
+        assert_eq!(fixture.take(), []);
+        let x = if lifted == 0 { 30.0 } else { 170.0 };
+        fixture.touch(lifted, phase, FIRST, x, 50.0);
+        let calls = fixture.take();
+        assert!(!calls.contains(&PointerMoved(1, 100.0, 50.0)), "{lifted} {phase:?}: {calls:?}");
+        assert!(fixture.ui.global::<WaylandCompositor>().get_pointer_is_finger(), "{lifted} {phase:?}: a mouse");
+    }
+}
+
 /// What the client is told about the left button, by the rules of the compositor: only what is a change, and
 /// only while the pointer is on the window, which it does not leave while the button is down.
 fn told_of_the_button(calls: &[Call]) -> Vec<bool> {
@@ -2351,6 +2370,7 @@ const TESTS: &[(&str, fn())] = &[
     ("tap_after_a_second_finger_beside_the_window", tap_after_a_second_finger_beside_the_window),
     ("two_fingers_move_together", two_fingers_move_together),
     ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
+    ("gesture_ends_without_a_motion", gesture_ends_without_a_motion),
     ("tap_after_the_application_closed_a_menu", tap_after_the_application_closed_a_menu),
     ("brief_second_finger_is_no_press", brief_second_finger_is_no_press),
     ("views_are_drawn_where_the_model_says", views_are_drawn_where_the_model_says),

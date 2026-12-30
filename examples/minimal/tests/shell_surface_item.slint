@@ -24,6 +24,8 @@ export component TestWindow inherits Window {
     // Shows something above the first item, over its left half, that takes the pointer and leaves the
     // wheel to what is below.
     in property <bool> panel;
+    // Has a handler for gestures above everything, as an application may.
+    in property <bool> gestures;
     // The item of this toplevel is asked to take the keyboard, by focus().
     in property <int> focus-asked;
     // The toplevel whose item says that it has the keyboard, zero while none does.
@@ -123,4 +125,6 @@ export component TestWindow inherits Window {
 
         DragIcon { }
     }
+
+    if root.gestures: ScaleRotateGestureHandler { }
 }
