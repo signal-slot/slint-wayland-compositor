@@ -259,7 +259,11 @@ resumption, which `TouchArea` does not click for, as with `is_activation_click` 
 **Known upstream?** No report found (searched on 2026-12-28, not all discussions). Related:
 [#10843](https://github.com/slint-ui/slint/pull/10843) added the new press,
 [#14876](https://github.com/slint-ui/slint/issues/14876) is about touches the system cancels,
-[#834](https://github.com/slint-ui/slint/issues/834) asks for multi touch.
+[#834](https://github.com/slint-ui/slint/issues/834) asks for multi touch. #14876 is fixed on master
+by [#14881](https://github.com/slint-ui/slint/pull/14881) (`3b5c4e6d5d`, merged 2026-11-11), which
+neither 1.19.0 nor 1.19.1 has: there a cancelled single touch ends as a lift, and a `TouchArea` gets
+`up` and `clicked`, never `cancel`. With the fix, too, a second finger that lands releases the first,
+which clicks.
 
 **This crate.** Nothing for this case, at commit `316e111`, also after the changes to how
 `ShellSurfaceItem` treats a second finger (commit `b5eca6f`): from reading, it passes the new press on
