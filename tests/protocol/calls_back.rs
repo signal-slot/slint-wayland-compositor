@@ -47,8 +47,11 @@ fn log_drags(fixture: &Fixture) -> Rc<RefCell<Vec<String>>> {
 
 /// Presses where the pointer is and has the client start a drag with that press.
 fn press_and_drag(fixture: &Fixture, client: &Client) {
+    // The last event the client has read can be an earlier press, whose serial starts no drag.
+    let events = client.log(|log| log.pointer.len());
     fixture.compositor.pointer_button(BTN_LEFT, true);
-    fixture.wait("the press", || client.log(|log| log.pointer.last() == Some(&PointerEvent::Button(BTN_LEFT, true))));
+    let pressed = PointerEvent::Button(BTN_LEFT, true);
+    fixture.wait("the press", || client.log(|log| log.pointer[events..].contains(&pressed)));
     client.run(|state, qh| state.start_drag(qh, "dragged"));
 }
 

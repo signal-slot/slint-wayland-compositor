@@ -228,7 +228,7 @@ pub fn actions_to_a_busy_source() {
     let (source, target, _) = drag_over_second(&fixture);
     let busy = fixture.keep_busy(&source);
     // It ends with moving.
-    ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
+    ask_at_length(&target, |state, _| state.change_drag_action(CHANGES));
     drop(busy);
     fixture.wait("the source to read", || told(&source).len() >= MAX_UNREAD || !source.is_connected());
     fixture.settle();
@@ -251,7 +251,7 @@ pub fn last_action_before_the_drop() {
     let fixture = Fixture::new();
     let (source, target, _) = drag_over_second(&fixture);
     let busy = fixture.keep_busy(&source);
-    ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
+    ask_at_length(&target, |state, _| state.change_drag_action(CHANGES));
     drop_it(&fixture);
     // The compositor has the end of it before the source reads.
     fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
@@ -274,7 +274,7 @@ pub fn actions_after_the_drop() {
     let busy = fixture.keep_busy(&source);
     drop_it(&fixture);
     fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
-    ask(&fixture, &target, |_, _| ());
+    ask_at_length(&target, |_, _| ());
     fixture.settle();
     drop(busy);
     fixture.wait("the end", || told(&source).last().unwrap() == "finished" || !source.is_connected());
@@ -290,7 +290,7 @@ pub fn actions_of_a_window_that_is_left() {
     let fixture = Fixture::new();
     let (source, target, one) = drag_over_second(&fixture);
     let busy = fixture.keep_busy(&source);
-    ask(&fixture, &target, |state, _| state.change_drag_action(CHANGES));
+    ask_at_length(&target, |state, _| state.change_drag_action(CHANGES));
     // Over the window of the source, which copies.
     fixture.compositor.pointer_motion(one.id, 30.0, 40.0);
     drop(busy);
