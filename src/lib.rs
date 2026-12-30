@@ -278,7 +278,8 @@ pub enum Event {
         /// What is to follow the pointer, if the client has something to show.
         icon: Option<DragIcon>,
     },
-    /// The pointer moved while a client drags something. The position is relative to the
+    /// The pointer moved while a client drags something. This also tells where it is when the
+    /// drag begins, right after [`Event::DragChanged`]. The position is relative to the
     /// window of the UI, whatever toplevel is there, and is told only if the UI tells where
     /// its items are, see [`Compositor::set_item_position`].
     DragMoved {
@@ -455,6 +456,8 @@ type TextInputSetter = Box<dyn Fn(TextInput)>;
 type DragSetter = Box<dyn Fn(bool, Option<DragIcon>)>;
 type InputMethodSetter = Box<dyn Fn(bool)>;
 type DragPositionSetter = Box<dyn Fn(f32, f32)>;
+/// Where the window of a component is, unless the component is gone.
+type WindowOf = Box<dyn Fn() -> Option<*const slint::Window>>;
 
 struct Core {
     display: Display<State>,
@@ -498,6 +501,11 @@ struct Inner {
     /// The window the compositor is bound to, only to tell it from those it was bound to
     /// before, which go on to render. Never dereferenced.
     bound_window: std::cell::Cell<*const slint::Window>,
+    /// The windows of the components that were connected and may still exist, each once. It asks the
+    /// components, as the address of a window that is gone can come to be that of a new one.
+    connected_windows: RefCell<Vec<WindowOf>>,
+    /// How often `bind()` was called, for one that finishes later to know that it is the last.
+    bindings: std::cell::Cell<u64>,
     /// What the bound window renders with has not been looked at since it was bound.
     needs_setup: std::cell::Cell<bool>,
     /// The toplevels in the UI the compositor is bound to.
@@ -615,6 +623,24 @@ impl Inner {
                 inner.with(|_, _| {});
             }
         });
+    }
+
+    /// Notes that a component gets connected to the compositor, and forgets those that are gone.
+    /// Returns whether it was before.
+    fn note_connected<C: slint::ComponentHandle + 'static>(&self, component: &C) -> bool {
+        let window: *const slint::Window = component.window();
+        let mut windows = self.connected_windows.borrow_mut();
+        let mut known = false;
+        windows.retain(|window_of| {
+            let existing = window_of();
+            known |= existing == Some(window);
+            existing.is_some()
+        });
+        if !known {
+            let weak = component.as_weak();
+            windows.push(Box::new(move || weak.upgrade().map(|component| std::ptr::from_ref(component.window()))));
+        }
+        known
     }
 
     /// Hands pending events to the handler, which is free to call back into the compositor.
@@ -855,6 +881,8 @@ impl Compositor {
             frame_timer: slint::Timer::default(),
             next_tick: std::cell::Cell::new(None),
             bound_window: std::cell::Cell::new(std::ptr::null()),
+            connected_windows: RefCell::new(Vec::new()),
+            bindings: std::cell::Cell::new(0),
             needs_setup: std::cell::Cell::new(false),
             bound_toplevels: RefCell::new(Weak::new()),
             window_timer: slint::Timer::default(),
@@ -1105,6 +1133,9 @@ impl Compositor {
     /// it is unavailable, as there is one already, does not count.
     ///
     /// A UI with an on-screen keyboard of its own is to leave it away while this is `true`.
+    ///
+    /// This is how it is now. In an event handler it can be ahead of
+    /// [`Event::InputMethodConnectedChanged`], which then follows.
     pub fn input_method_connected(&self) -> bool {
         self.inner.core.borrow().state.text_inputs.input_method.connected()
     }
@@ -1128,8 +1159,18 @@ impl Compositor {
     ///
     /// The handler gets every [`Event`], not only those of toplevels, and there is one: this
     /// replaces the one set before. [`Compositor::bind`] sets one too, so calling this after
-    /// `bind()` stops the updates of the UI. The handler may call back into the compositor.
+    /// `bind()` stops the updates of the UI.
     /// It should not own a [`Compositor`], which would then never be dropped.
+    ///
+    /// The handler may call back into the compositor, also with the ids of toplevels that are
+    /// gone. Such a call takes effect right away, but the handler is never called within itself:
+    /// it gets the events the call leads to after it has returned, behind those that wait
+    /// already. What [`Compositor::idle_inhibited`] and [`Compositor::input_method_connected`]
+    /// say can therefore be newer than the event the handler is called with.
+    ///
+    /// A handler that answers an event with a call that leads to such an event again is called
+    /// without end, and the event loop stands still. One that activates whatever toplevel has
+    /// changed does this as soon as there are two: each that becomes active changes the other.
     ///
     /// A handler set after `bind()` is also called while Slint renders the window. It must not
     /// show or hide a window then, which can make Slint panic. Do that from a
@@ -1170,6 +1211,9 @@ impl Compositor {
     ///
     /// The compositor does nothing about idling itself. Whatever blanks the screen or
     /// suspends the machine is to hold off while this is `true`.
+    ///
+    /// This is how it is now. In an event handler it can be ahead of
+    /// [`Event::IdleInhibitedChanged`], which then follows.
     pub fn idle_inhibited(&self) -> bool {
         self.inner.core.borrow().state.idle.inhibited()
     }
@@ -1200,6 +1244,10 @@ impl Compositor {
     ///
     /// A window that comes back is new to the UI: a `ShellSurfaceItem` for it takes the
     /// keyboard unless its `focus-on-create` is false.
+    ///
+    /// Setting the limit that is set already does nothing. As toplevels and views can go, this
+    /// must not be called from the `init` callback of an element made for one, see
+    /// [`Compositor::bind`].
     pub fn set_shm_memory_limit(&self, bytes: usize) {
         self.inner.with(|_, state| state.set_shm_memory_limit(bytes));
     }
@@ -1779,6 +1827,23 @@ impl Compositor {
     /// all toplevels there are. The component bound before shows none from then on, and the
     /// other properties of its global stay what they were.
     ///
+    /// An event handler can call this, too. For a component that was bound before, the callbacks
+    /// and the rendering notifier are then set in the next turn of the event loop, as they may be
+    /// what is running. A frame that is being rendered then may show no toplevels, the next one does.
+    ///
+    /// Do not call this from the `init` callback of an element that is made for one of the
+    /// `toplevels` or `views`: it removes them all, and Slint 1.19 panics when rows of a model go
+    /// while the elements for them are made. The same goes for whatever else can take away a
+    /// toplevel or a view, like [`Compositor::set_shm_memory_limit`], or, while a menu is open,
+    /// [`Compositor::activate`] and [`Compositor::set_minimized`]. An event handler that was set
+    /// after `bind()` can be running within such an `init` without knowing: that of a
+    /// `ShellSurfaceItem` calls the global, which can lead to events. In all these cases, use a
+    /// [`slint::Timer::single_shot`] with a duration of zero.
+    ///
+    /// A callback of the global that is called while it runs already, as by an event handler set
+    /// after `bind()`, does nothing: Slint ignores the inner call. Call the method of
+    /// [`Compositor`] instead.
+    ///
     /// Buffers on the GPU belong to one window: after a call for another one, toplevels that show
     /// one are gone until Slint renders that, which is also when clients can hand over new ones.
     /// They are not active when they come back. With Mesa before 26.2.4 clients may have to
@@ -1839,9 +1904,7 @@ impl Compositor {
         component.window().request_redraw();
 
         let weak = Rc::downgrade(&self.inner);
-        // Fails with renderers that have no notifier, with which there are no dmabufs then.
-        // Skia's software surface takes it and never calls it, which comes to the same.
-        let _ = component.window().set_rendering_notifier(move |rendering, api| {
+        let notifier = move |rendering: slint::RenderingState, api: &slint::GraphicsAPI<'_>| {
             let Some(inner) = weak.upgrade() else { return };
             // A window that was bound before still renders, but shows no client anymore. What
             // was made for its OpenGL context has to go with that all the same.
@@ -1913,7 +1976,7 @@ impl Compositor {
                 }
                 _ => {}
             }
-        });
+        };
 
         let model = ToplevelModel::default();
         global.set_toplevels(model.toplevels.clone().into());
@@ -2024,6 +2087,42 @@ impl Compositor {
         }
         self.inner.with(|_, state| state.tell_everything());
 
+        let binding = self.inner.bindings.get() + 1;
+        self.inner.bindings.set(binding);
+        if self.inner.note_connected(component) && self.inner.deliveries.get() > 0 {
+            // An event handler calls this, maybe from within a callback of this component or while
+            // its window is rendered. Slint panics when what is running is replaced. What is there
+            // from the last time does nearly the same until then.
+            let (inner, component) = (Rc::downgrade(&self.inner), component.as_weak());
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                let (Some(inner), Some(component)) = (inner.upgrade(), component.upgrade()) else { return };
+                if inner.bindings.get() == binding {
+                    Compositor { inner }.connect(&component, notifier, nudge, resting);
+                }
+            });
+        } else {
+            self.connect(component, notifier, nudge, resting);
+        }
+    }
+
+    /// Has the window of a component and the callbacks of its global call this compositor.
+    /// Whatever `bind()` installs in Slint belongs in here, as it may be running when an event
+    /// handler calls that.
+    fn connect<C>(
+        &self,
+        component: &C,
+        notifier: impl FnMut(slint::RenderingState, &slint::GraphicsAPI<'_>) + 'static,
+        nudge: Rc<CursorNudge>,
+        resting: Rc<RestingPointer>,
+    ) where
+        C: slint::ComponentHandle + 'static,
+        for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
+    {
+        // Fails with renderers that have no notifier, with which there are no dmabufs then.
+        // Skia's software surface takes it and never calls it, which comes to the same.
+        let _ = component.window().set_rendering_notifier(notifier);
+
+        let global = component.global::<ui::WaylandCompositor>();
         let c = self.clone();
         global.on_activate(move |id| c.activate(id as u32));
         let c = self.clone();
