@@ -404,6 +404,11 @@ export component ShellSurfaceItem {
         if !root.activated && Items.activated == root.toplevel.id {
             Items.activated = 0;
         }
+        // A lone window that is minimized leaves the focus here, while the compositor releases
+        // the keys: the client has to be told again about modifiers that are still held later.
+        if !root.activated && scope.has-focus {
+            root.forget-modifiers();
+        }
     }
     // The toplevel is the active one, but the item of another one took the keyboard. That is so
     // when a callback of the click that did it activates this toplevel again: `activated` is then
@@ -1260,6 +1265,10 @@ export component ShellSurfaceItem {
 
         scroll-event(event) => {
             root.release-modifiers(event.modifiers);
+            // Before the scrolling: Ctrl with the wheel zooms. Only for the client with the keyboard.
+            if scope.has-focus {
+                root.press-modifiers(event.modifiers);
+            }
             if Items.pointer-on == root.number {
                 WaylandCompositor.pointer-scrolled(event.delta-x, event.delta-y);
             } else {
