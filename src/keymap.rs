@@ -3,7 +3,9 @@
 //! Wayland clients want keycodes plus a keymap, Slint gives the text a key press produced.
 //! So the keymap sent to clients is searched for a key that produces that text.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ffi::OsString;
 
 use smithay::input::keyboard::{xkb, Keycode};
 
@@ -25,7 +27,17 @@ pub struct Keymap {
     /// By character, as layouts name many of them by another keysym than
     /// `xkb::utf32_to_keysym()` does, like U0627 for Arabic_alef. The best key comes first.
     by_char: HashMap<char, Vec<KeyLocation>>,
+    /// The characters that take a dead key and another one, made when the first is asked for.
+    composed: OnceCell<HashMap<char, [ComposingKey; 2]>>,
+    /// The locale the clients are expected to compose by.
+    locale: OsString,
 }
+
+/// A key and the keysym it has to give for a composed character.
+type ComposingKey = (xkb::Keysym, KeyLocation);
+
+/// The keysyms of dead keys, from `dead_grave` to `dead_longsolidusoverlay`.
+const DEAD_KEYS: std::ops::RangeInclusive<u32> = 0xfe50..=0xfe93;
 
 /// A Slint key event resolved against the keymap.
 pub struct ResolvedKey {
@@ -74,7 +86,8 @@ impl Keymap {
             }
         }
         found.sort_by_key(|(rank, ..)| *rank);
-        let mut this = Self { keymap, by_keysym: HashMap::new(), by_char: HashMap::new() };
+        let (by_keysym, by_char) = (HashMap::new(), HashMap::new());
+        let mut this = Self { keymap, by_keysym, by_char, composed: OnceCell::new(), locale: locale() };
         for (_, keysym, location) in found {
             this.by_keysym.entry(keysym).or_insert(location);
             if let Some(ch @ '!'..) = char::from_u32(xkb::keysym_to_utf32(keysym.into())) {
@@ -196,6 +209,75 @@ impl Keymap {
         };
         Some(ResolvedKey { location: *location?, printable })
     }
+
+    /// The dead key and the key after it that together type a character no key has, as programs
+    /// compose it that go by the locale of this process. Like [`Self::reach()`], each with whether
+    /// Shift and AltGr have to be down for it.
+    pub fn compose(&self, text: &str, shift_held: bool, caps_lock: bool) -> Option<[(KeyLocation, bool, bool); 2]> {
+        let mut chars = text.chars();
+        let (ch, None) = (chars.next()?, chars.next()) else { return None };
+        let keys = self.composed.get_or_init(|| self.all_composed()).get(&ch)?;
+        let shift_mask = self.mask(xkb::MOD_NAME_SHIFT, true);
+        let locked = self.mask(xkb::MOD_NAME_CAPS, caps_lock);
+        let mut state = xkb::State::new(&self.keymap);
+        Some(keys.map(|(sym, location)| {
+            let level3 = location.level >= 2;
+            let level3_mask = self.mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, level3);
+            // By the keysym, as dead keys have no character and Caps Lock can change that of a letter.
+            let shift = [shift_held, false, true].into_iter().find(|shift| {
+                state.update_mask(if *shift { shift_mask } else { 0 } | level3_mask, 0, locked, 0, 0, 0);
+                state.key_get_one_sym(location.keycode) == sym
+            });
+            (location, shift.unwrap_or_else(|| self.wants_shift(location, caps_lock)), level3)
+        }))
+    }
+
+    /// Everything a dead key of the keymap and another key compose. xkbcommon does not tell what
+    /// is in its table, so all pairs are tried.
+    fn all_composed(&self) -> HashMap<char, [ComposingKey; 2]> {
+        use xkb::compose;
+        let mut composed = HashMap::new();
+        // Which would be a panic.
+        if self.locale.as_encoded_bytes().contains(&0) {
+            return composed;
+        }
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        // Fails without the locale data of libX11.
+        let Ok(table) = compose::Table::new_from_locale(&context, &self.locale, compose::COMPILE_NO_FLAGS) else {
+            return composed;
+        };
+        let mut state = compose::State::new(&table, compose::STATE_NO_FLAGS);
+        let reachable = self.by_keysym.iter().filter(|(_, at)| self.types_its_level(**at));
+        let mut keys: Vec<ComposingKey> = reachable.map(|(sym, at)| ((*sym).into(), *at)).collect();
+        // The keys that are the easiest to reach first, for a character with several ways.
+        keys.sort_by_key(|(sym, at)| (at.level, sym.raw()));
+        let is_dead = |(sym, _): &ComposingKey| DEAD_KEYS.contains(&sym.raw());
+        let dead_keys: Vec<ComposingKey> = keys.iter().copied().filter(is_dead).collect();
+        // Some accents are typed on their own with two dead keys.
+        keys.sort_by_key(is_dead);
+        for dead in dead_keys {
+            for other in &keys {
+                state.reset();
+                state.feed(dead.0);
+                state.feed(other.0);
+                if state.status() != compose::Status::Composed {
+                    continue;
+                }
+                let text = state.utf8().unwrap_or_default();
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    composed.entry(ch).or_insert([dead, *other]);
+                }
+            }
+        }
+        composed
+    }
+}
+
+/// The locale that programs started from here compose by.
+fn locale() -> OsString {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    set("LC_ALL").or_else(|| set("LC_CTYPE")).or_else(|| set("LANG")).unwrap_or_else(|| "C".into())
 }
 
 /// The letter that Caps Lock makes this capital of.
@@ -531,5 +613,64 @@ mod tests {
         // AltGr is not on the right Alt key of the default layout, which is an Alt like the left
         // one, but on the key xkb has for nothing else (`<LVL3>`).
         assert_eq!(resolve("\u{13}"), Some((92, 0, false)));
+    }
+
+    /// The evdev codes of the keys a character is composed of, and whether each needs Shift and
+    /// AltGr. Needs the locale data of libX11.
+    fn composed_of(layout: &str, ch: char, shift_held: bool, caps_lock: bool) -> Option<[(u32, bool, bool); 2]> {
+        let mut keymap = Keymap::for_layout(layout, "").expect("the keymap compiles");
+        keymap.locale = "en_US.UTF-8".into();
+        let keys = keymap.compose(&ch.to_string(), shift_held, caps_lock)?;
+        Some(keys.map(|(location, shift, level3)| (location.keycode.raw() - 8, shift, level3)))
+    }
+
+    #[test]
+    fn letters_with_an_accent_are_composed_of_a_dead_key_and_the_letter() {
+        for (layout, ch, dead, letter) in [
+            ("fr", 'ê', (26, false, false), (18, false, false)),
+            ("fr", 'Ê', (26, false, false), (18, true, false)),
+            ("fr", 'ï', (26, true, false), (23, false, false)),
+            ("es", 'á', (40, false, false), (30, false, false)),
+            ("gr", 'ά', (39, false, false), (30, false, false)),
+            ("be", 'ñ', (53, false, true), (49, false, false)),
+        ] {
+            assert_eq!(composed_of(layout, ch, false, false), Some([dead, letter]), "{layout} {ch:?}");
+        }
+    }
+
+    #[test]
+    fn composing_goes_by_caps_lock_and_the_shift_that_is_held() {
+        let dead = (26, false, false);
+        assert_eq!(composed_of("fr", 'ê', false, true), Some([dead, (18, true, false)]));
+        assert_eq!(composed_of("fr", 'Ê', false, true), Some([dead, (18, false, false)]));
+        assert_eq!(composed_of("fr", 'Ê', true, false), Some([dead, (18, true, false)]));
+        assert_eq!(composed_of("fr", 'ê', true, false), Some([dead, (18, false, false)]));
+    }
+
+    #[test]
+    fn an_accent_alone_is_composed_as_well() {
+        // The German key of ^ is a dead one.
+        assert!(Keymap::for_layout("de", "").unwrap().resolve("^").is_none());
+        assert_eq!(composed_of("de", '^', false, false).map(|keys| keys[0]), Some((41, false, false)));
+    }
+
+    #[test]
+    fn what_no_dead_key_of_the_keymap_makes_is_not_composed() {
+        assert_eq!(composed_of("us", 'ê', false, false), None);
+        assert_eq!(composed_of("fr", 'я', false, false), None);
+        let mut keymap = Keymap::for_layout("fr", "").unwrap();
+        keymap.locale = "en_US.UTF-8".into();
+        for text in ["", "e\u{302}", "\0"] {
+            assert!(keymap.compose(text, false, false).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_locale_without_a_table_composes_nothing() {
+        let mut keymap = Keymap::for_layout("fr", "").unwrap();
+        for locale in ["xx_YY.UTF-8", "a\0b"] {
+            keymap.locale = locale.into();
+            assert!(keymap.all_composed().is_empty(), "{locale:?}");
+        }
     }
 }
