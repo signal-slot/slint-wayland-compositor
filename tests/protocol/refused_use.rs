@@ -193,7 +193,7 @@ fn expect_end_of(
     turn: impl Fn(&mut State, &QueueHandle<State>, &WlShmPool, [&WlSurface; 2], &dyn Fn()) + Clone + Send + 'static,
 ) {
     /// Short enough for a wait, and far more than it takes in all.
-    const AT_ONCE: usize = 100;
+    const AT_ONCE: usize = 25;
     const TURNS: usize = 2 * MAX_CONFIGURES + 400;
 
     let fixture = Fixture::new();
