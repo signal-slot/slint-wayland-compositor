@@ -1397,8 +1397,8 @@ impl State {
         self.look_at_copies();
     }
 
-    /// Has the surfaces looked at again whose image is a copy, as if they had been committed: one of
-    /// a video is drawn for the scale of the output, and its client may be paused.
+    /// Has the surfaces looked at again whose image is a copy, as if they had been committed: it is
+    /// drawn for the scale of the output, and the client may be paused.
     fn look_at_copies(&mut self) {
         let Self { images, committed: (surfaces, known), display_handle, .. } = self;
         for (id, _) in images.iter().filter(|(_, (source, _))| source.drawn.is_some()) {

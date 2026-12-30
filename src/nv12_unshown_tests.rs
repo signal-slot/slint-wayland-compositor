@@ -363,8 +363,8 @@ fn a_minimized_picture_that_is_turned_is_held_back() {
     assert!(!w.holds_pictures() && w.f.source().is_none());
 }
 
-/// Nor is one drawn at once because the scale of the output is another, for which copies of video have
-/// another size.
+/// Nor is one drawn at once because the scale of the output is another, for which copies have another
+/// size.
 #[test]
 fn a_minimized_picture_is_held_back_when_the_scale_changes() {
     let Some(mut w) = Window::minimized_video() else { return };

@@ -23,7 +23,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 use super::tests::{serve, show, Picture};
 use super::*;
-use crate::gpu_pass::tests::Context;
+use crate::gpu_pass::tests::{assert_close, Context, Orientation, Part as PartOf, Picture as Pixels, ORIENTATIONS};
 
 /// The same for buffers in NV12.
 #[path = "nv12_tests.rs"]
@@ -89,10 +89,22 @@ impl Fixture {
     /// A buffer on the GPU as it is before Slint renders. If it has no texture by then either, its
     /// import fails.
     fn buffer_without_texture(&self) -> WlBuffer {
-        let mut dmabuf =
-            Dmabuf::builder((WIDTH as i32, HEIGHT as i32), Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
-        dmabuf.add_plane(File::open("/dev/null").unwrap().into(), 0, 0, WIDTH * 4);
+        self.buffer_without_texture_of((WIDTH, HEIGHT))
+    }
+
+    fn buffer_without_texture_of(&self, (width, height): (u32, u32)) -> WlBuffer {
+        let size = (width as i32, height as i32);
+        let mut dmabuf = Dmabuf::builder(size, Fourcc::Argb8888, Modifier::Invalid, DmabufFlags::empty());
+        dmabuf.add_plane(File::open("/dev/null").unwrap().into(), 0, 0, width * 4);
         self.wl_buffer(dmabuf.build().unwrap())
+    }
+
+    /// A buffer on the GPU with this content.
+    fn buffer_of(&mut self, content: &Pixels) -> WlBuffer {
+        let buffer = self.buffer_without_texture_of(content.size);
+        let texture = self.context.texture(gl::RGBA, content.size, content.pixels.as_flattened());
+        self.state.importer.as_mut().unwrap().add_texture(buffer.id(), texture, content.size, false, false);
+        buffer
     }
 
     fn wl_buffer(&self, dmabuf: Dmabuf) -> WlBuffer {
@@ -189,6 +201,41 @@ impl Fixture {
             (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y))).map(|(x, y)| pixel(x, y)).collect();
         assert_eq!(self.context.read(self.copies()[0], size).pixels, expected);
     }
+
+    /// The copy the surface shows.
+    fn copy(&self) -> Pixels {
+        let (_, image) = &self.state.images[&self.surface.id()];
+        self.context.read(self.copies()[0], (image.size().width, image.size().height))
+    }
+
+    /// The surface shows this part of `content` in a copy of this size, interpolated where that has
+    /// other pixels.
+    fn assert_shows_part(&self, content: &Pixels, part: PartOf, orientation: Orientation, size: (u32, u32)) {
+        assert_same(&self.copy(), content, part, orientation, size);
+    }
+}
+
+/// `copy` has this size and what is at the same points of a part of `content`.
+fn assert_same(copy: &Pixels, content: &Pixels, part: PartOf, orientation: Orientation, size: (u32, u32)) {
+    assert_eq!(copy.size, size);
+    let places = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
+    for ((x, y), color) in places.zip(&copy.pixels) {
+        let fraction = |place: u32, length: u32| (f64::from(place) + 0.5) / f64::from(length);
+        let (left, top) = part.point(orientation, fraction(x, size.0), fraction(y, size.1));
+        let expected = content.interpolated(left, top, part);
+        // OpenGL may interpolate in steps of 1/256, in both directions.
+        let is_close = color.iter().zip(expected).all(|(color, expected)| (f64::from(*color) - expected).abs() < 2.6);
+        assert!(is_close, "pixel {x},{y} of {size:?}: {color:?} instead of {expected:?}");
+    }
+}
+
+/// Neither symmetric nor smooth, and translucent, with colours up to their alpha as Wayland has them.
+fn translucent_picture(size: (u32, u32)) -> Pixels {
+    Pixels::new(size, |x, y| {
+        let n = x + size.0 * y;
+        let alpha = 60 + n * 37 % 196;
+        [alpha, n * 101 % (alpha + 1), n * 59 % (alpha + 1), alpha].map(|value| value as u8)
+    })
 }
 
 /// The client of the test of popups: a window of 4x4 pixels with a popup at its corner that it
@@ -344,6 +391,12 @@ fn an_ordinary_buffer_is_shown_without_a_copy() {
     assert!(f.shows_whole(&second));
     let size = with_renderer_surface_state(&f.surface, |state| state.surface_size()).flatten();
     assert_eq!(size, Some((4, 3).into()));
+    // Nor is one made because the surface is smaller than its buffer.
+    f.commit(|_, viewport| viewport.dst = Some((3, 2).into()));
+    f.state.set_output_scale(1.5);
+    f.state.refresh();
+    f.frame();
+    assert!(f.shows_whole(&second));
     assert!(!f.importer().has_pass(), "nothing was made for drawing");
     assert_eq!(f.importer().counted(), (0, 2 * PIXELS));
 }
@@ -406,10 +459,159 @@ fn a_part_of_a_turned_and_scaled_buffer_is_shown() {
         attributes.buffer_scale = 2;
         // The upright content is 6 by 8 pixels, and this 2 to 6 by 1 to 5 of them.
         viewport.src = source(1.0, 0.5, 2.0, 2.0);
-        viewport.dst = Some((2, 2).into());
+        // A copy for less than that would have fewer pixels.
+        viewport.dst = Some((4, 4).into());
     });
     f.frame();
     f.assert_shows((4, 4), |x, y| color(1, y + 1, HEIGHT - 1 - (x + 2)));
+}
+
+/// The transforms of the tests below, each with where a point of the copy is in the part.
+const TURNS: [(WlTransform, Orientation); 4] = [
+    (WlTransform::Normal, ORIENTATIONS[0].2),
+    (WlTransform::_90, ORIENTATIONS[1].2),
+    (WlTransform::_270, ORIENTATIONS[3].2),
+    (WlTransform::Flipped90, ORIENTATIONS[5].2),
+];
+
+/// It also has what Slint would take from a copy in full size, which it samples at the middle of each
+/// pixel of the output.
+#[test]
+fn a_reduced_copy_is_as_large_as_it_is_shown() {
+    let Some(mut f) = Fixture::new() else { return };
+    let content = translucent_picture((100, 60));
+    let buffer = f.buffer_of(&content);
+    let [normal, turned, turned_back, flipped] = TURNS;
+    let whole = PartOf::whole((100, 60));
+    // Upright, the turned ones are 60 by 100 pixels, of which this is 5 to 45 by 10 to 70.
+    let cropped = source(5.0, 10.0, 40.0, 60.0);
+    let part = PartOf::new(10.0, 15.0, 70.0, 55.0);
+    for ((transform, orientation), src, part, full, dst) in [
+        (normal, source(10.0, 15.0, 60.0, 40.0), part, (60, 40), (28, 19)),
+        (turned, None, whole, (60, 100), (28, 47)),
+        (turned_back, None, whole, (60, 100), (28, 47)),
+        (turned, cropped, part, (40, 60), (19, 28)),
+        (flipped, cropped, PartOf::new(10.0, 5.0, 70.0, 45.0), (40, 60), (19, 28)),
+        // Hardly smaller, and in one direction only.
+        (turned, cropped, part, (40, 60), (39, 59)),
+        (turned, cropped, part, (40, 60), (19, 60)),
+    ] {
+        let mut show = |size: (u32, u32)| {
+            f.commit(|attributes, viewport| {
+                attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+                attributes.buffer_transform = transform;
+                viewport.src = src;
+                viewport.dst = Some((size.0 as i32, size.1 as i32).into());
+            });
+            f.frame();
+            f.assert_shows_part(&content, part, orientation, size);
+            (f.copy(), f.importer().counted().0)
+        };
+        // Until the second copy, one of the case before counts.
+        show(full);
+        let (in_full, counted) = show(full);
+        assert_eq!(counted, 2 * (full.0 * full.1) as usize);
+        let (reduced, counted_reduced) = show(dst);
+        assert_eq!(counted_reduced, counted, "whatever the size");
+        assert_same(&reduced, &in_full, PartOf::whole(full), normal.1, dst);
+    }
+}
+
+#[test]
+fn nothing_from_outside_of_the_part_gets_into_a_reduced_copy() {
+    let Some(mut f) = Fixture::new() else { return };
+    let (inside, outside) = ([0, 180, 0, 200], [255, 0, 255, 255]);
+    for (transform, _) in TURNS {
+        // The same place in the surface for each, which is another one in the buffer.
+        let is_inside = |x: u32, y: u32| match transform {
+            WlTransform::Normal => (5..45).contains(&x) && (10..40).contains(&y),
+            WlTransform::_90 => (10..40).contains(&x) && (15..55).contains(&y),
+            WlTransform::_270 => (60..90).contains(&x) && (5..45).contains(&y),
+            _ => (10..40).contains(&x) && (5..45).contains(&y),
+        };
+        let content = Pixels::new((100, 60), |x, y| if is_inside(x, y) { inside } else { outside });
+        let buffer = f.buffer_of(&content);
+        for size in [(39, 29), (17, 13), (3, 2), (1, 1), (39, 300)] {
+            f.commit(|attributes, viewport| {
+                attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+                attributes.buffer_transform = transform;
+                viewport.src = source(5.0, 10.0, 40.0, 30.0);
+                viewport.dst = Some(size.into());
+            });
+            f.frame();
+            f.assert_shows((size.0 as u32, size.1.min(30) as u32), |_, _| inside);
+        }
+    }
+}
+
+#[test]
+fn an_enlarged_copy_has_the_size_of_the_part() {
+    let Some(mut f) = Fixture::new() else { return };
+    let buffer = f.buffer(1, false);
+    f.commit(|attributes, viewport| {
+        attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+        attributes.buffer_transform = WlTransform::_90;
+        // Of 6 by 8 pixels, upright.
+        viewport.src = source(2.0, 1.0, 4.0, 5.0);
+        viewport.dst = Some((4, 5).into());
+    });
+    f.frame();
+    let copies = f.copies();
+    for (size, scale) in [((4, 5), 1.0), ((5, 5), 1.0), ((40, 50), 1.0), ((i32::MAX, i32::MAX), 8.0), ((4, 5), 1.5)] {
+        f.commit(|_, viewport| viewport.dst = Some(size.into()));
+        f.state.set_output_scale(scale);
+        f.state.refresh();
+        f.frame();
+        f.assert_shows((4, 5), |x, y| color(1, y + 1, HEIGHT - 1 - (x + 2)));
+        assert_eq!(f.copies(), copies, "drawn again for nothing");
+    }
+}
+
+/// As when a window is resized while its client draws nothing new, or moved to another output.
+#[test]
+fn a_copy_is_drawn_again_for_a_new_size_or_scale_alone() {
+    let Some(mut f) = Fixture::new() else { return };
+    let content = translucent_picture((100, 60));
+    let part = PartOf::new(10.0, 15.0, 70.0, 55.0);
+    let (transform, orientation) = TURNS[1];
+    for is_destroyed in [false, true] {
+        let buffer = f.buffer_of(&content);
+        f.state.set_output_scale(1.0);
+        f.commit(|attributes, viewport| {
+            attributes.buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+            attributes.buffer_transform = transform;
+            viewport.src = source(5.0, 10.0, 40.0, 60.0);
+            viewport.dst = Some((19, 28).into());
+        });
+        f.frame();
+        if is_destroyed {
+            f.state.buffer_destroyed(&buffer);
+            f.frame();
+        }
+        let counted = f.importer().counted();
+        assert_eq!(counted.0, 2 * 40 * 60);
+        let mut before = (19, 28);
+        let mut check = |f: &mut Fixture, size: (u32, u32)| {
+            assert!(f.state.needs_redraw, "a frame has to come");
+            f.assert_shows_part(&content, part, orientation, before);
+            f.frame();
+            f.assert_shows_part(&content, part, orientation, size);
+            assert_eq!(f.importer().counted(), counted);
+            before = size;
+        };
+        for size in [(33, 50), (12, 18), (40, 60), (20, 30)] {
+            f.commit(|_, viewport| viewport.dst = Some((size.0 as i32, size.1 as i32).into()));
+            check(&mut f, size);
+        }
+        for (scale, size) in [(1.5, (30, 45)), (1.25, (25, 38)), (4.0, (40, 60)), (0.5, (10, 15))] {
+            f.state.set_output_scale(scale);
+            f.state.refresh();
+            check(&mut f, size);
+        }
+        if !is_destroyed {
+            f.state.buffer_destroyed(&buffer);
+        }
+    }
 }
 
 #[test]
@@ -646,6 +848,16 @@ fn a_buffer_without_alpha_is_opaque_where_the_swizzle_is_refused() {
     f.attach(&buffer);
     f.frame();
     f.assert_shows((WIDTH, HEIGHT), |x, y| color(1, x, y));
+
+    // Shown in half the size, each pixel is between two by two of the buffer.
+    f.commit(|_, viewport| viewport.dst = Some((WIDTH as i32 / 2, HEIGHT as i32 / 2).into()));
+    f.frame();
+    let copy = f.copy();
+    assert_eq!(copy.size, (WIDTH / 2, HEIGHT / 2));
+    for (index, color) in (0..).zip(copy.pixels) {
+        let (x, y) = (f64::from(index % (WIDTH / 2)), f64::from(index / (WIDTH / 2)));
+        assert_close(color, [20.0 * x + 5.0, 20.0 * y + 5.0, 1.0], 1.0, &format!("pixel {index}"));
+    }
 
     // SAFETY: the image is one of this test, and the texture made of it keeps its memory.
     unsafe { egl::DestroyImageKHR(display, egl_image) };
