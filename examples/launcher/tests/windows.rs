@@ -28,9 +28,8 @@ use std::time::Duration;
 use i_slint_backend_testing::mock_elapsed_time;
 use i_slint_core::accessibility::AccessibleStringProperty;
 use i_slint_core::input::TouchPhase;
-use i_slint_core::item_tree::{ItemRc, ItemTreeRc};
+use i_slint_core::item_tree::ItemRc;
 use i_slint_core::items::{AccessibleRole, BasicBorderRectangle, ImageItem};
-use i_slint_core::layout::Orientation;
 use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
@@ -1147,6 +1146,9 @@ fn state_follows_the_decoration_in_full_screen_mode() {
 /// The layouts that count windows, and the id of the one in use, in pixels are no size limits of the
 /// launcher's window.
 fn windows_do_not_make_the_launcher_grow() {
+    use i_slint_core::item_tree::ItemTreeRc;
+    use i_slint_core::layout::Orientation;
+
     let id = 900 * 65536 + 65535;
     let fixture = Fixture::new(&[1, id]);
     open_menu(&fixture, id, 0.0);
