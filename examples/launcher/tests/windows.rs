@@ -2904,6 +2904,46 @@ fn drags_do_not_go_through_title_bars() {
     assert!(is_kept_off(&fixture, bar), "on top again");
 }
 
+/// The window takes input 20 px to the left and right of what it looks like, as in a shadow.
+fn add_shadow(fixture: &Fixture, id: i32) {
+    fixture.change(id, |toplevel| (toplevel.input_x, toplevel.input_width) = (-20.0, SIZE.0 + 40.0));
+}
+
+/// The compositor finds a window in its shadow, above what the launcher has there.
+fn drag_opens_no_minimized_window_below_a_shadow() {
+    let fixture = Fixture::new(&[1, 2]);
+    fixture.minimize(1);
+    let entry = fixture.find(&title(1)).unwrap();
+    move_window(&fixture, 2, LogicalPosition::new(entry.x + 5.0, entry.y - 20.0));
+    assert_eq!(fixture.at(2, 0.0, 0.0), LogicalPosition::new(entry.x + 5.0, entry.y - 20.0));
+    add_shadow(&fixture, 2);
+    drag_to(&fixture, entry);
+    assert_eq!(rest(&fixture, REST), []);
+    // The same place without the shadow.
+    fixture.change(2, |toplevel| (toplevel.input_x, toplevel.input_width) = (0.0, SIZE.0));
+    drag_to(&fixture, LogicalPosition::new(entry.x + 1.0, entry.y));
+    assert_eq!(rest(&fixture, REST), [Activate(1)]);
+}
+
+/// The compositor gives what is dragged to the window of the shadow, and not to the one whose title
+/// bar is below it, so the launcher must not take it away there.
+fn drags_reach_a_shadow_over_the_title_bar_of_a_lower_window() {
+    let fixture = Fixture::new(&[]);
+    record_pointer_left(&fixture);
+    fixture.open(WaylandToplevel { server_decorated: true, ..toplevel(1) });
+    fixture.open(toplevel(2));
+    // Out of the way first, for each press to land on the window that is moved.
+    move_window(&fixture, 2, LogicalPosition::new(900.0, 300.0));
+    move_window(&fixture, 1, LogicalPosition::new(400.0, 200.0));
+    let bar = fixture.at(1, 20.0, -24.0);
+    move_window(&fixture, 2, LogicalPosition::new(bar.x + 5.0, bar.y - 40.0));
+    assert_eq!(fixture.at(2, 0.0, 0.0), LogicalPosition::new(bar.x + 5.0, bar.y - 40.0));
+    fixture.activate(2);
+    assert!(is_kept_off(&fixture, bar), "on the title bar, beside the other window");
+    add_shadow(&fixture, 2);
+    assert!(!is_kept_off(&fixture, bar), "in the shadow over the title bar");
+}
+
 /// The area a window takes input in is one rectangle around it and its menu.
 fn drags_do_not_go_between_an_input_method_and_its_menu() {
     let fixture = Fixture::new(&[1]);
@@ -4548,6 +4588,11 @@ const TESTS: &[(&str, fn())] = &[
         drags_do_not_go_through_the_title_bar_of_an_input_method,
     ),
     ("drags_do_not_go_through_title_bars", drags_do_not_go_through_title_bars),
+    ("drag_opens_no_minimized_window_below_a_shadow", drag_opens_no_minimized_window_below_a_shadow),
+    (
+        "drags_reach_a_shadow_over_the_title_bar_of_a_lower_window",
+        drags_reach_a_shadow_over_the_title_bar_of_a_lower_window,
+    ),
     ("drags_do_not_go_between_an_input_method_and_its_menu", drags_do_not_go_between_an_input_method_and_its_menu),
     ("finger_scrolls_to_the_side", finger_scrolls_to_the_side),
     ("mouse_beside_a_finger_that_scrolls", mouse_beside_a_finger_that_scrolls),
