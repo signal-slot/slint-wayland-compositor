@@ -4667,6 +4667,8 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_pointer_clicks_the_window_without_moving", menu_pointer::clicks_the_window_without_moving),
     ("menu_pointer_waits_for_the_button", menu_pointer::waits_for_the_button),
     ("menu_pointer_that_left_stays_away", menu_pointer::that_left_stays_away),
+    ("menu_pointer_next_tap_is_where_the_finger_is", menu_pointer::next_tap_is_where_the_finger_is),
+    ("menu_pointer_next_wheel_is_where_the_pointer_is", menu_pointer::next_wheel_is_where_the_pointer_is),
     ("menu_pointer_stays_away_from_a_minimized_window", menu_pointer::stays_away_from_a_minimized_window),
     ("menu_pointer_stays_away_after_a_move", menu_pointer::stays_away_after_a_move),
     ("menu_pointer_goes_to_the_window_it_is_over", menu_pointer::goes_to_the_window_it_is_over),

@@ -1,7 +1,7 @@
 //! Where the pointer goes when a menu, or another popup, is gone while it does not move, and what
 //! the click that picked something in the menu is good for afterwards.
 
-use crate::client::PointerEvent::{Button, Enter, Leave, Motion};
+use crate::client::PointerEvent::{Axis, Button, Enter, Leave, Motion};
 use crate::client::{Client, PointerEvent};
 use crate::{input_method_client, Fixture, Handover, Toplevel, BLUE, BTN_LEFT, KEY_A, RED};
 
@@ -30,6 +30,16 @@ fn click(fixture: &Fixture, on: &Toplevel, x: f32, y: f32) {
     fixture.compositor.pointer_button(BTN_LEFT, true);
     fixture.compositor.pointer_button(BTN_LEFT, false);
     fixture.settle();
+}
+
+/// Taps on the menu, upon which the client closes it once the finger is gone.
+fn tap_and_close(fixture: &Fixture, client: &Client) {
+    fixture.compositor.pointer_button(BTN_LEFT, true);
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    fixture.compositor.pointer_leave();
+    assert_eq!(told(fixture, client), [PRESS, RELEASE, Leave]);
+    close_popup(fixture, client, "one");
+    assert_eq!(told(fixture, client), []);
 }
 
 /// What the client was told about the pointer since the last time.
@@ -112,6 +122,30 @@ pub fn that_left_stays_away() {
         assert_eq!(told(fixture, first), [Leave]);
         close_popup(fixture, first, "one");
         assert_eq!(told(fixture, first), [], "grab: {grab}");
+    }
+}
+
+/// A finger that picks something in a menu leaves with the tap, and the client closes the menu afterwards. The
+/// next tap comes with a single motion before it, and is where the finger is and not where it was.
+pub fn next_tap_is_where_the_finger_is() {
+    for grab in [false, true] {
+        let Handover { fixture, first, one, .. } = &with_pointer_on_popup(grab);
+        tap_and_close(fixture, first);
+        click(fixture, one, 70.0, 5.0);
+        assert_eq!(told(fixture, first), [Enter(70.0, 5.0), PRESS, RELEASE], "grab: {grab}");
+    }
+}
+
+/// The same for the wheel, which goes to nobody before the pointer is somewhere again.
+pub fn next_wheel_is_where_the_pointer_is() {
+    for grab in [false, true] {
+        let Handover { fixture, first, one, .. } = &with_pointer_on_popup(grab);
+        tap_and_close(fixture, first);
+        fixture.compositor.pointer_axis(0.0, -60.0);
+        assert_eq!(told(fixture, first), [], "grab: {grab}");
+        fixture.compositor.pointer_motion(one.id, 70.0, 5.0);
+        fixture.compositor.pointer_axis(0.0, -60.0);
+        assert_eq!(told(fixture, first), [Enter(70.0, 5.0), Axis(0, 15.0)], "grab: {grab}");
     }
 }
 
