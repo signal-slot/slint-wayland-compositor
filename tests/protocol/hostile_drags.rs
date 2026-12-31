@@ -2,6 +2,7 @@
 //! what is dragged, and what the checks must leave alone.
 
 use std::cell::RefCell;
+use std::os::fd::AsFd;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -228,7 +229,7 @@ pub fn actions_to_a_busy_source() {
     let (source, target, _) = drag_over_second(&fixture);
     let busy = fixture.keep_busy(&source);
     // It ends with moving.
-    ask_at_length(&target, |state, _| state.change_drag_action(CHANGES));
+    change_action_in_parts(&fixture, &target, |_| (), |_| ());
     drop(busy);
     fixture.wait("the source to read", || told(&source).len() >= MAX_UNREAD || !source.is_connected());
     fixture.settle();
@@ -251,7 +252,7 @@ pub fn last_action_before_the_drop() {
     let fixture = Fixture::new();
     let (source, target, _) = drag_over_second(&fixture);
     let busy = fixture.keep_busy(&source);
-    ask_at_length(&target, |state, _| state.change_drag_action(CHANGES));
+    change_action_in_parts(&fixture, &target, |_| (), |_| ());
     drop_it(&fixture);
     // The compositor has the end of it before the source reads.
     fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
@@ -270,11 +271,21 @@ pub fn last_action_before_the_drop() {
 pub fn actions_after_the_drop() {
     let fixture = Fixture::new();
     let (source, target, _) = drag_over_second(&fixture);
-    ask(&fixture, &target, |state, _| state.actions_on_drop = CHANGES);
+    // What the client does by itself about a drop would be all in one go, so it is done from here.
+    let offer = keep_offer(&fixture, &target);
     let busy = fixture.keep_busy(&source);
     drop_it(&fixture);
     fixture.wait("the drop", || target.log(|log| log.drag.iter().any(|event| event == "drop")));
-    ask_at_length(&target, |_, _| ());
+    let (_read, write) = std::io::pipe().expect("a pipe");
+    change_action_in_parts(
+        &fixture,
+        &target,
+        move |state| {
+            offer.receive("text/plain;charset=utf-8".into(), write.as_fd());
+            state.drag_offer = Some(offer);
+        },
+        |state| state.drag_offer.take().expect("a drag").finish(),
+    );
     fixture.settle();
     drop(busy);
     fixture.wait("the end", || told(&source).last().unwrap() == "finished" || !source.is_connected());
@@ -290,7 +301,7 @@ pub fn actions_of_a_window_that_is_left() {
     let fixture = Fixture::new();
     let (source, target, one) = drag_over_second(&fixture);
     let busy = fixture.keep_busy(&source);
-    change_action_in_parts(&fixture, &target);
+    change_action_in_parts(&fixture, &target, |_| (), |_| ());
     // Over the window of the source, which copies.
     fixture.compositor.pointer_motion(one.id, 30.0, 40.0);
     drop(busy);
@@ -306,17 +317,26 @@ pub fn actions_of_a_window_that_is_left() {
 }
 
 /// Like `change_drag_action(CHANGES)` with `ask_at_length()`, but with a limit on each part: all of
-/// it takes many round trips of the client, which take as long as the machine likes.
-fn change_action_in_parts(fixture: &Fixture, target: &Client) {
+/// it takes many round trips of the client, which take as long as the machine likes. What is to be
+/// done `before` and `after` the changes is done in the same command.
+fn change_action_in_parts(
+    fixture: &Fixture,
+    target: &Client,
+    before: impl FnOnce(&mut State) + Send + 'static,
+    after: impl FnOnce(&mut State) + Send + 'static,
+) {
     const PART: usize = 100;
     let (send, done) = channel();
     target.run(move |state, _| {
+        before(state);
         for _ in 0..CHANGES / PART {
             state.change_drag_action(PART);
             send.send(()).unwrap();
         }
+        after(state);
+        send.send(()).unwrap();
     });
-    for _ in 0..CHANGES / PART {
+    for _ in 0..CHANGES / PART + 1 {
         fixture.wait("the client to change the action", || done.try_recv().is_ok());
     }
 }
