@@ -23,6 +23,7 @@ export global Fingers {
         // tells them that the first was lifted. So one that comes at another place is a new one.
         let known = root.held != 0 && finger == root.held && abs(x - root.held-x) < 48px && abs(y - root.held-y) < 48px;
         root.held = 0;
+        root.gesture = false;
         root.down = finger;
         return !known;
     }
@@ -38,6 +39,61 @@ export global Fingers {
     // Something else than the keys was pressed: whichever finger was on them is lifted.
     public function forget() {
         root.held = 0;
+    }
+
+    // Whether a finger may still be down that Slint has released.
+    out property <bool> holding: root.held != 0;
+    // Two fingers slip, for Slint a gesture, which takes the hover from what they are on. Until the next
+    // press, which Slint makes up when one of the two is lifted.
+    property <bool> gesture;
+    public function gesture-started() {
+        root.gesture = true;
+    }
+    // When the system takes touches away, as from a palm, Slint only has the pointer leave. What was held
+    // is no finger anymore, or its next tap would be taken for the one from before.
+    public function hover-lost() {
+        if !root.gesture {
+            root.forget();
+        }
+    }
+}
+
+// What calls `Fingers.release()` is one of these, to tell it about touches that are taken away.
+export component FingerArea inherits TouchArea {
+    changed has-hover => {
+        // Not when the finger slid off before the second one came: it is still down then.
+        if !self.has-hover && self.mouse-x >= 0 && self.mouse-x < self.width && self.mouse-y >= 0 && self.mouse-y < self.height {
+            Fingers.hover-lost();
+        }
+    }
+}
+
+// Tells `Fingers` about gestures. Goes above everything else in the window, draws nothing and lets
+// everything through. It takes part in a gesture only while a finger may be held.
+export component GestureWatch inherits Rectangle {
+    property <bool> over;
+
+    ScaleRotateGestureHandler {
+        enabled: Fingers.holding;
+        started => {
+            Fingers.gesture-started();
+        }
+        ended => {
+            root.over = true;
+        }
+        cancelled => {
+            root.over = true;
+            Fingers.forget();
+        }
+    }
+
+    // After a gesture Slint 1.19 moves the pointer to between the fingers, as a mouse would. This takes
+    // that one event, which is not for a window there.
+    TouchArea {
+        enabled: root.over;
+        pointer-event => {
+            root.over = false;
+        }
     }
 }
 
@@ -93,7 +149,7 @@ export component KeyCap inherits Rectangle {
         font-size: root.font-size;
     }
 
-    touch := TouchArea {
+    touch := FingerArea {
         pointer-event(event) => {
             // Whatever release this is: with two fingers down nobody knows about the first.
             if event.kind == PointerEventKind.cancel || event.kind == PointerEventKind.up || self.mouse-x < 0 || self.mouse-x >= self.width || self.mouse-y < 0 || self.mouse-y >= self.height {
@@ -816,7 +872,7 @@ export component Keyboard inherits Rectangle {
     background: Palette.background.mix(Palette.foreground, 0.92);
 
     // What is between the keys is not for the window below, and neither is the wheel.
-    TouchArea {
+    FingerArea {
         pointer-event(event) => {
             // A finger can move off its key while another one is down.
             if event.kind == PointerEventKind.down {

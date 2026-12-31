@@ -350,6 +350,19 @@ impl Fixture {
         self.touch(finger, TouchPhase::Moved, position);
     }
 
+    /// The system takes a touch away, as libinput does with one that turns out to be a palm.
+    fn cancel(&self, finger: i32) {
+        let position = self.fingers.borrow_mut().remove(&finger).unwrap();
+        self.touch(finger, TouchPhase::Cancelled, position);
+    }
+
+    /// Puts a finger somewhere.
+    fn down_at(&self, finger: i32, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        self.fingers.borrow_mut().insert(finger, position);
+        self.touch(finger, TouchPhase::Started, position);
+    }
+
     /// The text that was typed since the last time. Nothing else may have been called.
     fn typed(&self) -> String {
         self.take()
@@ -2789,6 +2802,303 @@ fn held_key_ends_with_a_second_finger() {
     }
 }
 
+/// Two fingers are down, of which the first is on something that calls `Fingers.release()`, and the system
+/// takes touches away, as from a palm. The second finger is at `second`, and may move, which Slint takes for
+/// a gesture. What is not cancelled is lifted after that, which Slint does not tell.
+fn take_away(fixture: &Fixture, second: LogicalPosition, moves: bool, cancelled: &[i32]) {
+    fixture.down_at(1, second.x, second.y);
+    if moves {
+        fixture.slide(1, 0.0, 30.0);
+    }
+    for finger in cancelled {
+        fixture.cancel(*finger);
+    }
+    for finger in [0, 1] {
+        if fixture.fingers.borrow().contains_key(&finger) {
+            fixture.up(finger);
+        }
+    }
+}
+
+const CANCELLED: [&[i32]; 4] = [&[0, 1], &[1, 0], &[1], &[0]];
+
+/// The next tap has the number of the first finger, and must not be taken for that one going on.
+fn cancelled_touches_lose_no_tap() {
+    for cancelled in CANCELLED {
+        for moves in [false, true] {
+            let lose = |fixture: &Fixture, second| take_away(fixture, second, moves, cancelled);
+            let tap = |fixture: &Fixture, label: &str| {
+                fixture.down(0, label);
+                fixture.up(0);
+                fixture.take()
+            };
+            let case = format!("{cancelled:?} cancelled, moves: {moves}");
+
+            let fixture = Fixture::with_keyboard();
+            let (x, y) = fixture.place(1);
+            for second in [
+                fixture.position_of("l"),
+                fixture.position_of("s"),
+                fixture.position_of("Hide"),
+                LogicalPosition::new(x + 100.0, y + 10.0),
+                LogicalPosition::new(5.0, 5.0),
+            ] {
+                let case = format!("{case}, second finger at {second:?}");
+                fixture.down(0, "a");
+                lose(&fixture, second);
+                assert_eq!(fixture.take(), [text("a")], "{case}");
+                assert_eq!(tap(&fixture, "a"), [text("a")], "{case}");
+
+                // The key beside it, close to where the finger was.
+                let (a, s) = (fixture.position_of("a"), fixture.position_of("s"));
+                let edge = (a.x + s.x) / 2.0;
+                fixture.down_at(0, edge - 10.0, a.y);
+                lose(&fixture, second);
+                fixture.take();
+                fixture.down_at(0, edge + 10.0, a.y);
+                fixture.up(0);
+                assert_eq!(fixture.take(), [text("s")], "{case}");
+
+                // From between two keys to one of them.
+                fixture.down_at(0, edge, a.y);
+                lose(&fixture, second);
+                assert_eq!(fixture.take(), [], "{case}");
+                assert_eq!(tap(&fixture, "a"), [text("a")], "{case}");
+
+                // Shift is on, and the next tap takes it back.
+                fixture.down(0, "Shift");
+                lose(&fixture, second);
+                assert!(fixture.find("A").is_some(), "{case}");
+                tap(&fixture, "Shift");
+                assert!(fixture.find("a").is_some(), "Shift is still on, {case}");
+
+                // Nothing goes on by itself.
+                fixture.down(0, "Backspace");
+                lose(&fixture, second);
+                assert_eq!(fixture.take(), key(Key::Backspace), "{case}");
+                fixture.wait(4 * A_WHILE);
+                assert_eq!(tap(&fixture, "Backspace"), key(Key::Backspace), "{case}");
+
+                // The key for the way back is where the finger was.
+                fixture.down(0, "?123");
+                lose(&fixture, second);
+                assert!(!fixture.has_letters(), "{case}");
+                tap(&fixture, "abc");
+                assert!(fixture.has_letters(), "still the symbols, {case}");
+
+                fixture.down(0, "Hide");
+                lose(&fixture, second);
+                assert!(fixture.shown(), "{case}");
+                tap(&fixture, "Hide");
+                assert!(!fixture.shown(), "{case}");
+                fixture.wait(A_WHILE);
+                fixture.down(0, "Keyboard");
+                lose(&fixture, LogicalPosition::new(5.0, 5.0));
+                assert!(!fixture.shown(), "{case}");
+                tap(&fixture, "Keyboard");
+                assert!(fixture.shown(), "{case}");
+                fixture.take();
+            }
+
+            // On a tab.
+            fixture.full_screen();
+            fixture.down(0, "a");
+            lose(&fixture, LogicalPosition::new(400.0, 20.0));
+            assert_eq!(fixture.typed(), "a", "{case}, tab");
+            fixture.down(0, "a");
+            fixture.up(0);
+            assert_eq!(fixture.typed(), "a", "{case}, tab");
+
+            // Ctrl is for the next key, and taken back by another tap.
+            let fixture = by_keys();
+            fixture.down(0, "Ctrl");
+            lose(&fixture, fixture.position_of("l"));
+            tap(&fixture, "Ctrl");
+            assert_eq!(tap(&fixture, "a"), letter("a"), "Ctrl is still on, {case}");
+        }
+    }
+}
+
+/// The first press after the touches were taken away chooses an accent.
+fn cancelled_touches_lose_no_accent() {
+    for cancelled in CANCELLED {
+        for moves in [false, true] {
+            let fixture = Fixture::with_keyboard();
+            let step = key_step(&fixture);
+            fixture.down(0, "e");
+            take_away(&fixture, fixture.position_of("l"), moves, cancelled);
+            fixture.take();
+            fixture.down(0, "e");
+            fixture.wait(HOLD);
+            assert!(offered(&fixture, "é"), "{cancelled:?} cancelled, moves: {moves}");
+            fixture.slide(0, step, 0.0);
+            fixture.up(0);
+            assert_eq!(fixture.typed(), "é", "{cancelled:?} cancelled, moves: {moves}");
+        }
+    }
+}
+
+/// While "Scroll" is on, and for "Right click", another area over the window takes the finger.
+fn cancelled_touches_lose_no_tap_in_scroll_mode() {
+    for cancelled in CANCELLED {
+        for moves in [false, true] {
+            for choice in ["Scroll", "Right click"] {
+                let case = format!("{cancelled:?} cancelled, moves: {moves}, {choice}");
+                let fixture = Fixture::new();
+                let (x, y) = fixture.place(1);
+                fixture.tap(choice);
+                // Where the second finger does not choose or press anything.
+                let second = LogicalPosition::new(x + 300.0, y + 40.0);
+                fixture.down_at(0, x + 100.0, y + 40.0);
+                take_away(&fixture, second, moves, cancelled);
+                fixture.take();
+                fixture.down_at(0, x + 100.0, y + 40.0);
+                fixture.up(0);
+                assert_eq!(fixture.take(), [PointerButton(true), PointerButton(false)], "{case}");
+            }
+        }
+    }
+}
+
+/// A finger that rests on its key while others come, slip and go types once, however long that takes,
+/// and a key that repeats does not begin anew.
+fn resting_finger_types_once() {
+    let fixture = Fixture::with_keyboard();
+    let (x, y) = fixture.place(1);
+    for second in [fixture.position_of("l"), fixture.position_of("s"), LogicalPosition::new(x + 100.0, y + 10.0)] {
+        for (slip, slid) in [(0.0, false), (30.0, false), (0.0, true)] {
+            for (label, typed) in [("a", vec![text("a")]), ("Backspace", key(Key::Backspace).to_vec())] {
+                fixture.take();
+                fixture.down(0, label);
+                if slid {
+                    // Off its key, up to the next one.
+                    fixture.slide(0, 0.0, 54.0);
+                }
+                fixture.down_at(1, second.x, second.y);
+                if slip != 0.0 {
+                    fixture.slide(1, slip, 0.0);
+                    fixture.slide(1, slip, 0.0);
+                }
+                fixture.wait(2 * A_WHILE);
+                fixture.up(1);
+                fixture.wait(4 * A_WHILE);
+                fixture.up(0);
+                assert_eq!(fixture.take(), typed, "second finger at {second:?}, slip {slip}, slid {slid}");
+            }
+        }
+    }
+}
+
+/// What a client is told about the pointer, each with whether it was a finger then.
+type ClientLog = Rc<RefCell<Vec<(String, bool)>>>;
+
+fn client_log(fixture: &Fixture) -> ClientLog {
+    let log = ClientLog::default();
+    let weak = fixture.ui.as_weak();
+    let note = {
+        let log = log.clone();
+        move |what: String| {
+            let finger = weak.unwrap().global::<WaylandCompositor>().get_pointer_is_finger();
+            log.borrow_mut().push((what, finger));
+        }
+    };
+    let global = fixture.compositor();
+    let push = note.clone();
+    global.on_pointer_moved(move |id, x, y| push(format!("moved {id} {x} {y}")));
+    let push = note.clone();
+    global.on_pointer_button(move |button, pressed| push(format!("button {button} {pressed}")));
+    let push = note.clone();
+    global.on_pointer_scrolled(move |x, y| push(format!("scrolled {x} {y}")));
+    global.on_pointer_left(move || note("left".into()));
+    log
+}
+
+/// Two fingers that land on a window and leave it, some of them after they have slipped apart, which Slint
+/// takes for a gesture: the launcher moves the pointer to between the fingers then, as a mouse would, which a
+/// window must not hear of. With the first finger on a key before, `GestureWatch` takes part, which it does
+/// not else.
+fn two_fingers_on_a_window_drag_nothing_there() {
+    for scroll in [false, true] {
+        for key_first in [false, true] {
+            for slips in [false, true] {
+                for (first_up, cancelled) in [(0, false), (1, false), (0, true), (1, true)] {
+                    let case = format!(
+                        "scroll {scroll}, key first {key_first}, slips {slips}, {first_up} goes first, cancelled {cancelled}"
+                    );
+                    let fixture = Fixture::with_keyboard();
+                    let (x, y) = fixture.place(1);
+                    if scroll {
+                        fixture.tap("Scroll");
+                    }
+                    let log = client_log(&fixture);
+                    fixture.compositor().set_pointer_is_finger(true);
+                    if key_first {
+                        fixture.down(0, "a");
+                    } else {
+                        fixture.down_at(0, x + 100.0, y + 60.0);
+                    }
+                    fixture.down_at(1, x + 300.0, y + 60.0);
+                    if slips {
+                        fixture.slide(1, 60.0, 0.0);
+                        fixture.slide(1, 60.0, 0.0);
+                    }
+                    for finger in [first_up, 1 - first_up] {
+                        if cancelled {
+                            fixture.cancel(finger);
+                        } else {
+                            fixture.up(finger);
+                        }
+                    }
+                    // For a press that the item has held back, and the client has not heard the end of.
+                    fixture.wait(A_WHILE);
+                    println!("{case}: {:?}", log.borrow());
+                    let told = log.take();
+                    assert!(told.iter().all(|(_, finger)| *finger), "a mouse: {case}: {told:?}");
+                    assert!(fixture.compositor().get_pointer_is_finger(), "{case}");
+                    // Nothing moves on the window while a button is down, and no button stays down. To take a
+                    // press back, the item moves the pointer off the window before it releases it.
+                    let mut down = false;
+                    let mut place = None;
+                    for (what, _) in &told {
+                        if what.starts_with("button") {
+                            down = what.ends_with("true");
+                        } else if what.starts_with("moved") {
+                            let off = what.split(' ').skip(2).any(|at| {
+                                let at: f32 = at.parse().unwrap();
+                                at < 0.0 || at > SIZE.0
+                            });
+                            assert!(!down || off || place == Some(what), "a drag: {case}: {told:?}");
+                            place = Some(what);
+                        }
+                    }
+                    assert!(!down, "{case}: {told:?}");
+
+                    // One finger does what it did: it scrolls, or clicks with the right button.
+                    let (x, y) = fixture.place(1);
+                    if !scroll {
+                        fixture.tap("Scroll");
+                    }
+                    log.take();
+                    fixture.down_at(0, x + 100.0, y + 200.0);
+                    fixture.slide(0, 0.0, -20.0);
+                    fixture.slide(0, 0.0, -20.0);
+                    fixture.up(0);
+                    let told = log.take();
+                    assert!(told.iter().any(|(what, _)| what.starts_with("scrolled")), "{case}: {told:?}");
+                    assert!(!told.iter().any(|(what, _)| what.starts_with("button")), "{case}: {told:?}");
+                    fixture.tap("Right click");
+                    log.take();
+                    fixture.down_at(0, x + 100.0, y + 60.0);
+                    fixture.up(0);
+                    let told = log.take();
+                    assert!(told.iter().any(|(what, _)| what == "button 273 true"), "{case}: {told:?}");
+                    assert!(told.iter().any(|(what, _)| what == "button 273 false"), "{case}: {told:?}");
+                }
+            }
+        }
+    }
+}
+
 /// What is held for one text field must not go on in whatever comes after it.
 fn held_key_ends_with_its_text_field() {
     type Change = fn(&Fixture);
@@ -4715,6 +5025,11 @@ const TESTS: &[(&str, fn())] = &[
     ("held_key_ends_when_the_finger_slides_off", held_key_ends_when_the_finger_slides_off),
     ("held_key_ends_with_a_cancelled_touch", held_key_ends_with_a_cancelled_touch),
     ("held_key_ends_with_a_second_finger", held_key_ends_with_a_second_finger),
+    ("cancelled_touches_lose_no_tap", cancelled_touches_lose_no_tap),
+    ("cancelled_touches_lose_no_accent", cancelled_touches_lose_no_accent),
+    ("cancelled_touches_lose_no_tap_in_scroll_mode", cancelled_touches_lose_no_tap_in_scroll_mode),
+    ("resting_finger_types_once", resting_finger_types_once),
+    ("two_fingers_on_a_window_drag_nothing_there", two_fingers_on_a_window_drag_nothing_there),
     ("held_key_ends_with_its_text_field", held_key_ends_with_its_text_field),
     ("held_arrows", held_arrows),
     ("held_key_ends_when_another_window_becomes_active", held_key_ends_when_another_window_becomes_active),

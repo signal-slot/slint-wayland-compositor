@@ -7,7 +7,7 @@
 
 import { Palette } from "std-widgets.slint";
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel, WaylandView } from "@wayland_compositor";
-import { Fingers, KeyCap, Keyboard, TextFields } from "keyboard.slint";
+import { FingerArea, Fingers, GestureWatch, KeyCap, Keyboard, TextFields } from "keyboard.slint";
 import "assets/Inter-VariableFont.ttf";
 
 export { WaylandCompositor }
@@ -1872,7 +1872,7 @@ component ClientWindow inherits Rectangle {
     // client is told nothing before it is clear what the finger does: a press cannot be taken back.
     // Not from an input method, whose keys need plain taps, nor while something is dragged, which goes
     // by what the item tells.
-    TouchArea {
+    FingerArea {
         // The finger has gone this far from where it landed: it does not tap anymore.
         property <length> slack: 10px;
         property <bool> tapping;
@@ -3056,6 +3056,9 @@ export component LauncherWindow inherits Window {
             height: parent.height;
         }
     }
+
+    // Above all that fingers can be on.
+    GestureWatch { }
 
     // Above the keyboard and the windows, which have their z among themselves.
     DragIcon { }
