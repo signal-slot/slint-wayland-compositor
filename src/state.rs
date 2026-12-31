@@ -67,7 +67,7 @@ use smithay::wayland::tablet_manager::TabletSeatHandler;
 use smithay::wayland::viewporter::ViewporterState;
 
 use crate::activation::Activation;
-use crate::backlog::{is_behind, Backlog, HeldPointer, MAX_SCROLLED};
+use crate::backlog::{is_behind, next_look, Backlog, HeldPointer, MAX_SCROLLED};
 use crate::buffer::{
     attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, is_small_enough,
     note_transforms, shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
@@ -362,6 +362,16 @@ struct ResizeGrab {
     initial_size: Size<i32, Logical>,
 }
 
+/// A text field that lost the keyboard and got it back at once. Its client enables it anew.
+struct InterruptedField {
+    /// The surface with the keyboard.
+    surface: WlSurface,
+    /// What the UI still knows.
+    before: crate::TextInput,
+    /// When it is told how things are, measured like `State::start`.
+    until: Duration,
+}
+
 /// The button that a toplevel was resized with is up, but `ToplevelEntry::resize_edges` still count.
 struct ResizeSettling {
     /// The last size the client was asked for.
@@ -457,6 +467,9 @@ const EDGE_RIGHT: u32 = 8;
 const RESIZE_SETTLE_TIME: Duration = Duration::from_millis(500);
 /// How long it has from the release at the most, however many it answers.
 const RESIZE_SETTLE_LIMIT: Duration = Duration::from_secs(5);
+/// How long a client has to enable its text field again after the keyboard was taken from it for a moment.
+/// Until then the UI is not told that the field is gone.
+const FIELD_RETURNS: Duration = Duration::from_millis(300);
 /// How many [`Event::BufferRefused`] are kept while there is no handler.
 const MAX_KEPT_REFUSALS: usize = 64;
 /// How many globals of linux-dmabuf that were withdrawn are kept. Each has a file descriptor.
@@ -662,10 +675,13 @@ impl ToplevelEntry {
     }
 }
 
-/// Shift and AltGr as a character needs them, where the user holds them otherwise.
+/// Shift and AltGr as a character needs them, where the user holds them otherwise, or a layout of the
+/// clients' keymap that is not the first.
 struct Borrowed {
     /// The key that types the character.
     keycode: Keycode,
+    /// The layout that is in use for it.
+    layout: u32,
     /// Those that are down only for it.
     faked: Vec<Keycode>,
     /// Those that are up only for it.
@@ -731,6 +747,7 @@ pub struct State {
     /// The size of the regions of clients, see `crate::limits`.
     pub regions: Regions,
     popups: PopupManager,
+    known_popups: crate::popups::KnownPopups,
     seat: Seat<State>,
     output: Output,
     output_size: (i32, i32),
@@ -792,7 +809,7 @@ pub struct State {
     /// Whether the user held Shift and AltGr when these keys went down, by the same text. May
     /// have keys that are up again.
     pressed_with: HashMap<String, (bool, bool)>,
-    /// What was done to Shift and AltGr for the key that went down last, until
+    /// What was done to Shift, AltGr and the layout for the key that went down last, until
     /// `give_back_modifiers()`.
     borrowed: Option<Borrowed>,
     /// The names of presses whose release is still to come and must not let go of another key:
@@ -881,10 +898,10 @@ pub struct State {
     pointer_taken_from: Option<u32>,
     /// The pointer was last reported to a toplevel that is minimized, hidden or refused.
     pointer_on_hidden: bool,
+    /// The keyboard was taken from a text field for a moment, see `leave_ungrabbed_popups()`.
+    interrupted_field: Option<InterruptedField>,
     /// What the client that has the pointer is told once it reads again.
     held_pointer: Option<HeldPointer>,
-    /// The last flush may have left something behind for a client whose socket was full.
-    unflushed: bool,
     /// The surface that was last told about the drag that is going on.
     drag_over: Option<WlSurface>,
     /// Where the last drag began, and its client.
@@ -1024,6 +1041,7 @@ impl State {
             seat_state,
             regions: Regions::default(),
             popups: PopupManager::default(),
+            known_popups: Default::default(),
             seat,
             output,
             output_size: (1920, 1080),
@@ -1089,8 +1107,8 @@ impl State {
             used_with_pointer: Default::default(),
             pointer_taken_from: None,
             pointer_on_hidden: false,
+            interrupted_field: None,
             held_pointer: None,
-            unflushed: false,
             drag_over: None,
             drag_origin: None,
             dropping: false,
@@ -1458,7 +1476,8 @@ impl State {
         }
         // `refresh()` tells these only when they change.
         self.queue(Event::IdleInhibitedChanged(self.idle.inhibited()));
-        self.queue(Event::TextInputChanged(self.text_inputs.told()));
+        let interrupted = self.interrupted_field.as_ref().map(|field| field.before);
+        self.queue(Event::TextInputChanged(interrupted.unwrap_or(self.text_inputs.told())));
         self.queue(Event::InputMethodConnectedChanged(self.text_inputs.input_method.connected()));
     }
 
@@ -1766,7 +1785,8 @@ impl State {
         }
         // What a text field is relative to changes without its client saying a word about it.
         let place = self.text_inputs.active().and_then(|(surface, _)| self.position_in_toplevel(surface));
-        if let Some(text_input) = self.text_inputs.changes(place) {
+        let change = self.text_inputs.changes(place);
+        if let Some(text_input) = self.without_interruption(change) {
             self.queue(Event::TextInputChanged(text_input));
         }
         let input_method = self.text_inputs.input_method.connection_change();
@@ -2815,26 +2835,30 @@ impl State {
 
     /// Has to be called before the clients are flushed. The backend does not tell when a socket
     /// takes no more, and does not try again by itself. The timer does, see `frames_waiting()`.
-    pub fn note_full_sockets(&mut self) {
+    pub fn note_full_sockets(&self) {
+        self.for_each_backlog(Backlog::before_flush);
+    }
+
+    fn for_each_backlog(&self, mut f: impl FnMut(&Backlog)) {
         let handle = self.display_handle.backend_handle();
-        self.unflushed = false;
         for client in &self.clients {
             let Ok(data) = handle.get_client_data(client.clone()) else { continue };
             let Some(data) = data.downcast_ref::<ClientState>() else { continue };
-            data.backlog.before_flush();
-            self.unflushed |= data.backlog.is_full();
+            f(&data.backlog);
         }
     }
 
     /// How long until there is something for the timer to do, if there is anything: flushing the
     /// clients again, or what `send_frames()` does. Zero is for what has to be looked at again and
-    /// again. This is also what notes since when callbacks are waiting.
+    /// again. What is kept for a client until it reads is looked at more and more rarely while it
+    /// reads nothing. This is also what notes since when callbacks are waiting, and clients silent.
     pub fn frames_waiting(&mut self) -> Option<Duration> {
         let now = self.start.elapsed();
         let follows = self.follows_rendering;
-        let again = self.unflushed || self.presentation.is_waiting() || self.held_pointer.is_some();
+        let again = self.presentation.is_waiting() || self.text_inputs.between.is_waiting();
         let mut next = again.then_some(Duration::ZERO);
         let mut add = |due: Option<Duration>| next = next.into_iter().chain(due).min();
+        add(self.held_pointer.as_ref().map(|held| next_look(&held.surface, now)));
         for entry in &mut self.toplevels {
             let callbacks = has_callbacks(entry.surface())
                 || PopupManager::popups_for_surface(entry.surface())
@@ -2845,7 +2869,9 @@ impl State {
             let pending = entry.toplevel().is_initial_configure_sent() && entry.toplevel().has_pending_changes();
             let holding =
                 entry.resize_settling.is_some() || entry.size_before_filling.is_some() || entry.unanswered.is_some();
-            add((holding || pending).then_some(Duration::ZERO));
+            add(holding.then_some(Duration::ZERO));
+            // `send_frames()` sends it, unless the client is behind.
+            add(pending.then(|| next_look(entry.surface(), now)));
         }
         let callbacks = matches!(&self.cursor, CursorImageStatus::Surface(surface) if has_callbacks(surface));
         self.cursor_frame.note(callbacks, now);
@@ -2853,11 +2879,18 @@ impl State {
         let callbacks = self.drag_icon.as_ref().is_some_and(|(surface, _)| has_callbacks(surface));
         self.drag_icon_frame.note(callbacks, now);
         add(self.drag_icon_frame.due_in(now, follows, false));
+        add(self.interrupted_field.as_ref().map(|field| field.until.saturating_sub(now)));
         let any_minimized = self.toplevels.iter().any(|entry| entry.minimized);
         for (surface, wait) in self.fifo.held() {
             let minimized = any_minimized && self.frame_of(surface).1;
             next = next.into_iter().chain(wait.due_in(now, follows, minimized)).min();
         }
+        self.for_each_backlog(|backlog| {
+            if backlog.is_unflushed() {
+                next = next.into_iter().chain([backlog.next_look(now)]).min();
+            }
+            backlog.forget_unless_kept();
+        });
         next
     }
 
@@ -2910,7 +2943,10 @@ impl State {
     pub fn send_frames(&mut self, occasion: Occasion) {
         match occasion {
             Occasion::Rendered => self.presentation.rendered(&self.output),
-            Occasion::Timer => self.presentation.discard_expired(),
+            Occasion::Timer => {
+                self.presentation.discard_expired();
+                self.text_inputs.between.tick();
+            }
         }
         if self.held_pointer.as_ref().is_some_and(|held| !is_behind(&held.surface)) {
             self.release_pointer();
@@ -3590,6 +3626,59 @@ impl State {
         }
     }
 
+    /// Something was pressed that belongs to no client. Menus without a grab, like those of Firefox and
+    /// Chromium, are closed by their clients when the keyboard leaves the window, so that is taken
+    /// from the active one for a moment if it has a popup. Nobody can tell a menu from a tooltip.
+    ///
+    /// Apart from that, all is to be as before. The keyboard never was with anybody else, so
+    /// `Activation` hears nothing of it, and the serials the client has stay good for a token.
+    /// Modifiers stay down, as the UI does not press them again for the same window: the client is
+    /// told of them with the `enter`.
+    fn leave_ungrabbed_popups(&mut self) {
+        // A menu with a grab is closed by the press itself.
+        let Some(keyboard) = self.seat.get_keyboard().filter(|keyboard| !keyboard.is_grabbed()) else { return };
+        let Some(active) = self.active_surface().cloned() else { return };
+        // A client that does not read would only have more and more to read with every press.
+        if keyboard.current_focus().as_ref() != Some(&active) || is_behind(&active) {
+            return;
+        }
+        if !PopupManager::popups_for_surface(&active).any(|(p, _)| self.images.contains_key(&p.wl_surface().id())) {
+            return;
+        }
+        self.release_all_but_modifiers();
+        let before = self.interrupted_field.take().map_or(self.text_inputs.told(), |field| field.before);
+        if before.enabled {
+            let until = self.start.elapsed() + FIELD_RETURNS;
+            self.interrupted_field = Some(InterruptedField { surface: active.clone(), before, until });
+        }
+        keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+        // As in unset_keyboard_focus().
+        self.text_inputs.set_focus(None);
+        self.tell_selections(None);
+        self.tell_selections(active.client());
+        keyboard.set_focus(self, Some(active), SERIAL_COUNTER.next_serial());
+    }
+
+    /// Keeps from the UI that a text field is gone while its client may be about to enable it again,
+    /// or an on-screen keyboard would go away and come back. Takes and returns what is to be told.
+    ///
+    /// Chromium names the cursor of a field nobody has typed into only when it enables it for the second
+    /// time. An on-screen keyboard may wait for that, and is not to come for a press on nothing, so the
+    /// UI hears of such a cursor with the next change.
+    fn without_interruption(&mut self, change: Option<crate::TextInput>) -> Option<crate::TextInput> {
+        let Some(field) = &self.interrupted_field else { return change };
+        let now = self.text_inputs.told();
+        // Until the client has said where the cursor is, not all is known again.
+        let is_back = now.enabled && now.cursor.is_some();
+        let has_keyboard = self.text_inputs.focus.as_ref() == Some(&field.surface);
+        if has_keyboard && !is_back && self.start.elapsed() < field.until {
+            return None;
+        }
+        let before = self.interrupted_field.take()?.before;
+        let known = crate::TextInput { cursor: now.cursor.filter(|_| before.cursor.is_some()), ..now };
+        (known != before).then_some(now)
+    }
+
     /// Whether a popup has a grab that is not of the client of this surface.
     fn popup_of_another_client_grabs(&self, surface: &WlSurface) -> bool {
         let is_of_another = |_, grab: &dyn PointerGrab<State>| {
@@ -3642,6 +3731,7 @@ impl State {
         // A click with Shift means something else.
         self.give_back_modifiers();
         if pressed {
+            self.text_inputs.between.pressed();
             // smithay would close it as well, but the press would then get no grab, unlike any other.
             let focus = pointer.current_focus();
             let closed = |_, grab: &dyn PointerGrab<Self>| {
@@ -3649,6 +3739,8 @@ impl State {
             };
             if let Some(menu) = pointer.with_grab(closed).flatten() {
                 self.close_menu(menu);
+            } else if self.buttons_down.len() == 1 && focus.is_none() && self.pointer_taken_from.is_none() {
+                self.leave_ungrabbed_popups();
             }
         }
         if self.buttons_down.is_empty() && self.has_drag_grab() {
@@ -3911,6 +4003,9 @@ impl State {
                 return;
             }
         }
+        if pressed {
+            self.text_inputs.between.typed();
+        }
         let Some(keymap) = &self.keymap else { return };
         if !pressed {
             let released = self.released_keys(keymap, text);
@@ -3918,9 +4013,10 @@ impl State {
             for name in released {
                 if let Some(keycode) = self.pressed_keys.remove(&name) {
                     self.release_pointer_before_key();
-                    // What the user does with Shift and AltGr goes by how they really are.
+                    // What the user does with Shift and AltGr goes by how they really are. The
+                    // layout is not the user's, and a key that is still down goes on needing it.
                     if self.keymap.as_ref().is_some_and(|it| it.is_shift(keycode) || it.level3() == Some(keycode)) {
-                        self.give_back_modifiers();
+                        self.give_back_levels();
                     }
                     self.send_key(keycode, false);
                     if self.borrowed.as_ref().is_some_and(|borrowed| borrowed.keycode == keycode) {
@@ -3939,7 +4035,8 @@ impl State {
         let wanted = keymap.resolve(text).and_then(|resolved| {
             // Only for characters Shift and AltGr are changed.
             let enforced = resolved.printable && !shortcut;
-            let by_level = (resolved.location, false, resolved.location.level >= 2);
+            let add_shift = shortcut && keymap.wants_shift_in_shortcut(text, resolved.location, caps_lock);
+            let by_level = (resolved.location, add_shift, resolved.location.level >= 2);
             let reached = if enforced { keymap.reach(text, self.held_levels(keymap).0, caps_lock)? } else { by_level };
             Some((resolved.printable, reached))
         });
@@ -3974,10 +4071,10 @@ impl State {
         self.pressed_with.insert(text.to_lowercase(), held);
         self.pressed_keys.insert(text.to_lowercase(), keycode);
         self.gone_presses.remove(&text.to_lowercase());
-        self.use_first_layout();
+        self.use_layout(location.layout);
         self.send_key(keycode, true);
-        if !faked.is_empty() || !lifted.is_empty() {
-            self.borrowed = Some(Borrowed { keycode, faked, lifted });
+        if !faked.is_empty() || !lifted.is_empty() || location.layout != 0 {
+            self.borrowed = Some(Borrowed { keycode, layout: location.layout, faked, lifted });
         }
     }
 
@@ -3995,10 +4092,10 @@ impl State {
                 self.send_key(keycode, false);
             }
             let (lifted, faked) = self.fake_levels(wants_shift, wants_level3, false);
-            self.use_first_layout();
+            self.use_layout(0);
             self.send_key(keycode, true);
             self.send_key(keycode, false);
-            self.borrowed = Some(Borrowed { keycode, faked, lifted });
+            self.borrowed = Some(Borrowed { keycode, layout: 0, faked, lifted });
             self.give_back_modifiers();
         }
     }
@@ -4011,7 +4108,7 @@ impl State {
     fn fake_levels(&mut self, wants_shift: bool, wants_level3: bool, shortcut: bool) -> (Vec<Keycode>, Vec<Keycode>) {
         let Some(keymap) = &self.keymap else { return Default::default() };
         let shift_keys: Vec<Keycode> = self.pressed_keys.values().copied().filter(|k| keymap.is_shift(*k)).collect();
-        let fake_shift = keymap.shift().filter(|_| wants_shift && shift_keys.is_empty() && !shortcut);
+        let fake_shift = keymap.shift().filter(|_| wants_shift && shift_keys.is_empty());
         let lift_shift = !wants_shift && !shortcut;
         let level3 = keymap.level3();
         let level3_key = self.pressed_keys.values().copied().find(|k| Some(*k) == level3);
@@ -4029,21 +4126,31 @@ impl State {
         (lifted, faked)
     }
 
-    /// With options like `grp:alt_shift_toggle`, the keys clients get switch their keymap to its
-    /// next layout, also a Shift that is faked. `Keymap` searches the first one only, so that has to
-    /// count for the key that comes next. The client is told at once.
-    fn use_first_layout(&mut self) {
+    /// Has a layout of the clients' keymap count for the key that comes next, as `Keymap` found it
+    /// there. The client is told at once if that is not in use: it is the first one, unless keys were
+    /// what switched it, as they do with options like `grp:alt_shift_toggle`, also a Shift that is
+    /// faked.
+    fn use_layout(&mut self, layout: u32) {
         let Some(keyboard) = self.seat.get_keyboard() else { return };
-        if keyboard.modifier_state().serialized.layout_effective != 0 {
-            keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(0)));
+        if keyboard.modifier_state().serialized.layout_effective != layout {
+            keyboard.with_xkb_state(self, |mut context| context.set_layout(Layout(layout)));
         }
     }
 
-    /// Puts Shift and AltGr back to how the user holds them, for what comes next. A key that is
-    /// still down for its character then repeats what it types with those. Asks the pointer for
-    /// nothing, as a grab of it can lead here.
+    /// Puts Shift and AltGr back to how the user holds them, and the first layout if a key had
+    /// another, for what comes next. A key that is still down for its character then repeats what it
+    /// types with those. Asks the pointer for nothing, as a grab of it can lead here.
     fn give_back_modifiers(&mut self) {
-        let Some(Borrowed { faked, lifted, .. }) = self.borrowed.take() else { return };
+        self.give_back_levels();
+        if self.borrowed.take().is_some_and(|borrowed| borrowed.layout != 0) {
+            self.use_layout(0);
+        }
+    }
+
+    /// The part of it that is about Shift and AltGr.
+    fn give_back_levels(&mut self) {
+        let Some(borrowed) = &mut self.borrowed else { return };
+        let (faked, lifted) = (std::mem::take(&mut borrowed.faked), std::mem::take(&mut borrowed.lifted));
         for key in faked {
             self.send_key(key, false);
         }
@@ -4068,6 +4175,25 @@ impl State {
         self.give_back_modifiers();
         let keys: Vec<(String, Keycode)> = self.pressed_keys.drain().collect();
         for (name, keycode) in keys {
+            self.note_gone_press(name);
+            self.send_key(keycode, false);
+        }
+    }
+
+    /// Releases the keys that are down, except for Shift, Control and the like.
+    fn release_all_but_modifiers(&mut self) {
+        self.give_back_modifiers();
+        let Some(keymap) = &self.keymap else { return };
+        let is_modifier =
+            |key| keymap.is_shift(key) || keymap.is_shortcut_modifier(key) || keymap.level3() == Some(key);
+        let keys: Vec<(String, Keycode)> = self
+            .pressed_keys
+            .iter()
+            .filter(|(_, key)| !is_modifier(**key))
+            .map(|(name, key)| (name.clone(), *key))
+            .collect();
+        for (name, keycode) in keys {
+            self.pressed_keys.remove(&name);
             self.note_gone_press(name);
             self.send_key(keycode, false);
         }
@@ -5053,7 +5179,7 @@ impl XdgShellHandler for State {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-        if !crate::popups::check_new(&self.display_handle, &surface, self.xdg_shell_state.popup_surfaces()) {
+        if !crate::popups::check_new(&self.display_handle, &surface, &mut self.known_popups) {
             return;
         }
         let geometry = self.place_popup(&surface, positioner);
@@ -5065,6 +5191,7 @@ impl XdgShellHandler for State {
     }
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.known_popups.remove(&surface);
         self.leave_output(surface.wl_surface());
         self.look_under_pointer = true;
         self.mark_all_dirty();

@@ -17,6 +17,8 @@ const EXTRA_KEYS: [&str; 3] = ["LSGT", "AB11", "AE13"];
 #[derive(Clone, Copy, Debug)]
 pub struct KeyLocation {
     pub keycode: Keycode,
+    /// Which of the layouts of the keymap. The first one, 0, is in use unless a key needs another.
+    pub layout: u32,
     /// Shift level: 0 is the plain key, 1 is the key with Shift, 2 and 3 are those with AltGr.
     pub level: u32,
 }
@@ -70,19 +72,26 @@ impl Keymap {
             let typing = extra
                 || matches!(name, "TLDE" | "BKSL" | "SPCE")
                 || (name.len() == 4 && ["AE", "AD", "AC", "AB"].iter().any(|row| name.starts_with(row)));
-            for level in 0..keymap.num_levels_for_key(keycode, 0).min(4) {
+            let layouts = 0..keymap.num_layouts_for_key(keycode);
+            let levels = |layout| (0..keymap.num_levels_for_key(keycode, layout).min(4)).map(move |it| (layout, it));
+            for (layout, level) in layouts.flat_map(levels) {
                 // A key that types several characters at once is the key of none of them.
-                let [sym] = keymap.key_get_syms_by_level(keycode, 0, level) else { continue };
+                let [sym] = keymap.key_get_syms_by_level(keycode, layout, level) else { continue };
                 // A keymap has keys for some characters that keyboards lack, like the
                 // parentheses of a keypad or a dollar key. Those only count for what no other
                 // key has. Slint may tell the release of a key as another of its characters,
                 // which has to lead to the same key.
                 //
                 // Not so for keys like Menu or Delete, and Space: State::key() adds no Shift
-                // or AltGr for them, so their lowest level wins, whatever key that is on.
+                // or AltGr for them, unless Space has no other level, so their lowest level wins,
+                // whatever key that is on.
+                //
+                // Another layout only counts for what those before it lack altogether, like the Latin
+                // letters of "ru,us": clients are not told of a layout without need.
                 let character = !matches!(xkb::keysym_to_utf32(*sym), 0..=0x20 | 0x7f);
-                let rank = (character && !typing, character && level >= 2, character && extra, level, raw);
-                found.push((rank, sym.raw(), KeyLocation { keycode, level }));
+                let (alt_gr, extra) = (character && level >= 2, character && extra);
+                let rank = (layout, character && !typing, alt_gr, extra, level, raw);
+                found.push((rank, sym.raw(), KeyLocation { keycode, layout, level }));
             }
         }
         found.sort_by_key(|(rank, ..)| *rank);
@@ -90,7 +99,7 @@ impl Keymap {
         let mut this = Self { keymap, by_keysym, by_char, composed: OnceCell::new(), locale: locale() };
         for (_, keysym, location) in found {
             this.by_keysym.entry(keysym).or_insert(location);
-            if let Some(ch @ '!'..) = char::from_u32(xkb::keysym_to_utf32(keysym.into())) {
+            if let Some(ch @ ' '..) = char::from_u32(xkb::keysym_to_utf32(keysym.into())) {
                 if this.types_its_level(location) {
                     this.by_char.entry(ch).or_default().push(location);
                 }
@@ -106,8 +115,8 @@ impl Keymap {
         let shift = self.mask(xkb::MOD_NAME_SHIFT, self.wants_shift(location, false));
         let level3 = self.mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
         let mut state = xkb::State::new(&self.keymap);
-        state.update_mask(shift | level3, 0, 0, 0, 0, 0);
-        state.key_get_level(location.keycode, 0) == location.level
+        state.update_mask(shift | level3, 0, 0, 0, 0, location.layout);
+        state.key_get_level(location.keycode, location.layout) == location.level
     }
 
     /// The bit of a modifier if it is set, for `xkb::State::update_mask()`.
@@ -149,11 +158,26 @@ impl Keymap {
         let level3 = self.mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, location.level >= 2);
         let mut state = xkb::State::new(&self.keymap);
         let mut reaches = |shift: bool| {
-            state.update_mask(self.mask(xkb::MOD_NAME_SHIFT, shift) | level3, 0, locked, 0, 0, 0);
-            state.key_get_level(location.keycode, 0) == location.level
+            state.update_mask(self.mask(xkb::MOD_NAME_SHIFT, shift) | level3, 0, locked, 0, 0, location.layout);
+            state.key_get_level(location.keycode, location.layout) == location.level
         };
         // Neither does for the levels of keys with unusual types: go by the order of the levels.
         !reaches(false) && (reaches(true) || location.level % 2 == 1)
+    }
+
+    /// The same for a letter of a shortcut. What is on such a key without Shift may be the other case
+    /// of the letter: then the shortcut is the same, and as Caps Lock can be why the text is a
+    /// capital, that needs no Shift.
+    pub fn wants_shift_in_shortcut(&self, text: &str, location: KeyLocation, caps_lock: bool) -> bool {
+        // Of the two levels that differ by Shift, the one without.
+        let below = self.keymap.key_get_syms_by_level(location.keycode, location.layout, location.level & !1);
+        let below = below.first().and_then(|sym| char::from_u32(xkb::keysym_to_utf32(*sym)));
+        let is_case = text.chars().next().zip(below).is_some_and(|(ch, below)| {
+            // The first characters will do: the small letter of the Turkish İ is an i and a dot.
+            ch.to_lowercase().next() == below.to_lowercase().next()
+                || ch.to_uppercase().next() == below.to_uppercase().next()
+        });
+        !is_case && self.wants_shift(location, caps_lock)
     }
 
     /// The best key for a character.
@@ -173,11 +197,14 @@ impl Keymap {
         let locked = self.mask(xkb::MOD_NAME_CAPS, caps_lock);
         let mut state = xkb::State::new(&self.keymap);
         let small = small_letter(ch).filter(|_| caps_lock);
-        for location in [Some(ch), small].into_iter().flatten().filter_map(|ch| self.by_char.get(&ch)).flatten() {
+        let mut locations: Vec<&KeyLocation> =
+            [Some(ch), small].into_iter().flatten().filter_map(|ch| self.by_char.get(&ch)).flatten().collect();
+        locations.sort_by_key(|location| location.layout);
+        for location in locations {
             let level3 = location.level >= 2;
             let level3_mask = self.mask(xkb::MOD_NAME_ISO_LEVEL3_SHIFT, level3);
             for shift in [shift_held, false, true] {
-                state.update_mask(if shift { shift_mask } else { 0 } | level3_mask, 0, locked, 0, 0, 0);
+                state.update_mask(if shift { shift_mask } else { 0 } | level3_mask, 0, locked, 0, 0, location.layout);
                 if state.key_get_utf32(location.keycode) == ch as u32 {
                     return Some((*location, shift, level3));
                 }
@@ -207,12 +234,14 @@ impl Keymap {
             // A capital that no level has is still on the key of its small letter, see `reach()`.
             None => (self.best(ch).or_else(|| self.best(small_letter(ch)?)), true),
         };
-        Some(ResolvedKey { location: *location?, printable })
+        let location = *location?;
+        // Khmer and Dzongkha layouts have Space only on Shift, which then has to be added.
+        Some(ResolvedKey { location, printable: printable || (ch == ' ' && location.level > 0) })
     }
 
     /// The dead key and the key after it that together type a character no key has, as programs
     /// compose it that go by the locale of this process. Like [`Self::reach()`], each with whether
-    /// Shift and AltGr have to be down for it.
+    /// Shift and AltGr have to be down for it. Both are keys of the first layout.
     pub fn compose(&self, text: &str, shift_held: bool, caps_lock: bool) -> Option<[(KeyLocation, bool, bool); 2]> {
         let mut chars = text.chars();
         let (ch, None) = (chars.next()?, chars.next()) else { return None };
@@ -247,7 +276,7 @@ impl Keymap {
             return composed;
         };
         let mut state = compose::State::new(&table, compose::STATE_NO_FLAGS);
-        let reachable = self.by_keysym.iter().filter(|(_, at)| self.types_its_level(**at));
+        let reachable = self.by_keysym.iter().filter(|(_, at)| at.layout == 0 && self.types_its_level(**at));
         let mut keys: Vec<ComposingKey> = reachable.map(|(sym, at)| ((*sym).into(), *at)).collect();
         // The keys that are the easiest to reach first, for a character with several ways.
         keys.sort_by_key(|(sym, at)| (at.level, sym.raw()));
@@ -613,6 +642,70 @@ mod tests {
         // AltGr is not on the right Alt key of the default layout, which is an Alt like the left
         // one, but on the key xkb has for nothing else (`<LVL3>`).
         assert_eq!(resolve("\u{13}"), Some((92, 0, false)));
+    }
+
+    /// The layout, the evdev code and the level of the key for a character.
+    fn place_of(layouts: &str, ch: char) -> Option<(u32, u32, u32)> {
+        let keymap = Keymap::for_layout(layouts, "").expect("the keymap compiles");
+        let at = keymap.resolve(&ch.to_string())?.location;
+        Some((at.layout, at.keycode.raw() - 8, at.level))
+    }
+
+    #[test]
+    fn another_layout_has_what_the_first_one_lacks() {
+        assert_eq!(place_of("ru,us", 'q'), Some((1, 16, 0)));
+        assert_eq!(place_of("ru,us", '@'), Some((1, 3, 1)));
+        assert_eq!(place_of("ru,gr,us", 'q'), Some((2, 16, 0)));
+        assert_eq!(place_of("ru,us", 'ê'), None);
+        // On another key in both, and by AltGr in the first.
+        assert_eq!(place_of("ru,us", '.'), Some((0, 53, 0)));
+        assert_eq!(place_of("de,us", '@'), Some((0, 16, 2)));
+        // Only on a key that keyboards lack in the first.
+        assert_eq!(place_of("ru,us", '$').map(|(layout, ..)| layout), Some(0));
+        // Keys without a character are those of the first, in the default keymap as well.
+        for text in ["\u{8}", "\u{10}", "\u{11}", "\u{13}", "\u{F700}", " "] {
+            let layout = Keymap::for_layout("ru,us", "").unwrap().resolve(text).expect("a key").location.layout;
+            assert_eq!(layout, 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn caps_lock_prefers_the_first_layout_as_well() {
+        let layout = |layouts, text| {
+            let keymap = Keymap::for_layout(layouts, "").unwrap();
+            keymap.reach(text, false, true).map(|(location, shift, _)| (location.layout, shift))
+        };
+        assert_eq!(layout("ru,us", "a"), Some((1, true)));
+        assert_eq!(layout("ru,us", "A"), Some((1, false)));
+        // The first has it as é with Caps Lock, the second on a level of its own.
+        assert_eq!(layout("fr,es(nodeadkeys)", "É"), Some((0, false)));
+        assert_eq!(layout("fr,ca", "É"), Some((0, false)));
+    }
+
+    #[test]
+    fn space_that_is_on_shift_only() {
+        for (layout, expected) in [("us", (0, false)), ("kh", (1, true)), ("bt", (1, true))] {
+            let key = Keymap::for_layout(layout, "").unwrap().resolve(" ").expect("a key");
+            assert_eq!((key.location.level, key.printable), expected, "{layout}");
+        }
+        assert_eq!(reach("kh", " ", false, false), Some((57, true, false)));
+        assert_eq!(reach("kh", " ", true, true), Some((57, true, false)));
+    }
+
+    #[test]
+    fn shortcuts_need_shift_unless_it_makes_the_other_case() {
+        let wants_shift = |layout, variant, text| {
+            let keymap = Keymap::for_layout(layout, variant).unwrap();
+            keymap.wants_shift_in_shortcut(text, keymap.resolve(text).expect("a key").location, false)
+        };
+        for (layout, variant, text) in
+            [("us", "", "c"), ("us", "", "C"), ("tr", "", "İ"), ("tr", "", "I"), ("fr", "", "É")]
+        {
+            assert!(!wants_shift(layout, variant, text), "{layout} {text}");
+        }
+        for (layout, variant, text) in [("ge", "ru", "c"), ("in", "iipa", "x"), ("th", "", "ฉ"), ("il", "", "Q")] {
+            assert!(wants_shift(layout, variant, text), "{layout} {text}");
+        }
     }
 
     /// The evdev codes of the keys a character is composed of, and whether each needs Shift and

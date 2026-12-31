@@ -1876,11 +1876,12 @@ fn popup_that_leaves_the_screen_does_not_end_a_press() {
         // The popup of a window that is not active is not the compositor's to close.
         fixture.touch(0, TouchPhase::Ended, finger);
         let calls = of_the_pointer(fixture.take());
-        assert_eq!(calls[..2], [PointerButton(false), PointerLeft], "{case}");
+        assert_eq!(calls[0], PointerButton(false), "{case}");
         let closed = [PointerButton(true), PointerButton(false)];
         assert_eq!(calls.ends_with(&closed), !other_window, "{calls:?}, {case}");
+        // The pointer leaves the client once no second tap can follow.
         fixture.wait(A_WHILE);
-        assert_eq!(of_the_pointer(fixture.take()), [], "{case}");
+        assert_eq!(of_the_pointer(fixture.take()), [PointerLeft], "{case}");
     }
 }
 
@@ -4156,7 +4157,12 @@ fn list_opened_by_typing_after_the_keyboard_was_called_up() {
             fixture.open_popup(1);
         }
         fixture.wait(A_WHILE);
-        assert_eq!(fixture.take(), [], "typed before the finger was lifted, list: {list}");
+        let mut calls = fixture.take();
+        if !list {
+            // It gets keys again, and nobody knows where they end up.
+            assert_eq!(calls.pop(), Some(Resize(1, SIZE.0, ABOVE_KEYS)));
+        }
+        assert_eq!(calls, [], "typed before the finger was lifted, list: {list}");
         fixture.up(0);
         assert_eq!(fixture.take(), if list { letter("e").to_vec() } else { vec![] }, "list: {list}");
     }
@@ -4342,6 +4348,217 @@ fn window_moved_sideways_goes_back_for_keys() {
     assert_eq!(fixture.tap("Keyboard"), [PointerButton(false), PointerButton(true), PointerButton(false)]);
     fixture.wait(A_WHILE);
     assert_eq!(fixture.place(1).0, place.0, "with the keyboard for keys");
+}
+
+/// The height a floating window is asked to have above the keyboard that sends keys: without a title bar, with
+/// some room around it.
+const ABOVE_KEYS: f32 = SCREEN.1 - 276.0 - 32.0;
+
+/// The keyboard is called up for the first window, which is asked to be lower once and draws in that.
+fn lowered() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.take(), [Resize(1, SIZE.0, ABOVE_KEYS)]);
+    draw(&fixture, ABOVE_KEYS, 0.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.take(), []);
+    fixture
+}
+
+/// All of the first window is above the keyboard.
+fn assert_above_keys(fixture: &Fixture, height: f32) {
+    let top = fixture.place(1).1;
+    assert!(top >= 0.0 && top + height <= top_of_keys(fixture), "from {top} to {}", top + height);
+}
+
+/// Hides the keyboard, and returns the size the window is asked to go back to.
+fn hide(fixture: &Fixture) -> Option<(f32, f32)> {
+    let mut calls = fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    calls.extend(fixture.take());
+    calls.iter().rev().find_map(|call| match call {
+        Resize(1, width, height) => Some((*width, *height)),
+        _ => None,
+    })
+}
+
+/// Not every program tells where its text cursor is. A floating window that is higher than the room above the
+/// keyboard is asked to fit there while keys are sent to it, and gets its height back.
+fn floating_window_is_lower_while_it_gets_keys() {
+    let fixture = lowered();
+    assert_above_keys(&fixture, ABOVE_KEYS);
+    // The keys go for a moment.
+    fixture.go_to(2, None);
+    fixture.wait(A_MOMENT);
+    fixture.go_to(1, None);
+    fixture.wait(A_WHILE);
+    let calls = fixture.take();
+    assert!(!calls.iter().any(|call| matches!(call, Resize(1, ..))), "{calls:?}");
+    assert_eq!(hide(&fixture), Some(SIZE));
+
+    // The keyboard is back before a slow client has drawn in that, and then it draws in both.
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.size_asked_for(1), Some((SIZE.0, ABOVE_KEYS)));
+    draw(&fixture, SIZE.1, 0.0);
+    draw(&fixture, ABOVE_KEYS, 0.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.take(), []);
+    assert_above_keys(&fixture, ABOVE_KEYS);
+    assert_eq!(hide(&fixture), Some(SIZE));
+    draw(&fixture, SIZE.1, 0.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.take(), []);
+
+    // One that has room is left alone, and so is one that tells where its text cursor is.
+    draw(&fixture, 300.0, 0.0);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_eq!(hide(&fixture), None);
+    draw(&fixture, SIZE.1, 0.0);
+    fixture.enter_field(1, "terminal");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.rows(), 5);
+    assert_eq!(fixture.size_asked_for(1), None);
+}
+
+/// In full screen mode it is the area that counts. Afterwards the window has room above the keyboard at once,
+/// and in the end the height from before all this.
+fn lower_window_in_full_screen_mode_and_back() {
+    let switch = |fixture: &Fixture, label| {
+        fixture.click_at(fixture.find_as(AccessibleRole::Text, label).unwrap());
+        fixture.settle();
+        fixture.size_asked_for(1).expect("no size for the mode")
+    };
+    for hidden_there in [false, true] {
+        let fixture = lowered();
+        let (_, area) = switch(&fixture, "Full screen");
+        draw(&fixture, area, 0.0);
+        fixture.wait(A_WHILE);
+        if hidden_there {
+            let (_, area) = hide(&fixture).expect("the keyboard leaves room");
+            draw(&fixture, area, 0.0);
+            assert_eq!(switch(&fixture, "Windows"), SIZE);
+            draw(&fixture, SIZE.1, 0.0);
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.take(), []);
+        } else {
+            assert_eq!(switch(&fixture, "Windows"), (SIZE.0, ABOVE_KEYS));
+            draw(&fixture, ABOVE_KEYS, 0.0);
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.take(), []);
+            assert_above_keys(&fixture, ABOVE_KEYS);
+            assert_eq!(hide(&fixture), Some(SIZE));
+        }
+    }
+}
+
+fn lower_window_is_minimized_and_back() {
+    let fixture = lowered();
+    fixture.change(1, |toplevel| (toplevel.minimized, toplevel.activated) = (true, false));
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.size_asked_for(1), Some(SIZE));
+    // Its client may draw nothing while it is minimized. The keyboard comes back with the window.
+    fixture.go_to(1, None);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown());
+    assert_eq!(fixture.size_asked_for(1), Some((SIZE.0, ABOVE_KEYS)));
+    assert_eq!(hide(&fixture), Some(SIZE));
+}
+
+/// A client that chooses a height itself keeps that, and is not asked for another one again and again.
+fn lower_window_keeps_a_height_of_its_own() {
+    for height in [250.0, 600.0, 750.0] {
+        let fixture = lowered();
+        draw(&fixture, height, 0.0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.take(), [], "asked again at {height}");
+        assert_eq!(hide(&fixture), None, "taken from {height}");
+    }
+    // Only its width: that stays, and the height goes back.
+    let fixture = lowered();
+    fixture.change(1, |toplevel| (toplevel.width, toplevel.input_width) = (650.0, 650.0));
+    assert_eq!(hide(&fixture), Some((650.0, SIZE.1)));
+}
+
+/// The user drags an edge while the keyboard is there, and that is the size of the window from then on.
+fn lower_window_resized_by_the_user_stays_so() {
+    for height in [400.0, 650.0] {
+        let fixture = lowered();
+        fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 2));
+        draw(&fixture, height, 0.0);
+        fixture.wait(A_WHILE);
+        fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (false, 0));
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.take(), [], "asked again at {height}");
+        assert_eq!(hide(&fixture), None, "taken from {height}");
+        // It is this height that is kept when the keyboard is called up once more.
+        fixture.tap("Keyboard");
+        fixture.wait(A_WHILE);
+        let expected = (height > ABOVE_KEYS).then_some((SIZE.0, ABOVE_KEYS));
+        assert_eq!(fixture.size_asked_for(1), expected);
+        assert_eq!(hide(&fixture), expected.map(|_| (SIZE.0, height)));
+    }
+}
+
+fn lower_window_closes() {
+    let fixture = lowered();
+    fixture.toplevels.remove(fixture.toplevels.iter().position(|toplevel| toplevel.id == 1).unwrap());
+    fixture.go_to(2, None);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.take(), [], "nothing is left to be asked");
+    // The other one has not been touched, and is asked for itself.
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.take(), [Resize(2, SIZE.0, ABOVE_KEYS)]);
+}
+
+/// A client with a fixed size draws nothing new, and one with a minimum size gets as low as it can. Each is
+/// asked once, and its upper part is shown, of the latter without the title bar.
+fn window_that_cannot_be_lower_is_asked_once() {
+    for (height, top) in [(SIZE.1, 60.0), (600.0, 0.0)] {
+        let fixture = Fixture::new();
+        fixture.change(1, |toplevel| toplevel.server_decorated = true);
+        fixture.wait(A_WHILE);
+        fixture.take();
+        let place = fixture.place(1);
+        fixture.tap("Keyboard");
+        for _ in 0..5 {
+            fixture.wait(A_WHILE);
+            draw(&fixture, height, 0.0);
+        }
+        assert_eq!(fixture.take(), [Resize(1, SIZE.0, ABOVE_KEYS - 48.0)]);
+        assert_eq!(fixture.place(1).1, top);
+        // Typing does not have it asked again.
+        assert_eq!(fixture.tap("a"), letter("a"));
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.take(), []);
+        assert_eq!(hide(&fixture), Some(SIZE));
+        assert_eq!(fixture.place(1), place);
+    }
+}
+
+/// A menu may be closed by its client when the window gets another size.
+fn window_with_a_menu_keeps_its_height() {
+    let fixture = Fixture::new();
+    fixture.open_popup(1);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.size_asked_for(1), None, "with a menu");
+    fixture.close_popup(1);
+    fixture.wait(A_WHILE);
+    assert!(fixture.shown());
+    assert_eq!(fixture.size_asked_for(1), Some((SIZE.0, ABOVE_KEYS)));
+    draw(&fixture, ABOVE_KEYS, 0.0);
+
+    fixture.open_popup(1);
+    fixture.go_to(2, None);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.size_asked_for(1), None, "with a menu");
+    fixture.close_popup(1);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.size_asked_for(1), Some(SIZE));
 }
 
 /// What is between the keys and around them belongs to the keyboard, on every page: neither a finger there
@@ -4565,6 +4782,14 @@ const TESTS: &[(&str, fn())] = &[
         "popup_of_another_window_does_not_keep_the_keyboard_away",
         popup_of_another_window_does_not_keep_the_keyboard_away,
     ),
+    ("floating_window_is_lower_while_it_gets_keys", floating_window_is_lower_while_it_gets_keys),
+    ("lower_window_in_full_screen_mode_and_back", lower_window_in_full_screen_mode_and_back),
+    ("lower_window_is_minimized_and_back", lower_window_is_minimized_and_back),
+    ("lower_window_keeps_a_height_of_its_own", lower_window_keeps_a_height_of_its_own),
+    ("lower_window_resized_by_the_user_stays_so", lower_window_resized_by_the_user_stays_so),
+    ("lower_window_closes", lower_window_closes),
+    ("window_that_cannot_be_lower_is_asked_once", window_that_cannot_be_lower_is_asked_once),
+    ("window_with_a_menu_keeps_its_height", window_with_a_menu_keeps_its_height),
     ("nothing_goes_through_the_keyboard", nothing_goes_through_the_keyboard),
 ];
 

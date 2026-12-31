@@ -499,6 +499,59 @@ fn floating_size_of_a_slow_client() {
     assert_eq!(fixture.last_resize(), (1, 400.0, 300.0));
 }
 
+/// A client that draws its own edges may ask to be resized by them although it fills the screen.
+fn window_that_fills_the_screen_fills_it_again_after_a_resize() {
+    let (before, place) = ((400.0, 300.0), (48.0, 48.0));
+    for (fullscreen, area, bar) in [(false, (DESK.0, DESK.1 - BAR), BAR), (true, SCREEN, 0.0)] {
+        // Smaller by the bottom right corner, and larger by the top left one.
+        for (edges, drag) in [(10, (-300.0, -200.0)), (5, (100.0, 60.0))] {
+            let what = format!("full screen {fullscreen}, dragged by {drag:?}");
+            let fixture = Fixture::new();
+            let set = |filling: bool| {
+                fixture.change(1, |toplevel| {
+                    if fullscreen {
+                        toplevel.fullscreen = filling;
+                    } else {
+                        toplevel.maximized = filling;
+                    }
+                });
+            };
+            fixture.open(toplevel(1, before.0, before.1));
+            set(true);
+            fixture.draw(1, area.0, area.1);
+
+            fixture.resizes.borrow_mut().clear();
+            fixture.change(1, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, edges));
+            // More sizes on the way than are remembered of filling the screen.
+            for step in 1..=10 {
+                let part = step as f32 / 10.0;
+                fixture.draw(1, area.0 + drag.0 * part, area.1 + drag.1 * part);
+            }
+            // The button is up, and the client has not drawn in the last size yet.
+            fixture.change(1, |toplevel| toplevel.resizing = false);
+            assert_eq!(*fixture.resizes.borrow(), [], "{what}");
+            fixture.change(1, |toplevel| toplevel.resize_edges = 0);
+            assert_eq!(*fixture.resizes.borrow(), [(1, area.0, area.1)], "{what}");
+            assert_eq!(fixture.positions.borrow()[&1], (0.0, bar), "{what}");
+
+            // Left while the client still shows the size of the drag, and once more like that.
+            for _ in 0..2 {
+                set(false);
+                assert_eq!(fixture.last_resize(), (1, before.0, before.1), "{what}");
+                assert_eq!(fixture.frame(1), place, "{what}");
+                set(true);
+                assert_eq!(fixture.last_resize(), (1, area.0, area.1), "{what}");
+            }
+            // And after the client has done as asked.
+            fixture.draw(1, area.0, area.1);
+            set(false);
+            assert_eq!(fixture.last_resize(), (1, before.0, before.1), "{what}");
+            fixture.draw(1, before.0, before.1);
+            assert_eq!(fixture.frame(1), place, "{what}");
+        }
+    }
+}
+
 /// The buttons take the right end of the title bar.
 fn dragged_window_stays_in_reach() {
     let fixture = Fixture::new();
@@ -688,6 +741,9 @@ fn open_menu(toplevel: &mut WaylandToplevel) {
     toplevel.views = ModelRc::new(VecModel::from(vec![window, menu]));
 }
 
+/// What closes a menu, also while a finger that was lifted from a window counts as down still.
+const CLOSE: [&str; 5] = ["left", "release", "left", "press", "release"];
+
 /// The example keeps a press beside the windows to itself, so it has to tell the compositor about it: as
 /// one on no window, before anything else happens. A menu would stay open, and get the keys.
 fn press_beside_the_windows_closes_a_menu() {
@@ -722,7 +778,7 @@ fn press_beside_the_windows_closes_a_menu() {
         fixture.change(1, |toplevel| if menu { open_menu(toplevel) } else { resize(toplevel, 320.0, 240.0) });
         for (what, place) in places {
             let told = press(place);
-            assert_eq!(told.starts_with(&["left", "press", "release"]), menu, "{what}, menu {menu}: {told:?}");
+            assert_eq!(told.starts_with(&CLOSE), menu, "{what}, menu {menu}: {told:?}");
             assert_eq!(told.contains(&"press"), menu, "{what}, menu {menu}: {told:?}");
         }
         // The keyboard types into what is open, which may be a popup with a text field.
@@ -740,10 +796,60 @@ fn press_beside_the_windows_closes_a_menu() {
     // A menu of any window counts, and it is gone with its window.
     fixture.change(1, open_menu);
     fixture.open(toplevel(2, 320.0, 240.0));
-    assert_eq!(press(places[0].1), ["left", "press", "release"]);
+    assert_eq!(press(places[0].1), CLOSE);
     fixture.toplevels.remove(fixture.row(1));
     fixture.settle();
     assert_eq!(press(places[0].1), [""; 0]);
+}
+
+/// What the compositor makes of this. A press is one only if the button counts as up, and the pointer leaves
+/// no window while the button is down. Returns how often a window was pressed and whether a press on
+/// nothing came, which closes a menu.
+fn presses(calls: &[&str]) -> (usize, bool) {
+    let (mut down, mut on_window, mut on_windows, mut on_nothing) = (false, false, 0, false);
+    for call in calls {
+        match *call {
+            "moved" => on_window = true,
+            "left" if !down => on_window = false,
+            "press" if !down => {
+                down = true;
+                if on_window {
+                    on_windows += 1;
+                } else {
+                    on_nothing = true;
+                }
+            }
+            "release" => down = false,
+            _ => {}
+        }
+    }
+    assert!(!down, "the button stays down: {calls:?}");
+    (on_windows, on_nothing)
+}
+
+/// A finger is on a window, another one lands beside it and the first is lifted. Slint tells that as a
+/// press of the second, while the item still holds back the release of the first.
+fn second_finger_beside_the_windows_closes_a_menu() {
+    let fixture = Fixture::new();
+    fixture.open(toplevel(1, 320.0, 240.0));
+    let calls = told_of_presses(&fixture);
+    let told = calls.clone();
+    fixture.ui.global::<WaylandCompositor>().on_pointer_moved(move |_, _, _| told.borrow_mut().push("moved"));
+    fixture.change(1, open_menu);
+    // On the window, and on its menu.
+    for first in [(250.0, 250.0), (60.0, 100.0)] {
+        for second in [(SCREEN.0 - 10.0, 10.0), (100.0, 62.0), (SCREEN.0 - 10.0, SCREEN.1 - 20.0)] {
+            calls.borrow_mut().clear();
+            fixture.touch(0, TouchPhase::Started, first);
+            fixture.touch(1, TouchPhase::Started, second);
+            fixture.touch(0, TouchPhase::Ended, first);
+            fixture.touch(1, TouchPhase::Ended, second);
+            // The item gives up waiting for the first finger.
+            mock_elapsed_time(Duration::from_millis(700));
+            let calls = calls.take();
+            assert_eq!(presses(&calls), (1, true), "{first:?}, {second:?}: {calls:?}");
+        }
+    }
 }
 
 const TESTS: &[(&str, fn())] = &[
@@ -765,9 +871,14 @@ const TESTS: &[(&str, fn())] = &[
     ("maximized_window_that_changes_its_decoration", maximized_window_that_changes_its_decoration),
     ("window_that_starts_maximized_and_is_slow", window_that_starts_maximized_and_is_slow),
     ("resize_of_a_slow_client", resize_of_a_slow_client),
+    (
+        "window_that_fills_the_screen_fills_it_again_after_a_resize",
+        window_that_fills_the_screen_fills_it_again_after_a_resize,
+    ),
     ("task_bar_has_room_for_all_windows", task_bar_has_room_for_all_windows),
     ("second_finger_beside_the_keyboard", second_finger_beside_the_keyboard),
     ("press_beside_the_windows_closes_a_menu", press_beside_the_windows_closes_a_menu),
+    ("second_finger_beside_the_windows_closes_a_menu", second_finger_beside_the_windows_closes_a_menu),
 ];
 
 fn main() {

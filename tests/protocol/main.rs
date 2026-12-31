@@ -46,6 +46,7 @@ mod hostile_sizes;
 mod input_region;
 mod kept_offers;
 mod key_levels;
+mod keyboard_layouts;
 mod keypad_release;
 mod late_faults;
 mod late_handler;
@@ -58,6 +59,7 @@ mod menu_focus;
 mod menu_other_window;
 mod menu_pointer;
 mod menu_switch;
+mod menu_without_grab;
 mod minimized_use;
 mod old_drags;
 mod opaque;
@@ -3582,6 +3584,8 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("idle_timers_slow_client_gets_the_rest", idle_timers::slow_client_gets_the_rest),
     ("idle_timers_slow_client_gets_its_last_size", idle_timers::slow_client_gets_its_last_size),
+    ("idle_timers_hanging_client_is_looked_at_rarely", idle_timers::hanging_client_is_looked_at_rarely),
+    ("idle_timers_hanging_client_does_not_delay_a_slow_one", idle_timers::hanging_client_does_not_delay_a_slow_one),
     ("idle_timers_sleep_ends_early_for_another_client", idle_timers::sleep_ends_early_for_another_client),
     ("idle_timers_sleep_is_not_put_off_by_other_things", idle_timers::sleep_is_not_put_off_by_other_things),
     ("idle_timers_window_is_followed_after_binding_twice", idle_timers::window_is_followed_after_binding_twice),
@@ -3867,6 +3871,18 @@ const TESTS: &[(&str, fn())] = &[
         key_levels::menus_and_submenus_are_entered_with_the_modifiers_of_the_user,
     ),
     ("key_levels_escape_in_a_drag_leaves_a_held_key_alone", key_levels::escape_in_a_drag_leaves_a_held_key_alone),
+    ("keyboard_layouts_whole", keyboard_layouts::the_whole_keyboard_arrives),
+    ("keyboard_layouts_second", keyboard_layouts::characters_of_a_second_layout_arrive),
+    ("keyboard_layouts_first_wins", keyboard_layouts::the_first_layout_wins),
+    ("keyboard_layouts_held", keyboard_layouts::a_held_key_goes_on_typing_its_character),
+    ("keyboard_layouts_release", keyboard_layouts::keys_go_up_whatever_their_release_is_called),
+    ("keyboard_layouts_shortcuts", keyboard_layouts::shortcuts_with_letters_of_a_second_layout),
+    ("keyboard_layouts_caps_lock", keyboard_layouts::caps_lock_counts_in_every_layout),
+    ("keyboard_layouts_levels", keyboard_layouts::shift_and_alt_gr_of_a_second_layout),
+    ("keyboard_layouts_shift", keyboard_layouts::shift_is_added_where_only_that_has_the_key),
+    ("keyboard_layouts_shift_not_for_case", keyboard_layouts::no_shift_is_added_for_the_other_case_of_a_letter),
+    ("keyboard_layouts_one", keyboard_layouts::one_layout_is_told_as_ever),
+    ("keyboard_layouts_focus", keyboard_layouts::the_next_client_is_told_the_first_layout),
     ("keypad_release_after_num_lock_went_off", keypad_release::keypad_release_after_num_lock_went_off),
     ("keypad_release_after_num_lock_went_on", keypad_release::keypad_release_after_num_lock_went_on),
     ("keypad_release_of_5", keypad_release::keypad_release_of_5),
@@ -3920,6 +3936,10 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("text_input_old_makes_way_for_version_3", text_input_old::makes_way_for_version_3),
     ("text_input_is_asked_where_the_cursor_is", text_input_again::is_asked_where_the_cursor_is),
+    ("text_input_another_field_is_told", text_input_again::another_field_is_told),
+    ("text_input_same_field_is_not_told_as_another", text_input_again::same_field_is_not_told_as_another),
+    ("text_input_another_field_is_not_told_while_typing", text_input_again::another_field_is_not_told_while_typing),
+    ("text_input_typed_between_two_fields", text_input_again::typed_between_two_fields),
     ("text_input_first_field_of_qt_is_asked_for", text_input_again::first_field_of_qt_is_asked_for),
     ("text_input_first_field_of_others_is_believed", text_input_again::first_field_of_others_is_believed),
     ("text_input_is_asked_with_the_old_protocol", text_input_again::is_asked_with_the_old_protocol),
@@ -4564,6 +4584,29 @@ const TESTS: &[(&str, fn())] = &[
         menu_focus::is_with_a_menu_after_activating_a_window_of_no_other_program,
     ),
     ("menu_focus_leaves_the_submenu_of_an_input_method_open", menu_focus::leaves_the_submenu_of_an_input_method_open),
+    ("menu_without_grab_is_left_by_a_press_on_nothing", menu_without_grab::is_left_by_a_press_on_nothing),
+    ("menu_without_grab_does_not_change_those_with_a_grab", menu_without_grab::does_not_change_those_with_a_grab),
+    ("menu_without_grab_keeps_the_text_field", menu_without_grab::keeps_the_text_field),
+    (
+        "menu_without_grab_does_not_tell_of_a_cursor_that_was_unknown",
+        menu_without_grab::does_not_tell_of_a_cursor_that_was_unknown,
+    ),
+    ("menu_without_grab_text_field_is_gone_with_the_keyboard", menu_without_grab::text_field_is_gone_with_the_keyboard),
+    (
+        "menu_without_grab_keeps_the_text_field_of_the_old_protocol",
+        menu_without_grab::keeps_the_text_field_of_the_old_protocol,
+    ),
+    ("menu_without_grab_input_method_goes_on", menu_without_grab::input_method_goes_on),
+    ("menu_without_grab_keys_that_are_held", menu_without_grab::keys_that_are_held),
+    ("menu_without_grab_selections_are_told_once", menu_without_grab::selections_are_told_once),
+    (
+        "menu_without_grab_click_from_before_is_good_for_a_token",
+        menu_without_grab::click_from_before_is_good_for_a_token,
+    ),
+    (
+        "menu_without_grab_does_not_fill_the_connection_of_a_busy_client",
+        menu_without_grab::does_not_fill_the_connection_of_a_busy_client,
+    ),
     ("menu_focus_follows_after_nested_menus", menu_focus::follows_after_nested_menus),
     ("menu_focus_is_not_held_by_a_menu_that_was_closed", menu_focus::is_not_held_by_a_menu_that_was_closed),
     ("menu_focus_is_not_held_by_a_menu_that_was_refused", menu_focus::is_not_held_by_a_menu_that_was_refused),
@@ -4938,6 +4981,10 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_popups_are_nested_too_deep", hostile_popups::are_nested_too_deep),
     ("hostile_popups_are_moved_below_others", hostile_popups::are_moved_below_others),
     ("hostile_popup_is_made_twice", hostile_popups::is_made_twice),
+    ("hostile_popups_are_made_again", hostile_popups::are_made_again),
+    ("hostile_popups_are_refused", hostile_popups::are_refused),
+    ("hostile_popup_without_a_surface_is_its_own_parent", hostile_popups::without_a_surface_is_its_own_parent),
+    ("hostile_popups_of_clients_that_left_are_forgotten", hostile_popups::of_clients_that_left_are_forgotten),
     ("hover_menu_gets_no_keys", hover_menu::gets_no_keys),
     ("hover_menu_leaves_the_keys_when_the_client_closes_it", hover_menu::leaves_the_keys_when_the_client_closes_it),
     ("hover_menu_leaves_the_keys_after_a_press_elsewhere", hover_menu::leaves_the_keys_after_a_press_elsewhere),

@@ -93,10 +93,11 @@ export global WaylandCompositor {
     // When one goes, those after it move up: a position bound to the index in a `for` moves
     // their windows then. Set it once, in `init`.
     in property <[WaylandToplevel]> toplevels;
-    // What clients want the pointer to look like while it is over a toplevel: the CSS
-    // name of a pointer ("none" for no pointer), or nothing when it is cursor-image. While a
-    // client drags something with a data source, it tells instead whether a drop would be
-    // accepted: "copy" (to copy or to ask), "grabbing" (to move), "no-drop" otherwise.
+    // What clients want the pointer to look like while it is over a toplevel: a name of the
+    // CSS property `cursor`, or "dnd-ask" or "all-resize", which the cursor-shape protocol
+    // adds ("none" for no pointer), or nothing when it is cursor-image. While a client drags
+    // something with a data source, it tells instead whether a drop would be accepted:
+    // "copy" (to copy or to ask), "grabbing" (to move), "no-drop" otherwise.
     in property <string> cursor-name: "default";
     // The pointer as the client draws it, in use while cursor-name is empty.
     in property <image> cursor-image;
@@ -115,6 +116,8 @@ export global WaylandCompositor {
     in property <bool> input-method-connected;
     // The client with the keyboard focus has a text field that takes text: the moment to
     // show an on-screen keyboard. The rest is about that text field.
+    // When the user goes from one text field straight to another, this can be false for a few
+    // hundredths of a second in between: a keyboard is to stay for a moment after it.
     in property <bool> text-input-active;
     // The id of the toplevel it is in, zero while there is none.
     in property <int> text-input-toplevel;
@@ -245,6 +248,10 @@ global HeldPress {
     // Where the finger was then, in the window.
     in-out property <length> window-x;
     in-out property <length> window-y;
+    // A place beyond the window and its menus, for the items of other toplevels: they do not know
+    // where those are, and the release is not to choose an entry. Kept after the toplevel is gone.
+    in-out property <length> outside-x;
+    in-out property <length> outside-y;
     // Slint has taken the pointer from the item since. Without that, no finger was pressed
     // elsewhere, nor were all lifted.
     in-out property <bool> interrupted;
@@ -308,6 +315,19 @@ global Items {
     in-out property <int> pointer-on;
     // The toplevel of that item.
     in-out property <int> pointer-toplevel;
+    // The item a finger was lifted from, while the client is not told yet that the pointer has left.
+    // Slint takes the pointer away with every lift, and clients made with Slint count clicks anew once
+    // it has left: with a leave in between, no second tap would be a double click. This counts only
+    // while it is the item with the pointer, see `leave-waits`.
+    in-out property <int> leaving;
+    out property <bool> leave-waits: self.leaving != 0 && self.leaving == self.pointer-on;
+    public function tell-waiting-leave() {
+        if self.leave-waits {
+            self.pointer-on = 0;
+            WaylandCompositor.pointer-left();
+        }
+        self.leaving = 0;
+    }
     // Slint does not say that an item is gone, so those that are left are asked whether one of them shows
     // the toplevel with the pointer. `sought` is that toplevel until one does. All `changed` callbacks
     // that wait run before those they cause: by the time `answered` changes, every item was asked.
@@ -579,7 +599,7 @@ export component ShellSurfaceItem {
         if name == "alias" {
             return MouseCursor.alias;
         }
-        if name == "copy" {
+        if name == "copy" || name == "dnd-ask" {
             return MouseCursor.copy;
         }
         if name == "move" || name == "all-scroll" || name == "all-resize" {
@@ -783,6 +803,11 @@ export component ShellSurfaceItem {
             || (button == PointerEventButton.forward && ButtonsDown.forward);
     }
 
+    // Whether any button was told to be down.
+    function is-any-down() -> bool {
+        return ButtonsDown.left || ButtonsDown.right || ButtonsDown.middle || ButtonsDown.back || ButtonsDown.forward;
+    }
+
     // Tells that a button went up, unless that was told already.
     function release-button(button: PointerEventButton) {
         let down = root.is-down(button);
@@ -906,6 +931,24 @@ export component ShellSurfaceItem {
             || root.popup-in-eight(x, y, end - 56);
     }
 
+    // A place that is on nothing of the toplevel: beyond where the item takes the pointer, which has
+    // the popups in it.
+    property <length> outside-x: min(root.toplevel.input-x, 0px) - 10px;
+    property <length> outside-y: min(root.toplevel.input-y, 0px) - 10px;
+    // A menu can open while the press is held back.
+    changed outside-x => {
+        root.note-outside();
+    }
+    changed outside-y => {
+        root.note-outside();
+    }
+    function note-outside() {
+        if HeldPress.toplevel == root.toplevel.id {
+            HeldPress.outside-x = root.outside-x;
+            HeldPress.outside-y = root.outside-y;
+        }
+    }
+
     // Moves the pointer to the corner of the window that is the farthest from it among those
     // without a popup, or out of the window if there is none.
     function move-pointer-off-popups() {
@@ -929,8 +972,8 @@ export component ShellSurfaceItem {
         } else if !root.popup-covers(near-x, near-y) {
             WaylandCompositor.pointer-moved(root.toplevel.id, near-x, near-y);
         } else {
-            // A popup can reach out of the window: go beyond where the item takes the pointer.
-            WaylandCompositor.pointer-moved(root.toplevel.id, min(root.toplevel.input-x, 0px) - 10px, min(root.toplevel.input-y, 0px) - 10px);
+            // A popup can reach out of the window.
+            WaylandCompositor.pointer-moved(root.toplevel.id, root.outside-x, root.outside-y);
         }
     }
 
@@ -962,8 +1005,9 @@ export component ShellSurfaceItem {
         if WaylandCompositor.drag-active {
             WaylandCompositor.pointer-left();
         } else if HeldPress.toplevel != root.toplevel.id {
-            // Only the item of that toplevel knows more.
-            WaylandCompositor.pointer-moved(HeldPress.toplevel, -10px, -10px);
+            // Only the item of that toplevel knows more. That the pointer left would not do: while a
+            // button is down it stays with what was pressed, where it was, and the release would click.
+            WaylandCompositor.pointer-moved(HeldPress.toplevel, HeldPress.outside-x, HeldPress.outside-y);
         } else {
             root.move-pointer-away();
         }
@@ -981,6 +1025,18 @@ export component ShellSurfaceItem {
             if !root.transformed && Items.told-position[mod(root.toplevel.id, 64)] != Items.pointer-on {
                 root.tell-position-again();
             }
+        }
+    }
+
+    // The finger that was lifted last had pressed this item, and nothing was dragged, moved or resized.
+    property <bool> tapped;
+    // No other tap came within the time of a double click. All items wait, as the one that was tapped
+    // may be gone: the first one tells it.
+    Timer {
+        interval: 500ms;
+        running: Items.leave-waits;
+        triggered => {
+            Items.tell-waiting-leave();
         }
     }
 
@@ -1155,6 +1211,18 @@ export component ShellSurfaceItem {
                 root.scroll-waits = false;
                 return;
             }
+            // Only another tap on this item takes the place of a leave that waits.
+            if event.kind == PointerEventKind.down && event.touch-finger-id != 0 && Items.leaving == root.number {
+                Items.leaving = 0;
+            } else {
+                Items.tell-waiting-leave();
+            }
+            // Slint follows the release of a finger with a move of that finger, which changes nothing here.
+            if event.kind != PointerEventKind.move || event.touch-finger-id == 0 {
+                root.tapped = event.kind == PointerEventKind.up && root.followed && event.touch-finger-id != 0
+                    && event.touch-finger-id == ButtonsDown.left-finger && ButtonsDown.left && !ButtonsDown.left-dragged
+                    && HeldPress.toplevel == 0 && !root.toplevel.moving && !root.toplevel.resizing;
+            }
             // Before anything that can open or close a menu. There is no position when the
             // events are cancelled.
             if event.kind != PointerEventKind.cancel {
@@ -1244,12 +1312,20 @@ export component ShellSurfaceItem {
                 HeldPress.window-y = root.pointer-in-window-y();
                 HeldPress.interrupted = false;
                 HeldPress.toplevel = root.toplevel.id;
+                root.note-outside();
             } else if event.kind == PointerEventKind.up {
+                let was-down = root.is-down(event.button);
                 root.release-button(event.button);
+                // Slint follows only the first release of several buttons with a motion. A move or resize
+                // ends with the last one, and its client has no pointer until it is told where that is:
+                // the wheel would do nothing. The compositor keeps to itself what a client knows.
+                if was-down && !root.followed && !root.is-any-down() && Items.pointer-on == root.number {
+                    WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
+                }
             } else if event.kind == PointerEventKind.cancel {
                 // It is no click either, as when a Flickable around the item takes the press to pan. A
                 // client that is moved or resized has no pointer that could click.
-                if (ButtonsDown.left || ButtonsDown.right || ButtonsDown.middle || ButtonsDown.back || ButtonsDown.forward) && !WaylandCompositor.drag-active && !root.toplevel.moving && !root.toplevel.resizing {
+                if root.is-any-down() && !WaylandCompositor.drag-active && !root.toplevel.moving && !root.toplevel.resizing {
                     root.move-pointer-away();
                 }
                 root.release-all-buttons();
@@ -1257,7 +1333,7 @@ export component ShellSurfaceItem {
             if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
                 // The button need not be one that was told: it can have gone down where no item is.
                 if root.followed {
-                    ButtonsDown.adrift = ButtonsDown.left || ButtonsDown.right || ButtonsDown.middle || ButtonsDown.back || ButtonsDown.forward;
+                    ButtonsDown.adrift = root.is-any-down();
                 }
                 root.followed = false;
             }
@@ -1265,6 +1341,8 @@ export component ShellSurfaceItem {
 
         scroll-event(event) => {
             root.release-modifiers(event.modifiers);
+            // The wheel is not where the finger was.
+            Items.tell-waiting-leave();
             // Before the scrolling: Ctrl with the wheel zooms. Only for the client with the keyboard.
             if scope.has-focus {
                 root.press-modifiers(event.modifiers);
@@ -1282,9 +1360,13 @@ export component ShellSurfaceItem {
         }
 
         changed has-hover => {
+            let tapped = root.tapped && !self.has-hover;
+            root.tapped = false;
             // A gesture of two fingers takes the hover away as well.
             if !self.has-hover && HeldPress.toplevel == root.toplevel.id {
                 HeldPress.interrupted = true;
+            } else if tapped && Items.pointer-on == root.number && !ButtonsDown.adrift {
+                Items.leaving = root.number;
             } else if !self.has-hover && Items.pointer-on == root.number {
                 Items.pointer-on = 0;
                 if ButtonsDown.adrift && HeldPress.toplevel == 0 {
@@ -1319,6 +1401,15 @@ export component DragIcon {
     y: 0;
     width: 0;
     height: 0;
+
+    // For ShellSurfaceItem, of which there may be none left when a leave waits.
+    Timer {
+        interval: 500ms;
+        running: Items.leave-waits;
+        triggered => {
+            Items.tell-waiting-leave();
+        }
+    }
 
     if WaylandCompositor.drag-active && WaylandCompositor.drag-icon-width > 0: Image {
         accessible-role: none;

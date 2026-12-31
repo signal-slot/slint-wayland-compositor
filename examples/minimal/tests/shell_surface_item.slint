@@ -4,6 +4,20 @@
 import { DragIcon, ShellSurfaceItem, WaylandCompositor, WaylandToplevel } from "@wayland_compositor";
 export { WaylandCompositor }
 
+// A client made with Slint, which is to be told what the items tell.
+export component SlintClient inherits Window {
+    out property <int> double-clicks;
+
+    width: 200px;
+    height: 100px;
+
+    TouchArea {
+        double-clicked => {
+            root.double-clicks += 1;
+        }
+    }
+}
+
 export component TestWindow inherits Window {
     in property <bool> focus-on-create;
     in property <bool> move-enabled: true;

@@ -815,7 +815,12 @@ impl GpuImporter {
 
     /// Whether NV12 can be shown, or why not. The OpenGL context has to be current.
     fn nv12_support(&self) -> Result<(), String> {
-        let facts = Nv12Facts {
+        self.nv12_facts().check()
+    }
+
+    /// What [`Self::nv12_support`] goes by. The OpenGL context has to be current.
+    fn nv12_facts(&self) -> Nv12Facts<'_> {
+        Nv12Facts {
             planes: egl_planes::can_import_planes(&self.egl),
             // What smithay calls render formats is what is not external only. The pass reads the planes
             // as `GL_TEXTURE_2D`, which those would not be.
@@ -823,8 +828,7 @@ impl GpuImporter {
             trial: self.try_nv12(),
             // SAFETY: the context is current.
             program: unsafe { ready_pass(&self.pass, &self.gl, true) }.map(|_| ()),
-        };
-        facts.check()
+        }
     }
 
     /// Imports a buffer of our own in NV12 and makes textures of its planes, or tells what fails. The
@@ -1203,8 +1207,10 @@ impl GpuImporter {
     /// the image of the buffer is right for the surface, which it never is for NV12, nor for a
     /// format without alpha where OpenGL reads one nonetheless (see [`Self::gl_texture`]).
     ///
-    /// A copy is no larger than it is shown on an output with this scale: drawing it costs time for each
-    /// pixel, and Slint would sample a larger one at the same points.
+    /// A copy is no larger than the surface is on an output with this scale: drawing it costs time for each
+    /// pixel, and an item that shows the surface in that size has Slint sample a larger one at the same
+    /// points. One that the UI enlarges, as with `transform-scale`, gets no more detail than the copy has:
+    /// the compositor is not told at which size a surface is shown.
     pub fn part_to_draw(
         &self,
         buffer: &ObjectId,
@@ -2645,6 +2651,37 @@ mod offer_tests {
         unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) }.unwrap()
     }
 
+    /// Whether EGL tells which formats are external only. llvmpipe of Mesa 25.0.7 leaves the memory for
+    /// that as it was, which smithay does not initialize: its list of the others then is a matter of chance.
+    /// 25.2.8 tells.
+    fn tells_what_is_external_only(importer: &GpuImporter) -> bool {
+        const MOST: usize = 64;
+        // Without the extension there is nothing to ask, and the list has no part in the answer.
+        if egl_planes::can_import_planes(&importer.egl).is_err() {
+            return true;
+        }
+        let display = **importer.egl.get_display_handle();
+        let answer = |code: Fourcc, before: egl::types::EGLBoolean| {
+            let (mut modifiers, mut external_only, mut count) = ([0; MOST], [before; MOST], 0);
+            let (first, flags) = (modifiers.as_mut_ptr(), external_only.as_mut_ptr());
+            // SAFETY: the display is initialized and has the extension, and there is room for `MOST`.
+            unsafe { egl::QueryDmaBufModifiersEXT(display, code as i32, MOST as i32, first, flags, &mut count) };
+            external_only[..count as usize].to_vec()
+        };
+        [Fourcc::R8, Fourcc::Gr88].into_iter().all(|code| answer(code, egl::FALSE) == answer(code, egl::TRUE))
+    }
+
+    /// What [`GpuImporter::nv12_support`] says. Where EGL does not tell which formats are external only,
+    /// it is asked with a list that has both planes, and all the rest as it is.
+    fn nv12_support(importer: &GpuImporter) -> Result<(), String> {
+        if tells_what_is_external_only(importer) {
+            return importer.nv12_support();
+        }
+        eprintln!("SKIPPED, the formats of this driver were not looked at: EGL does not tell what is external only");
+        let textures = plane_formats().into_iter().collect();
+        Nv12Facts { textures: &textures, ..importer.nv12_facts() }.check()
+    }
+
     #[test]
     fn nv12_is_not_offered_without_the_program() {
         let Some(context) = Context::new() else { return };
@@ -2656,7 +2693,7 @@ mod offer_tests {
                 Some(Err(reason)) => reason,
                 _ => "broken by a test".into(),
             };
-            assert_eq!(importer.nv12_support(), Err(expected));
+            assert_eq!(nv12_support(&importer), Err(expected));
         }
     }
 
@@ -2676,11 +2713,11 @@ mod offer_tests {
         match tried {
             None => eprintln!("SKIPPED, no dmabuf was imported: there is none"),
             Some(Err(reason)) => {
-                assert_eq!(importer.nv12_support(), Err(reason.clone()));
+                assert_eq!(nv12_support(&importer), Err(reason.clone()));
                 eprintln!("SKIPPED, no dmabuf was imported: {reason}");
             }
             Some(Ok(())) => {
-                assert_eq!(importer.nv12_support(), Ok(()));
+                assert_eq!(nv12_support(&importer), Ok(()));
                 // Other tests open files meanwhile, but not that many.
                 for _ in 0..200 {
                     importer.try_nv12();

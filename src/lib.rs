@@ -282,9 +282,18 @@ pub enum Event {
     IdleInhibitedChanged(bool),
     /// A text field of the client with the keyboard focus takes text from now on, does not
     /// anymore, is a different one, or something about it changed, like where its cursor
-    /// is. There is no event if the [`TextInput`] stays the same, as when the client goes at
-    /// once from one text field to another that looks like it. [`Compositor::commit_text`]
-    /// types into it.
+    /// is. There is no event if the [`TextInput`] stays the same.
+    ///
+    /// When a client goes straight from one text field to another, the first of two events tells
+    /// that there is none, and the second, a few hundredths of a second later, of the new one,
+    /// even if that looks the same: an on-screen keyboard that the user has put away can come
+    /// back. One that is shown should outlast such a moment. This happens once for each press in
+    /// a window at the most, and not once something was typed after it, by the user or an input
+    /// method. Nor does it for clients that do not say that they leave the first text field, like
+    /// those that only know text-input-v1.
+    ///
+    /// [`Compositor::commit_text`] types into the text field, which in between already is the
+    /// new one.
     TextInputChanged(TextInput),
     /// An input method that is a client is now there to type, or is gone, see
     /// [`Compositor::input_method_connected`].
@@ -578,8 +587,15 @@ impl Inner {
             let changed = std::mem::take(&mut state.window_changed);
             (result, std::mem::take(&mut state.needs_redraw), changed, state.frames_waiting())
         };
-        if let Some(due) = waiting {
-            self.plan_tick(due);
+        match waiting {
+            Some(due) => self.plan_tick(due),
+            // What it was to wake up for has happened, most often with a frame. At the rate of a
+            // display there is one more tick, see `tick()`.
+            None if self.frame_timer.running() && self.frame_timer.interval() > TICK => {
+                self.frame_timer.stop();
+                self.next_tick.set(None);
+            }
+            None => {}
         }
         self.deliver_events();
         if redraw {
@@ -1535,19 +1551,22 @@ impl Compositor {
     /// toplevel with the keyboard focus. The key is searched for in the keymap the clients
     /// get, which is xkbcommon's default: a US layout, unless the environment variable
     /// `XKB_DEFAULT_LAYOUT` (or one of its neighbours, like `XKB_DEFAULT_VARIANT`) names another
-    /// one when the compositor is created. Only the first layout of it is searched.
+    /// one when the compositor is created. If it names several, like `ru,us`, a character that the
+    /// first one lacks is searched for in the others. The client is told the other layout for that
+    /// key alone, until it is up or something else is done.
     ///
-    /// A character that no key of it produces, but a dead key together with another key, arrives
-    /// as the press and release of these two, and the client composes it. Which two these are is
-    /// looked up in the compose table of the locale the compositor was created with (`LC_ALL`,
-    /// `LC_CTYPE` or `LANG`), which comes with libX11. The client does not repeat such a character,
-    /// and one that does not compose types the letter without its accent. With Control, Alt or
-    /// Super held nothing is composed. The press of any other text is ignored.
+    /// A character that no key of it produces, but a dead key together with another key of the
+    /// first layout, arrives as the press and release of these two, and the client composes it.
+    /// Which two these are is looked up in the compose table of the locale the compositor was
+    /// created with (`LC_ALL`, `LC_CTYPE` or `LANG`), which comes with libX11. The client does not
+    /// repeat such a character, and one that does not compose types the letter without its accent.
+    /// With Control, Alt or Super held nothing is composed. The press of any other text is ignored.
     ///
     /// The client gets the character of the text: Shift and AltGr are pressed or released around
     /// the key if what is held does not lead there. Letters of shortcuts with Control, Alt or
-    /// Super are the exception: no Shift is added for them and nothing that is held is released,
-    /// but AltGr is still pressed around a letter that the keymap has only with it.
+    /// Super are the exception: nothing that is held is released for them, and no Shift is added for
+    /// a capital, as that can come from Caps Lock. A letter that the keymap has only on the Shift or
+    /// AltGr of a key with another character still gets that.
     ///
     /// The release of a key may have another text than its press, if Shift or AltGr changed in
     /// between. Clients repeat keys on their own, so repeated presses are not to be passed on.

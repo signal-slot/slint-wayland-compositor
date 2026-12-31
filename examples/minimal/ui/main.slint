@@ -14,6 +14,11 @@ global Menus {
     // A press with the pointer on no window.
     public function close() {
         if root.open {
+            // The press of a finger that was lifted from a window while another one was down may count
+            // as going on. It has to end first, or the press below is none. The pointer leaves once
+            // more after that: during a press it stays on a window or a popup without a grab.
+            WaylandCompositor.pointer-left();
+            WaylandCompositor.pointer-button(272, false);
             WaylandCompositor.pointer-left();
             WaylandCompositor.pointer-button(272, true);
             WaylandCompositor.pointer-button(272, false);
@@ -193,10 +198,15 @@ component Frame inherits Rectangle {
         }
     }
     changed being-resized => {
-        // Who drags an edge of a floating window chooses its size, whatever it was before. Until
-        // that is over, a slow client may still draw in a size of filling the screen.
-        if !root.being-resized && !root.filling {
-            root.filled = [];
+        if !root.being-resized {
+            if root.filling {
+                // A client that draws its own edges can be resized by them all the same.
+                root.fill();
+            } else {
+                // Who drags an edge of a floating window chooses its size, whatever it was before.
+                // Until that is over, a slow client may still draw in a size of filling the screen.
+                root.filled = [];
+            }
         }
         root.keep-in-reach();
     }
@@ -362,6 +372,23 @@ export component MainWindow inherits Window {
     property <int> asked-id;
     property <int> asked-count;
 
+    // There is a text field, or there was one a moment ago. The compositor tells that there is none on the way
+    // from one to the next, and the keyboard is not to go for that.
+    property <bool> text-input-active: WaylandCompositor.text-input-active;
+    property <bool> had-text-input;
+    changed text-input-active => {
+        if root.text-input-active {
+            root.had-text-input = true;
+        }
+    }
+    Timer {
+        interval: 250ms;
+        running: root.had-text-input && !root.text-input-active;
+        triggered => {
+            root.had-text-input = false;
+        }
+    }
+
     title: "Slint Wayland Compositor (" + WaylandCompositor.socket-name + ")";
     preferred-width: 1280px;
     preferred-height: 800px;
@@ -496,7 +523,7 @@ export component MainWindow inherits Window {
     }
 
     // Above fullscreen windows as well. An input method client brings its own keyboard.
-    if WaylandCompositor.text-input-active && !WaylandCompositor.input-method-connected: Keyboard {
+    if (root.text-input-active || root.had-text-input) && !WaylandCompositor.input-method-connected: Keyboard {
         x: (parent.width - self.width) / 2;
         y: parent.height - 44px - self.height;
         z: 2500000;

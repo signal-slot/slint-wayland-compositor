@@ -224,8 +224,10 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 [`examples/minimal`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/minimal)
 shows a small on-screen keyboard while a text field of a client has the focus:
 [`keyboard.slint`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/examples/minimal/ui/keyboard.slint)
-is all there is to it. It stays away while an input method client is connected, which is expected to
-bring a keyboard of its own: `--input-method <command>` starts one.
+has its keys, and `main.slint` next to it shows it, also for a quarter of a second after the text
+field is gone, as there is none for a moment on the way from one to the next. It stays away while an
+input method client is connected, which is expected to bring a keyboard of its own:
+`--input-method <command>` starts one.
 
 It is a small example. The windows it decorates cannot be resized by their borders, its task bar
 covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too. The
@@ -249,6 +251,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
+  When the user goes from one text field straight to another, `text-input-active` can be false for a
+  few hundredths of a second, so that a keyboard that was put away can come back: one that is shown
+  should outlast that.
   Programs that only know the older text-input-v1, like those of Qt 6.4 to 6.6, are served as well.
   GTK 3 and GTK 4 use text-input-v3 by default, and Qt from 6.7 on (6.12.1 was run, 6.4.2 does not
   have it). A client whose `GTK_IM_MODULE` or `QT_IM_MODULE` selects another input method may use
@@ -287,7 +292,11 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   `wl_surface.set_buffer_transform`, is shown upright.
 - For buffers on the GPU, such a part or transform takes a copy on the GPU: up to two textures for each
   such surface, no larger than it is shown on the output (nor than the part of the buffer that is shown).
-  They count towards `set_gpu_memory_limit()` with the size of that part, however small they are. On the
+  Video in NV12 on the GPU always takes such a copy. The textures count towards
+  `set_gpu_memory_limit()` with the size of that part, however small they are. A user interface that
+  enlarges such a surface, as with `transform-scale`, gets no more detail than the copy has: the
+  compositor is not told at which size a surface is shown. Buffers that are shown without a copy, and
+  those in shared memory, are not affected. On the
   Raspberry Pi 5 (V3D 7.1) cropped and turned dmabufs were right with the launcher on Skia and on
   FemtoVG, at 60 fps for a 1920x1080 picture, the copy taking about 2.2 ms of GPU time per frame
   (2026-12-25, commit ba9950e, Slint 1.19.0, when the copy still had the size of the part). They were right on the reTerminal (V3D 4.2) and, with
@@ -340,12 +349,13 @@ windowing system on:
 | Board | GPU | Result |
 |---|---|---|
 | Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1280x720 and 1920x1080 for the launcher alone and with a Slint demo as client, with FemtoVG and with Skia |
-| STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; with a Slint demo drawing with Skia and redrawing every frame, 42 to 47 in a window and 39 to 60 in full screen mode; 34 and 30 with energy-monitor on FemtoVG. 1920x1080 with energy-monitor on Skia: 30 in a window, 23 in full screen mode |
+| STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; with a Slint demo drawing with Skia and redrawing every frame, about 40 to 45 in a window and 40 to 59 in full screen mode; 34 and 30 with energy-monitor on FemtoVG. 1920x1080 with energy-monitor on Skia: 30 in a window, 23 in full screen mode |
 | reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel), launcher on Skia: 59 fps with one Slint demo, at scale factors 1 and 1.5; with three demos redrawing, 59 to 60 at 1 and 39 at 1.5. Launcher on FemtoVG: 59 in full screen mode; one window 59 at 1 and 48 to 50 at 1.5. Touch was tried with uinput only, not with a finger; can be set up to boot into the launcher |
 
 All with Slint 1.19.0. Raspberry Pi 5: 2026-12-25, commit 79af26a, nine entries in the launcher's
 list (three demos and six placeholders), the demo in full screen mode. STM32MP257F-DK: 2026-12-25,
-commit 18f8187, ten entries in the list (three demos and seven placeholder scripts). reTerminal:
+commit 18f8187, ten entries in the list (three demos and seven placeholder scripts), but for the rates
+with a demo drawing with Skia at 1280x720: 2026-12-30, commit e3b53dd, the same list. reTerminal:
 2026-12-25, commit 27bd90d, ten demos in the list, the demos built with Skia, with an HDMI display
 connected.
 
@@ -425,8 +435,9 @@ HEVC decoder gives a format that is not taken (see below).
   click activates no other window; a click on a window of another client closes it, unless that
   client is an input method. Until there is a call for this, a user interface can do it on such a
   press with
-  `WaylandCompositor.pointer-left()`, `pointer-button(272, true)` and `pointer-button(272, false)`:
-  a click of the left button (272) on nothing.
+  `WaylandCompositor.pointer-left()`, `pointer-button(272, false)`, `pointer-left()` once more,
+  `pointer-button(272, true)` and `pointer-button(272, false)`: a click of the left button (272) on
+  nothing, after the end of a press that may count as going on for a finger that was lifted.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
 - A compositor that runs as a client has a clipboard of its own: Weston 13 and cage 0.1.5 make no
   `wl_data_device` on the compositor they run in, so what is copied outside cannot be pasted inside
@@ -561,7 +572,9 @@ names what it needs at its top.
 MIT, see [LICENSE](LICENSE). Slint is not under this license: you choose between GPL-3.0-only,
 [Slint's royalty-free license](https://github.com/slint-ui/slint/blob/v1.19.0/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md),
 which requires attribution and does not permit use in embedded systems, and a
-[commercial license](https://slint.dev/pricing).
+[commercial license](https://slint.dev/pricing). Slint's royalty-free and commercial licences also
+say that they do not permit distributing an application that exposes Slint's APIs, which may matter
+to a compositor whose users can extend it with `.slint` code.
 
 `examples/launcher` is derived from `demos/launcher` of Slint (MIT) and contains the Inter font
 (OFL-1.1) and two background images that are brand material of Slint (CC-BY-ND-4.0, unmodified);

@@ -50,6 +50,10 @@ minimum size may draw larger all the same, or, like Slint programs, cut off its 
 floating window that is typed into moves to the side by itself where its text cursor would be off the
 screen, and goes back when the keyboard goes.
 
+A window that its client has maximized while the others float gets its floating size back when it is
+dragged by a title bar of its own, and goes with the finger. With a title bar of the launcher it has a
+Restore button for that.
+
 In full screen mode a client may not get as small as the space it is to fill. On a narrow screen it
 is not asked to either: it is asked to be 340 pixels wide at least, or as wide as the screen if that
 is less. While that is so for the active window, its tab shows ↔, and each tap on that tab moves on
@@ -65,15 +69,19 @@ The Keyboard button and the keyboard's Hide key do so only if the menu would lea
 its window, which can move up, down or to a side for the keyboard. A menu may reach out of a window
 that fills the area, over the tabs, the list and the title bar. A popup that leaves the text field in
 use, like a list of completions, is cut off at such a window while its content is moved up for that
-field. Something a client drags that rests for 0.7 seconds on the entry of a minimized window, or on
-the tab of a window that is not the active one, opens that window. Only one window opens from the
-entries until the drag has left them.
+field. If the popup has the text field itself, like the one for a new name in Nautilus, and begins left
+of the window, the content moves to the right until all of it is in sight. Something a client drags that
+rests for 0.7 seconds on the entry of a minimized window, or on the tab of a window that is not the
+active one, opens that window. Only one window opens from the entries until the drag has left them.
 
 A menu that is opened in the window, and would be behind the keyboard that sends keys, makes that go
 until it is closed. A popup that is opened with a key, or that the keyboard is called up over, is moved
 above the keyboard with its window instead, as far as there is room, and so is one with a text field in
 it that a press opened. The window goes back when the popup is closed. If an input method client connects
 while a popup is open beside a text field in use, the window comes down again.
+
+The keys at the bottom left (Keyboard, Scroll and Right click) go while a menu of the window in use lies
+over them, as a submenu that opens to the left can on a small screen, and are back when it is closed.
 
 An on-screen keyboard (`ui/keyboard.slint`) is there while the window in use has a text field
 that takes text, for devices with only a touch screen. Windows make room for it, and it stays
@@ -107,6 +115,11 @@ weston-terminal have neither. For those the Keyboard button calls it up: the but
 whenever a window is in use and the keyboard is not, unless an input method client is connected.
 The keyboard then sends keys, and has a row more with Esc, Tab, Ctrl (for the next key only) and
 the arrows. It does so only while the window it was called up for is in use, and until Hide.
+Such a program does not tell where in its window the typing ends up. A floating window of it that is
+higher than the room above the keyboard is therefore asked to be as low as that, and gets its height
+back half a second after the keys have gone. If it cannot get that low, its upper part is shown,
+and if it got lower at all, without the title bar meanwhile. A height that the user or the program
+chooses while the keys are there stays.
 
 That keyboard also comes by itself, like the one for text fields, for terminals that tell of a text
 field with the purpose `terminal`, as foot and xfce4-terminal do. What is typed without Ctrl arrives
