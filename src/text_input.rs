@@ -316,6 +316,12 @@ impl Pending {
     fn is_of_qt(&self) -> Option<bool> {
         self.content_type.map(|_| self.rectangle_first && self.cause.is_none())
     }
+
+    /// Whether Qt sends this with its `QInputMethod::commit()`, which says nothing new. A text can be left
+    /// from before, as Qt does not commit one while the cursor stays where it is (all of it is selected).
+    fn is_bare(&self) -> bool {
+        self.rectangle.is_none() && self.content_type.is_none() && self.cause.is_none()
+    }
 }
 
 /// A `zwp_text_input_v3` of a client.
@@ -414,6 +420,14 @@ const ASK_PAUSE: Duration = Duration::from_secs(1);
 /// are not, as an `enter` in the middle of a composition has GTK drop its preedit text. One that is
 /// taken for Qt is asked more often than it has to be.
 ///
+/// Qt 6.7 to 6.10 go from one text field of a window straight to another, without `disable` and `enable`
+/// (seen with 6.7.3 and 6.8.2, 6.10 from its source). They tell by their commits: first comes one that says
+/// nothing, by which the text field before is to end its composition, and in the same turn the one with
+/// what is known about the next, which from 6.8 on comes even if that is nothing new. Nothing else was seen
+/// to do that within a text field but Return, which ends a composition, too. It therefore takes two that
+/// say nothing after Return, or an application that clears its text field with Return would be asked. A
+/// place that Qt tells after that in the same turn, as for a click, is right.
+///
 /// A client that takes the `enter` for a reason to go on to yet another text field would be asked
 /// forever, hence [`MAX_ASKED`].
 #[derive(Default)]
@@ -424,6 +438,10 @@ pub struct Doubt {
     pub is_new: bool,
     /// The client places that text field wrongly, wherever it says it is.
     is_misplaced: bool,
+    /// How many commits of Qt in a row have said nothing in this turn.
+    bare_commits: u32,
+    /// Qt has gone straight on to another text field in this turn and told no place since.
+    went_on: bool,
     /// The client that was asked has not answered yet.
     asked: Option<Asked>,
     /// The text input that is asked, disabled by its client. That is the first half of the answer if
@@ -476,6 +494,8 @@ pub struct Between {
     is_another: bool,
     /// Something was typed, or the UI was told, since the user pressed something in a window.
     is_settled: bool,
+    /// Return was the last thing that was typed or pressed.
+    after_return: bool,
     /// The UI is told that there is no text field, and whether the timer has ticked since. That it is
     /// told so by one tick only would not do: it may look only after the next one is due.
     ticked: Option<bool>,
@@ -484,10 +504,18 @@ pub struct Between {
 impl Between {
     pub fn pressed(&mut self) {
         self.is_settled = false;
+        self.after_return = false;
     }
 
     pub fn typed(&mut self) {
         self.is_settled = true;
+        self.after_return = false;
+    }
+
+    /// A key was pressed, by the name Slint has for it.
+    pub fn key(&mut self, text: &str) {
+        self.typed();
+        self.after_return = matches!(text, "\n" | "\r");
     }
 
     /// Whether the timer has to tick.
@@ -587,6 +615,7 @@ impl TextInputs {
     pub fn end(&mut self) {
         self.note_row();
         self.doubt.disabled = None;
+        self.doubt.went_on = false;
         self.active = None;
         self.old.forget_pending();
         self.old.forget_typed();
@@ -608,7 +637,9 @@ impl TextInputs {
             self.input_method.update(self.active.as_ref(), false);
         }
         let is_misplaced = std::mem::take(&mut self.doubt.is_misplaced);
-        if std::mem::take(&mut self.doubt.is_new) && (is_misplaced || self.is_in_doubt()) {
+        self.doubt.bare_commits = 0;
+        let went_on = std::mem::take(&mut self.doubt.went_on);
+        if std::mem::take(&mut self.doubt.is_new) && (is_misplaced || self.is_in_doubt()) || went_on {
             self.ask_for_cursor();
         }
         self.note_row();
@@ -641,31 +672,38 @@ impl TextInputs {
     fn ask_for_cursor(&mut self) {
         let Some(focus) = self.focus.as_ref().filter(|focus| focus.is_alive()) else { return };
         let Some(active) = &mut self.active else { return };
-        let now = Instant::now();
-        if self.doubt.last.replace(now).is_none_or(|last| now.duration_since(last) > ASK_PAUSE) {
-            self.doubt.count = 0;
-        }
-        if self.doubt.count >= MAX_ASKED {
-            return;
-        }
-        self.doubt.count += 1;
-        match &active.object {
-            TextInputObject::V3(object) => {
-                object.leave(focus);
-                object.enter(focus);
+        let composing = match self.doubt.asked.take() {
+            // It has not answered yet. When it does, that will be about the text field it has now.
+            Some(asked) => asked.composing,
+            None => {
+                let now = Instant::now();
+                if self.doubt.last.replace(now).is_none_or(|last| now.duration_since(last) > ASK_PAUSE) {
+                    self.doubt.count = 0;
+                }
+                if self.doubt.count >= MAX_ASKED {
+                    return;
+                }
+                self.doubt.count += 1;
+                match &active.object {
+                    TextInputObject::V3(object) => {
+                        object.leave(focus);
+                        object.enter(focus);
+                    }
+                    TextInputObject::V1(object) => {
+                        object.leave();
+                        object.enter(focus);
+                    }
+                }
+                false
             }
-            TextInputObject::V1(object) => {
-                object.leave();
-                object.enter(focus);
-            }
-        }
+        };
         self.doubt.asked = Some(Asked {
             object: active.object.clone(),
             surrounding: active.surrounding.clone(),
             content_type: (active.hint, active.purpose),
             // The UI is told no place that is in doubt, or the cursor would seem to move twice.
             rectangle: active.rectangle.take(),
-            composing: false,
+            composing,
         });
     }
 
@@ -699,6 +737,9 @@ impl TextInputs {
     /// A text input of version 3 is enabled, for the first time or because it was asked.
     fn enable(&mut self, object: TextInputObject, pending: Pending, is_qt: bool) {
         self.note_row();
+        // The commits before were for that.
+        self.doubt.bare_commits = 0;
+        self.doubt.went_on = false;
         let asked = self.take_question(&object);
         let disabled = self.doubt.disabled.take();
         let was_disabled = self.active.is_none();
@@ -723,6 +764,23 @@ impl TextInputs {
                 self.doubt.is_misplaced = is_qt;
                 self.update(pending);
             }
+        }
+    }
+
+    /// Looks at a commit of Qt that enables nothing for whether it goes on to another text field with it,
+    /// see [`Doubt`].
+    fn follow_qt(&mut self, pending: &Pending) {
+        // The purpose is another one only with another text field.
+        let of_return = u32::from(self.between.after_return && pending.content_type.is_none());
+        if self.doubt.bare_commits > of_return {
+            self.doubt.went_on = true;
+            self.between.is_another = true;
+            self.doubt.bare_commits = 0;
+        } else if pending.is_bare() {
+            self.doubt.bare_commits += 1;
+        } else {
+            self.doubt.bare_commits = 0;
+            self.doubt.went_on &= pending.rectangle.is_none();
         }
     }
 
@@ -977,7 +1035,12 @@ impl TextInputs {
                 self.doubt.disabled = self.active.take();
             }
             Some(false) => self.deactivate(),
-            None => self.update(pending),
+            None => {
+                if is_qt && self.active.is_some() {
+                    self.follow_qt(&pending);
+                }
+                self.update(pending);
+            }
         }
     }
 

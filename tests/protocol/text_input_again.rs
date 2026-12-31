@@ -387,6 +387,234 @@ pub fn first_field_of_qt_is_asked_for() {
     assert_eq!(told.borrow().last(), Some(&(true, Some(70.0))));
 }
 
+/// Has a program of Qt 6.8 in its first text field, with the cursor at a height of 15.
+fn client_of_qt(fixture: &Fixture) -> Client {
+    let (client, _) = client_with_text_field(fixture);
+    client.run(|state, _| enable_as_qt(&state.text_inputs[0], 4, true));
+    fixture.settle();
+    take_text_input(fixture, &client, &["leave", "enter"]);
+    answer_straight(fixture, &client, 15, "");
+    fixture.settle_for_ticks();
+    client
+}
+
+/// What Qt 6.8 says when it is asked.
+fn answer_straight(fixture: &Fixture, client: &Client, y: i32, text: &'static str) {
+    client.run(move |state, _| {
+        let field = &state.text_inputs[0];
+        field.disable();
+        field.commit();
+        field.enable();
+        say_state(field, y, text, text.len());
+    });
+    fixture.settle();
+    take_text_input(fixture, client, &[]);
+    assert_eq!(top(fixture), Some(y as f32));
+}
+
+/// What Qt says about a text field that has changed.
+fn say_state(field: &ZwpTextInputV3, y: i32, text: &str, cursor: usize) {
+    field.set_cursor_rectangle(9 + 8 * cursor as i32, y, 10, 15);
+    field.set_surrounding_text(text.into(), cursor as i32, cursor as i32);
+    field.commit();
+}
+
+fn press_key(fixture: &Fixture, key: &str) {
+    for pressed in [true, false] {
+        fixture.compositor.key(key, pressed);
+    }
+}
+
+/// Qt 6.8 goes from one text field straight to another. A commit that says nothing comes first.
+pub fn straight_field_of_qt_is_asked_for() {
+    let fixture = Fixture::new();
+    let client = client_of_qt(&fixture);
+    let go = |say: fn(&ZwpTextInputV3)| {
+        client.run(move |state, _| say(&state.text_inputs[0]));
+        fixture.settle();
+        take_text_input(&fixture, &client, &["leave", "enter"]);
+        assert!(fixture.text_input.borrow().enabled, "the text field is gone meanwhile");
+        assert_eq!(top(&fixture), None, "a place that is wrong is told");
+    };
+    // With Return, which says nothing once more.
+    press_key(&fixture, "\n");
+    go(|field| {
+        field.commit();
+        field.commit();
+        field.set_cursor_rectangle(57, 15, 10, 15);
+        field.set_surrounding_text("low text".into(), 8, 8);
+        field.commit();
+    });
+    answer_straight(&fixture, &client, 70, "low text");
+
+    // With Tab, after all of the text was selected, which Qt has not committed. The place is that of the
+    // old text field, but the cursor was in another line of it.
+    press_key(&fixture, "\t");
+    go(|field| {
+        field.set_surrounding_text("low text".into(), 8, 0);
+        field.commit();
+        say_state(field, 41, "one", 3);
+    });
+    answer_straight(&fixture, &client, 40, "one");
+
+    // With Return to one of another purpose, from one that does not end a composition with it.
+    press_key(&fixture, "\n");
+    go(|field| {
+        field.commit();
+        field.set_content_type(ContentHint::Completion, ContentPurpose::Digits);
+        say_state(field, 40, "0", 1);
+    });
+    answer_straight(&fixture, &client, 15, "");
+
+    // From one that is empty to another that is, there is nothing to say: with Tab, and with Return.
+    press_key(&fixture, "\t");
+    go(|field| (0..2).for_each(|_| field.commit()));
+    answer_straight(&fixture, &client, 70, "");
+    press_key(&fixture, "\n");
+    go(|field| (0..3).for_each(|_| field.commit()));
+    answer_straight(&fixture, &client, 15, "");
+
+    // A press that moves the cursor as well has Qt tell the right place by itself.
+    let press_another = || {
+        press(&fixture);
+        client.run(|state, _| {
+            let field = &state.text_inputs[0];
+            field.commit();
+            say_state(field, 15, "low text", 0);
+            say_state(field, 70, "low text", 8);
+        });
+        fixture.settle_for_ticks();
+        take_text_input(&fixture, &client, &[]);
+    };
+    press_another();
+    assert_eq!(top(&fixture), Some(70.0));
+    // A UI that has put its keyboard away hears that this is another text field.
+    let told = note_told(&fixture);
+    press_another();
+    assert_eq!(take_told(&told), [false, true]);
+}
+
+/// Whatever is done within a text field, Qt is not asked. This is what 6.8 was seen to say.
+pub fn qt_is_not_asked_within_a_field() {
+    let fixture = Fixture::new();
+    let client = client_of_qt(&fixture);
+    let typist = input_method_client(&fixture);
+    fixture.settle();
+    let say = |what: &str, say: fn(&ZwpTextInputV3)| {
+        client.run(move |state, _| say(&state.text_inputs[0]));
+        fixture.settle();
+        client.log(|log| {
+            let asked = log.text_input.iter().any(|(_, event)| event == "leave" || event == "enter");
+            assert!(!asked, "asked after {what}");
+        });
+        assert_eq!(top(&fixture), Some(15.0), "after {what}");
+    };
+    press_key(&fixture, "a");
+    say("a letter", |field| say_state(field, 15, "a", 1));
+    fixture.compositor.commit_text("b");
+    say("text of the UI", |field| say_state(field, 15, "ab", 2));
+    say("two letters at once", |field| {
+        say_state(field, 15, "abc", 3);
+        say_state(field, 15, "abcd", 4);
+    });
+    press_key(&fixture, "\u{8}");
+    say("a deletion", |field| say_state(field, 15, "abc", 3));
+    say("a movement of the cursor", |field| say_state(field, 15, "abc", 0));
+    say("the selection of everything", |field| field.set_surrounding_text("abc".into(), 3, 0));
+    say("a paste", |field| {
+        field.set_surrounding_text(String::new(), 0, 0);
+        say_state(field, 15, "something else", 14);
+    });
+    say("undo", |field| say_state(field, 15, "abc", 3));
+    say("redo", |field| {
+        field.set_surrounding_text("something else".into(), 14, 14);
+        field.set_cursor_rectangle(121, 15, 10, 15);
+        field.commit();
+    });
+    say("a completion", |field| say_state(field, 15, "completion", 10));
+    press(&fixture);
+    say("a press", |field| say_state(field, 15, "completion", 2));
+    press_key(&fixture, "\n");
+    say("Return", |field| field.commit());
+    say("a letter after that", |field| say_state(field, 15, "coxmpletion", 3));
+    press_key(&fixture, "\n");
+    say("Return that clears the text field", |field| {
+        field.commit();
+        say_state(field, 15, "", 0);
+    });
+    press_key(&fixture, "\n");
+    say("Return in an empty one", |field| field.commit());
+
+    // An input method goes on with what it composes.
+    typist.log(|log| assert!(log.input_method.iter().all(|(_, event)| event != "deactivate")));
+    client.log.lock().unwrap().text_input.clear();
+    let serial = typist.log(|log| log.input_method.iter().filter(|(_, event)| event == "done").count()) as u32;
+    typist.log.lock().unwrap().input_method.clear();
+    typist.run(move |state, _| {
+        state.input_methods[0].set_preedit_string("n".into(), 1, 1);
+        state.input_methods[0].commit(serial);
+    });
+    fixture.settle();
+    say("preedit text", |field| {
+        field.set_cursor_rectangle(17, 15, 10, 15);
+        field.commit();
+    });
+    wait_for_input_method(&fixture, &typist, &[]);
+    client.log(|log| assert_eq!(log.text_input.len(), 2, "{:?}", log.text_input));
+}
+
+/// Others may commit nothing whenever they like.
+pub fn commits_of_others_that_say_nothing() {
+    let fixture = Fixture::new();
+    let (client, _) = client_with_text_field(&fixture);
+    say_text(&fixture, &client, 15, "abc");
+    client.run(|state, _| {
+        let field = &state.text_inputs[0];
+        (0..3).for_each(|_| field.commit());
+        say_state(field, 15, "low text", 8);
+    });
+    fixture.settle();
+    take_text_input(&fixture, &client, &[]);
+    assert_eq!(top(&fixture), Some(15.0));
+}
+
+/// Qt is asked once if it goes on before it has read the question, and not forever.
+pub fn straight_fields_in_a_row() {
+    let fixture = Fixture::new();
+    let client = client_of_qt(&fixture);
+    let go = || {
+        client.run(|state, _| {
+            state.text_inputs[0].commit();
+            say_state(&state.text_inputs[0], 15, "one", 3);
+        });
+        fixture.settle();
+    };
+    go();
+    take_text_input(&fixture, &client, &["leave", "enter"]);
+    go();
+    take_text_input(&fixture, &client, &[]);
+    assert_eq!(top(&fixture), None, "a place that is wrong is told");
+    answer_straight(&fixture, &client, 70, "one");
+
+    const TURNS: usize = 40;
+    for _ in 0..TURNS {
+        client.run(|state, _| {
+            let field = &state.text_inputs[0];
+            field.disable();
+            field.commit();
+            field.enable();
+            say_state(field, 70, "one", 3);
+            field.commit();
+            say_state(field, 15, "two", 3);
+        });
+        run_event_loop_for(Duration::from_millis(5));
+        fixture.catch_up();
+    }
+    let asked = client.log(|log| log.text_input.iter().filter(|(_, event)| event == "enter").count());
+    // As in `is_not_asked_forever()`.
+    assert!((1..=TURNS / 2).contains(&asked), "asked {asked} times");
+}
+
 /// Nobody else is asked, wherever the cursor is.
 pub fn first_field_of_others_is_believed() {
     // What GTK, winit (which Slint uses) and Chromium say with a text field.
