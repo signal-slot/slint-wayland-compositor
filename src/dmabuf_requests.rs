@@ -808,6 +808,16 @@ pub mod tests {
         }
     }
 
+    /// Fails unless reading from the pipe ends, which is when its last writer is closed. That is not
+    /// always at once: a test on another thread that starts a program has a copy of every writer until
+    /// that program runs.
+    pub fn assert_ends(reader: &mut (impl Read + AsRawFd), held: &str) {
+        let mut end = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one structure, which lives for the call.
+        assert_eq!(unsafe { libc::poll(&mut end, 1, 30_000) }, 1, "{held}");
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0, "{held}");
+    }
+
     #[test]
     fn held_planes_are_closed_with_their_parameters_or_client() {
         ANY_FILE_IS_A_DMABUF.set(true);
@@ -829,12 +839,7 @@ pub mod tests {
                 client.send(PARAMS, 0, &[], None);
             }
             server.dispatch(&mut client);
-            // Not always at once: a test on another thread that starts a program has a copy of the
-            // writer until that program runs.
-            let mut end = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: one structure, which lives for the call.
-            assert_eq!(unsafe { libc::poll(&mut end, 1, 30_000) }, 1, "the plane is still held, {disconnects}");
-            assert_eq!(reader.read(&mut [0]).unwrap(), 0, "{disconnects}");
+            assert_ends(&mut reader, &format!("the plane is still held, {disconnects}"));
         }
     }
 
@@ -1386,7 +1391,7 @@ pub mod tests {
         client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::INTERLACED, false);
         assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])]);
         // The client still has the object with the parameters.
-        assert!(readers.iter_mut().all(|reader| reader.read(&mut [0]).is_ok_and(|read| read == 0)));
+        readers.iter_mut().for_each(|reader| assert_ends(reader, "a plane is still held"));
     }
 
     /// A server that offers NV12 and draws with this context, which has to outlive it.
