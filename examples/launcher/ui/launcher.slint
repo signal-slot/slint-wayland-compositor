@@ -949,9 +949,9 @@ component ClientWindow inherits Rectangle {
     property <bool> part-waits;
     // Full screen mode begins with the first part, and the text field in use can be in another, although
     // the cursor has not moved. Only once the client had time to draw in its new size: most get as small
-    // as the area, and then there is one part.
+    // as the area, and then there is one part. The same goes for a screen that gets another size.
     property <bool> part-due;
-    Timer {
+    part := Timer {
         interval: 700ms;
         running: root.part-due;
         triggered => {
@@ -1029,13 +1029,13 @@ component ClientWindow inherits Rectangle {
             }
         }
     }
-    // As for `keep-menu-on-screen`, but to the sides, which only this moves a window to.
+    // As for `keep-menu-on-screen`, but to the sides, which only this and a smaller screen move a window to.
     pure function is-beside-screen(view: WaylandView) -> bool {
-        let left = root.float-x - root.slide + view.x;
+        let left = root.content-left + (root.fill ? root.content-shift : 0px) + view.x;
         return view.popup && (left < 0 || left + view.width > root.screen-width);
     }
     function keep-menu-between-sides() {
-        if root.fill || !root.menu-open || root.has-text-field {
+        if !root.menu-open || root.has-text-field {
             return;
         }
         let count = toplevel.views.length;
@@ -1045,7 +1045,9 @@ component ClientWindow inherits Rectangle {
         }
     }
     changed slide => {
-        root.keep-menu-between-sides();
+        if !root.fill {
+            root.keep-menu-between-sides();
+        }
     }
 
     // Terminals tell where their text cursor is, although keys are sent to them. One that fills the area
@@ -1497,14 +1499,79 @@ component ClientWindow inherits Rectangle {
     // on-screen keyboard, which is not to move windows for good.
     in property <length> screen-width;
     in property <length> screen-height;
+    // What they were before: a window that was on the screen as a whole stays that where it fits.
+    property <length> last-screen-width;
+    property <length> last-screen-height;
+    // The size it floats with, or will once it does, its title bar included.
+    property <bool> size-to-come: root.fill || root.on-the-way;
+    property <length> whole-width: max(toplevel.server-decorated ? root.least-bar-width : 0px,
+        root.size-to-come ? root.float-width : toplevel.width);
+    property <length> whole-height: (root.own-height != 0px ? root.own-height : root.size-to-come ? root.float-height : toplevel.height)
+        + (toplevel.server-decorated ? 48px : 0px);
     changed screen-width => {
-        root.float-x = min(root.float-x, max(0px, root.screen-width - 120px));
+        root.screen-changed();
+        let was-whole = root.float-x + root.whole-width <= root.last-screen-width;
+        root.last-screen-width = root.screen-width;
+        root.float-x = min(root.float-x, max(0px, root.screen-width - (was-whole ? root.whole-width : 120px)));
+        // Only as far to the side as this screen needs it. Not from under a menu or a finger.
+        if !root.menu-open && !root.under-finger {
+            root.slide = 0;
+        }
         root.reveal-sideways();
+        root.keep-menu-between-sides();
     }
     changed screen-height => {
-        root.float-y = min(root.float-y, max(0px, root.screen-height - 48px));
+        root.screen-changed();
+        let end = root.float-y + root.whole-height;
+        let was-whole = end <= root.last-screen-height;
+        // The window of an input method stays at the bottom, where it was put.
+        let at-bottom = toplevel.input-method && end >= root.last-screen-height - 1px;
+        root.last-screen-height = root.screen-height;
+        let lowest = max(0px, root.screen-height - (was-whole || at-bottom ? root.whole-height : 48px));
+        root.float-y = at-bottom ? lowest : min(root.float-y, lowest);
+        if !root.menu-open && !root.under-finger {
+            root.lift = 0;
+        }
         // With the area, that was done for where the window was before.
         root.reveal-cursor();
+        root.keep-menu-on-screen();
+    }
+    function screen-changed() {
+        root.fit-due = true;
+        fit.restart();
+        if root.fill-mode {
+            root.part-due = true;
+            part.restart();
+        }
+    }
+    // A floating window that is larger than the screen now is asked to fit, like a new one. Only once the
+    // screen has kept its size for a moment, as somebody may be dragging an edge of the launcher's window, and
+    // not while the window is moved or has a menu open, which some clients close when they are resized.
+    property <bool> fit-due;
+    property <bool> bar-pressed;
+    fit := Timer {
+        interval: 300ms;
+        running: root.fit-due && !root.menu-open && !root.under-finger && !root.being-resized && !toplevel.moving
+            && !root.bar-pressed && !root.transitioning;
+        triggered => {
+            root.fit-due = false;
+            root.fit-screen();
+        }
+    }
+    function fit-screen() {
+        // One that fills the area is made to fit when it floats again.
+        if root.fill {
+            return;
+        }
+        let most = max(1px, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
+        let width = root.on-the-way ? root.float-width : toplevel.width;
+        // While keys are sent to it, it is lower than it will be afterwards.
+        let height = root.own-height == 0px ? (root.on-the-way ? root.float-height : toplevel.height)
+            : root.room-seen-to != 0px ? root.low-height : root.own-height;
+        root.own-height = min(root.own-height, most);
+        if width > root.screen-width || height > most {
+            WaylandCompositor.resize(toplevel.id, min(width, root.screen-width), min(height, most));
+        }
     }
 
     // Switching between floating and filling moves the frame of the window from where it was
@@ -1676,6 +1743,8 @@ component ClientWindow inherits Rectangle {
     init => {
         // No `changed` handler is called for the first value.
         root.room-before = root.room-now;
+        root.last-screen-width = root.screen-width;
+        root.last-screen-height = root.screen-height;
         root.place();
         root.area-height-before = root.area-height;
         self.settled-fill = self.fill;
@@ -1753,6 +1822,8 @@ component ClientWindow inherits Rectangle {
         }
     }
     changed bar-height => {
+        // A title bar that goes does not tell that it is let go.
+        root.bar-pressed = root.bar-pressed && root.bar-height > 0;
         if root.fill {
             root.apply-mode();
         }
@@ -1803,6 +1874,9 @@ component ClientWindow inherits Rectangle {
         TouchArea {
             x: 0;
             width: max(0px, root.bar-width - root.buttons-width);
+            changed pressed => {
+                root.bar-pressed = self.pressed;
+            }
             moved => {
                 if !root.fill {
                     root.move(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);

@@ -740,6 +740,130 @@ fn new_window_has_its_buttons_on_a_narrow_screen() {
     }
 }
 
+/// Gives the launcher's window another size, and long enough for all that follows from it.
+fn change_screen(fixture: &Fixture, size: (f32, f32)) {
+    fixture.ui.window().set_size(LogicalSize::new(size.0, size.1));
+    fixture.settle();
+}
+
+/// The launcher with one window of this size, with a title bar of the launcher or one of its client.
+fn one_window(server_decorated: bool, size: (f32, f32)) -> Fixture {
+    let fixture = Fixture::new(&[]);
+    let mut window = WaylandToplevel { server_decorated, ..toplevel(1) };
+    resize(&mut window, size);
+    fixture.open(window);
+    fixture.activate(1);
+    fixture.take();
+    fixture
+}
+
+/// A menu that is not on the screen as a whole anymore could not be used, and the next press would only
+/// close it.
+fn menu_is_closed_when_a_smaller_screen_cuts_it_off() {
+    for mode in ["Windows", "Full screen"] {
+        // Cut off at the bottom, at the right, and not at all.
+        for (x, y, size, closes) in [
+            (0.0, 380.0, (1280.0, 440.0), true),
+            (450.0, 100.0, (720.0, 1280.0), true),
+            (0.0, 100.0, (800.0, 480.0), false),
+        ] {
+            let case = format!("{mode}, a menu at {x}, {y} on {size:?}");
+            let fixture = one_window(true, SIZE);
+            let calls = fixture.calls.clone();
+            fixture.ui.global::<WaylandCompositor>().on_pointer_left(move || calls.borrow_mut().push(PointerLeft));
+            fixture.click(mode);
+            open_menu(&fixture, 1, y);
+            place_popup(&fixture, 1, (x, y), (100.0, 30.0));
+            fixture.take();
+            change_screen(&fixture, size);
+            let calls = fixture.take();
+            assert_eq!(calls.windows(CLOSE.len()).any(|calls| calls == CLOSE), closes, "{case}: {calls:?}");
+        }
+    }
+}
+
+/// Like a new window, as the lower end of one that is higher than the screen is out of reach. Nothing is
+/// asked for on the way to another size.
+fn floating_window_is_made_to_fit_a_smaller_screen() {
+    for (server_decorated, bar) in [(false, 0.0), (true, 48.0)] {
+        let fixture = one_window(server_decorated, (860.0, 700.0));
+        change_screen(&fixture, (1280.0, 760.0));
+        assert_eq!(fixture.take(), [], "it fits");
+        for height in [700.0, 600.0, 500.0, 600.0, 700.0, 800.0] {
+            fixture.ui.window().set_size(LogicalSize::new(1280.0, height));
+            fixture.run_callbacks();
+            mock_elapsed_time(Duration::from_millis(16));
+        }
+        assert_eq!(fixture.take(), [], "a size on the way");
+        change_screen(&fixture, (800.0, 480.0));
+        assert_eq!(size_asked_for(&fixture.take(), 1), (800.0, 480.0 - bar));
+        assert_eq!(fixture.take(), [], "asked again");
+    }
+}
+
+/// A window that is made smaller under the pointer that moves it, or below an open menu, which some
+/// clients close then. It is afterwards.
+fn window_in_use_is_made_to_fit_a_smaller_screen_later() {
+    for use_of_it in ["moved by its client", "moved by its title bar", "a menu"] {
+        let fixture = one_window(true, (860.0, 700.0));
+        let (position, button) = (fixture.at(1, 50.0, -20.0), PointerEventButton::Left);
+        match use_of_it {
+            "moved by its client" => fixture.change(1, |toplevel| toplevel.moving = true),
+            "a menu" => open_menu(&fixture, 1, 20.0),
+            _ => {
+                fixture.send(WindowEvent::PointerMoved { position });
+                fixture.send(WindowEvent::PointerPressed { position, button });
+            }
+        }
+        fixture.take();
+        change_screen(&fixture, (800.0, 480.0));
+        let calls = fixture.take();
+        assert!(!calls.iter().any(|call| matches!(call, Resize(..))), "{use_of_it}: {calls:?}");
+        match use_of_it {
+            "moved by its client" => fixture.change(1, |toplevel| toplevel.moving = false),
+            "a menu" => close_popup(&fixture, 1),
+            _ => fixture.send(WindowEvent::PointerReleased { position, button }),
+        }
+        assert_eq!(size_asked_for(&fixture.take(), 1), (800.0, 432.0), "{use_of_it}, afterwards");
+    }
+}
+
+/// One that was on the screen as a whole stays that where it fits. Where it does not, its buttons do.
+fn windows_come_along_with_a_smaller_screen() {
+    let fixture = one_window(true, SIZE);
+    let button = PointerEventButton::Left;
+    let position = fixture.at(1, 50.0, -20.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerPressed { position, button });
+    let position = LogicalPosition::new(790.0, 330.0);
+    fixture.send(WindowEvent::PointerMoved { position });
+    fixture.send(WindowEvent::PointerReleased { position, button });
+    fixture.settle();
+    let corner = fixture.at(1, SIZE.0, SIZE.1);
+    assert!(corner.x > 900.0 && corner.x <= SCREEN.0 && corner.y > 620.0 && corner.y <= SCREEN.1, "{corner:?}");
+    change_screen(&fixture, (900.0, 620.0));
+    let corner = fixture.at(1, SIZE.0, SIZE.1);
+    assert_eq!((corner.x, corner.y), (900.0, 620.0));
+    change_screen(&fixture, (480.0, 800.0));
+    assert_buttons_on_screen(&fixture, 1, 480.0);
+}
+
+/// It is an on-screen keyboard, which is of no use where most of it is out of sight.
+fn input_method_window_stays_at_the_bottom_of_another_screen() {
+    for mode in ["Windows", "Full screen"] {
+        let fixture = Fixture::new(&[1]);
+        fixture.ui.global::<WaylandCompositor>().set_input_method_connected(true);
+        let mut window = input_method(2);
+        resize(&mut window, (400.0, 200.0));
+        fixture.open(window);
+        fixture.click(mode);
+        for size in [SCREEN, (800.0, 480.0), PORTRAIT, SCREEN] {
+            change_screen(&fixture, size);
+            assert_eq!(fixture.at(2, 0.0, 200.0).y, size.1, "{mode}, {size:?}");
+        }
+    }
+}
+
 /// The tab of the active window and its close button are inside of the row.
 /// A window that came larger than the launcher's could not be moved up to reach its lower end.
 fn new_window_is_no_larger_than_the_screen() {
@@ -824,7 +948,10 @@ const PARTS: &str = "↔";
 fn cut_off_window(wider: f32, higher: f32) -> (Fixture, LogicalPosition) {
     let fixture = Fixture::new(&[1, 2]);
     fixture.ui.window().set_size(LogicalSize::new(PORTRAIT.0, PORTRAIT.1));
-    let (width, height) = size_asked_for(&fixture.click("Full screen"), 2);
+    fixture.take();
+    // Without a click, as a window is over the switch.
+    fixture.ui.set_fill_mode(true);
+    let (width, height) = size_asked_for(&fixture.take(), 2);
     for id in [1, 2] {
         fixture.change(id, |toplevel| resize(toplevel, (width + wider, height + higher)));
     }
@@ -918,14 +1045,16 @@ fn windows_mode_shows_the_beginning() {
     let (fixture, start) = cut_off_window(400.0, 200.0);
     fixture.click("Windows");
     let floating = fixture.at(2, 0.0, 0.0);
-    fixture.click("Full screen");
+    fixture.ui.set_fill_mode(true);
+    fixture.settle();
     for _ in 0..4 {
         tap_tab(&fixture, start);
     }
     assert_eq!(tap_tab(&fixture, start), (400.0, 200.0));
     fixture.click("Windows");
     assert_eq!(fixture.at(2, 0.0, 0.0), floating);
-    fixture.click("Full screen");
+    fixture.ui.set_fill_mode(true);
+    fixture.settle();
     assert_eq!(fixture.at(2, 0.0, 0.0), start);
 }
 
@@ -4136,6 +4265,14 @@ const TESTS: &[(&str, fn())] = &[
         new_window_wider_than_the_space_beside_the_list_is_on_the_screen,
     ),
     ("new_window_has_its_buttons_on_a_narrow_screen", new_window_has_its_buttons_on_a_narrow_screen),
+    ("menu_is_closed_when_a_smaller_screen_cuts_it_off", menu_is_closed_when_a_smaller_screen_cuts_it_off),
+    ("floating_window_is_made_to_fit_a_smaller_screen", floating_window_is_made_to_fit_a_smaller_screen),
+    ("window_in_use_is_made_to_fit_a_smaller_screen_later", window_in_use_is_made_to_fit_a_smaller_screen_later),
+    ("windows_come_along_with_a_smaller_screen", windows_come_along_with_a_smaller_screen),
+    (
+        "input_method_window_stays_at_the_bottom_of_another_screen",
+        input_method_window_stays_at_the_bottom_of_another_screen,
+    ),
     ("new_window_is_no_larger_than_the_screen", new_window_is_no_larger_than_the_screen),
     ("active_tab_stays_in_sight", active_tab_stays_in_sight),
     ("wheel_scrolls_the_tabs", wheel_scrolls_the_tabs),

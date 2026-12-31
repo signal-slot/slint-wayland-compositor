@@ -42,8 +42,8 @@ that draw their own, like GTK with the name field and buttons of its file dialog
 maximized instead of full screen, and keep it below the tabs. Such a dialog of a fixed size stays as it is.
 Some programs remember that they were maximized, and open that way the next time.
 
-A window that would float larger than the launcher's own, when it opens or when full screen mode ends,
-is asked to be no larger, title bar included: what is below the screen cannot be dragged into it. A
+A window that would float larger than the launcher's own, when it opens, when full screen mode ends or
+when the launcher's gets smaller, is asked to be no larger, title bar included: what is below the screen cannot be dragged into it. A
 new window that is too wide for the space beside the list begins over the list, for the buttons at its
 right end to be on the screen, and is dragged by its title bar to see what it covers. A client with a
 minimum size may draw larger all the same, or, like Slint programs, cut off its own content. A

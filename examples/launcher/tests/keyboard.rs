@@ -374,11 +374,10 @@ impl Fixture {
             .collect()
     }
 
-    /// Switches to full screen mode, where only the active window is to be seen.
+    /// Switches to full screen mode, where only the active window is to be seen. Without a click, as a
+    /// window can be over the switch on a small screen.
     fn full_screen(&self) {
-        // The switch is no accessible button, but has its text.
-        let button = self.find_as(AccessibleRole::Text, "Full screen").expect("no \"Full screen\"");
-        self.click_at(button);
+        self.ui.set_fill_mode(true);
         self.wait(A_WHILE);
         self.take();
     }
@@ -1207,6 +1206,38 @@ fn floating_window_shows_its_cursor() {
     assert_eq!(fixture.size_asked_for(1), None);
 }
 
+/// A client may get no narrower than it wants, and is shown in parts then: the one with the text cursor,
+/// also when it is the screen that got narrower.
+fn text_field_stays_in_sight_when_the_launcher_gets_narrower() {
+    let fixture = Fixture::new();
+    fixture.full_screen();
+    enter_field_in_part(&fixture, 600.0, 30.0);
+    fixture.wait(A_WHILE);
+    for width in [800.0, 720.0, 480.0, SCREEN.0] {
+        fixture.ui.window().set_size(LogicalSize::new(width, SCREEN.1));
+        fixture.wait(A_WHILE);
+        let cursor = fixture.place(1).0 + 600.0;
+        assert!((378.0..width).contains(&cursor), "the cursor is at {cursor} of {width}");
+    }
+}
+
+/// A window is moved up and to the side only as far as the screen it is on now needs that.
+fn floating_window_comes_back_on_a_larger_screen() {
+    let fixture = Fixture::new();
+    enter_field_in_part(&fixture, 600.0, 300.0);
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    assert!(place.0 >= 0.0 && place.1 >= 0.0, "moved before: {place:?}");
+    fixture.ui.window().set_size(LogicalSize::new(600.0, 480.0));
+    fixture.wait(A_WHILE);
+    let moved = fixture.place(1);
+    assert!(moved.0 < 0.0 && moved.1 < 0.0, "not moved: {moved:?}");
+    fixture.ui.window().set_size(LogicalSize::new(SCREEN.0, SCREEN.1));
+    fixture.wait(A_WHILE);
+    let back = fixture.place(1);
+    assert!(back.0 >= 0.0 && back.1 >= 0.0, "still at {back:?}");
+}
+
 /// The launcher on a low screen, in full screen mode or not, with the keyboard for a text field in a
 /// window of this height. The text cursor is `y` below the top of the window, which has a shadow of
 /// its own while it floats.
@@ -1246,9 +1277,7 @@ fn draw(fixture: &Fixture, height: f32, shadow: f32) {
 /// there. It says nothing about its text cursor. The compositor places that by the corner of the
 /// window, which is not that of the shadow, so what it tells may change all the same.
 fn switch_mode(fixture: &Fixture, fill: bool, height: f32) {
-    let label = if fill { "Full screen" } else { "Windows" };
-    let button = fixture.find_as(AccessibleRole::Text, label).unwrap_or_else(|| panic!("no \"{label}\""));
-    fixture.click_at(button);
+    fixture.ui.set_fill_mode(fill);
     let shadow = if fill { 0.0 } else { SHADOW };
     let global = fixture.compositor();
     let shift = SHADOW - 2.0 * shadow;
@@ -1476,7 +1505,7 @@ fn full_screen_mode_does_not_remember_a_part_of_the_floating_window() {
     fixture.ui.window().set_size(LogicalSize::new(853.0, 480.0));
     enter_field_in_part(&fixture, 20.0, 600.0);
     fixture.wait(A_WHILE);
-    fixture.click_at(fixture.find_as(AccessibleRole::Text, "Full screen").unwrap());
+    fixture.ui.set_fill_mode(true);
     fixture.settle();
     fixture.set_cursor(20.0, 601.0, 16.0);
     draw(&fixture, 428.0, 0.0);
@@ -1719,9 +1748,8 @@ fn window_moved_sideways_stays_while_it_has_a_menu() {
 fn full_screen_window_on_a_narrow_screen_shows_its_cursor() {
     let fixture = Fixture::new();
     fixture.ui.window().set_size(LogicalSize::new(NARROW.0, NARROW.1));
-    let button = fixture.find_as(AccessibleRole::Text, "Full screen").expect("no \"Full screen\"");
     fixture.take();
-    fixture.click_at(button);
+    fixture.ui.set_fill_mode(true);
     fixture.wait(A_WHILE);
     let (width, height) = fixture.size_asked_for(1).expect("no size was asked for");
     assert_eq!(width, 340.0);
@@ -2549,7 +2577,8 @@ fn end_of_a_resize_leaves_a_window_where_it_is() {
     let button = PointerEventButton::Left;
     fixture.send(WindowEvent::PointerMoved { position });
     fixture.send(WindowEvent::PointerPressed { position, button });
-    fixture.send(WindowEvent::PointerMoved { position: LogicalPosition::new(-300.0, 100.0) });
+    let position = LogicalPosition::new(-300.0, 100.0);
+    fixture.send(WindowEvent::PointerMoved { position });
     fixture.send(WindowEvent::PointerReleased { position, button });
     fixture.change(1, |toplevel| toplevel.moving = false);
     fixture.move_cursor(640.0);
@@ -5293,6 +5322,18 @@ fn floating_window_is_lower_while_it_gets_keys() {
     assert_eq!(fixture.size_asked_for(1), None);
 }
 
+/// The height to go back to is one that fits, too, when the screen has got smaller meanwhile.
+fn lower_window_goes_back_to_a_height_that_fits() {
+    let fixture = lowered();
+    fixture.ui.window().set_size(LogicalSize::new(SCREEN.0, 600.0));
+    fixture.wait(A_WHILE);
+    let above_keys = ABOVE_KEYS - 200.0;
+    assert_eq!(fixture.size_asked_for(1), Some((SIZE.0, above_keys)));
+    draw(&fixture, above_keys, 0.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(hide(&fixture), Some((SIZE.0, 600.0)));
+}
+
 /// In full screen mode it is the area that counts. Afterwards the window has room above the keyboard at once,
 /// and in the end the height from before all this.
 fn lower_window_in_full_screen_mode_and_back() {
@@ -5520,6 +5561,11 @@ const TESTS: &[(&str, fn())] = &[
     ("list_of_a_combo_box_does_not_end_hiding", list_of_a_combo_box_does_not_end_hiding),
     ("full_screen_windows_make_room", full_screen_windows_make_room),
     ("floating_window_shows_its_cursor", floating_window_shows_its_cursor),
+    (
+        "text_field_stays_in_sight_when_the_launcher_gets_narrower",
+        text_field_stays_in_sight_when_the_launcher_gets_narrower,
+    ),
+    ("floating_window_comes_back_on_a_larger_screen", floating_window_comes_back_on_a_larger_screen),
     ("text_field_stays_in_sight_when_the_mode_changes", text_field_stays_in_sight_when_the_mode_changes),
     ("text_field_that_moves_far_with_the_mode", text_field_that_moves_far_with_the_mode),
     (
@@ -5682,6 +5728,7 @@ const TESTS: &[(&str, fn())] = &[
     ("lower_window_keeps_a_height_of_its_own", lower_window_keeps_a_height_of_its_own),
     ("lower_window_resized_by_the_user_stays_so", lower_window_resized_by_the_user_stays_so),
     ("lower_window_closes", lower_window_closes),
+    ("lower_window_goes_back_to_a_height_that_fits", lower_window_goes_back_to_a_height_that_fits),
     ("window_that_cannot_be_lower_is_asked_once", window_that_cannot_be_lower_is_asked_once),
     ("window_with_a_menu_keeps_its_height", window_with_a_menu_keeps_its_height),
     ("nothing_goes_through_the_keyboard", nothing_goes_through_the_keyboard),
