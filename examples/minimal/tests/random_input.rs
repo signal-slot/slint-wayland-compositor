@@ -78,6 +78,11 @@ const DEFAULT_SEEDS: std::ops::Range<u64> = 0..450;
 /// lets go of the other button (`left` at `Event::Release` in `Fixture::follow()`). Without that in the
 /// model both break the rule "pointer". When the operations of a seed change, look for others that do.
 const MOVE_ENDS_EARLY_SEEDS: [u64; 2] = [1919, 3887];
+/// Seeds that run after those, too: a window that is off the screen keeps the keyboard, as the
+/// `FocusScope` of its item reaches out of every clip while it has the focus. Without that 480 breaks
+/// the rule "key" and 670 the rule "focus", and none of the seeds above fails. When the operations of
+/// a seed change, look for others that do.
+const OFF_SCREEN_SEEDS: [u64; 2] = [480, 670];
 /// The operations of a sequence.
 const STEPS: usize = 300;
 /// How many failures of a search are made shorter, which takes longer than finding them.
@@ -1809,7 +1814,11 @@ fn main() {
         (None, Some(_)) => u64::MAX,
         (None, None) => first.saturating_add(DEFAULT_SEEDS.end - DEFAULT_SEEDS.start - 1),
     };
-    let more: &[u64] = if chosen.is_none() && seconds.is_none() { &MOVE_ENDS_EARLY_SEEDS } else { &[] };
+    let more = if chosen.is_none() && seconds.is_none() {
+        [MOVE_ENDS_EARLY_SEEDS, OFF_SCREEN_SEEDS].concat()
+    } else {
+        Vec::new()
+    };
     let began = Instant::now();
     let (mut count, mut steps) = (0, 0);
     let mut failed: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
