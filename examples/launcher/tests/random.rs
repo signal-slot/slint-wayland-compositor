@@ -620,7 +620,9 @@ impl World {
     fn keyboard_top(&self) -> Option<f32> {
         self.find("Space").first().or(self.find("Undo").first())?;
         let first = ["Esc", "q", "Q", "1", "Undo"].iter().find_map(|label| self.find(label).first().copied());
-        Some(first.expect("a first row of keys").y - 30.0)
+        // Half a key, which is lower on a low screen, and the gap above it.
+        let half = if self.screen.1 < 480.0 { 20.0 } else { 24.0 };
+        Some(first.expect("a first row of keys").y - half - 6.0)
     }
 
     fn send(&mut self, event: WindowEvent) {
