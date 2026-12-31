@@ -34,7 +34,6 @@
 //!   like that.
 //! - A mouse that moves or scrolls while a press is held back is ignored, as the item cannot tell it
 //!   from the end of a gesture of two fingers. The mouse here waits until the press is given up.
-//! - An item that is wholly off the screen loses the focus.
 //! - A modifier that is held while the keyboard moves on without a click is not told to the next
 //!   client.
 //!
@@ -531,8 +530,6 @@ struct World {
     activated_before: Vec<i32>,
     keyboard: Option<i32>,
     keyboard_of: i32,
-    /// The item with the keyboard was off the screen.
-    keyboard_lost: bool,
     give_back: Option<usize>,
 
     /// What the item told, last of each kind.
@@ -633,7 +630,6 @@ impl World {
         }
         if id != self.active || (id != 0 && id != self.keyboard_of) {
             self.keyboard = (id != 0).then_some(id);
-            self.keyboard_lost = false;
             if id != 0 {
                 self.keyboard_of = id;
             }
@@ -698,7 +694,7 @@ impl World {
                 } else if !self.window(id).unwrap().input_method {
                     // The item takes the keyboard whether or not the toplevel was active.
                     self.activate(id);
-                    (self.keyboard, self.keyboard_of, self.keyboard_lost) = (Some(id), id, false);
+                    (self.keyboard, self.keyboard_of) = (Some(id), id);
                 }
             }
             Call::Pressed(id) => {
@@ -942,7 +938,6 @@ impl Fixture {
             activated_before: vec![],
             keyboard: None,
             keyboard_of: 0,
-            keyboard_lost: false,
             give_back: None,
             pointer: None,
             untold: None,
@@ -1074,7 +1069,7 @@ impl Fixture {
                         world.grab = Some(target);
                     } else {
                         // The background takes the keyboard, but does not keep the pointer.
-                        (world.keyboard, world.keyboard_lost) = (None, false);
+                        world.keyboard = None;
                     }
                     if presses != 0 {
                         world.broken("button", format!("{button} goes down on {target:?} and is told"));
@@ -1309,7 +1304,7 @@ impl Fixture {
     /// Without an item that takes it, Tab is for Slint: it gives the focus to one.
     fn is_for_items(&self, key: usize) -> bool {
         let world = self.world.borrow();
-        world.keyboard.is_some() && !world.keyboard_lost || keys()[key] != SharedString::from(KeyName::Tab)
+        world.keyboard.is_some() || keys()[key] != SharedString::from(KeyName::Tab)
     }
 
     fn key(&mut self, key: usize, pressed: bool) {
@@ -1331,9 +1326,6 @@ impl Fixture {
         self.settle();
         let world = &mut *self.world.borrow_mut();
         world.check_modifiers(&held_modifiers(&self.keys));
-        if world.keyboard_lost {
-            return;
-        }
         let modifiers = &keys()[PLAIN_KEYS..];
         let is_plain = |call: &&Call| matches!(call, Call::Key(key, _) if !modifiers.iter().any(|m| m == key));
         let calls = world.calls[calls_before..].to_vec();
@@ -1436,7 +1428,7 @@ impl Fixture {
             Op::FocusElsewhere => {
                 self.ui.invoke_focus_elsewhere();
                 let world = &mut *self.world.borrow_mut();
-                (world.keyboard, world.keyboard_lost) = (None, false);
+                world.keyboard = None;
             }
             Op::WindowInactive => {
                 self.send(WindowEvent::WindowActiveChanged(false));
@@ -1609,14 +1601,6 @@ impl Fixture {
             let window = world.window(id).unwrap();
             (world.place(id).unwrap(), (window.width, window.height))
         });
-        // Slint takes the focus from an item that is off the screen with the next event.
-        if let Some((place, (width, height))) = expected {
-            let screen = Rect { x: 0.0, y: 0.0, width: SCREEN.0, height: SCREEN.1 };
-            let all = screen.union(&Rect { x: place.0, y: place.1, width, height });
-            if all.width >= SCREEN.0 + width || all.height >= SCREEN.1 + height {
-                world.keyboard_lost = true;
-            }
-        }
         let is_right = match (focused, expected) {
             (Some((place, size)), Some((expected_place, expected_size))) => {
                 is_near(place, expected_place) && is_near(size, expected_size)
@@ -1625,7 +1609,7 @@ impl Fixture {
             (Some((_, size)), None) => is_near(size, SCREEN),
             (None, expected) => expected.is_none(),
         };
-        if !is_right && !world.keyboard_lost {
+        if !is_right {
             let what = format!("{:?} should have the keyboard, at {expected:?}, not {focused:?}", world.keyboard);
             world.broken("focus", what);
         }
