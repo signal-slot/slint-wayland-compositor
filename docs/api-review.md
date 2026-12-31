@@ -103,6 +103,12 @@ Q13 and [Q25](#q25-whether-an-item-is-shown), come from later trials of `ShellSu
 - **Can wait:** ids used again (Q13), transforms (Q31) and several windows (Q32), as long as the
   changes add names. For Q32 the documentation should say before publishing what happens today.
 
+[Q34](#q34-the-leave-that-waits-after-a-tap) and
+[Q35](#q35-whether-a-button-is-down-in-a-window) come from making `examples/launcher` usable by
+touch, and were tried at `145ff82`. A name they add to `ShellSurfaceItem` is safe only before 0.1.0:
+that is the form Q35 names first. Q34, in the form it names first, and the other form of Q35 can
+wait.
+
 What Q1 to Q15 cost, each tried alone:
 
 - `examples/`: no proposal tried needs more than five changed lines in the sources there; Q1, Q4,
@@ -284,6 +290,8 @@ read them.
 | `ShellSurfaceItem.stacking` | Q9 |
 | `ShellSurfaceItem.shown` (missing) | Q25 |
 | `ShellSurfaceItem.interactive` (missing) | Q30 |
+| A way to have the leave after a tap told at once (missing) | Q34 |
+| Whether a button is down in a window (missing) | Q35 |
 | `ShellSurfaceItem.pressed()` | Q15 |
 | `ShellSurfaceItem.dragged()` | keep |
 | `ShellSurfaceItem.activate()` | keep |
@@ -1501,6 +1509,99 @@ name: the line that forwards it in `examples/launcher/Cargo.toml`, and the comma
 `examples/launcher/README.md` and the three READMEs under `examples/launcher/deploy/`; with the old
 name kept, nothing has to change.
 
+### Q34: the leave that waits after a tap
+
+**Problem.** Slint takes the pointer away when a finger is lifted. So that two taps are a double
+click in a client, `ShellSurfaceItem` tells `pointer-left()` only 500 ms after a tap (the timer and
+`has-hover` in `ui/wayland-compositor.slint:1033-1042` and `1363-1370`, `Items.leaving` and
+`Items.tell-waiting-leave()` in `323-331`; a timer in `DragIcon`, `1406-1412`, does the same). Only
+an event of an item or those timers tell it earlier, and `Items` is not exported. A UI that sends
+input itself cannot have it told before its own, and `pointer-left()` names no window: it takes the
+pointer from whichever has it by then. Calling it from the UI does not help, as the leave that waits
+stays and comes all the same.
+
+**Who needs it.** A UI that puts something over an item and calls `pointer-moved()` and
+`pointer-button()` itself. The launcher does while its Scroll key is on (the `FingerArea` in
+`examples/launcher/ui/launcher.slint:2043`), and holds back the leaves of its own taps the same way
+(`Taps`, `146-155`). The leave of an item's tap falls between two of those if somebody taps in a
+window, switches Scroll on and taps twice, all within half a second, or, with Scroll on, taps in the
+window of an input method, which takes fingers as ever, and then twice in another window. A client
+made with Slint then counts no double click (run on the testing backend, both: the launcher's calls
+had `pointer-left()` between the two taps; no client took part).
+
+**Proposal.** A function on a new exported global, proposed names:
+
+```slint
+export global ShellSurfaceItems {
+    public function tell-waiting-leave() {
+        Items.tell-waiting-leave();
+    }
+}
+```
+
+The other form is the same function on `ShellSurfaceItem`, where it would act for all items as well.
+The launcher would call it where a finger lands on its `FingerArea`. Tried, both forms: the leave
+then comes before the first of the two taps and none between them. One test of the launcher,
+`finger_scrolls_right_after_an_ordinary_tap`, fails, as it expects the old leave in the middle of
+the scrolling; it and the comment in `launcher.slint` about that would change. The other tests of the
+launcher and those of `shell_surface_item.rs` pass.
+
+**Against it.** It is a name for what is otherwise a detail of the item, for a case that takes quick
+fingers and costs one double click. A later change of how the item holds the leave back would have to
+keep the function, if only as one that does nothing. A way without it would be for the compositor to
+hold the leave back, with a callback of `WaylandCompositor` for a lifted finger that the item and the
+UI both call (not tried).
+
+**Before 0.1.0?** No for the global, which adds a name that an application has to import to see
+(exported ahead of `DragIcon`, which stays `ui::DragIcon`). Yes for the function on
+`ShellSurfaceItem`: added later, it breaks a UI that declared the same name on the item or in a
+component that inherits it.
+
+**Breaks.** Nothing in `examples/`; the one test above if the launcher calls it.
+
+### Q35: whether a button is down in a window
+
+**Problem.** `ShellSurfaceItem` has the callback `pressed()` (`ui/wayland-compositor.slint:409`) and
+nothing for the release. `has-focus` is its only `out` property; what it knows of the buttons is
+private (`followed`, `472`) or in `ButtonsDown`, which is not exported (`267`). A `TouchArea` around
+the item gets no press of what the item takes. For a finger the launcher finds out from the outside:
+a parent `TouchArea` has the hover until the finger is lifted
+(`examples/launcher/ui/launcher.slint:1973-1987`). A mouse keeps the hover after the release.
+
+**Who needs it.** A UI that moves or resizes a window by itself and must not do so during a press, as
+the pointer then jumps for the client. The launcher moves a window up for the on-screen keyboard and
+holds that back while a finger selects text (`under-finger`, `launcher.slint:498`), but not for a
+mouse: in a run on the testing backend the window went up by 196px while the left button was down.
+
+**Proposal.** A property of the item, proposed name:
+
+```slint
+// A press on the item goes on.
+out property <bool> button-down: root.followed || HeldPress.toplevel == root.toplevel.id;
+```
+
+It holds from a press on this item to the first release of any button, which is as long as Slint
+follows the pointer for the item, and while the release of a finger is held back. Tried: with
+`|| surface.button-down` added to `under-finger`, the launcher's window stays while the mouse button
+is down and moves once it is up, in windows and in full screen mode. All tests of the launcher pass
+with that line (the one test of Q34 aside, which was tried in the same copy), as do those of
+`shell_surface_item.rs`.
+
+The other form is a property of the global that the compositor sets, proposed
+`in property <int> pressed-toplevel;`, from what `State::pointer_button()` notes (`pressed_toplevel`
+in `src/state.rs`): it goes by all buttons, and is zero without a press on a window. It has to be
+told to the UI, which takes a change in Rust (not tried).
+
+**Against it.** The item's property is false after the first of two buttons is up, while the other
+may still be down; counting all of them is more than the launcher needs. It says nothing about a
+press that a UI sends itself. With Q15, `pressed` would be free to be the name, as in `TouchArea`,
+where it means the left button alone.
+
+**Before 0.1.0?** Yes for the property on `ShellSurfaceItem`, for the reason in Q34. No for the
+property of the global.
+
+**Breaks.** Nothing in `examples/`, which declare no `button-down`.
+
 ## What can be added later without a break
 
 - Methods: `toplevels()`, `toplevel(id)`, getters for the limits and the output, `spawn(Command)`, a
@@ -1514,8 +1615,9 @@ name kept, nothing has to change.
 - Derived traits: `PartialEq` and `Hash`, see the table of trait implementations.
 - Another constructor with options: the name of the socket, the keyboard layout.
 - `.slint`: fields of the structs, properties and callbacks of the global, return values, among
-  them `item-shown` (Q25). The property `shown` of Q25 is not in this list: it is on
-  `ShellSurfaceItem`.
+  them `item-shown` (Q25) and `pressed-toplevel` (Q35). The property `shown` of Q25 is not in this
+  list: it is on `ShellSurfaceItem`, and so is `button-down` of Q35.
+- `.slint`: another exported global, ahead of `DragIcon` (Q34).
 - Only with Q1 decided: events, errors, reasons, and fields of the Rust structs.
 - For the owner, only with Q1 and Q5 decided: several input rectangles per toplevel. `ShellSurfaceItem`
   has one, around the window and its popups, so while a menu reaches out of its window, a click into
@@ -1593,5 +1695,9 @@ The trials behind Q30 to Q32, and what was added to Q25, were run by another che
 commit `317acd8`, with a real compositor and real clients on a private Xvfb; those behind Q33 at
 `cecc425`, in containers and under Xvfb, with no GPU. Neither was run again for this text. What was
 added to Q13 is read from the sources at `a90477c`.
+
+Q34 and Q35 were tried at `145ff82` in a copy outside of the repository, with tests added to
+`examples/launcher/tests/` that failed before the change and passed with it. They ran on Slint's
+testing backend: no client, screen or board took part.
 
 Everything else comes from reading the sources. Buffers on the GPU were not part of this.
