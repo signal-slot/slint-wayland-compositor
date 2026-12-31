@@ -230,7 +230,8 @@ input method client is connected, which is expected to bring a keyboard of its o
 `--input-method <command>` starts one.
 
 It is a small example. The windows it decorates cannot be resized by their borders, its task bar
-covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too. The
+covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too, as well
+as text fields and the lower edge of windows. The
 keyboard can also appear over SDL programs, which turn text input on. A window without a title bar
 of the example, such as one that draws its own decoration, cannot be closed or minimized by the
 example.
@@ -239,6 +240,8 @@ example.
 is the demo launcher of Slint turned into a compositor: the demos it starts are Wayland clients that
 show up inside it. Its on-screen keyboard can be put away, types into programs without text fields
 of their own when its button calls it up, and repeats Backspace and the arrows while they are held.
+To clients a finger is the left button of a mouse; two keys let it scroll them (Scroll) and open
+their context menus (Right click).
 The launcher also runs without a windowing system on Slint's linuxkms backend, see its README.
 
 ## What works
@@ -260,11 +263,16 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   neither, and programs the compositor starts inherit these variables from it.
 - The same from a client that is an input method (input-method-v2) and needs no other protocol for
   it, such as an on-screen keyboard in an ordinary window. The input methods tried from Ubuntu 24.04
-  (fcitx5, phosh-osk-stub, Maliit, ibus-wayland) do not work this way. As an input method learns
+  (fcitx5, phosh-osk-stub, Maliit, ibus-wayland) do not work this way, and no well-known input method
+  program is known to. The small keyboard keyb does (its commit 431e62e, seen to type and
+  delete in a GTK 3 field on Xvfb, with a trial version of the handling of its second connection
+  that the crate now has). As an input method learns
   what is typed and can type anything, only clients the application chose may be one: a program
   started with `Compositor::spawn_input_method()`, or a connection handed to
   `Compositor::add_input_method()`. The first of them to ask is the input method. Its windows are
-  shown and clicked like others. They never take the keyboard focus from the text field, and a
+  shown and clicked like others, and so are, and treated like them, those of further connections
+  that a program started this way opens, or that what it starts opens, while its first one is
+  there. They never take the keyboard focus from the text field, and a
   click on them does not close the popup it may be in.
   `WaylandCompositor.input-method-connected` says whether there is one, so that the user interface
   can leave its own keyboard away.
@@ -415,7 +423,8 @@ HEVC decoder gives a format that is not taken (see below).
   the surface, not where it covers a part.
 - Touch arrives as a pointer: Slint has no public way to send or receive more than one finger,
   though it recognises two-finger gestures inside, so there is no `wl_touch`. Clients see
-  one finger at a time. A second finger does not make a click for the client while the first is
+  one finger at a time, as the left button of a mouse, with which most programs neither scroll nor
+  open a context menu (the launcher has keys for both). A second finger does not make a click for the client while the first is
   down, but it can cost one: a press during which a second finger stays down for more than half a
   second ends without a click, and so does a tap when the second finger is on something that is not
   the window of a client. If the first finger is still down when the second lifts after that half
@@ -439,7 +448,8 @@ HEVC decoder gives a format that is not taken (see below).
   press with
   `WaylandCompositor.pointer-left()`, `pointer-button(272, false)`, `pointer-left()` once more,
   `pointer-button(272, true)` and `pointer-button(272, false)`: a click of the left button (272) on
-  nothing, after the end of a press that may count as going on for a finger that was lifted.
+  nothing, after the end of a press that may count as going on for a finger that was lifted. Both
+  examples do this for a press beside the windows.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
 - A compositor that runs as a client has a clipboard of its own: Weston 13 and cage 0.1.5 make no
   `wl_data_device` on the compositor they run in, so what is copied outside cannot be pasted inside
@@ -496,11 +506,14 @@ HEVC decoder gives a format that is not taken (see below).
   then, and the release is lost.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
   The keymap clients get is xkbcommon's default, a US layout unless `XKB_DEFAULT_LAYOUT` and its
-  neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor, and only its first layout is
-  searched. A character it has no key for is dropped. With the US layout that is every accented
-  letter and every letter of scripts like Cyrillic, and so also the Ctrl and Alt shortcuts typed on
-  a Cyrillic layout: set `XKB_DEFAULT_LAYOUT` to the layout of your keyboard. What is composed with
-  dead keys, too, arrives only if the keymap has a key for that character, and with Slint's winit
+  neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor. All its layouts are searched,
+  the first before the others, so with `ru,us` Latin letters arrive too. A character that no key
+  has is sent as a dead key and another key, for the client to compose, where the first layout has
+  such a dead key and the compositor's locale composes the two (not for Ctrl and Alt shortcuts):
+  so `^` and `` ` `` arrive with a German layout, as its dead key twice. Any other such character is
+  dropped. With the US layout that is every accented letter and every letter of scripts like
+  Cyrillic, and so also the Ctrl and Alt shortcuts typed on a Cyrillic layout: set
+  `XKB_DEFAULT_LAYOUT` to the layout of your keyboard. With Slint's winit
   backend a dead key followed by space types a space. That backend does not report Caps Lock
   either, so it does not reach clients (a capital typed with it arrives with Shift), and Num Lock
   never does. Keys of the keypad arrive as the main keys: a digit as that of the top row, Enter as
