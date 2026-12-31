@@ -41,6 +41,10 @@ mod nv12_unshown_tests;
 #[path = "nv12_random_gpu_tests.rs"]
 mod nv12_random_gpu_tests;
 
+/// Copies of several surfaces, how Slint can sample them, and what is left when they go.
+#[path = "gpu_copy_tests.rs"]
+mod gpu_copy_tests;
+
 /// What stays when Slint's rendering ends.
 #[path = "teardown_tests.rs"]
 mod teardown_tests;
