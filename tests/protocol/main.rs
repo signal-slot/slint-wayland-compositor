@@ -3755,6 +3755,10 @@ const TESTS: &[(&str, fn())] = &[
     ("accept_paused_compositor_goes_away_at_once", accept::accept_paused_compositor_goes_away_at_once),
     ("accept_output_is_left_when_a_toplevel_goes_away", accept::output_is_left_when_a_toplevel_goes_away),
     (
+        "accept_failure_is_reported_only_while_a_client_waits",
+        accept::accept_failure_is_reported_only_while_a_client_waits,
+    ),
+    (
         "gaps_pointer_first_of_two_buttons_to_go_up_ends_nothing",
         gaps_pointer::the_first_of_two_buttons_to_go_up_ends_nothing,
     ),
