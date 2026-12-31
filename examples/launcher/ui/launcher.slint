@@ -2176,6 +2176,21 @@ component ClientWindow inherits Rectangle {
         }
     }
 
+    // Where the window takes input beyond its frame, as in its shadow or in borders to resize by: the
+    // compositor finds the window there, above what is behind it. With a menu open only the menu and the
+    // window count, as the area then has the space between them in it. Not while the window fills the area,
+    // as it is cut off there.
+    DragCover {
+        enabled: root.visible && !root.fill && !root.menu-open;
+        x: root.surface-x + toplevel.input-x;
+        y: root.surface-y + toplevel.input-y;
+        width: toplevel.input-width;
+        height: toplevel.input-height;
+        covers => {
+            Drags.take(root.stacking);
+        }
+    }
+
     // The menus that reach out of the window.
     DragCover {
         enabled: root.visible && root.menu-reaches-out;
