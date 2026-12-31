@@ -21,6 +21,10 @@ Entry 16, one of Slint, was added on 2026-12-30 as well, with the same Slint, ru
 "1.19.1" is still the newest release and "master" is `69d3b9a4a7` (2026-12-30). The board figures in
 it are from two sessions, of 2026-12-30 and 2026-12-31, and each is marked in the entry.
 
+Entry 17, another of smithay, was added on 2026-12-31, with the same rustc and Linux. Its program ran
+with smithay 0.7.0, the same Wayland crates and wayland-protocols 0.32.13, and, to compare, with 0.7.1
+and the `master` of smithay that it names.
+
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
 Their entries here have facts and programs only: **write the text yourself**, and do not paste what
@@ -34,8 +38,8 @@ of an earlier task, and a wayland-backend fault with incomplete messages. Older 
 (commit `f18744b`) also name two points for Slint, which were not run for this file (generated code
 ignores a renamed dependency; "Cannot find requested import" does not mention a missing direct
 dependency), and [slint#15233](https://github.com/slint-ui/slint/issues/15233), the late cursor, still
-open. Of smithay's faults only the one of entry 15 is here; the drafts of `releasing.md` are about
-others.
+open. Of smithay's faults only those of entries 15 and 17 are here; the drafts of `releasing.md` are
+about others.
 
 | # | Project | Fault | Importance for this crate |
 |---|---|---|---|
@@ -55,6 +59,7 @@ others.
 | 14 | Slint | Qt backend: a `FocusScope` does not get letters composed with dead keys | low (Qt backend) |
 | 15 | smithay | A client with many surfaces leaves slowly, more so when others have many | low to medium (partly worked around) |
 | 16 | Slint | Skia keeps textures of images that are gone, up to 256 MiB | low to medium (memory, small boards) |
+| 17 | smithay | Destroyed xdg-output objects are never forgotten (fixed on `master`, not released) | low (worked around here) |
 
 ## 1. wayland-rs: panic over a client of another PID namespace
 
@@ -1717,3 +1722,247 @@ issues and pull requests (searched by keywords on 2026-12-30).
 does nothing about it and cannot, as it has no access to Skia's context.
 
 **Importance: low to medium.** Nothing fails, but up to 256 MiB matters on a board with 1 or 2 GB.
+
+## 17. smithay: destroyed xdg-output objects are never forgotten
+
+**Versions.** smithay 0.7.0 and 0.7.1 (the newest release), with either implementation of
+wayland-server. **`master` has the fix** since commit `4e83feb9` (2026-08-10, "Don't create an extra
+XdgOutput struct on get_xdg_output", [PR #2116](https://github.com/Smithay/smithay/pull/2116)); run
+at `0bb29c0e67` (2026-12-29). No release has it, so what there is to ask for is a release.
+
+**What happens.** The `request()` of `ZxdgOutputManagerV1` in `src/wayland/output/handlers.rs` makes
+an `XdgOutput` for every `get_xdg_output` (line 183). The first one is kept in the output (line 186),
+and `add_instance()` adds every `zxdg_output_v1` to that one's `instances` (line 199,
+`src/wayland/output/xdg.rs:88`). Each object's user data holds the `XdgOutput` made with it, though,
+and the `destroyed()` of `ZxdgOutputV1` removes it from the list of that one (line 241). For every
+object but the first one ever made on the output, that list is empty, so nothing is removed.
+
+The entry stays after the client has gone, also for an object the client did not destroy before it
+left (the program below holds the same bytes with its `.destroy()` taken out). So an ordinary program
+that asks for an xdg-output, except the very first, leaves one behind each time it runs. The list takes memory, and every
+`Output::change_current_state()` goes through all of it.
+
+**Expected.** A destroyed object is taken off the list.
+
+**Program** (`smithay` with `default-features = false` and the feature `wayland_frontend`,
+`wayland-server`, `wayland-client`, `wayland-protocols` with the feature `client`, and a feature
+`system = ["wayland-server/system"]`; build with `--release`):
+
+```rust
+//! A client makes and destroys zxdg_output_v1 objects and leaves. Then it prints how much more
+//! memory the server holds than before that client, and how long a change of the scale takes.
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+use smithay::wayland::output::{OutputHandler, OutputManagerState};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use wayland_client::protocol::{wl_output, wl_registry};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
+use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{Client, Display};
+
+/// Counts the bytes that are allocated (in Rust, not in libwayland).
+struct Counting;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size(), Ordering::SeqCst);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+struct Server {
+    compositor: CompositorState,
+}
+
+static GONE: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct PerClient(CompositorClientState);
+impl ClientData for PerClient {
+    fn disconnected(&self, _: ClientId, _: DisconnectReason) {
+        GONE.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl CompositorHandler for Server {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<PerClient>().unwrap().0
+    }
+    fn commit(&mut self, _: &WlSurface) {}
+}
+impl OutputHandler for Server {}
+smithay::delegate_compositor!(Server);
+smithay::delegate_output!(Server);
+
+struct App;
+macro_rules! ignore {
+    ($($t:ty),*) => {$(
+        impl wayland_client::Dispatch<$t, ()> for App {
+            fn event(_: &mut Self, _: &$t, _: <$t as wayland_client::Proxy>::Event, _: &(),
+                     _: &wayland_client::Connection, _: &wayland_client::QueueHandle<Self>) {}
+        }
+    )*};
+}
+ignore!(
+    wl_registry::WlRegistry,
+    wl_output::WlOutput,
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::ZxdgOutputV1
+);
+
+/// Makes and destroys `objects` xdg-outputs, one after the other, and closes the connection.
+fn client(stream: UnixStream, objects: usize) {
+    let connection = wayland_client::Connection::from_socket(stream).unwrap();
+    let mut queue = connection.new_event_queue::<App>();
+    let qh = queue.handle();
+    let registry = connection.display().get_registry(&qh, ());
+    // The globals in the order the server makes them: names 3 and 4, after the two of the compositor.
+    let output: wl_output::WlOutput = registry.bind(3, 4, &qh, ());
+    let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 = registry.bind(4, 3, &qh, ());
+    for i in 0..objects {
+        manager.get_xdg_output(&output, &qh, ()).destroy();
+        if i % 100 == 99 {
+            queue.roundtrip(&mut App).unwrap();
+        }
+    }
+    queue.roundtrip(&mut App).unwrap();
+}
+
+fn run(objects: usize) {
+    let mut display = Display::<Server>::new().unwrap();
+    let handle = display.handle();
+    let mut server = Server {
+        compositor: CompositorState::new::<Server>(&handle),
+    };
+
+    let properties = PhysicalProperties {
+        size: (0, 0).into(),
+        subpixel: Subpixel::Unknown,
+        make: "make".into(),
+        model: "model".into(),
+    };
+    let output = Output::new("output".into(), properties);
+    let mode = Mode {
+        size: (1920, 1080).into(),
+        refresh: 60_000,
+    };
+    output.change_current_state(Some(mode), None, Some(Scale::Integer(1)), None);
+    output.create_global::<Server>(&handle);
+    let _manager = OutputManagerState::new_with_xdg_output::<Server>(&handle);
+
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let gone = GONE.load(Ordering::SeqCst);
+    let before = LIVE.load(Ordering::SeqCst);
+    display
+        .handle()
+        .insert_client(theirs, Arc::new(PerClient::default()))
+        .unwrap();
+    let thread = std::thread::spawn(move || client(ours, objects));
+    while GONE.load(Ordering::SeqCst) == gone {
+        display.dispatch_clients(&mut server).unwrap();
+        display.flush_clients().unwrap();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    thread.join().unwrap();
+    // Lets wayland-server free what belonged to the client.
+    display.dispatch_clients(&mut server).unwrap();
+    display.flush_clients().unwrap();
+    let held = LIVE.load(Ordering::SeqCst) as isize - before as isize;
+
+    let mut times: Vec<_> = (0..11)
+        .map(|i| {
+            let scale = Scale::Integer(2 - i % 2);
+            let start = Instant::now();
+            output.change_current_state(None, None, Some(scale), None);
+            start.elapsed()
+        })
+        .collect();
+    times.sort();
+    println!(
+        "{objects:6} objects made and destroyed, their client gone: {held:8} bytes more held, \
+         a change of scale takes {:.1?} (median of 11)",
+        times[5]
+    );
+}
+
+fn main() {
+    for objects in [1, 1000, 10_000, 100_000] {
+        run(objects);
+    }
+}
+```
+
+For `master`, the two `delegate_` lines become `smithay::delegate_dispatch2!(Server);`, and
+`PhysicalProperties` gets `serial_number: "serial".into(),`.
+
+Its output with smithay 0.7.0, first as it is and then with `--features system`:
+
+```text
+     1 objects made and destroyed, their client gone:     1539 bytes more held, a change of scale takes 60.0ns (median of 11)
+  1000 objects made and destroyed, their client gone:    42339 bytes more held, a change of scale takes 8.3µs (median of 11)
+ 10000 objects made and destroyed, their client gone:   656739 bytes more held, a change of scale takes 131.8µs (median of 11)
+100000 objects made and destroyed, their client gone:  5244259 bytes more held, a change of scale takes 1.1ms (median of 11)
+```
+
+```text
+     1 objects made and destroyed, their client gone:      547 bytes more held, a change of scale takes 120.0ns (median of 11)
+  1000 objects made and destroyed, their client gone:    73483 bytes more held, a change of scale takes 24.2µs (median of 11)
+ 10000 objects made and destroyed, their client gone:  1026763 bytes more held, a change of scale takes 188.0µs (median of 11)
+100000 objects made and destroyed, their client gone:  8691787 bytes more held, a change of scale takes 2.3ms (median of 11)
+```
+
+With `master`, and likewise with a scratch copy of 0.7.0 that has the change below, every line has
+1539 bytes held (547 with `system`), and a change of scale takes 60 to 130 ns. 0.7.1 holds the same
+bytes as 0.7.0, with and without `system`, and after 100000 objects a change took 0.8 and 2.0 ms.
+
+**Fix.** That of `4e83feb9`, whose change applies to 0.7.0 with `patch -p1`: make the `XdgOutput` only
+if the output has none, and put that one into the user data of every object.
+
+```diff
+-                let xdg_output = XdgOutput::new(&inner);
+-
+                 if inner.xdg_output.is_none() {
+-                    inner.xdg_output = Some(xdg_output.clone());
++                    inner.xdg_output = Some(XdgOutput::new(&inner));
+                 }
++                let xdg_output = inner.xdg_output.as_ref().unwrap();
+ 
+                 let client_scale = state.client_compositor_state(client).clone_client_scale();
+                 let id = data_init.init(
+                     id,
+                     XdgOutputUserData {
+-                        xdg_output,
++                        xdg_output: xdg_output.clone(),
+                         last_client_scale: AtomicF64::new(client_scale.load(Ordering::Acquire)),
+                         client_scale,
+                     },
+                 );
+ 
+-                inner.xdg_output.as_ref().unwrap().add_instance(&id, &wl_output);
++                xdg_output.add_instance(&id, &wl_output);
+```
+
+**Known upstream?** Yes, and fixed: PR #2116 above. 0.7.1 (2026-12-17) came after it without it.
+[#2024](https://github.com/Smithay/smithay/issues/2024), open, asks for more frequent patch releases.
+No issue asking for a release with this fix was found (titles with "release" searched on 2026-12-31).
+
+**This crate.** Not affected: it does not use smithay's dispatch of xdg-output. `src/xdg_output.rs`
+keeps the objects itself and removes each when it is destroyed.
+
+**Importance: low.** A compositor on a released smithay that offers xdg-output grows by some tens of
+bytes for every such object a program ever had. A change of the output took about 0.1 ms after 10000
+objects and 1 to 2 ms after 100000.
