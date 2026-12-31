@@ -130,6 +130,14 @@ Where keys are sent, only what the clients' keymap has a key or dead keys for ar
 in `XKB_DEFAULT_LAYOUT` are searched: with `us,ru` or `ru,us` the keyboard's Latin letters arrive,
 with `ru` alone they do not.
 
+The keyboard for text fields has an Edit key on its letters and symbols, for what a finger cannot do
+in a client: its page has Undo, Select all, Cut, Copy, Paste, Home, End, the arrows, Tab and
+Backspace, and Home, End and the arrows repeat while held. The first five send Ctrl and a letter, so
+they need a Latin letter in the keymap: with `XKB_DEFAULT_LAYOUT=ru` alone they do nothing, with
+`ru,us` they work. The keyboard that sends keys, which alone has the row with Esc, Tab and Ctrl, has
+no Edit key. There, Ctrl and Shift followed by a letter send both, so Ctrl Shift C and V copy and
+paste in terminals.
+
 That keyboard also comes by itself, like the one for text fields, for terminals that tell of a text
 field with the purpose `terminal`, as foot and xfce4-terminal do. What is typed without Ctrl arrives
 there as text, and only the other keys as keys. There is no Edit key on it: Copy would interrupt the
