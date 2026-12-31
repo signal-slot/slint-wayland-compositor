@@ -58,7 +58,8 @@ In full screen mode a client may not get as small as the space it is to fill. On
 is not asked to either: it is asked to be 340 pixels wide at least, or as wide as the screen if that
 is less. While that is so for the active window, its tab shows ↔, and each tap on that tab moves on
 by one part of the window: to the right, then to the rows below, and after the last part back to the
-beginning. A text field that comes into use, or is typed into, is brought into sight again; without
+beginning. Full screen mode begins with the part that has the text field in use. A text field that
+comes into use, or is typed into, is brought into sight again; without
 the launcher's keyboard, typing is not followed to a line in another row. In a part other than the
 first, a menu is cut off where it would reach over the list or the tabs. What is dragged there does
 not reach the hidden parts of the window. Slint programs cut off their own content instead of drawing
