@@ -2337,8 +2337,6 @@ impl Compositor {
 mod tests {
     #[cfg(feature = "bind-wayland-display")]
     use std::fs::File;
-    #[cfg(feature = "bind-wayland-display")]
-    use std::io::Read as _;
     use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
 
@@ -2388,8 +2386,8 @@ mod tests {
         let stream = UnixStream::from(OwnedFd::from(write));
         let error = add_client(&mut state, stream, ClientState::default()).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::ENOTSOCK));
-        // The end of the file, which comes once nobody has the other end. Before, it would block.
-        assert_eq!(read.read(&mut [0]).unwrap(), 0);
+        // The end of the file, which comes once nobody has the other end.
+        crate::dmabuf_requests::tests::assert_ends(&mut read, "the connection is still open");
     }
 
     #[test]
