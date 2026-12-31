@@ -2,11 +2,13 @@
 //! tells it to and writes down what the compositor tells it.
 
 use std::cell::RefCell;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -207,8 +209,6 @@ pub struct State {
     pub primary_offers: Vec<primary_offer::ZwpPrimarySelectionOfferV1>,
     /// How often to ask for what is dropped, before the usual once.
     pub requests_on_drop: usize,
-    /// How often to change the action of what is dropped, from copying to moving, before finishing.
-    pub actions_on_drop: usize,
     primary_manager: Option<primary_manager::ZwpPrimarySelectionDeviceManagerV1>,
     primary_device: Option<primary_device::ZwpPrimarySelectionDeviceV1>,
     text_input_manager: Option<text_input_manager::ZwpTextInputManagerV3>,
@@ -1321,6 +1321,8 @@ impl Client {
     /// Runs on a connection that exists already.
     pub fn from_stream(stream: UnixStream) -> Self {
         let connection = Connection::from_socket(stream).expect("a Wayland connection");
+        // While there are threads and file descriptors to be had.
+        LazyLock::force(&PIPES);
         let log = Arc::new(Mutex::new(Log::default()));
         let (commands, receiver) = channel::<Command>();
 
@@ -1365,7 +1367,6 @@ impl Client {
             offers: Vec::new(),
             primary_offers: Vec::new(),
             requests_on_drop: 0,
-            actions_on_drop: 0,
             primary_manager: None,
             primary_device: None,
             text_input_manager: None,
@@ -1957,7 +1958,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                     ask_often(&offer, state.requests_on_drop, |fd| offer.receive(TEXT.into(), fd));
                     let write = read_into(state.log.clone(), |log, text| log.dropped.push(text));
                     offer.receive(TEXT.into(), write.as_fd());
-                    change_action_often(&offer, state.actions_on_drop);
                     offer.finish();
                     state.in_flight.push(write);
                 }
@@ -2141,25 +2141,106 @@ fn write_patiently(fd: OwnedFd, mut data: &[u8]) {
     }
 }
 
+/// The pipes that selections come through. One thread reads them for all clients of the process:
+/// thousands can be waiting at once, and that many threads cannot always be started.
+struct Pipes {
+    epoll: OwnedFd,
+    /// By the number that epoll gives back, which none is given twice.
+    waiting: Mutex<(u64, HashMap<u64, Pipe>)>,
+}
+
+/// One that the other side has not closed yet.
+struct Pipe {
+    read: std::fs::File,
+    content: Vec<u8>,
+    log: Arc<Mutex<Log>>,
+    store: fn(&mut Log, String),
+}
+
+static PIPES: LazyLock<Pipes> = LazyLock::new(|| {
+    // SAFETY: plain libc call, the file descriptor is owned right away.
+    let epoll = unsafe {
+        let fd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+        assert!(fd >= 0, "epoll_create1 failed");
+        OwnedFd::from_raw_fd(fd)
+    };
+    // It waits in deref() for this to be done.
+    std::thread::Builder::new().spawn(|| PIPES.read()).expect("the thread that reads selections");
+    Pipes { epoll, waiting: Default::default() }
+});
+
+impl Pipes {
+    fn add(&self, pipe: Pipe) {
+        let mut waiting = self.waiting.lock().unwrap();
+        let (last, pipes) = &mut *waiting;
+        *last += 1;
+        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: *last };
+        let fd = pipe.read.as_raw_fd();
+        // SAFETY: both file descriptors are open, and the event lives for the call.
+        let added = unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) };
+        assert_eq!(added, 0, "epoll_ctl failed: {}", std::io::Error::last_os_error());
+        pipes.insert(*last, pipe);
+    }
+
+    /// Never waits for any one pipe: one whose writer says nothing or does not close it only
+    /// stays where it is, and one that is written without end gets a piece read in its turn.
+    fn read(&self) {
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        let mut piece = vec![0; 64 * 1024];
+        loop {
+            // SAFETY: there is room for as many events as are asked for.
+            let ready =
+                unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), events.as_mut_ptr(), events.len() as i32, -1) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), ErrorKind::Interrupted, "epoll_wait failed: {error}");
+                continue;
+            }
+            for event in &events[..ready as usize] {
+                let number = event.u64;
+                let Some(mut pipe) = self.waiting.lock().unwrap().1.remove(&number) else { continue };
+                match pipe.read.read(&mut piece) {
+                    Ok(0) => pipe.finish(&self.epoll),
+                    Ok(length) => {
+                        pipe.content.extend_from_slice(&piece[..length]);
+                        self.waiting.lock().unwrap().1.insert(number, pipe);
+                    }
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                        self.waiting.lock().unwrap().1.insert(number, pipe);
+                    }
+                    Err(_) => pipe.finish(&self.epoll),
+                }
+            }
+        }
+    }
+}
+
+impl Pipe {
+    fn finish(self, epoll: &OwnedFd) {
+        // Closing it is not enough while a program that is being started still has a copy.
+        // SAFETY: both file descriptors are open, and no event is needed to remove one.
+        unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_DEL, self.read.as_raw_fd(), std::ptr::null_mut()) };
+        // What is not text reads as nothing.
+        let text = String::from_utf8(self.content).unwrap_or_default();
+        // A test that failed while it looked at its log must not end this thread for all others.
+        (self.store)(&mut self.log.lock().unwrap_or_else(PoisonError::into_inner), text);
+    }
+}
+
 /// A pipe whose content ends up in the log once the other side has written it. Returns
 /// the end to write to, which has to live until the compositor got it.
-fn read_into(log: Arc<Mutex<Log>>, store: impl FnOnce(&mut Log, String) + Send + 'static) -> OwnedFd {
+fn read_into(log: Arc<Mutex<Log>>, store: fn(&mut Log, String)) -> OwnedFd {
     let mut fds = [0; 2];
     // SAFETY: plain libc call, the file descriptors are owned right away.
     let (read, write) = unsafe {
         assert_eq!(libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC), 0, "pipe2 failed");
         (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
     };
-    // A small stack: thousands of these can be waiting at once, and with the default of 2 MiB each
-    // they would use up the addresses of a 32-bit process.
-    std::thread::Builder::new()
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            let mut text = String::new();
-            let _ = std::io::Read::read_to_string(&mut std::fs::File::from(read), &mut text);
-            store(&mut log.lock().unwrap(), text);
-        })
-        .expect("a thread that reads a selection");
+    // Only this end: who writes may expect to be made to wait.
+    // SAFETY: plain libc call on an open file descriptor.
+    let set = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    assert_eq!(set, 0, "fcntl failed");
+    PIPES.add(Pipe { read: read.into(), content: Vec::new(), log, store });
     write
 }
 
