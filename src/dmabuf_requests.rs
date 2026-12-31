@@ -556,9 +556,14 @@ pub mod tests {
         }
 
         fn add_numbered_plane(&self, number: u32, offset: u32, stride: u32, modifier: Modifier) {
+            self.add_plane_of(&memory(), number, offset, stride, modifier);
+        }
+
+        /// A plane in this file, which can have others.
+        fn add_plane_of(&self, file: &OwnedFd, number: u32, offset: u32, stride: u32, modifier: Modifier) {
             let modifier = u64::from(modifier);
             let args = [number, offset, stride, (modifier >> 32) as u32, modifier as u32];
-            self.send(PARAMS, 1, &args, Some(&memory()));
+            self.send(PARAMS, 1, &args, Some(file));
         }
 
         /// Asks for a buffer, in one of the two ways.
@@ -759,15 +764,17 @@ pub mod tests {
             (linear, interlaced | DmabufFlags::BOTTOM_FIRST, false),
             (tiled, none, false),
         ] {
-            for immediately in [false, true] {
+            for (immediately, one_file) in [(false, false), (false, true), (true, false), (true, true)] {
                 let mut server = Server::new();
                 // The last version in which each plane can have a modifier of its own.
                 let mut client = server.connect_with_version(4);
-                client.add_numbered_plane(0, 0, 64, linear);
-                client.add_numbered_plane(1, 64 * 64, 64, modifier);
+                let luma = memory();
+                let chroma = if one_file { luma.try_clone().unwrap() } else { memory() };
+                client.add_plane_of(&luma, 0, 0, 64, linear);
+                client.add_plane_of(&chroma, 1, 64 * 64, 64, modifier);
                 client.create_with(64, 64, Fourcc::Nv12, flags, immediately);
                 let answer = server.dispatch(&mut client);
-                let case = format!("{modifier:?}, {flags:?}, {immediately}");
+                let case = format!("{modifier:?}, {flags:?}, {immediately}, one file: {one_file}");
                 if is_passed_on {
                     assert_eq!(error(&answer), Some((PARAMS, Error::InvalidFormat as u32)), "{case}");
                 } else if immediately {
@@ -1321,9 +1328,11 @@ pub mod tests {
     }
 
     /// Adds two planes for 64x64 in NV12 with these halves of their modifier.
-    fn add_nv12_planes(client: &TestClient, chroma: u32, (high, low): (u32, u32)) {
+    fn add_nv12_planes(client: &TestClient, one_file: bool, chroma: u32, (high, low): (u32, u32)) {
+        let file = memory();
         for (number, offset) in [(0, 0), (1, chroma)] {
-            client.send(PARAMS, 1, &[number, offset, 64, high, low], Some(&memory()));
+            let own = (!one_file).then(memory);
+            client.send(PARAMS, 1, &[number, offset, 64, high, low], Some(own.as_ref().unwrap_or(&file)));
         }
     }
 
@@ -1331,13 +1340,13 @@ pub mod tests {
     #[test]
     fn both_halves_of_the_modifier_of_nv12_count() {
         ANY_FILE_IS_A_DMABUF.set(true);
-        for halves in [(0, 1), (1, 0)] {
+        for (halves, one_file) in [((0, 1), false), ((0, 1), true), ((1, 0), false), ((1, 0), true)] {
             let mut server = Server::new();
             let mut client = server.connect();
-            add_nv12_planes(&client, 64 * 64, halves);
+            add_nv12_planes(&client, one_file, 64 * 64, halves);
             client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::empty(), false);
             // The event `failed`: smithay, which would disconnect the client, is not asked.
-            assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])], "{halves:?}");
+            assert_eq!(server.dispatch(&mut client), [(PARAMS, 1, vec![])], "{halves:?}, one file: {one_file}");
         }
     }
 
@@ -1404,7 +1413,7 @@ pub mod tests {
         ANY_FILE_IS_A_DMABUF.set(true);
         let Some(context) = crate::gpu_pass::tests::Context::new() else { return };
         let (linear, tiled) = (Modifier::Linear, Modifier::Broadcom_vc4_t_tiled);
-        // All of it is 64x64 in files of 1 MiB. The offset, the stride and the modifier of each plane, and
+        // All of it is 64x64 in files of 1 MiB, all planes in one or each in its own. The offset, the stride and the modifier of each plane, and
         // the error for `create`, or that it is answered with the event `failed`.
         type Planes<'a> = &'a [(u32, u32, Modifier)];
         let (luma, chroma, end) = ((0, 64, linear), (4096, 64, linear), 1 << 20);
@@ -1430,14 +1439,17 @@ pub mod tests {
             let mut server = nv12_server_with_device(&context, device);
             let mut other = server.connect_with_version(version);
             for (name, planes, expected) in cases {
-                for immediately in [false, true] {
+                for (immediately, one_file) in [(false, false), (false, true), (true, false), (true, true)] {
                     let mut client = server.connect_with_version(version);
+                    let file = memory();
                     for (number, (offset, stride, modifier)) in (0..).zip(planes) {
-                        client.add_numbered_plane(number, *offset, *stride, *modifier);
+                        let own = (!one_file).then(memory);
+                        let file = own.as_ref().unwrap_or(&file);
+                        client.add_plane_of(file, number, *offset, *stride, *modifier);
                     }
                     client.create_with(64, 64, Fourcc::Nv12, DmabufFlags::empty(), immediately);
                     let answer = server.dispatch(&mut client);
-                    let case = format!("{name}, {device:?}, {immediately}");
+                    let case = format!("{name}, {device:?}, {immediately}, one file: {one_file}");
                     match (expected, immediately) {
                         (None, false) => assert_eq!(answer, [(PARAMS, 1, vec![])], "{case}"),
                         // There is no event for it, so this ends the client.
