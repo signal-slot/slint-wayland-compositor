@@ -2435,6 +2435,7 @@ fn check_cursor_names(fixture: &Fixture) {
         ("vertical-text", Text),
         ("alias", Alias),
         ("copy", Copy),
+        ("dnd-ask", Copy),
         ("move", Move),
         ("all-scroll", Move),
         ("all-resize", Move),
@@ -2456,6 +2457,8 @@ fn check_cursor_names(fixture: &Fixture) {
         ("ns-resize", NsResize),
         ("nesw-resize", NeswResize),
         ("nwse-resize", NwseResize),
+        ("zoom-in", Default),
+        ("zoom-out", Default),
     ];
     let adapter = WindowInner::from_pub(fixture.ui.window()).window_adapter();
     let window = adapter.internal(i_slint_core::InternalToken).unwrap() as &dyn std::any::Any;
