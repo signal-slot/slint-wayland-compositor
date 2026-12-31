@@ -22,7 +22,7 @@ mod closing;
 #[path = "../src/window_name.rs"]
 mod window_name;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -3102,14 +3102,23 @@ impl Finger {
         }
         let told = Rc::new(RefCell::new(Vec::new()));
         let global = fixture.ui.global::<WaylandCompositor>();
-        let push = told.clone();
-        global.on_pointer_moved(move |_, x, y| push.borrow_mut().push(Told::Moved(x, y)));
+        // The compositor does not tell a client again where the pointer is.
+        let known = Rc::new(Cell::new(None));
+        let (push, place) = (told.clone(), known.clone());
+        global.on_pointer_moved(move |id, x, y| {
+            if place.replace(Some((id, x, y))) != Some((id, x, y)) {
+                push.borrow_mut().push(Told::Moved(x, y));
+            }
+        });
         let push = told.clone();
         global.on_pointer_button(move |button, pressed| push.borrow_mut().push(Told::Button(button, pressed)));
         let push = told.clone();
         global.on_pointer_scrolled(move |x, y| push.borrow_mut().push(Told::Scrolled(x, y)));
         let push = told.clone();
-        global.on_pointer_left(move || push.borrow_mut().push(Told::Left));
+        global.on_pointer_left(move || {
+            known.set(None);
+            push.borrow_mut().push(Told::Left);
+        });
         fixture.settle();
         told.take();
         Self { fixture, told }
@@ -3134,6 +3143,19 @@ impl Finger {
     fn take(&self) -> Vec<Told> {
         self.fixture.settle();
         self.told.take()
+    }
+
+    /// The same without any time going by.
+    fn take_now(&self) -> Vec<Told> {
+        self.fixture.run_callbacks();
+        self.told.take()
+    }
+
+    /// Lands and lifts within 40 ms, and returns what was told by then.
+    fn tap_now(&self, position: LogicalPosition) -> Vec<Told> {
+        self.touch_at(0, TouchPhase::Started, position);
+        self.touch_at(0, TouchPhase::Ended, position);
+        self.take_now()
     }
 
     /// Lands at 100, 300 and goes up by 120 in steps.
@@ -3662,6 +3684,148 @@ fn finger_that_scrolls_uses_a_menu_left_of_its_window() {
         finger.touch(0, TouchPhase::Ended, x, 215.0);
         let told = [Told::Moved(x, 215.0), LEFT_CLICK[0], LEFT_CLICK[1], Told::Left];
         assert_eq!(finger.take(), told);
+    }
+}
+
+/// Two quick taps are a double click: the pointer leaves once, half a second after the last. Clients made with
+/// Slint count clicks anew after a leave.
+fn finger_that_scrolls_taps_twice() {
+    for fill in [false, true] {
+        let finger = Finger::new(fill);
+        finger.choose("Scroll");
+        let place = finger.fixture.at(1, 100.0, 300.0);
+        let first = [Told::Moved(100.0, 300.0), LEFT_CLICK[0], LEFT_CLICK[1]];
+        assert_eq!(finger.tap_now(place), first, "fill {fill}");
+        mock_elapsed_time(Duration::from_millis(400));
+        assert_eq!(finger.tap_now(place), LEFT_CLICK, "fill {fill}");
+        // Counted from the second one.
+        mock_elapsed_time(Duration::from_millis(400));
+        assert_eq!(finger.take_now(), [], "fill {fill}");
+        mock_elapsed_time(Duration::from_millis(100));
+        assert_eq!(finger.take_now(), [Told::Left], "fill {fill}");
+        assert_eq!(finger.take(), [], "fill {fill}");
+        // One that comes later is a tap of its own.
+        assert_eq!(finger.tap_now(place), first, "fill {fill}");
+        assert_eq!(finger.take(), [Told::Left], "fill {fill}");
+        // So is one with a finger that stays down for too long.
+        finger.tap_now(place);
+        finger.touch_at(0, TouchPhase::Started, place);
+        mock_elapsed_time(Duration::from_millis(600));
+        assert_eq!(finger.take_now(), [Told::Left], "fill {fill}");
+        finger.touch_at(0, TouchPhase::Ended, place);
+        assert_eq!(finger.take(), click(LEFT_CLICK), "fill {fill}");
+    }
+}
+
+/// Whatever else is touched after a tap, the client is told first that the pointer has left, and only once.
+fn finger_that_scrolls_taps_and_goes_on() {
+    let fixture = Fixture::new(&[2, 1]);
+    let mut keys = input_method(3);
+    resize(&mut keys, (200.0, 100.0));
+    fixture.open(keys);
+    let finger = Finger::on(fixture, false);
+    finger.choose("Scroll");
+    let tapped = finger.fixture.at(1, 100.0, 300.0);
+    let tap = || {
+        // At its right edge, where no other window covers it, to bring it to the front.
+        finger.tap_now(finger.fixture.at(1, SIZE.0 - 5.0, 5.0));
+        finger.fixture.activate(1);
+        finger.take();
+        assert_eq!(finger.tap_now(tapped), click(LEFT_CLICK)[..3]);
+    };
+
+    // Another window, and one of an input method, which takes fingers as ever.
+    for (id, x, y) in [(2, 5.0, 5.0), (3, 50.0, 50.0)] {
+        tap();
+        let told = finger.tap_now(finger.fixture.at(id, x, y));
+        assert_eq!(told[..2], [Told::Left, Told::Moved(x, y)], "window {id}: {told:?}");
+        assert!(!told[1..].contains(&Told::Left), "window {id}: {told:?}");
+        assert_eq!(buttons(&told), LEFT_CLICK, "window {id}");
+        assert_eq!(finger.take(), [Told::Left], "window {id}");
+    }
+
+    // A mouse that goes to the latter takes the pointer there, and has it from then on.
+    tap();
+    finger.fixture.send(WindowEvent::PointerMoved { position: finger.fixture.at(3, 50.0, 50.0) });
+    assert_eq!(finger.take(), [Told::Moved(50.0, 50.0)]);
+    finger.fixture.send(WindowEvent::PointerExited);
+    assert_eq!(finger.take(), [Told::Left]);
+
+    // Scrolling, also in the window that was tapped.
+    for (id, x, y) in [(1, 100.0, 300.0), (2, 5.0, 100.0)] {
+        tap();
+        let place = finger.fixture.at(id, x, y);
+        finger.touch_at(0, TouchPhase::Started, place);
+        finger.touch_at(0, TouchPhase::Moved, LogicalPosition::new(place.x, place.y - 50.0));
+        let scrolls = [Told::Left, Told::Moved(x, y), Told::Scrolled(0.0, -50.0)];
+        assert_eq!(finger.take_now(), scrolls, "window {id}");
+        assert_eq!(finger.take(), [], "window {id}");
+        finger.touch_at(0, TouchPhase::Ended, LogicalPosition::new(place.x, place.y - 50.0));
+        assert_eq!(finger.take(), [Told::Left], "window {id}");
+    }
+
+    // The wheel of a mouse, the launcher itself, and the key that ends this.
+    tap();
+    finger.fixture.send(WindowEvent::PointerScrolled { position: tapped, delta_x: 0.0, delta_y: -60.0 });
+    let wheel = [Told::Left, Told::Moved(100.0, 300.0), Told::Scrolled(0.0, -60.0), Told::Left];
+    assert_eq!(finger.take(), wheel);
+    for place in [BACKGROUND, finger.fixture.find("Scroll").unwrap()] {
+        tap();
+        assert_eq!(finger.tap_now(place), [Told::Left], "{place:?}");
+        assert_eq!(finger.take(), [], "{place:?}");
+    }
+
+    // The other key does not touch the client, but the right button does, and that leaves at once.
+    finger.choose("Scroll");
+    let key = finger.fixture.find("Right click").unwrap();
+    tap();
+    assert_eq!(finger.tap_now(key), []);
+    assert_eq!(finger.tap_now(tapped), [&[Told::Left], &click(RIGHT_CLICK)[..]].concat());
+    assert_eq!(finger.take(), []);
+}
+
+/// The pointer leaves a window at once that closes or is minimized after a tap, also the only one.
+fn finger_that_scrolls_taps_a_window_that_goes() {
+    for others in [&[1][..], &[2, 1]] {
+        for closes in [false, true] {
+            let finger = Finger::on(Fixture::new(others), false);
+            finger.choose("Scroll");
+            finger.tap_now(finger.fixture.at(1, 100.0, 300.0));
+            if closes {
+                finger.fixture.toplevels.remove(finger.fixture.row(1));
+            } else {
+                finger.fixture.change_now(1, |toplevel| (toplevel.activated, toplevel.minimized) = (false, true));
+            }
+            let what = format!("windows {others:?}, closes {closes}");
+            assert_eq!(finger.take_now(), [Told::Left], "{what}");
+            assert_eq!(finger.take(), [], "{what}");
+        }
+    }
+}
+
+/// `ShellSurfaceItem` holds back the leave of a tap from before the key was on, and knows nothing of what is
+/// scrolled when it tells that. The scrolling after it has to reach the client all the same.
+fn finger_scrolls_right_after_an_ordinary_tap() {
+    for fill in [false, true] {
+        let finger = Finger::new(fill);
+        let place = finger.fixture.at(1, 100.0, 300.0);
+        assert_eq!(buttons(&finger.tap_now(place)), LEFT_CLICK, "fill {fill}");
+        assert_eq!(finger.tap_now(finger.fixture.find("Scroll").unwrap()), [], "fill {fill}");
+        finger.touch_at(0, TouchPhase::Started, place);
+        let mut told = Vec::new();
+        for step in 1..=10 {
+            finger.touch_at(0, TouchPhase::Moved, LogicalPosition::new(place.x, place.y - 20.0 * step as f32));
+            mock_elapsed_time(Duration::from_millis(40));
+            told.extend(finger.take_now());
+        }
+        let left = told.iter().position(|told| *told == Told::Left).expect("the leave does not come meanwhile");
+        assert_ne!(left, 0, "{told:?}");
+        assert!(matches!(told[left - 1], Told::Scrolled(..)), "{told:?}");
+        assert_eq!(told[left + 1], Told::Moved(100.0, 300.0), "scrolls without the pointer: {told:?}");
+        assert!(!told[left + 1..].contains(&Told::Left), "{told:?}");
+        assert_eq!(told.iter().filter(|told| matches!(told, Told::Scrolled(..))).count(), 10, "{told:?}");
+        finger.touch_at(0, TouchPhase::Ended, place);
+        assert_eq!(finger.take().last(), Some(&Told::Left), "fill {fill}");
     }
 }
 
@@ -4388,6 +4552,10 @@ const TESTS: &[(&str, fn())] = &[
     ("finger_scrolls_to_the_side", finger_scrolls_to_the_side),
     ("mouse_beside_a_finger_that_scrolls", mouse_beside_a_finger_that_scrolls),
     ("finger_that_scrolls_uses_a_menu_left_of_its_window", finger_that_scrolls_uses_a_menu_left_of_its_window),
+    ("finger_that_scrolls_taps_twice", finger_that_scrolls_taps_twice),
+    ("finger_that_scrolls_taps_and_goes_on", finger_that_scrolls_taps_and_goes_on),
+    ("finger_that_scrolls_taps_a_window_that_goes", finger_that_scrolls_taps_a_window_that_goes),
+    ("finger_scrolls_right_after_an_ordinary_tap", finger_scrolls_right_after_an_ordinary_tap),
     ("finger_sees_which_key_is_on", finger_sees_which_key_is_on),
     ("finger_reaches_the_keys_on_all_widths", finger_reaches_the_keys_on_all_widths),
     ("finger_keys_are_above_windows_and_below_the_list", finger_keys_are_above_windows_and_below_the_list),
