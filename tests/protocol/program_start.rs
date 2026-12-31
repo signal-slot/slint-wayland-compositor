@@ -84,6 +84,7 @@ pub fn starter(case: &str) {
             assert!(compositor.spawn_input_method("/nonexistent/program", [""; 0]).is_err());
         }
         super::gaps_more::ACCEPT_REPORTS => super::gaps_more::run_accept_reports(&compositor),
+        super::accept::NOBODY_WAITS => super::accept::run_nobody_waits(&compositor),
         _ => panic!("no such case"),
     }
 }

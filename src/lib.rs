@@ -771,6 +771,16 @@ fn is_of_one_connection(error: &std::io::Error) -> bool {
         || error.raw_os_error() == Some(libc::EPROTO)
 }
 
+/// Whether a client is in the queue of the listening socket, or that cannot be told. For want of
+/// descriptors a client cannot be accepted also while there is none: `accept()` asks for one
+/// before it looks at the queue.
+fn is_waiting(socket: BorrowedFd<'_>) -> bool {
+    let mut queue = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: the pointer is to the one pollfd that is told of, which lives for the call. With a
+    // timeout of zero the call does not block.
+    unsafe { libc::poll(&mut queue, 1, 0) != 0 }
+}
+
 /// Another descriptor for the same file, as libwayland-server makes one. Unlike `try_clone()`
 /// it may be a standard stream's, and fails for want of descriptors at any limit with `EMFILE`.
 fn duplicate(fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
@@ -956,7 +966,12 @@ impl Compositor {
                         (0..SPARE_FOR_A_CLIENT).map(|_| duplicate(inner.socket_ready.get_ref().as_fd())).collect();
                     let spare = match spare {
                         Ok(spare) => spare,
-                        Err(error) => break Some(error),
+                        Err(error) if is_waiting(inner.socket_ready.get_ref().as_fd()) => break Some(error),
+                        // As after `Ok(None)` below, all that waited have been accepted.
+                        Err(_) => {
+                            reported = false;
+                            break None;
+                        }
                     };
                     let accepted = inner.socket.accept();
                     drop(spare);
@@ -972,7 +987,11 @@ impl Compositor {
                             break None;
                         }
                         Err(error) if is_of_one_connection(&error) => {}
-                        Err(error) => break Some(error),
+                        Err(error) if is_waiting(inner.socket_ready.get_ref().as_fd()) => break Some(error),
+                        Err(_) => {
+                            reported = false;
+                            break None;
+                        }
                     }
                 });
                 if let Some(error) = error {

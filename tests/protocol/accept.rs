@@ -86,6 +86,58 @@ pub fn accept_pauses_while_descriptors_are_out() {
     }
 }
 
+/// The argument for `program_start::starter()` that ends up in [`run_nobody_waits()`].
+pub const NOBODY_WAITS: &str = "accept-nobody-waits";
+
+/// Leaves the compositor the descriptors of one client, and then has a second one wait. Tells
+/// on standard error what it does meanwhile.
+pub fn run_nobody_waits(compositor: &Compositor) {
+    let several_attempts = || {
+        let before = thread_time();
+        run_event_loop_for(Duration::from_millis(350));
+        let used = thread_time() - before;
+        assert!(used < Duration::from_millis(100), "the event loop was busy for {used:?} of 350 ms");
+    };
+    let first = waiting_client(compositor);
+    // What the compositor wants free to accept a client: one for the connection, and with
+    // libwayland-server also `SPARE_FOR_A_CLIENT` of `src/lib.rs`.
+    let one_client = if cfg!(feature = "bind-wayland-display") { 9 } else { 1 };
+    let files: Vec<_> = (0..one_client).map(|_| std::fs::File::open("/dev/null").unwrap()).collect();
+    let highest = std::os::fd::AsRawFd::as_raw_fd(files.last().unwrap()) as libc::rlim_t;
+    drop(files);
+
+    eprintln!("step: nobody waits");
+    let restored = NoDescriptors::new();
+    set_limit(&libc::rlimit { rlim_cur: highest + 1, ..restored.0 });
+    wait_for_answer(&first);
+    several_attempts();
+    drop(restored);
+
+    // It connects while the event loop does not run.
+    let second = waiting_client(compositor);
+    eprintln!("step: somebody waits");
+    let none_left = NoDescriptors::new();
+    several_attempts();
+    assert!(!is_answered(&second) && !is_closed(&second), "the client does not go on waiting");
+    drop(none_left);
+    wait_for_answer(&second);
+}
+
+pub fn accept_failure_is_reported_only_while_a_client_waits() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    let output = command.args([AS_STARTER, NOBODY_WAITS]).output().unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}");
+    let told: Vec<&str> = errors
+        .lines()
+        .filter_map(|line| match line.contains("cannot accept clients") {
+            true => Some("report"),
+            false => line.strip_prefix("step: "),
+        })
+        .collect();
+    assert_eq!(told, ["nobody waits", "somebody waits", "report"], "{errors}");
+}
+
 /// The argument for `program_start::starter()` that ends up in [`run_out_from_the_start()`].
 pub const OUT_FROM_THE_START: &str = "out-from-the-start";
 
