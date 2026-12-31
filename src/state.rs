@@ -4013,7 +4013,7 @@ impl State {
             }
         }
         if pressed {
-            self.text_inputs.between.typed();
+            self.text_inputs.between.key(text);
         }
         let Some(keymap) = &self.keymap else { return };
         if !pressed {
