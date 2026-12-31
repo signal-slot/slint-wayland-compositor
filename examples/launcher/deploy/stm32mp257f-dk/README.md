@@ -108,12 +108,17 @@ in.
 
 The launcher's on-screen keyboard has Latin letters. In a text field that uses text-input, what it
 types arrives whatever the layout. Into a program without such text fields, like a terminal, it
-sends keys, and only what the keymap has a key for arrives:
+sends keys, and only what the keymap has a key or dead keys for arrives:
 
 - With `ru` alone no Latin letter arrives. With `us,ru` they all do, and a plugged in keyboard
   starts as US.
-- With `de`, `^` and `` ` `` do not arrive. With `de` and the variant `nodeadkeys`, as above, they
-  do.
+- With `de`, `^` and `` ` `` are sent as their dead key followed by Space: a program that does not
+  compose dead keys gets neither character, at most the space. The launcher finds these keys in
+  libX11's compose table (`/usr/share/X11/locale`) for its locale, and without the table sends
+  nothing for them. The unit sets no locale, so the launcher has the one systemd passes to its
+  services, if the system has one set: with none, as with `C`, libxkbcommon takes the table of
+  `en_US.UTF-8`. With `de` and the variant `nodeadkeys`, as above, both have keys of their own and
+  need no composing.
 
 The drop-in is in `/etc/systemd/system/slint-launcher.service.d`: remove that directory along with
 the unit. Setting a layout this way was not tried on the board.
