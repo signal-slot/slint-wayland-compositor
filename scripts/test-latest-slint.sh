@@ -1,7 +1,9 @@
 #!/bin/sh
 # Builds the workspace and runs, against the newest published Slint, the protocol tests, the unit
 # tests of the library and the tests of examples/minimal and examples/launcher. None of them needs a
-# screen. Not run: the smoke test, and the tests with --features bind-wayland-display.
+# screen. Not run: the smoke test, the tests with --features bind-wayland-display, the unit tests of
+# the client examples/minimal/examples/nv12-window.rs, and the tests rendered_frames and
+# second_window, which render with OpenGL ES.
 #
 # Only slint, slint-build and i-slint-backend-testing are updated. Slint's internal crates require
 # each other with exact versions, so cargo moves them along; everything else stays as locked unless
