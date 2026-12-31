@@ -2429,6 +2429,9 @@ export component LauncherWindow inherits Window {
     property <length> touch-keys-x: keyboard.shown && !root.touch-keys-fit && !root.touch-keys-above ? 24px : 156px;
     property <length> touch-keys-end: min(354px, root.width - 6px,
         root.touch-keys-fit || (keyboard.shown && !root.touch-keys-above) ? keyboard.x - 6px : 354px);
+    // On a low screen the floating windows need that room themselves, and the keys would cover what is left
+    // of them. They are back when the keyboard is put away.
+    property <bool> touch-keys-left-out: root.touch-keys-above && !root.fill-mode && keyboard.y < 200px;
     property <length> touch-keys-top: root.touch-keys-above ? keyboard.y - 54px : root.height - 72px;
     // A menu of the window in use is over them or over the Keyboard button, see `menu-over-keys`.
     property <bool> keys-under-menu: Menus.over-keys != 0 && Menus.over-keys == keyboard.active-toplevel;
@@ -2469,7 +2472,7 @@ export component LauncherWindow inherits Window {
     property <int> question-order;
     // Where the windows end: above the keyboard while there is one.
     property <length> area-bottom: !keyboard.shown ? root.height
-        : root.touch-keys-above && !root.fill-mode ? keyboard.y - 60px : keyboard.y;
+        : root.touch-keys-above && !root.fill-mode && !root.touch-keys-left-out ? keyboard.y - 60px : keyboard.y;
     // The same for a window that fills the area in either mode. `TouchKeys` are beside that. On a low
     // screen the window therefore goes down to the keyboard: above the keys there would only be room for
     // its title bar.
@@ -3009,7 +3012,7 @@ export component LauncherWindow inherits Window {
             x: root.touch-keys-x;
             y: root.touch-keys-top;
             z: root.above-windows - 1;
-            visible: !root.keys-under-menu;
+            visible: !root.keys-under-menu && !root.touch-keys-left-out;
             width: root.touch-keys-end - self.x;
         }
     }
@@ -3020,6 +3023,9 @@ export component LauncherWindow inherits Window {
         y: root.height - self.height;
         // Over the list where the space beside it is narrow, but not beyond a narrow screen.
         width: min(root.width, max(560px, root.width - root.area-x));
+        // Lower rows on a low screen, or five of them leave next to nothing of a window with a title bar.
+        // Fingers still hit keys of 40px, on phones they are about that high in landscape.
+        key-height: root.height < 480px ? 40px : 48px;
         active-toplevel: round(active-window-high.preferred-height / 1px) * 65536
             + round(active-window-low.preferred-height / 1px);
         active-height: active-window-height.preferred-height;
@@ -3041,6 +3047,7 @@ export component LauncherWindow inherits Window {
         x: 24px;
         y: root.height - self.height - 24px;
         width: 120px;
+        height: 48px;
         visible: !root.keys-under-menu;
         text: "Keyboard";
         on-release: true;
