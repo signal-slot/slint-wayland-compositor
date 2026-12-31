@@ -809,6 +809,88 @@ fn tap_in_a_menu_does_not_stand_for_the_cursor() {
     }
 }
 
+/// A button higher up opens a menu, which is closed while the tap still counts. The client then tells of the
+/// same text field again, with the same cursor: that is where the field in use is, and not at the button.
+fn menu_opened_by_a_tap_leaves_the_cursor_in_sight() {
+    for fill in [false, true] {
+        // The popup can come before the text field goes, or after it.
+        for popup_first in [false, true] {
+            let (fixture, _) = window_to_tap(fill);
+            fixture.move_cursor(LOW);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            assert_in_sight(&fixture, LOW, "before");
+            fixture.tap("Hide");
+            fixture.wait(A_WHILE);
+
+            tap_at(&fixture, LOW - 300.0);
+            if popup_first {
+                fixture.open_popup(1);
+            } else {
+                fixture.leave_field();
+            }
+            fixture.wait(A_MOMENT);
+            if popup_first {
+                fixture.leave_field();
+            } else {
+                fixture.open_popup(1);
+            }
+            fixture.wait(A_MOMENT);
+            fixture.close_popup(1);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            if !fixture.shown() {
+                fixture.tap("Keyboard");
+                fixture.wait(A_WHILE);
+            }
+            assert!(fixture.shown());
+            assert_in_sight(&fixture, LOW, &format!("after the menu, full screen: {fill}, popup first: {popup_first}"));
+        }
+    }
+}
+
+/// A tap on another text field, whose client still tells the cursor of the one before and then opens a list of
+/// completions. That list is no menu that the tap opened: the tapped place goes on standing in for the cursor.
+fn list_at_a_tapped_field_leaves_the_tap_to_stand_in() {
+    for fill in [false, true] {
+        // The list opens before the keyboard is back, or after it.
+        for late in [A_MOMENT, 5 * A_MOMENT] {
+            let case = format!("full screen: {fill}, list after {late:?}");
+            let (fixture, _) = window_to_tap(fill);
+            fixture.move_cursor(HIGH);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            fixture.tap("Hide");
+            fixture.wait(A_WHILE);
+
+            tap_at(&fixture, LOW);
+            fixture.leave_field();
+            fixture.wait(A_MOMENT);
+            fixture.enter_field(1, "normal");
+            fixture.wait(late);
+            open_popup_at(&fixture, LOW + 20.0, 100.0);
+            fixture.wait(A_WHILE);
+            // Where the keyboard came by itself, the field is in sight with the list open.
+            if fixture.shown() {
+                assert_in_sight(&fixture, LOW, &format!("with the list, {case}"));
+            }
+            fixture.close_popup(1);
+            fixture.wait(A_WHILE);
+            if fixture.shown() {
+                fixture.tap("Hide");
+                fixture.wait(A_WHILE);
+            }
+            fixture.tap("Keyboard");
+            fixture.wait(A_WHILE);
+            assert_in_sight(&fixture, LOW, &format!("after the list, {case}"));
+
+            fixture.move_cursor(LOW - 8.0);
+            fixture.wait(A_WHILE);
+            assert_in_sight(&fixture, LOW - 8.0, &format!("with the new cursor, {case}"));
+        }
+    }
+}
+
 /// A terminal says itself what it is.
 fn terminal_without_a_cursor_gets_keys_by_itself() {
     for fill in [false, true] {
@@ -5498,6 +5580,8 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("tap_that_opens_a_popup_moves_no_window", tap_that_opens_a_popup_moves_no_window),
     ("tap_in_a_menu_does_not_stand_for_the_cursor", tap_in_a_menu_does_not_stand_for_the_cursor),
+    ("menu_opened_by_a_tap_leaves_the_cursor_in_sight", menu_opened_by_a_tap_leaves_the_cursor_in_sight),
+    ("list_at_a_tapped_field_leaves_the_tap_to_stand_in", list_at_a_tapped_field_leaves_the_tap_to_stand_in),
     ("terminal_without_a_cursor_gets_keys_by_itself", terminal_without_a_cursor_gets_keys_by_itself),
     ("popup_that_tells_only_its_corner_has_a_text_field", popup_that_tells_only_its_corner_has_a_text_field),
     ("stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),

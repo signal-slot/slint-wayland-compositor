@@ -68,9 +68,11 @@ use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
 ///   has no key for a space.
 /// - 7200019 and 900025, of the launcher: on a low screen a window that fills the area goes down to the
 ///   keyboard, one without a title bar and one with that of the launcher.
-const DEFAULT_SEEDS: [u64; 21] = [
+/// - 9000284, of the launcher: a text field stays in sight that is back after a menu which a tap elsewhere
+///   in its window opened.
+const DEFAULT_SEEDS: [u64; 22] = [
     2, 3, 6, 9, 50, 75, 76, 115, 136, 151, 205, 258, 435, 413499, 420009, 433180, 470369, 1132, 5000412, 7200019,
-    900025,
+    900025, 9000284,
 ];
 /// How often a sequence comes to rest.
 const RESTS: usize = 40;

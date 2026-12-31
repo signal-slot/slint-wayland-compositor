@@ -873,6 +873,8 @@ component ClientWindow inherits Rectangle {
     changed menu-open => {
         if !root.menu-open {
             root.popup-had-field = false;
+        } else if root.tapped && !(root.told-since && root.has-text-field) {
+            root.menu-since-tap = true;
         }
     }
     // The lowest of the last four views that are popups: a list that opens from the text field is above it.
@@ -1138,6 +1140,10 @@ component ClientWindow inherits Rectangle {
     property <bool> stands-in;
     // The client told of a text field after the tap.
     property <bool> told-since;
+    // The tap opened a menu, or another popup. The text field that is told after it can be the one that was in
+    // use before, which is back with its cursor where it was. Not a list that opens once a text field was told
+    // after the tap, like one of completions.
+    property <bool> menu-since-tap;
     // The cursor by the time of the tap, with a height of zero if there was none.
     property <length> tapped-with-x;
     property <length> tapped-with-y;
@@ -1165,6 +1171,7 @@ component ClientWindow inherits Rectangle {
         root.tapped-y = y;
         if !root.stands-in {
             root.told-since = false;
+            root.menu-since-tap = false;
             root.tapped-with-x = root.drawn-x;
             root.tapped-with-y = root.drawn-y;
             root.tapped-with-height = root.has-text-field ? root.cursor-height : 0px;
@@ -1176,7 +1183,8 @@ component ClientWindow inherits Rectangle {
         if !root.has-text-field {
             root.stands-in = false;
             root.told-late = false;
-        } else if root.cursor-height > 0 && !(root.told-since && root.cursor-height == root.tapped-with-height
+        } else if root.cursor-height > 0 && !(root.told-since && !root.menu-since-tap
+            && root.cursor-height == root.tapped-with-height
             && root.drawn-x == root.tapped-with-x && root.drawn-y == root.tapped-with-y) {
             root.told-late = root.told-late || root.stands-in;
             root.tapped = false;
