@@ -57,6 +57,11 @@ The unit starts a launcher that ended again after five seconds and never gives u
 start is tried every five seconds until it can, or until you stop the retries with
 `systemctl stop slint-launcher`. The journal has the error of every try.
 
+With a display mode that does not exist (2026-12-30, launcher of commit 068cf95), the tries came
+about every 5.5 seconds, 48 in a row, and the screen stayed dark meanwhile: only the journal, over
+ssh or the serial console, says why. The launcher came up by itself about 4 seconds after the cause
+was removed.
+
 The unit stops the launcher and the demos with SIGHUP and not, as systemd does by default, with
 SIGTERM: the driver of the GPU (Vivante's libEGL) handles SIGTERM and SIGINT itself and can deadlock
 in `free()` then. The launcher hung that way in 3 of 312 stops with SIGTERM. SIGHUP

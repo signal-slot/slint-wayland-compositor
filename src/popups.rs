@@ -64,10 +64,12 @@ impl UsedWithPointer {
 /// Whether the client of a surface has the keyboard, or the pointer and was used with it, and so
 /// a reason to open a menu, which takes the keyboard from whoever has it.
 ///
-/// Neither is there after a tap on a touch screen if the press did not bring the keyboard, as the
-/// pointer leaves with the finger. `State::grab()` therefore does not ask this about the client
-/// of the active toplevel, nor about input methods, which never have the keyboard and whose
-/// menus do not get it.
+/// Neither may be there on a touch screen if the press did not bring the keyboard, as the pointer
+/// leaves with the finger. `ShellSurfaceItem` tells that at once after a finger that dragged,
+/// moved or resized something, and after a tap 500 ms later, unless another tap on the same item
+/// takes the place of that leave or another pointer event or the wheel comes first. `State::grab()`
+/// therefore does not ask this about the client of the active toplevel, nor about input methods,
+/// which never have the keyboard and whose menus do not get it.
 ///
 /// The serial the client names is no part of this. Smithay does not tell which presses and
 /// keys a client got, and one that is not the last can be right: a submenu names what opened
