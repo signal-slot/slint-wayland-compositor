@@ -431,7 +431,7 @@ export component Keyboard inherits Rectangle {
             }
         }
         root.follow();
-        root.shown = root.wanted;
+        root.shown = root.wanted && !root.waits-for-drag;
     }
 
     // Clients that go from one text field to another do not always say that there is none in
@@ -527,15 +527,19 @@ export component Keyboard inherits Rectangle {
     // keyboard that was put away is not to cover the list, nor to come when that closes.
     property <bool> anew-for-popup: root.told && !root.dismissed && !root.shown && root.put-away-by-user && root.popup-open
         && root.toplevel == WaylandCompositor.text-input-toplevel;
+    // What is dragged can open a window with a text field in use, by resting on its tab. The keyboard would
+    // cover the place to drop it on, so it comes only after that. One that is there already stays.
+    property <bool> waits-for-drag: WaylandCompositor.drag-active && !root.shown;
+    property <bool> to-be-shown: root.wanted && !root.dismissed && !root.making-room && !root.waits-for-drag;
     Timer {
         interval: 250ms;
-        running: root.anew-for-popup || root.shown != (root.wanted && !root.dismissed && !root.making-room);
+        running: root.anew-for-popup || root.shown != root.to-be-shown;
         triggered => {
             if root.anew-for-popup {
                 root.dismissed = true;
                 return;
             }
-            root.shown = root.wanted && !root.dismissed && !root.making-room;
+            root.shown = root.to-be-shown;
         }
     }
 
