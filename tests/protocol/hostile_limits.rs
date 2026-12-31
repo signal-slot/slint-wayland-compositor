@@ -1,6 +1,7 @@
 //! Clients that pile up more on their surfaces than the compositor wants to keep, and others
 //! that stay just below that. The limits are in `src/limits.rs`.
 
+use std::ops::Range;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -434,11 +435,11 @@ enum Hold {
     Not,
 }
 
-/// Creates pools. The window of the client has one or two as well, so when it is one too many has
-/// to be looked at.
-fn make_pools(count: usize, hold: Hold) -> Command {
+/// Creates the pools of these numbers, counted from zero. The window of the client has one or two
+/// as well, so when it is one too many has to be looked at.
+fn make_pools(numbers: Range<usize>, hold: Hold) -> Command {
     Box::new(move |state, qh, connection| {
-        for i in 0..count {
+        for i in numbers {
             let pool = state.pool(qh);
             if !matches!(hold, Hold::Pool) {
                 let buffer = state.small_buffer(qh, &pool);
@@ -465,9 +466,14 @@ fn make_pools(count: usize, hold: Hold) -> Command {
 }
 
 pub fn pools_beyond_the_limit() {
+    /// The client is not reading while it makes them, and is disconnected for that if there are
+    /// hundreds and the compositor sends each of its answers by itself.
+    const AT_ONCE: usize = 200;
     for hold in [Hold::Pool, Hold::Buffer, Hold::Surface] {
         let scene = Scene::new();
-        scene.send_too_much(make_pools(MAX_SHM_POOLS + 1, hold));
+        scene.send(make_pools(0..AT_ONCE, hold));
+        scene.send(make_pools(AT_ONCE..2 * AT_ONCE, hold));
+        scene.send_too_much(make_pools(2 * AT_ONCE..MAX_SHM_POOLS + 1, hold));
         scene.expect_no_memory("wl_shm");
     }
 }
@@ -476,8 +482,8 @@ pub fn pools_within_the_limit() {
     for hold in [Hold::Pool, Hold::Buffer, Hold::Surface] {
         let scene = Scene::new();
         // Those that are gone do not count.
-        scene.send(make_pools(3 * MAX_SHM_POOLS, Hold::Not));
-        scene.send(make_pools(MAX_SHM_POOLS - 10, hold));
+        scene.send(make_pools(0..3 * MAX_SHM_POOLS, Hold::Not));
+        scene.send(make_pools(0..MAX_SHM_POOLS - 10, hold));
         scene.expect_not_disturbed();
     }
 }
@@ -493,6 +499,6 @@ pub fn pools_with_many_buffers() {
         }
         pool.destroy();
     });
-    scene.send(make_pools(MAX_SHM_POOLS - 10, Hold::Pool));
+    scene.send(make_pools(0..MAX_SHM_POOLS - 10, Hold::Pool));
     scene.expect_not_disturbed();
 }
