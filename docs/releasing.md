@@ -430,11 +430,14 @@ It does not have these:
   release builds) with the change of `24408ee`, built on `d1893a1`: 409 without features and 424
   with `bind-wayland-display`, none failed, one ignored in each. It fixed a crash with that feature
   and four pixel tests that were too strict for that GPU. 32-bit ARM was not run again.
-- Known fault in tests: with llvmpipe on a CPU without SSSE3, six NV12 tests fail, among them
-  `random_gpu`. llvmpipe then cuts off each step of an interpolation instead of rounding it, and
-  colours come out further off than `NV12_INTERPOLATED` in `src/gpu_pass.rs` allows. It was seen on
-  x86-64 with SSE switched off (Mesa 25.0.7 and 25.2.8). Five NV12 pixel tests also failed with
-  software rendering on 32-bit ARM (`88e9d8e`), most likely for the same reason.
+- With llvmpipe on a CPU without SSSE3 six NV12 unit tests failed, among them
+  `random_gpu`: llvmpipe then cuts off each step of an interpolation instead of rounding it. The
+  tests now draw a point that tells the two apart, and allow colours to be 7.1 of 255 off where it
+  is cut off, and 3.8 as before everywhere else. Checked on x86-64 only, with
+  `GALLIUM_OVERRIDE_CPU_CAPS=sse2 LIBGL_ALWAYS_SOFTWARE=1 REQUIRE_GPU_PASS_TESTS=1 cargo test --lib`
+  (Mesa 25.2.8): the six failed before and nothing fails now, with and without
+  `bind-wayland-display`. It was not run on ARM, where five NV12 pixel tests failed with software
+  rendering on 32 bits (`88e9d8e`), most likely for this reason.
 - On Debian trixie, `scripts/test-real-dmabufs.sh` should report an error (not run there): Mesa
   25.0.7 drawing in software does not say which dmabuf formats are external only, so since
   `ab4c57e` two tests print `SKIPPED` for that part, and the script fails on a skip.
