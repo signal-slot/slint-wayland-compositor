@@ -713,6 +713,7 @@ const TESTS: &[(&str, fn())] = &[
     ("mouse_after_a_finger", mouse_after_a_finger),
     ("only_the_window_bound_last_is_moved_in", only_the_window_bound_last_is_moved_in),
     ("window_that_moves_under_the_pointer", resting_pointer::window_that_moves_under_the_pointer),
+    ("scaled_window_that_moves_and_changes", resting_pointer::scaled_window_that_moves_and_changes),
     ("window_that_shrinks_under_the_pointer", resting_pointer::window_that_shrinks_under_the_pointer),
     ("another_window_comes_under_the_pointer", resting_pointer::another_window_comes_under_the_pointer),
     ("window_that_opens_under_a_resting_pointer", resting_pointer::window_that_opens_under_a_resting_pointer),
@@ -739,6 +740,7 @@ const TESTS: &[(&str, fn())] = &[
     ("nothing_for_a_finger", resting_pointer::nothing_for_a_finger),
     ("nothing_while_a_button_is_down", resting_pointer::nothing_while_a_button_is_down),
     ("nothing_during_a_drag", resting_pointer::nothing_during_a_drag),
+    ("another_window_comes_under_what_a_finger_drags", resting_pointer::another_window_comes_under_what_a_finger_drags),
     ("nothing_during_a_resize", resting_pointer::nothing_during_a_resize),
     (
         "client_that_moves_away_from_the_pointer_comes_to_rest",

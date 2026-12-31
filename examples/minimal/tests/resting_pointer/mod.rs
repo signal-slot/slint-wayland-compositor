@@ -76,6 +76,30 @@ pub fn window_that_moves_under_the_pointer() {
     hears(&client, &[Heard::Leave]);
 }
 
+/// Where an item is does not tell where the pointer is on it if it is scaled. The client is told the
+/// right place or none.
+pub fn scaled_window_that_moves_and_changes() {
+    let compositor = Compositor::new().unwrap();
+    let client = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    ui.set_zoom(0.5);
+    run_event_loop_for(Duration::from_millis(50));
+    let at = (place().0 * 0.5, place().1 * 0.5);
+    move_to(&ui, at);
+    hears(&client, &[Heard::Enter(PLACE.0, PLACE.1)]);
+    ui.set_desk_x(-20.0);
+    run_event_loop_for(LONG);
+    // Has the compositor look up what is under the pointer.
+    resize_client(&ui, &client, WIDTH + 50, HEIGHT + 50);
+    run_event_loop_for(LONG);
+    let told = heard(&client);
+    assert!(told.iter().all(|heard| *heard == Heard::Motion(PLACE.0 + 40.0, PLACE.1)), "{told:?}");
+    client.heard.lock().unwrap().clear();
+    // The next motion of the user tells.
+    move_to(&ui, (at.0 + 1.0, at.1));
+    hears(&client, &[Heard::Motion(PLACE.0 + 42.0, PLACE.1)]);
+}
+
 pub fn window_that_shrinks_under_the_pointer() {
     let compositor = Compositor::new().unwrap();
     let (client, ui) = entered(&compositor);
@@ -366,6 +390,25 @@ pub fn nothing_during_a_drag() {
     ui.set_desk_x(-20.0);
     resize_client(&ui, &client, WIDTH + 50, HEIGHT);
     hears_only(&client, &[]);
+}
+
+/// What is dragged stays where the finger is, whatever window is there.
+pub fn another_window_comes_under_what_a_finger_drags() {
+    let compositor = Compositor::new().unwrap();
+    let first = Client::start(&compositor);
+    let ui = bound_window(&compositor);
+    let _second = Client::start(&compositor);
+    wait_for_windows(&ui, 2);
+    *first.grab.lock().unwrap() = Some(Grab::Drag);
+    touch(&ui, TouchPhase::Started, place());
+    wait("the drag", || ui.global::<WaylandCompositor>().get_drag_active());
+    touch(&ui, TouchPhase::Moved, (place().0 + 1.0, place().1));
+    wait("the drag to enter", || heard(&first).contains(&Heard::DragEnter));
+    // The items are 300 apart.
+    ui.set_desk_x(-300.0);
+    resize_client(&ui, &first, WIDTH + 50, HEIGHT);
+    // The drag has no source, so the other client is told nothing.
+    wait("the drag to leave the first window", || heard(&first).contains(&Heard::DragLeave));
 }
 
 pub fn nothing_during_a_resize() {
