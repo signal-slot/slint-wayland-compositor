@@ -3814,7 +3814,7 @@ const TESTS: &[(&str, fn())] = &[
     ("pointer_reaches_the_client", pointer_reaches_the_client),
     ("pointer_outside_of_the_window_is_not_on_it", pointer_outside_of_the_window_is_not_on_it),
     ("input_region_lets_a_window_be_resized_in_its_shadow", input_region::resize_in_the_shadow),
-    ("input_region_that_is_not_set_leaves_the_area_alone", input_region::area_without_a_region),
+    ("input_region_that_is_not_set_takes_all_of_the_surface", input_region::area_without_a_region),
     ("input_region_is_cut_down_to_the_surface", input_region::area_is_cut_down_to_the_surface),
     (
         "key_levels_no_key_stays_down_when_shift_or_alt_gr_changes",
@@ -4167,6 +4167,7 @@ const TESTS: &[(&str, fn())] = &[
     ("drag_rest_window_behind_a_shadow", drag_rest::window_behind_a_shadow),
     ("drag_rest_window_behind_the_shadow_of_a_popup", drag_rest::window_behind_the_shadow_of_a_popup),
     ("drag_rest_border_in_a_shadow", drag_rest::border_in_a_shadow),
+    ("drag_rest_shadow_without_an_input_region", drag_rest::shadow_without_an_input_region),
     ("drag_rest_without_a_source_is_no_business_of_others", drag_rest::without_a_source_is_no_business_of_others),
     ("drag_rest_without_a_source_from_a_popup_that_closes", drag_rest::without_a_source_from_a_popup_that_closes),
     ("drag_rest_target_that_disconnects_after_the_drop", drag_rest::target_that_disconnects_after_the_drop),
