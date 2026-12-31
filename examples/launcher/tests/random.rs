@@ -70,9 +70,11 @@ use slint_wayland_compositor::ui::{WaylandToplevel, WaylandView};
 ///   keyboard, one without a title bar and one with that of the launcher.
 /// - 9000284, of the launcher: a text field stays in sight that is back after a menu which a tap elsewhere
 ///   in its window opened.
-const DEFAULT_SEEDS: [u64; 22] = [
+/// - 8800004, of the launcher: a text field stays in sight that is back after another window was in use for a
+///   moment after a tap.
+const DEFAULT_SEEDS: [u64; 23] = [
     2, 3, 6, 9, 50, 75, 76, 115, 136, 151, 205, 258, 435, 413499, 420009, 433180, 470369, 1132, 5000412, 7200019,
-    900025, 9000284,
+    900025, 9000284, 8800004,
 ];
 /// How often a sequence comes to rest.
 const RESTS: usize = 40;
