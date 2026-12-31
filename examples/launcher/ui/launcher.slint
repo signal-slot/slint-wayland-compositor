@@ -63,6 +63,16 @@ export global Launcher {
     }
 }
 
+// What the on-screen keyboard means for a window.
+struct KeyboardRoom {
+    // It is there and types into this window.
+    typed-into: bool,
+    // It does so with keys, and where they end up in the window is not known.
+    typed-by-keys: bool,
+    // The height of the area, which ends at the keyboard.
+    area-height: length,
+}
+
 // A window that does not get as small as the area in full screen mode is shown there in parts.
 global Parts {
     // How many there are in one direction. What is a pixel larger at the most counts as fitting:
@@ -465,7 +475,33 @@ component ClientWindow inherits Rectangle {
     in property <length> area-x;
     in property <length> area-y;
     in property <length> area-width;
-    in property <length> area-height;
+    property <length> area-height: root.room.area-height;
+    // A window that moves under the finger moves what the finger selects in it: for the client the pointer
+    // jumps. The text cursor goes along with the finger, and would have the window move again and again. So
+    // whatever the keyboard or the text cursor asks for waits until the finger is lifted.
+    property <bool> under-finger: Menus.finger-on == toplevel.id;
+    in property <KeyboardRoom> room-now;
+    property <KeyboardRoom> room-before;
+    property <KeyboardRoom> room: root.under-finger ? root.room-before : root.room-now;
+    changed room => {
+        root.room-before = root.room;
+    }
+    // The window was to be moved meanwhile. Not once the user has dragged it: it stays where that ends.
+    property <bool> reveal-waits;
+    changed under-finger => {
+        if root.under-finger {
+            return;
+        }
+        if root.reveal-waits {
+            root.reveal-waits = false;
+            if !root.menu-open {
+                root.see-to-menu();
+            }
+            root.reveal-cursor();
+            root.reveal-sideways();
+        }
+        root.catch-up();
+    }
     // Where the window floats.
     property <length> float-x;
     property <length> float-y;
@@ -474,10 +510,7 @@ component ClientWindow inherits Rectangle {
     in property <length> drag-bottom;
     // How many windows appeared before this one, for where it appears.
     callback next-place() -> int;
-    // The on-screen keyboard is there and types into this window.
-    in property <bool> typed-into;
-    // It does so with keys, and where they end up in the window is not known.
-    in property <bool> typed-by-keys;
+    property <bool> typed-by-keys: root.room.typed-by-keys;
     // The z of this window, for the compositor to know which one is on top.
     in property <int> stacking;
     callback raise();
@@ -584,7 +617,7 @@ component ClientWindow inherits Rectangle {
     // How far a window is moved up for its text cursor to be above the keyboard, which begins
     // where the area ends.
     property <length> lift;
-    property <bool> liftable: root.typed-into;
+    property <bool> liftable: root.room.typed-into;
     // The height of the area without the keyboard. A window that fills it is not made lower
     // than `fill-limit` for the keyboard: for the rest, its content is moved up within the
     // window, which keeps the tabs and the title bar in sight. A client does not tell the UI
@@ -626,10 +659,17 @@ component ClientWindow inherits Rectangle {
         }
         root.reveal-cursor();
         root.reveal-sideways();
-        if !root.held-by-menu && root.part-waits {
+        root.catch-up();
+    }
+    // Does what waited for a menu to close and for a finger to be lifted.
+    function catch-up() {
+        if root.held-by-menu || root.under-finger {
+            return;
+        }
+        if root.part-waits {
             root.show-part-with-cursor();
         }
-        if !root.held-by-menu && root.growth-waits && root.fill {
+        if root.growth-waits && root.fill {
             root.apply-mode();
         }
     }
@@ -728,7 +768,9 @@ component ClientWindow inherits Rectangle {
     }
     function see-to-menu() {
         root.popup-seen-to = false;
-        if !root.menu-open {
+        if !root.menu-open && root.under-finger {
+            root.reveal-waits = true;
+        } else if !root.menu-open {
             let back = root.lifted-for-menu && root.liftable;
             root.lifted-for-menu = false;
             if back {
@@ -752,7 +794,7 @@ component ClientWindow inherits Rectangle {
     property <bool> popup-seen-to;
     Timer {
         interval: 250ms;
-        running: root.has-text-field && !root.typed-by-keys && root.window-pressed-last && !root.popup-seen-to && root.is-behind-keyboard();
+        running: !root.under-finger && root.has-text-field && !root.typed-by-keys && root.window-pressed-last && !root.popup-seen-to && root.is-behind-keyboard();
         triggered => {
             root.popup-seen-to = true;
             root.reveal-menu();
@@ -786,6 +828,7 @@ component ClientWindow inherits Rectangle {
         }
     }
     changed content-lift => {
+        root.lift-before = root.content-lift;
         if root.fill {
             root.keep-menu-on-screen();
         }
@@ -860,7 +903,15 @@ component ClientWindow inherits Rectangle {
     property <length> pan-y: root.liftable && (root.has-text-field || root.behind-list)
         && root.line-top < root.row-top && root.line-top + root.line-height > root.row-top
         ? max(0px, root.line-top - 12px) : root.row-top;
-    property <length> content-lift: max(root.fill-lift, root.pan-y);
+    property <length> content-lift: root.fill && root.under-finger ? root.lift-before : max(root.fill-lift, root.pan-y);
+    // How far the content is moved up, and to the right, when a finger lands on it. What is worked out here
+    // meanwhile, another part included, is to be seen once the finger is lifted.
+    property <length> lift-before;
+    property <length> content-shift: root.fill && root.under-finger ? root.shift-before : root.menu-shift - root.pan-x;
+    property <length> shift-before;
+    changed content-shift => {
+        root.shift-before = root.content-shift;
+    }
     property <int> pans: Launcher.pans;
     changed pans => {
         if Launcher.panned != toplevel.id {
@@ -962,7 +1013,9 @@ component ClientWindow inherits Rectangle {
             && (left + x <= root.screen-width - 24px || left + max(root.least-width, toplevel.width) <= root.screen-width);
     }
     function reveal-sideways() {
-        if !root.liftable || root.fill {
+        if root.under-finger {
+            root.reveal-waits = true;
+        } else if !root.liftable || root.fill {
             // Not from under the finger that opened a menu.
             if !root.held-by-menu {
                 root.slide = 0;
@@ -1034,7 +1087,7 @@ component ClientWindow inherits Rectangle {
     Timer {
         interval: 100ms;
         running: root.keys-anywhere && root.room-seen-to != root.room-for-keys && !root.menu-open && !root.being-resized
-            && !root.fill && !root.settled-fill;
+            && !root.under-finger && !root.fill && !root.settled-fill;
         triggered => {
             root.fit-above-keys(root.on-the-way ? root.float-width : toplevel.width,
                 root.own-height != 0px ? root.own-height : root.on-the-way ? root.float-height : toplevel.height);
@@ -1044,7 +1097,7 @@ component ClientWindow inherits Rectangle {
     Timer {
         interval: 500ms;
         running: root.room-seen-to != 0px && !root.keys-anywhere && !root.menu-open && !root.being-resized
-            && !root.fill && !root.settled-fill;
+            && !root.under-finger && !root.fill && !root.settled-fill;
         triggered => {
             root.room-seen-to = 0;
             if root.own-height != 0px {
@@ -1144,7 +1197,9 @@ component ClientWindow inherits Rectangle {
     function reveal-cursor() {
         root.note-cursor();
         root.see-to-tap();
-        if !root.liftable {
+        if root.under-finger {
+            root.reveal-waits = true;
+        } else if !root.liftable {
             if !root.held-by-menu {
                 root.lift = 0;
             }
@@ -1264,6 +1319,7 @@ component ClientWindow inherits Rectangle {
         root.float-y += delta-y - root.lift;
         root.lift = 0;
         root.lifted-for-menu = false;
+        root.reveal-waits = false;
     }
     function move(delta-x: length, delta-y: length) {
         root.drag(delta-x, delta-y);
@@ -1294,6 +1350,7 @@ component ClientWindow inherits Rectangle {
         root.slide = 0;
         root.lift = 0;
         root.lifted-for-menu = false;
+        root.reveal-waits = false;
         root.keep-in-reach();
     }
     property <bool> client-moves: toplevel.moving;
@@ -1617,6 +1674,8 @@ component ClientWindow inherits Rectangle {
     }
 
     init => {
+        // No `changed` handler is called for the first value.
+        root.room-before = root.room-now;
         root.place();
         root.area-height-before = root.area-height;
         self.settled-fill = self.fill;
@@ -1815,7 +1874,7 @@ component ClientWindow inherits Rectangle {
 
     // Knows how long a finger is on the item, which does not tell. The item takes the pointer everywhere in
     // this area, so nothing else happens here. A finger that is lifted takes the hover with it.
-    property <length> surface-x: root.out-of-the-way ? -100000px : root.menu-shift - root.pan-x;
+    property <length> surface-x: root.out-of-the-way ? -100000px : root.content-shift;
     property <length> surface-y: root.bar-height - root.content-lift;
     content := TouchArea {
         x: root.surface-x + toplevel.input-x;
@@ -1827,7 +1886,12 @@ component ClientWindow inherits Rectangle {
         changed has-finger => {
             if self.has-finger {
                 Menus.finger-on = toplevel.id;
-            } else if Menus.finger-on == toplevel.id {
+            }
+        }
+        // Not as soon as the pointer is no finger: on X11 winit tells of a mouse as well with every movement
+        // of a finger, at the same place.
+        changed has-hover => {
+            if !self.has-hover && Menus.finger-on == toplevel.id {
                 Menus.finger-on = 0;
             }
         }
@@ -2484,8 +2548,13 @@ export component LauncherWindow inherits Window {
     // to: weston-terminal draws 200px at least. What does not fit is behind the keyboard, and in
     // a terminal that is full it is the prompt.
     // Also while the keyboard makes room for a menu, which is not to move.
-    property <bool> tabs-covered: root.fill-mode && keyboard.keeps-low
-        && keyboard.y - root.tab-height < 200px;
+    // Not while a finger is on the window, which would move under it.
+    property <bool> tabs-covered: Menus.finger-on != 0 && Menus.finger-on == keyboard.active-toplevel ? root.tabs-were-covered
+        : root.fill-mode && keyboard.keeps-low && keyboard.y - root.tab-height < 200px;
+    property <bool> tabs-were-covered;
+    changed tabs-covered => {
+        root.tabs-were-covered = root.tabs-covered;
+    }
 
     init => {
         Palette.color-scheme = ColorScheme.dark;
@@ -2640,6 +2709,25 @@ export component LauncherWindow inherits Window {
 
         for toplevel in WaylandCompositor.toplevels: Rectangle {
             height: toplevel.views[toplevel.views.length - 1].popup ? 1px : 0px;
+        }
+    }
+    // A pixel while the window with a finger on it is there. One that closes does not tell that the finger is
+    // on nothing anymore.
+    finger-windows := VerticalLayout {
+        x: 0;
+        y: 0;
+        width: 0;
+        height: 0;
+        alignment: start;
+
+        for toplevel in WaylandCompositor.toplevels: Rectangle {
+            height: toplevel.id == Menus.finger-on ? 1px : 0px;
+        }
+    }
+    property <bool> finger-window-gone: Menus.finger-on != 0 && finger-windows.preferred-height == 0;
+    changed finger-window-gone => {
+        if root.finger-window-gone {
+            Menus.finger-on = 0;
         }
     }
     property <bool> menu-open: menu-windows.preferred-height > 0;
@@ -2965,15 +3053,17 @@ export component LauncherWindow inherits Window {
             area-x: root.area-x;
             area-y: root.fill-mode && !root.tabs-covered ? root.tab-height : 0;
             area-width: root.width - self.area-x;
-            area-height: (self.fill ? root.fill-bottom : root.area-bottom) - self.area-y;
+            room-now: {
+                typed-into: keyboard.shown && keyboard.toplevel == toplevel.id,
+                typed-by-keys: keyboard.by-keys-only && keyboard.toplevel == toplevel.id,
+                area-height: (self.fill ? root.fill-bottom : root.area-bottom) - self.area-y,
+            };
             full-height: root.height - self.area-y;
-            typed-into: keyboard.shown && keyboard.toplevel == toplevel.id;
             keyboard-put-away: keyboard.put-away-by-user;
             window-pressed-last: keyboard.window-pressed-last;
             make-room => {
                 keyboard.make-room();
             }
-            typed-by-keys: keyboard.by-keys-only && keyboard.toplevel == toplevel.id;
             screen-width: root.width;
             screen-height: root.height;
             keys-left: keyboard.available && !keyboard.shown ? 24px : root.touch-keys-x;

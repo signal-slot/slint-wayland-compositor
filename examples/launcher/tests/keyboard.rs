@@ -1870,7 +1870,8 @@ fn popup_that_leaves_the_screen_does_not_end_a_press() {
             fixture.leave_field();
         }
         fixture.wait(A_WHILE);
-        assert_ne!(fixture.place(1), place, "the window did not move, {case}");
+        // The one with the finger on it waits until that is lifted.
+        assert_eq!(fixture.place(1) != place, other_window, "{:?}, {case}", fixture.place(1));
         assert_eq!(of_the_pointer(fixture.take()), [PointerButton(true)], "with the finger down, {case}");
 
         // The popup of a window that is not active is not the compositor's to close.
@@ -1881,8 +1882,33 @@ fn popup_that_leaves_the_screen_does_not_end_a_press() {
         assert_eq!(calls.ends_with(&closed), !other_window, "{calls:?}, {case}");
         // The pointer leaves the client once no second tap can follow.
         fixture.wait(A_WHILE);
+        assert_ne!(fixture.place(1), place, "the window did not move, {case}");
         assert_eq!(of_the_pointer(fixture.take()), [PointerLeft], "{case}");
     }
+}
+
+/// The window with the finger closes. A menu of another one that has left the screen does not wait for that finger.
+fn menu_does_not_wait_for_a_finger_on_a_window_that_closed() {
+    let fixture = called_up(true);
+    let (x, y) = fixture.place(1);
+    fixture.touch(0, TouchPhase::Started, LogicalPosition::new(x + 200.0, y + 80.0));
+    fixture.toplevels.remove(1);
+    fixture.go_to(2, None);
+    fixture.wait(A_WHILE);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    fixture.move_cursor(20.0);
+    fixture.enter_field(2, "normal");
+    fixture.wait(A_WHILE);
+    let popup = WaylandView { y: -20.0, width: 200.0, height: 60.0, popup: true, ..Default::default() };
+    fixture.views(2).as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().push(popup);
+    fixture.wait(A_WHILE);
+    fixture.take();
+    let place = fixture.place(2);
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    assert_ne!(fixture.place(2), place, "the window did not move");
+    assert_eq!(of_the_pointer(fixture.take()).last(), Some(&PointerButton(false)), "the menu is still open");
 }
 
 /// The keyboard is put away while the last tap was one that opened a menu, and the window goes back to the bottom.
@@ -3508,7 +3534,7 @@ fn drags_do_not_go_through_the_keyboard() {
         assert_eq!(drag_to(moved(button, x, y)), [], "beside the button");
     }
 
-    // The keyboard comes to where the pointer is.
+    // The keyboard does not come to where the pointer is.
     drag_to(key);
     fixture.compositor().set_drag_active(false);
     fixture.tap("Keyboard");
@@ -3518,8 +3544,419 @@ fn drags_do_not_go_through_the_keyboard() {
     fixture.leave_field();
     fixture.enter_field(1, "normal");
     fixture.wait(A_WHILE);
+    assert!(!fixture.shown());
+    assert_eq!(fixture.take(), []);
+}
+
+/// What is dragged rests on a tab, and the window that opens has a text field in use: its keyboard would cover
+/// the place to drop on.
+fn keyboard_waits_for_the_end_of_a_drag() {
+    for fill in [false, true] {
+        for purpose in ["normal", "terminal"] {
+            let fixture = in_mode(fill);
+            fixture.compositor().set_drag_active(true);
+            fixture.go_to(2, Some(purpose));
+            fixture.wait(2 * A_WHILE);
+            assert!(!fixture.shown(), "during the drag, full screen: {fill}");
+            fixture.compositor().set_drag_active(false);
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "not after the drag, full screen: {fill}");
+
+            // One that is there when a drag begins stays, also for another window with a text field.
+            fixture.compositor().set_drag_active(true);
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "goes with a drag, full screen: {fill}");
+            fixture.go_to(1, Some(purpose));
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "goes with a drag to another window, full screen: {fill}");
+            fixture.compositor().set_drag_active(false);
+
+            // The button brings none during a drag either, but it is not forgotten.
+            fixture.tap("Hide");
+            fixture.compositor().set_drag_active(true);
+            fixture.tap("Keyboard");
+            fixture.wait(A_WHILE);
+            assert!(!fixture.shown(), "called up during the drag, full screen: {fill}");
+            fixture.compositor().set_drag_active(false);
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "called up in vain, full screen: {fill}");
+
+            // Nobody wants it anymore by the end.
+            fixture.leave_field();
+            fixture.wait(A_WHILE);
+            fixture.compositor().set_drag_active(true);
+            fixture.enter_field(1, purpose);
+            fixture.wait(A_WHILE);
+            fixture.leave_field();
+            fixture.compositor().set_drag_active(false);
+            fixture.wait(A_WHILE);
+            assert!(!fixture.shown(), "for no text field, full screen: {fill}");
+        }
+    }
+}
+
+/// Puts a finger on the first window, this far below its top.
+fn finger_on_window(fixture: &Fixture, y: f32) {
+    let (left, top) = fixture.place(1);
+    let position = LogicalPosition::new(left + 30.0, top + y);
+    fixture.fingers.borrow_mut().insert(0, position);
+    fixture.take();
+    fixture.touch(0, TouchPhase::Started, position);
+    assert_eq!(of_the_pointer(fixture.take()), [PointerButton(true)], "the finger is not on the window");
+}
+
+/// A window that moved under the finger would have the selection run on. The text cursor goes with the finger.
+fn window_stays_under_a_finger_that_selects_text() {
+    for fill in [false, true] {
+        for purpose in ["normal", "terminal"] {
+            let case = format!("{purpose}, full screen: {fill}");
+            let fixture = in_mode(fill);
+            let place = fixture.place(1);
+            // The press makes the keyboard come. Later it is there already, and the cursor was elsewhere.
+            for shown in [false, true] {
+                fixture.wait(A_WHILE);
+                let place = if shown { fixture.place(1) } else { place };
+                assert_eq!(fixture.shown(), shown);
+                let on_screen = if shown { HIGH } else { LOW };
+                finger_on_window(&fixture, on_screen);
+                fixture.move_cursor(on_screen);
+                fixture.enter_field(1, purpose);
+                fixture.wait(A_WHILE);
+                assert!(fixture.shown(), "no keyboard, {case}");
+                assert_eq!(fixture.place(1), place, "moved for the keyboard, {case}");
+                for line in 1..4 {
+                    fixture.slide(0, 5.0, 16.0);
+                    fixture.move_cursor(if shown { LOW } else { on_screen } + 10.0 * line as f32);
+                    fixture.wait(A_WHILE);
+                    assert_eq!(fixture.place(1), place, "moved with the finger, {case}");
+                }
+                assert_eq!(fixture.size_asked_for(1), None, "another size under the finger, {case}");
+                fixture.up(0);
+                fixture.wait(A_WHILE);
+                assert_ne!(fixture.place(1), place, "stays behind the keyboard, {case}");
+                assert_in_sight(&fixture, LOW + 30.0, &case);
+                fixture.move_cursor(HIGH);
+                fixture.wait(A_WHILE);
+            }
+        }
+    }
+}
+
+/// On a low screen the window with a terminal gets the place of the tabs as well.
+fn tabs_stay_while_a_finger_is_on_the_window() {
+    let (fixture, place) = window_to_move_up(true);
+    let tabs = |fixture: &Fixture| fixture.item(AccessibleRole::Button, "Close").is_some();
+    assert!(tabs(&fixture), "no tabs");
+    finger_on_window(&fixture, 100.0);
+    fixture.enter_field(1, "terminal");
+    fixture.wait(A_WHILE);
     assert!(fixture.shown());
-    assert!(fixture.take().contains(&PointerLeft));
+    assert_eq!(fixture.place(1), place);
+    assert!(tabs(&fixture), "a gap in the place of the tabs");
+    fixture.up(0);
+    fixture.wait(A_WHILE);
+    assert!(!tabs(&fixture));
+    assert!(fixture.place(1).1 < place.1, "not in the place of the tabs");
+}
+
+/// The text field goes while a finger is on its window, and with it the keyboard.
+fn window_stays_under_a_finger_when_the_keyboard_goes() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_tap(fill);
+        fixture.move_cursor(LOW);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        let lifted = fixture.place(1);
+        assert_ne!(lifted, place);
+        fixture.take();
+        finger_on_window(&fixture, LOW - 100.0);
+        fixture.leave_field();
+        fixture.wait(A_WHILE);
+        assert!(!fixture.shown());
+        assert_eq!(fixture.place(1), lifted, "moved under the finger, full screen: {fill}");
+        assert_eq!(fixture.size_asked_for(1), None);
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "not back, full screen: {fill}");
+    }
+}
+
+/// On a narrow screen a floating window moves to a side as well.
+fn window_stays_under_a_finger_on_a_narrow_screen() {
+    let (fixture, place) = narrow_screen(20.0);
+    finger_on_window(&fixture, 100.0);
+    enter_field_at(&fixture, 600.0);
+    assert!(fixture.shown());
+    assert_eq!(fixture.place(1), place, "moved under the finger");
+    fixture.up(0);
+    fixture.wait(A_WHILE);
+    assert_on_screen(&fixture, 600.0, "after the lift");
+    assert_ne!(fixture.place(1), place);
+}
+
+/// In full screen mode a window that is larger than the area shows another part for its cursor.
+fn part_of_a_window_stays_under_a_finger() {
+    let fixture = window_in_parts();
+    let place = fixture.place(1);
+    finger_on_window(&fixture, 100.0);
+    enter_field_in_part(&fixture, 500.0, 700.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), place, "another part under the finger");
+    fixture.up(0);
+    fixture.wait(A_WHILE);
+    assert_ne!(fixture.place(1), place, "the part with the cursor is not shown");
+}
+
+/// winit on X11 tells of a mouse at the same place before every movement of a finger.
+fn window_stays_under_a_finger_that_moves_a_mouse_along() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_tap(fill);
+        finger_on_window(&fixture, LOW);
+        fixture.move_cursor(LOW);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        for _ in 0..3 {
+            fixture.fingers.borrow_mut().get_mut(&0).unwrap().y += 16.0;
+            let position = fixture.fingers.borrow()[&0];
+            fixture.send(WindowEvent::PointerMoved { position });
+            fixture.slide(0, 0.0, 0.0);
+            assert_eq!(fixture.place(1), place, "moved under the finger, full screen: {fill}");
+        }
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, "after the lift");
+    }
+}
+
+/// The cursor goes along with the finger to a line that the edge between two parts goes through, which is then
+/// shown whole.
+fn line_on_the_edge_of_a_part_waits_for_the_finger() {
+    let fixture = window_in_parts();
+    go_to_the_last_part(&fixture);
+    enter_field_in_part(&fixture, 700.0, 400.0);
+    fixture.wait(A_WHILE);
+    let (left, top) = fixture.place(1);
+    let position = LogicalPosition::new(left + 700.0, top + 300.0);
+    fixture.touch(0, TouchPhase::Started, position);
+    fixture.set_cursor(700.0, 266.0, 16.0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), (left, top), "moved under the finger");
+    fixture.touch(0, TouchPhase::Ended, position);
+    fixture.wait(A_WHILE);
+    assert_part_shown(&fixture, 700.0, 266.0);
+    assert_ne!(fixture.place(1), (left, top));
+}
+
+/// A long press opens a popup with a text field. It is moved into sight, and in full screen mode also to the right,
+/// but not under the finger.
+fn popup_with_a_text_field_waits_for_the_finger() {
+    for fill in [false, true] {
+        let (fixture, _) = window_to_move_up(fill);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        let place = fixture.place(1);
+        let keys = top_of_keys(&fixture) + 54.0;
+        let y = keys - place.1 - 40.0;
+        finger_on_window(&fixture, y - 40.0);
+        let popup = WaylandView { x: -50.0, y, width: 200.0, height: 100.0, popup: true, ..Default::default() };
+        fixture.views(1).as_any().downcast_ref::<VecModel<WaylandView>>().unwrap().push(popup);
+        fixture.change(1, |toplevel| {
+            (toplevel.input_x, toplevel.input_width) = (-50.0, SIZE.0 + 50.0);
+            toplevel.input_height = toplevel.input_height.max(y + 100.0);
+        });
+        fixture.set_cursor(-20.0, y + 50.0, 16.0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "moved under the finger, full screen: {fill}");
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        let (left, top) = fixture.place(1);
+        assert_eq!(left - place.0, if fill { 50.0 } else { 0.0 }, "sideways, full screen: {fill}");
+        assert!(top + y + 100.0 <= keys, "at {top}, the keyboard at {keys}, full screen: {fill}");
+    }
+}
+
+/// A press beside a menu closes it. The window that was moved up for the menu goes back, and one that was not
+/// asked to be lower because of it is asked now, but not under the finger.
+fn window_stays_under_a_finger_that_closes_a_menu() {
+    for fill in [false, true] {
+        let fixture = called_up(fill);
+        let place = fixture.place(1);
+        let y = top_of_keys(&fixture) - place.1 - 50.0;
+        fixture.tap("a");
+        open_popup_at(&fixture, y, 100.0);
+        fixture.wait(A_WHILE);
+        let lifted = fixture.place(1);
+        assert!(lifted.1 < place.1);
+        finger_on_window(&fixture, y - 60.0);
+        fixture.close_popup(1);
+        fixture.change(1, |toplevel| toplevel.input_height = SIZE.1);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), lifted, "moved under the finger, full screen: {fill}");
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(1), place, "not back, full screen: {fill}");
+    }
+
+    // The menu took the text field and with it the keyboard: a window that fills the area gets its height back.
+    let (fixture, _) = window_to_tap(true);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    fixture.open_popup(1);
+    fixture.leave_field();
+    fixture.wait(A_WHILE);
+    fixture.take();
+    finger_on_window(&fixture, 150.0);
+    fixture.close_popup(1);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.size_asked_for(1), None, "under the finger");
+    fixture.up(0);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.size_asked_for(1).map(|size| size.1), Some(SCREEN.1 - 52.0));
+
+    let fixture = Fixture::new();
+    fixture.open_popup(1);
+    fixture.tap("Keyboard");
+    fixture.wait(A_WHILE);
+    let ask = |expected| {
+        assert_eq!(fixture.size_asked_for(1), None, "with a menu");
+        finger_on_window(&fixture, 150.0);
+        fixture.close_popup(1);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.size_asked_for(1), None, "under the finger");
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.size_asked_for(1), Some(expected));
+    };
+    ask((SIZE.0, ABOVE_KEYS));
+    draw(&fixture, ABOVE_KEYS, 0.0);
+    fixture.open_popup(1);
+    fixture.tap("Hide");
+    fixture.wait(A_WHILE);
+    ask(SIZE);
+}
+
+/// A browser whose field is pressed for longer than the keyboard takes keeps its height all the same.
+fn field_without_a_cursor_that_is_pressed_for_long() {
+    for fill in [false, true] {
+        let (fixture, place) = window_to_tap(fill);
+        finger_on_window(&fixture, LOW);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(2 * A_WHILE);
+        assert!(fixture.shown());
+        assert_eq!(fixture.place(1), place);
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, "after the lift");
+        let height = fixture.size_asked_for(1).map(|size| size.1);
+        assert!(height.is_none_or(|height| fill && height == SCREEN.1 - 52.0), "made {height:?} high");
+    }
+}
+
+/// A window that its client has moved with the finger stays where that ends, whatever was to move it before.
+fn window_dragged_by_a_finger_stays_there() {
+    let (fixture, _) = window_to_tap(false);
+    fixture.move_cursor(HIGH);
+    fixture.enter_field(1, "normal");
+    fixture.wait(A_WHILE);
+    let place = fixture.place(1);
+    finger_on_window(&fixture, 10.0);
+    fixture.move_cursor(LOW);
+    fixture.change(1, |toplevel| toplevel.moving = true);
+    fixture.slide(0, 0.0, 40.0);
+    fixture.up(0);
+    fixture.change(1, |toplevel| toplevel.moving = false);
+    fixture.wait(A_WHILE);
+    assert_eq!(fixture.place(1), (place.0, place.1 + 40.0));
+    // Typing brings the text field back.
+    fixture.move_cursor(LOW + 16.0);
+    fixture.wait(A_WHILE);
+    assert_in_sight(&fixture, LOW + 16.0, "after typing");
+}
+
+/// However the touch ends, the window follows its text cursor afterwards.
+fn no_window_is_stuck_after_a_finger() {
+    use TouchPhase::*;
+    // What the fingers do after the first one is down, and where: on the window, on the other one or beside both.
+    let beside = LogicalPosition::new(5.0, 5.0);
+    type Step = (i32, TouchPhase, Option<LogicalPosition>);
+    let endings: [(&str, &[Step]); 11] = [
+        ("lifted", &[(0, Ended, None)]),
+        ("lifted beside the window", &[(0, Moved, Some(beside)), (0, Ended, Some(beside))]),
+        ("cancelled", &[(0, Cancelled, None)]),
+        ("second finger, first lifted first", &[(1, Started, None), (0, Ended, None), (1, Ended, None)]),
+        ("second finger, second lifted first", &[(1, Started, None), (1, Ended, None), (0, Ended, None)]),
+        ("second finger beside", &[(1, Started, Some(beside)), (0, Ended, None), (1, Ended, Some(beside))]),
+        ("second finger beside, lifted", &[(1, Started, Some(beside)), (1, Ended, Some(beside)), (0, Ended, None)]),
+        ("second finger, both cancelled", &[(1, Started, None), (0, Cancelled, None), (1, Cancelled, None)]),
+        ("second finger, cancelled first", &[(1, Started, None), (1, Cancelled, None), (0, Cancelled, None)]),
+        (
+            "gesture",
+            &[
+                (1, Started, Some(beside)),
+                (0, Moved, Some(LogicalPosition::new(600.0, 300.0))),
+                (0, Ended, None),
+                (1, Ended, Some(beside)),
+            ],
+        ),
+        (
+            "gesture, cancelled",
+            &[
+                (1, Started, Some(beside)),
+                (0, Moved, Some(LogicalPosition::new(600.0, 300.0))),
+                (0, Cancelled, None),
+                (1, Cancelled, None),
+            ],
+        ),
+    ];
+    for fill in [false, true] {
+        for (name, steps) in endings {
+            let case = format!("{name}, full screen: {fill}");
+            let (fixture, place) = window_to_tap(fill);
+            finger_on_window(&fixture, LOW - 100.0);
+            fixture.move_cursor(LOW);
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.place(1), place, "{case}");
+            let first = fixture.fingers.borrow()[&0];
+            for &(finger, phase, position) in steps {
+                let on_window = LogicalPosition::new(first.x + 60.0 * finger as f32, first.y);
+                fixture.touch(finger, phase, position.unwrap_or(on_window));
+            }
+            fixture.wait(A_WHILE);
+            assert_in_sight(&fixture, LOW, &case);
+            fixture.move_cursor(HIGH);
+            fixture.wait(A_WHILE);
+            assert_in_sight(&fixture, HIGH, &case);
+        }
+
+        // Its window is minimized with the finger on it, and comes back.
+        let case = format!("minimized, full screen: {fill}");
+        let (fixture, _) = window_to_tap(fill);
+        finger_on_window(&fixture, LOW - 100.0);
+        fixture.change(1, |toplevel| (toplevel.minimized, toplevel.activated) = (true, false));
+        fixture.go_to(2, None);
+        fixture.wait(A_WHILE);
+        fixture.up(0);
+        fixture.move_cursor(LOW);
+        fixture.go_to(1, Some("normal"));
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, &case);
+
+        // Its window closes, and the other one goes on.
+        let (fixture, _) = window_to_tap(fill);
+        let place = fixture.place(2);
+        finger_on_window(&fixture, LOW - 100.0);
+        fixture.toplevels.remove(1);
+        fixture.move_cursor(LOW);
+        fixture.go_to(2, Some("normal"));
+        fixture.wait(A_WHILE);
+        let moved = fixture.place(2);
+        assert!(fixture.shown() && moved != place, "closed, full screen: {fill}");
+        fixture.up(0);
+        fixture.wait(A_WHILE);
+        assert_eq!(fixture.place(2), moved, "closed, full screen: {fill}");
+    }
 }
 
 /// Ids count up with every window, so they get large. A length is an `f32`, which has no whole number
@@ -4749,6 +5186,23 @@ const TESTS: &[(&str, fn())] = &[
     ("terminal_shows_its_cursor", terminal_shows_its_cursor),
     ("terminal_shows_its_cursor_on_a_narrow_screen", terminal_shows_its_cursor_on_a_narrow_screen),
     ("menu_of_a_terminal_stays_where_it_is", menu_of_a_terminal_stays_where_it_is),
+    (
+        "menu_does_not_wait_for_a_finger_on_a_window_that_closed",
+        menu_does_not_wait_for_a_finger_on_a_window_that_closed,
+    ),
+    ("keyboard_waits_for_the_end_of_a_drag", keyboard_waits_for_the_end_of_a_drag),
+    ("window_stays_under_a_finger_that_selects_text", window_stays_under_a_finger_that_selects_text),
+    ("tabs_stay_while_a_finger_is_on_the_window", tabs_stay_while_a_finger_is_on_the_window),
+    ("window_stays_under_a_finger_when_the_keyboard_goes", window_stays_under_a_finger_when_the_keyboard_goes),
+    ("window_stays_under_a_finger_on_a_narrow_screen", window_stays_under_a_finger_on_a_narrow_screen),
+    ("part_of_a_window_stays_under_a_finger", part_of_a_window_stays_under_a_finger),
+    ("field_without_a_cursor_that_is_pressed_for_long", field_without_a_cursor_that_is_pressed_for_long),
+    ("window_stays_under_a_finger_that_moves_a_mouse_along", window_stays_under_a_finger_that_moves_a_mouse_along),
+    ("line_on_the_edge_of_a_part_waits_for_the_finger", line_on_the_edge_of_a_part_waits_for_the_finger),
+    ("popup_with_a_text_field_waits_for_the_finger", popup_with_a_text_field_waits_for_the_finger),
+    ("window_stays_under_a_finger_that_closes_a_menu", window_stays_under_a_finger_that_closes_a_menu),
+    ("window_dragged_by_a_finger_stays_there", window_dragged_by_a_finger_stays_there),
+    ("no_window_is_stuck_after_a_finger", no_window_is_stuck_after_a_finger),
     ("drags_do_not_go_through_the_keyboard", drags_do_not_go_through_the_keyboard),
     ("held_letters_have_variants", held_letters_have_variants),
     ("held_question_mark", held_question_mark),
