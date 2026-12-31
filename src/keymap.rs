@@ -261,6 +261,14 @@ impl Keymap {
         }))
     }
 
+    /// What a key types by itself at its level, in small letters: the name Slint gives the release
+    /// of a composed letter, after that of the key it was composed with.
+    pub fn typed_alone(&self, location: KeyLocation) -> Option<String> {
+        let syms = self.keymap.key_get_syms_by_level(location.keycode, location.layout, location.level);
+        let ch = char::from_u32(xkb::keysym_to_utf32(*syms.first()?)).filter(|ch| *ch != '\0')?;
+        Some(ch.to_lowercase().collect())
+    }
+
     /// Everything a dead key of the keymap and another key compose. xkbcommon does not tell what
     /// is in its table, so all pairs are tried.
     fn all_composed(&self) -> HashMap<char, [ComposingKey; 2]> {
