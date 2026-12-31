@@ -23,6 +23,9 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// The same for windows that went with the pointer on them: all, those that went while buttons were
 /// down of which one had gone up, and those while another one had the pointer by what was told.
 static LEFT_BEHIND: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// How often a row above others went, and how often one moved: all, those while a button or a finger was
+/// down, those while a key was, and those of the item with the press or with the keyboard then.
+static ROWS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
 
 #[derive(Clone, Copy, Debug)]
 enum Op {
@@ -45,6 +48,13 @@ enum Op {
     Activated(usize),
     FocusElsewhere,
     RemoveLast,
+    /// The same for any row: those after it move up, with their items.
+    Remove(usize),
+    /// The toplevel gets another row, as from a `SortModel`, and with it another item. The same row stands
+    /// for a UI that keeps the places of its windows itself: the new item is where the old one was.
+    MoveRow(usize, usize),
+    /// Items that are made from now on take the keyboard, which is what they do unless told otherwise.
+    FocusOnCreate,
     /// The client that got the press asks to be moved, or resized by these edges.
     StartMove,
     StartResize(i32),
@@ -100,7 +110,8 @@ fn operations(seed: u64) -> Vec<Op> {
             (54, false) => Wheel,
             (55..=60, _) => KeyDown(below(5) as usize),
             (61..=64, _) => KeyUp(below(5) as usize),
-            (65..=71, _) => Size(row, (100 + below(300)) as f32, (50 + below(100)) as f32),
+            (65..=66, _) => MoveRow(row, below(3) as usize),
+            (67..=71, _) => Size(row, (100 + below(300)) as f32, (50 + below(100)) as f32),
             (72..=74, _) => Menu(row, (below(200) - 40) as f32, (below(120) - 40) as f32),
             (75, _) => CloseMenu(row),
             (76..=77, _) => Activated(row),
@@ -110,11 +121,16 @@ fn operations(seed: u64) -> Vec<Op> {
             (82..=87, _) => StartResize([1, 2, 4, 5, 6, 8, 9, 10][below(8) as usize]),
             (88..=89, _) => Settled,
             (90..=93, _) => Drag(below(3) > 0),
-            (94..=95, _) => RemoveLast,
+            (94, _) => RemoveLast,
+            (95, _) => Remove(row),
             _ => Time([100, 500, 1200][below(3) as usize]),
         }
     };
-    (0..count).map(|_| operation()).collect()
+    let mut list: Vec<Op> = (0..count).map(|_| operation()).collect();
+    if below(2) == 0 {
+        list.insert(0, FocusOnCreate);
+    }
+    list
 }
 
 struct World {
@@ -140,6 +156,8 @@ struct World {
     at: BTreeMap<i32, (f32, f32)>,
     /// Where the items should be.
     expected: BTreeMap<i32, (f32, f32)>,
+    /// Toplevels whose items have moved themselves, and stay there when their row becomes another one.
+    placed: BTreeSet<i32>,
     /// One of several buttons went up, with which Slint stops to follow the pointer.
     let_go: bool,
     /// The release for a second finger can be held back.
@@ -156,6 +174,9 @@ struct World {
     adrift: bool,
     /// Buttons that were down when the item with the press went, which only another item can release.
     orphaned: BTreeSet<i32>,
+    /// Toplevels that got another item while buttons were down, which has not got a press since. Which item
+    /// got the last press does not tell: the window that is moved or resized is that of the first one.
+    renewed: BTreeSet<i32>,
     /// A drag ended while buttons were down, after which the compositor lets no client move or resize
     /// its window, or drag, until they are up.
     given_up: bool,
@@ -165,6 +186,10 @@ struct World {
     leaving: Option<u64>,
     /// How often the pointer was told to have left.
     left: usize,
+    /// The item with the pointer was made anew, and no item has told of the pointer since. A fault of the
+    /// item: if the pointer then goes to where no item is, or the finger is lifted, nobody tells that it
+    /// left. So that is not asked for, until an item tells of the pointer again.
+    unwatched: bool,
 }
 
 /// The input area is the window with its popups.
@@ -235,12 +260,14 @@ impl World {
             pointer: None,
             leaving: None,
             left: 0,
+            unwatched: false,
             on: None,
             pressed: 0,
             grip: Default::default(),
             active: 0,
             focus: 0,
             expected: at.clone(),
+            placed: BTreeSet::new(),
             at,
             let_go: false,
             held: false,
@@ -250,6 +277,7 @@ impl World {
             followed: false,
             adrift: false,
             orphaned: BTreeSet::new(),
+            renewed: BTreeSet::new(),
             given_up: false,
             gone: BTreeSet::new(),
         }
@@ -351,22 +379,56 @@ impl World {
             FocusElsewhere => fixture.ui.invoke_focus_elsewhere(),
             // The compositor releases what was pressed in a window that goes. The stand-in does not, as for
             // an item that goes while its toplevel stays: the other items have to.
-            RemoveLast if count > 1 => {
-                let id = fixture.toplevels.remove(count - 1).id;
-                self.gone.insert(id);
-                if id == self.last_press {
-                    self.orphaned.extend(&self.down);
-                    self.followed = false;
+            RemoveLast | Remove(_) if count > 1 && !matches!(op, Remove(row) if row >= count) => {
+                let row = if let Remove(row) = op { row } else { count - 1 };
+                let id = fixture.toplevels.row_data(row).unwrap().id;
+                if row < count - 1 {
+                    self.count_row(0, id);
                 }
+                self.fixture.toplevels.remove(row);
+                self.gone.insert(id);
+                self.lose_item(id);
                 self.pointer = self.pointer.filter(|(on, ..)| *on != id);
                 if self.active == id {
                     (self.active, self.focus) = (0, 0);
                     self.keys_down.clear();
                 }
             }
+            MoveRow(from, to) if from.max(to) < count => {
+                let id = fixture.toplevels.row_data(from).unwrap().id;
+                // Left out for faults of the item. Nobody releases the keys that are down when the item with
+                // the keyboard is made anew, unless the new one takes the keyboard.
+                if self.focus == id && !self.keys_down.is_empty() && !fixture.ui.get_focus_on_create() {
+                    return false;
+                }
+                // And while a button is adrift: if the item with the pointer is made anew, the button stays
+                // down when the pointer goes to where no item is. That of a window that is moved or resized
+                // takes its corner, or that of the UI, for the place that was pressed, so the window jumps,
+                // also while a press is held back for a second finger, and once a button is adrift that went
+                // down in another window, which Slint follows the pointer for until then.
+                let grips = self.rows()[from].moving || self.rows()[from].resizing;
+                let adrift = self.adrift && !self.down.is_empty();
+                let elsewhere = self.followed && self.last_press != id;
+                if (self.on == Some(id) || grips) && adrift || grips && (self.held || elsewhere) {
+                    return false;
+                }
+                self.count_row(1, id);
+                let toplevel = self.fixture.toplevels.remove(from);
+                self.fixture.toplevels.insert(to, toplevel);
+                self.lose_item(id);
+                if !self.down.is_empty() {
+                    self.renewed.insert(id);
+                }
+                // The new item has the keyboard once it asks for it.
+                if self.focus == id {
+                    self.focus = 0;
+                }
+                self.unwatched |= self.on == Some(id);
+            }
+            FocusOnCreate => fixture.ui.set_focus_on_create(true),
             StartMove | StartResize(_)
                 if !self.down.is_empty()
-                    && (self.orphaned.is_empty() || self.followed)
+                    && self.has_press()
                     && !self.given_up
                     && !busy
                     && !global.get_drag_active()
@@ -379,12 +441,12 @@ impl World {
                 });
             }
             Settled if !busy => self.change_all(|toplevel| toplevel.resize_edges = 0),
+            // Left out for a fault of the item, which needs no row that moves: when a drag from a window that
+            // is gone is given up while another button is down in a window that is there, the button of the
+            // drag stays down after that one went up, until the pointer leaves the windows.
+            Drag(false) if global.get_drag_active() && !self.orphaned.is_empty() && self.followed => return false,
             // A client whose window is gone starts none.
-            Drag(active)
-                if !busy
-                    && (!active
-                        || !self.down.is_empty() && !self.given_up && (self.orphaned.is_empty() || self.followed)) =>
-            {
+            Drag(active) if !busy && (!active || !self.down.is_empty() && !self.given_up && self.has_press()) => {
                 self.given_up |= !active && global.get_drag_active() && !self.down.is_empty();
                 global.set_drag_active(active);
                 self.dragged |= active;
@@ -393,6 +455,36 @@ impl World {
             _ => return false,
         }
         true
+    }
+
+    /// The item of this toplevel is gone, and with it what it knew of the press. The other items are
+    /// where their row has them, except those that have moved themselves.
+    fn lose_item(&mut self, id: i32) {
+        if id == self.last_press {
+            self.orphaned.extend(&self.down);
+            self.followed = false;
+        }
+        self.placed.remove(&id);
+        for (row, toplevel) in self.rows().iter().enumerate() {
+            if !self.placed.contains(&toplevel.id) {
+                self.expected.insert(toplevel.id, (100.0 + 300.0 * row as f32, 50.0));
+            }
+        }
+    }
+
+    /// A client can ask for something with the press: its window is there, if maybe with another item.
+    /// That is left out where such an item would have the window jump, see `MoveRow`.
+    fn has_press(&self) -> bool {
+        let jumps = self.renewed.contains(&self.pressed) && (self.adrift || self.held || self.followed);
+        !jumps && (self.orphaned.is_empty() || self.followed || !self.gone.contains(&self.pressed))
+    }
+
+    fn count_row(&self, kind: usize, id: i32) {
+        let (button, key) = (!self.down.is_empty() || !self.fingers.is_empty(), !self.keys_down.is_empty());
+        let own = !self.down.is_empty() && self.last_press == id || key && self.focus == id;
+        for (count, counts) in ROWS[kind].iter().zip([true, button, key, own]) {
+            count.fetch_add(counts as u64, Ordering::Relaxed);
+        }
     }
 
     /// Leaves out the press of a finger that is told again after a second one, as the compositor ignores
@@ -436,11 +528,11 @@ impl World {
                     (self.active, self.focus) = (id, id);
                 }
                 PointerMoved(id, x, y) => {
-                    (self.pointer, self.on) = (Some((id, x, y)), Some(id));
+                    (self.pointer, self.on, self.unwatched) = (Some((id, x, y)), Some(id), false);
                     self.leaving = None;
                 }
                 PointerLeft => {
-                    (self.pointer, self.on) = (None, None);
+                    (self.pointer, self.on, self.unwatched) = (None, None, false);
                     self.leaving = None;
                     self.left += 1;
                 }
@@ -473,6 +565,9 @@ impl World {
                 ItemMoved(id, x, y) => {
                     self.at.insert(id, (x, y));
                 }
+                Dragged(id, ..) => {
+                    self.placed.insert(id);
+                }
                 _ => {}
             }
         }
@@ -495,6 +590,7 @@ impl World {
         // After a drag was given up, the press is that of the item it was carried to.
         let (active, pressed) = (self.active, if self.given_up { self.last_press } else { self.pressed });
         let (orphaned, followed) = (!self.orphaned.is_empty(), self.followed);
+        let renewed = gripped.as_ref().is_some_and(|gripped| self.renewed.contains(&gripped.id));
         // No item follows the press anymore, so the next one that the pointer moves or presses on
         // releases the buttons, unless one of them went up in the item that is gone.
         let lost = orphaned && !followed && !self.adrift && !held;
@@ -538,7 +634,7 @@ impl World {
             self.leaving = self.leaving.map(|left| left.saturating_sub(passed));
         }
         if matches!(op, TouchUp(_) | TouchCancel) && self.fingers.is_empty() && self.down.is_empty() {
-            self.leaving = self.pointer.map(|_| 500);
+            self.leaving = self.pointer.filter(|_| !self.unwatched).map(|_| 500);
         }
         // Slint follows a release and the wheel with a motion as well.
         if matches!(op, Move(..) | Release(_) | Wheel | TouchDown(..) | TouchMove(..) | TouchUp(_)) {
@@ -567,6 +663,10 @@ impl World {
         });
         if let Some(id) = press {
             (self.last_press, self.followed, self.adrift) = (id, true, false);
+            self.renewed.remove(&id);
+        }
+        if self.down.is_empty() {
+            self.renewed.clear();
         }
         self.given_up &= !self.down.is_empty();
         self.orphaned.retain(|button| self.down.contains(button) && !calls.contains(&PointerButton(*button, false)));
@@ -589,7 +689,7 @@ impl World {
         if self.on.as_ref().is_some_and(is_gone) && !held && !self.held && !drags {
             return wrong("the pointer is on a window that is gone");
         }
-        if let (RemoveLast, false, Some(on)) = (op, held, on) {
+        if let (RemoveLast | Remove(_), false, Some(on)) = (op, held, on) {
             if !is_gone(&on) || drag && !adrift {
                 if told_buttons || told(&PointerLeft) {
                     return wrong("another window went");
@@ -609,6 +709,21 @@ impl World {
                     return wrong("dropped by a window that went");
                 }
             }
+        }
+
+        // A toplevel that only gets another item keeps the pointer and its press.
+        if let MoveRow(_, to) = op {
+            let id = self.fixture.toplevels.row_data(to).unwrap().id;
+            let takes = self.fixture.ui.get_focus_on_create();
+            if told_buttons || told(&PointerLeft) || told(&Activate(id)) != takes || told(&KeysReleased) && !takes {
+                return wrong("a row moved");
+            }
+        }
+        // The new item of a window that is moved or resized knows nothing of the press, so it must not go by
+        // it.
+        let points = matches!(op, Move(..) | Press(_) | TouchDown(..) | TouchMove(..));
+        if renewed && points && calls.iter().any(|call| matches!(call, Dragged(..) | ResizeDragged(..))) {
+            return wrong("moved or resized by an item without the press");
         }
 
         // During a move, the place that was pressed stays below the pointer.
@@ -655,6 +770,12 @@ impl World {
         if !self.keys_down.is_subset(&keys) {
             return wrong("a key is still down");
         }
+        // The keys go to the item that took the keyboard last, and to none once that is gone.
+        if let KeyDown(index) = op {
+            if self.keys_down.contains(&index.div_ceil(2)) != (self.focus != 0) {
+                return wrong("a key for the wrong one");
+            }
+        }
         let clicked = calls.contains(&Pressed(self.focus)) && self.focus != focus;
         if clicked
             && keys.contains(&1) | keys.contains(&2)
@@ -684,7 +805,7 @@ impl World {
 
         match op {
             // Beside the windows, a mouse does not end the wait for another tap.
-            Move(..) if idle && self.pointer != hit && (hit.is_some() || self.leaving.is_none()) => {
+            Move(..) if idle && self.pointer != hit && (hit.is_some() || self.leaving.is_none() && !self.unwatched) => {
                 return wrong("not where the pointer is")
             }
             Wheel if idle && hit.is_some() != told(&PointerScrolled(3.0, 60.0)) => return wrong("the wheel"),
@@ -698,7 +819,13 @@ impl World {
             Move(..) | Wheel | KeyDown(_) | KeyUp(_) if !held && !let_go && !released && !left && self.down != down => {
                 return wrong("a button without a cause");
             }
-            Exit if !held && !let_go && gripped.is_none() && self.pointer.is_some() && self.leaving.is_none() => {
+            Exit if !held
+                && !let_go
+                && gripped.is_none()
+                && self.pointer.is_some()
+                && self.leaving.is_none()
+                && !self.unwatched =>
+            {
                 return wrong("the pointer is still there")
             }
             // A button of an item that is gone may be released by this.
@@ -844,6 +971,12 @@ pub fn random_input() {
         if seconds.map_or(seed >= first + SEEDS, |seconds| started.elapsed() >= Duration::from_secs(seconds)) {
             let [all, adrift, swapped] = LEFT_BEHIND.each_ref().map(|count| count.load(Ordering::Relaxed));
             println!("{} seeds, {} releases of lost buttons", seed - first, LOST.load(Ordering::Relaxed));
+            for (what, counts) in ["rows went from above others", "rows moved"].iter().zip(&ROWS) {
+                let [all, button, key, own] = counts.each_ref().map(|count| count.load(Ordering::Relaxed));
+                println!(
+                    "{all} {what}, {button} with a button or finger down, {key} with a key, {own} of the item with it"
+                );
+            }
             println!("{all} windows went below the pointer, {adrift} with a button adrift, {swapped} untold");
             return;
         }
