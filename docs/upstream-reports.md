@@ -19,7 +19,7 @@ numbers in smithay are of 0.7.0 unless another is named.
 
 Entry 16, one of Slint, was added on 2026-12-30 as well, with the same Slint, rustc and Linux. For it
 "1.19.1" is still the newest release and "master" is `69d3b9a4a7` (2026-12-30). The board figures in
-it are from a session of that day and were not measured again.
+it are from two sessions, of 2026-12-30 and 2026-12-31, and each is marked in the entry.
 
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
