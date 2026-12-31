@@ -9,7 +9,8 @@
 # and without the bind-wayland-display feature, and their output is looked at.
 #
 # Fails when a test fails, when one says that it was skipped and when fewer tests run than are
-# expected, as after a renaming.
+# expected, as after a renaming. A test that imported its dmabufs and only left out a part that
+# this Mesa cannot answer prints "LEFT OUT" instead: such parts are listed at the end.
 #
 # Needs what building the library needs, Mesa's EGL and software rasterizer (Debian: libegl1
 # libegl-mesa0 libgl1-mesa-dri) and read and write access to /dev/udmabuf, which comes from the
@@ -45,6 +46,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+left_out=
 for features in "" bind-wayland-display; do
     with=${features:-no features}
     echo "Tests with real dmabufs, $with:"
@@ -67,6 +69,13 @@ for features in "" bind-wayland-display; do
     fi
     passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log")
     [ "${passed:-0}" -ge "$expected" ] || fail "${passed:-0} tests passed, expected $expected ($with)"
+    # The name of the test is at the start of what it printed.
+    left_out=$left_out$(awk -v with="$with" '
+        $1 == "test" && $3 == "..." { name = $2 }
+        (at = index($0, "LEFT OUT, ")) { printf "\\n  %s (%s): %s", name, with, substr($0, at + 10) }' "$log")
 done
 
 echo "Real dmabufs were imported, with and without bind-wayland-display."
+if [ -n "$left_out" ]; then
+    printf 'Left out, as this Mesa cannot tell:%b\n' "$left_out"
+fi
