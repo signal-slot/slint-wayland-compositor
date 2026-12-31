@@ -118,10 +118,10 @@ open. No wayland-rs issue or pull request was found (searched on 2026-12-28).
 **Hint for a fix.** Reading `SO_PEERCRED` with `libc` instead of rustix worked when an earlier task
 tried it.
 
-**This crate.** Worked around since commit `a90477c` (item `pid-namespace`): `pid_of_peer()` in
-`src/state.rs` reads `SO_PEERCRED` with `libc` when a client is added, and the crate does not call
-`get_credentials()`. A process id that is not known is zero. `tests/protocol/pid_namespace.rs` tests
-it; not run again for this file.
+**This crate.** Worked around since commit `a90477c`: `pid_of_peer()` in `src/state.rs` reads
+`SO_PEERCRED` with `libc` when a client is added, and the crate does not call `get_credentials()`. A
+process id that is not known is zero. `tests/protocol/pid_namespace.rs` tests it; not run again for this
+file.
 
 **Importance: high** for a compositor that asks for credentials, this crate no longer among them. One
 ordinary client ends the compositor and all its clients, if the compositor runs in a container or
@@ -183,9 +183,11 @@ not covered). It changes when `init` runs.
 
 **Known upstream?** No report or fix was found (searched on 2026-12-28).
 
-**This crate.** No workaround. Whether a `Compositor` call made from `init` (`ShellSurfaceItem` calls
-`activate()` there) can remove rows at once was not checked. Describing calls from callbacks is
-planned (item `docs-calls-back`).
+**This crate.** No workaround. A `Compositor` call made from `init` can remove rows at once. The
+rustdoc of `Compositor::bind()` (`src/lib.rs`) says not to call `bind()` from the `init` of an element
+made for a toplevel or a view, nor whatever else can take one away, like `set_shm_memory_limit()`,
+or, while a menu is open, `activate()` and `set_minimized()`, and to use a zero `slint::Timer`
+instead. `ShellSurfaceItem` itself calls `activate()` from its `init` where `focus-on-create` is set.
 
 **Importance: medium to high.** It ends the application, and a compositor's UI changes windows from
 callbacks. A `changed` callback or a zero `slint::Timer` avoids it.
@@ -342,10 +344,10 @@ when it is empty, and clear it on `Exit`.
 [#15630](https://github.com/slint-ui/slint/pull/15630) fixed this only where the winit backend forwards
 events for popups.
 
-**This crate.** Worked around since commit `b5eca6f` (item `chord-button`): the items share which
-buttons are down (`ButtonsDown`), a release that lands on another `ShellSurfaceItem` is passed on, and
-the buttons that are still down are released when the pointer leaves for a place without an item.
-From reading; not run again for this file.
+**This crate.** Worked around since commit `b5eca6f`: the items share which buttons are down
+(`ButtonsDown`), a release that lands on another `ShellSurfaceItem` is passed on, and the buttons that
+are still down are released when the pointer leaves for a place without an item. From reading; not run
+again for this file.
 
 **Importance: medium.** A client keeps a button down, for example goes on selecting text.
 
@@ -471,8 +473,7 @@ the name `livelib` (tried by an earlier task with this crate, not run again).
 [#14812](https://github.com/slint-ui/slint/issues/14812), open, is about another one of live preview
 with libraries: globals that are exported again are missing and the build fails.
 
-**This crate.** Nothing yet; `README.md` is to show the build script lines (item `docs-app-guides`),
-with `DEP_WAYLAND_COMPOSITOR_SLINT_LIBRARY_SOURCE` and `wayland_compositor`.
+**This crate.** Nothing.
 
 **Importance: medium.** Every user of the crate who turns on live preview hits it. Releases are not
 affected.
@@ -626,9 +627,9 @@ run).
 [wayland-rs#994](https://github.com/Smithay/wayland-rs/issues/994), a client that floods requests, is a
 different fault.
 
-**This crate.** It cannot fix this. An earlier task looked at what else makes leaving slow (item
-`leave-cost`) and found most of it in smithay and in this crate, not in wayland-backend. The part for
-surfaces in smithay is entry 15, which has what the crate does about it (item `surface-lists`).
+**This crate.** It cannot fix this. An earlier task looked at what else makes leaving slow and found
+most of it in smithay and in this crate, not in wayland-backend. The part for surfaces in smithay is
+entry 15, which has what the crate does about it.
 
 **Importance: low to medium.** It takes a hostile client, and it delays the others without ending
 anything.
@@ -757,7 +758,6 @@ fn main() {
 **This crate.** The compositor is where a closure could change the model: from a closure,
 `Compositor::activate()` or `set_minimized()` can lead to (a), seen by an earlier task with this crate.
 With `SortModel` over the toplevels, a window that moves gets a new item and loses its position (c).
-Telling users is planned (item `docs-app-guides`).
 
 **Importance: low.**
 
@@ -1019,8 +1019,9 @@ the action: a role missing from it.
 
 **This crate.** Its API cannot prevent this. In `examples/launcher`, focusing the "Keyboard" button
 this way took the keys from the client until it was clicked again (seen by an earlier task at commit
-`cecc425`, not run again). Giving more controls of the examples a role, as is planned (item
-`item-accessible`), would give them this too.
+`cecc425`, not run again). Other controls of the examples have the role `button` as well (in
+`examples/minimal/ui/` and `examples/launcher/ui/`) and take no keyboard focus, so from reading, Focus
+on them does the same; not run.
 
 **Importance: medium.** Only for users of screen readers and other accessibility tools, who then type
 into nothing or into the wrong place.
@@ -1506,7 +1507,7 @@ Its output with smithay 0.7.0, first as it is and then with `--features system`:
 With `master`, best of 5: 9.3, 14 and 25 ms, and with `system` 155 and 451 ms and 1.2 s.
 
 **Measured with a compositor made with this crate**, not with the program above, by an earlier task
-(item `leave-cost`) at commit `3667c2a`, release build, virtual machine with 8 cores, not run again.
+at commit `3667c2a`, release build, virtual machine with 8 cores, not run again.
 The figures are the longest gap in the event loop when a client with 4000 plain surfaces closes its
 connection. By itself: about 26 ms with wayland-backend's own implementation and 104 ms with
 libwayland-server. In a separate series with 0, 1 and 3 other clients holding 4000 surfaces each:
@@ -1526,15 +1527,15 @@ no toplevels or popups.
 **Known upstream?** No report found in smithay's issues and pull requests (searched by keywords on
 2026-12-30).
 
-**This crate.** Worked around in part since commit `2119b93` (item `surface-lists`): the surfaces are
-spread over 64 `CompositorState`, so over 64 of these lists. `State::use_list_of()` in `src/state.rs`,
-called from `src/requests.rs`, picks one by the protocol id of the surface right before smithay makes
-or destroys it. The comment on `MAX_LISTED_OBJECTS` in `src/limits.rs`, which limits a client to 4096
-surfaces and some other objects together, has its figures (release build, virtual machine): with three
-other clients, 4000 surfaces take 10 ms with wayland-backend's own implementation and 27 ms with
-libwayland-server, where one list took 1.1 s with the latter. A client that makes 63 other objects
-between any two surfaces has them all in one list, and then 4000 take 62 and 265 ms by themselves.
-Nothing is done about the lists of toplevels and popups.
+**This crate.** Worked around in part since commit `2119b93`: the surfaces are spread over 64
+`CompositorState`, so over 64 of these lists. `State::use_list_of()` in `src/state.rs`, called from
+`src/requests.rs`, picks one by the protocol id of the surface right before smithay makes or destroys
+it. The comment on `MAX_LISTED_OBJECTS` in `src/limits.rs`, which limits a client to 4096 surfaces and
+some other objects together, has its figures (release build, virtual machine): with three other clients,
+4000 surfaces take 10 ms with wayland-backend's own implementation and 27 ms with libwayland-server,
+where one list took 1.1 s with the latter. A client that makes 63 other objects between any two surfaces
+has them all in one list, and then 4000 take 62 and 265 ms by themselves. Nothing is done about the
+lists of toplevels and popups.
 
 **Importance: low to medium.** It takes thousands of surfaces to notice, and it delays the other
 clients without ending anything. With the workaround, mostly a client that spaces its ids on purpose
