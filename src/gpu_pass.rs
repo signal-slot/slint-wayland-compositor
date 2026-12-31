@@ -1117,6 +1117,7 @@ fn read_log(get: impl FnOnce(i32, *mut i32, *mut gl::types::GLchar)) -> String {
 pub mod tests {
     use smithay::backend::egl::ffi as egl_ffi;
     use smithay::backend::egl::ffi::egl;
+    use std::sync::OnceLock;
 
     use super::*;
 
@@ -1918,8 +1919,9 @@ pub mod tests {
         }
     }
 
-    fn check_nv12(picture: &Nv12Picture, part: Part, size: (u32, u32), tolerance: f64) {
+    fn check_nv12(picture: &Nv12Picture, part: Part, size: (u32, u32)) {
         let Some(context) = Context::new() else { return };
+        let tolerance = context.nv12_interpolated();
         let source = context.nv12_source(picture);
         let check = |color, (x, y), what: &str| assert_close(color, picture.color(x, y, part), tolerance, what);
         check_copies(&context, source.size, part, size, check, |pass, corners, size| {
@@ -1929,7 +1931,39 @@ pub mod tests {
 
     /// Mesa's software rasterizer rounds what it interpolates to whole steps, so Y, Cb and Cr can
     /// be off by one each. The conversion makes at most 1.2 and 2.1 of that, and rounds again.
-    pub const NV12_INTERPOLATED: f64 = 3.8;
+    const NV12_ROUNDED: f64 = 3.8;
+
+    /// On a CPU without SSSE3 that rasterizer cuts off instead, once from one pixel
+    /// to the next and once from one row to the next. Y, Cb and Cr can then be off by two each. The
+    /// conversion makes at most 2.4 and 4.2 of that, and rounds once.
+    const NV12_CUT_OFF: f64 = 7.1;
+
+    impl Context {
+        /// How far the colours of an interpolated NV12 picture may be off with this renderer.
+        pub fn nv12_interpolated(&self) -> f64 {
+            static TOLERANCE: OnceLock<f64> = OnceLock::new();
+            *TOLERANCE.get_or_init(|| if self.cuts_off_interpolation() { NV12_CUT_OFF } else { NV12_ROUNDED })
+        }
+
+        /// Draws a point a quarter of the way from a Y of 100 to one of 103, which is 100.75. A
+        /// renderer that rounds, or interpolates more finely, shows the grey of 101 or 100.75,
+        /// which is 99. One that cuts off shows that of 100, which is 98. The step is small, so that
+        /// a point that is slightly off does not matter.
+        fn cuts_off_interpolation(&self) -> bool {
+            let picture = Nv12Picture::new((2, 1), |x, _| 100 + 3 * x as u8, |_, _| [128, 128]);
+            let source = self.nv12_source(&picture);
+            // Of four pixels across two, the second is that point.
+            let corners = Part::whole((2, 1)).corners(|u, v| (u, v), (2, 1));
+            let grey = self.copy_nv12(&self.passes()[0], &source, &corners, (4, 1)).at(1, 0)[0];
+            for texture in [source.luma, source.chroma] {
+                // SAFETY: the context is current, and the texture is of this function.
+                unsafe { self.gl.DeleteTextures(1, &texture.get()) };
+            }
+            assert!(grey == 98 || grey == 99, "a grey of {grey} tells nothing about interpolation");
+            eprintln!("interpolation is {}", if grey == 98 { "cut off" } else { "rounded or finer" });
+            grey == 98
+        }
+    }
 
     /// What may be seen of the pixels around a part. The bounds are the centres of its outermost
     /// pixels, which `f32` cannot always hold, and V3D 4.2 cuts such a point down to a step of
@@ -1991,7 +2025,7 @@ pub mod tests {
     fn nv12_whole_picture_in_all_orientations() {
         for size in [(8, 6), (7, 5), (7, 6), (8, 5), (1, 1), (3, 1)] {
             let picture = Nv12Picture::pattern(size);
-            check_nv12(&picture, Part::whole(size), size, NV12_INTERPOLATED);
+            check_nv12(&picture, Part::whole(size), size);
         }
     }
 
@@ -2001,19 +2035,19 @@ pub mod tests {
         // Beginning and ending at even and at odd pixels, and up to the odd edge.
         for part in [Part::new(2.0, 2.0, 6.0, 4.0), Part::new(3.0, 1.0, 8.0, 4.0), Part::new(5.0, 3.0, 9.0, 7.0)] {
             let size = ((part.right - part.left) as u32, (part.bottom - part.top) as u32);
-            check_nv12(&picture, part, size, NV12_INTERPOLATED);
+            check_nv12(&picture, part, size);
         }
     }
 
     #[test]
     fn nv12_fractional_and_enlarged_in_all_orientations() {
         let picture = Nv12Picture::pattern((9, 7));
-        check_nv12(&picture, Part::new(1.25, 0.75, 6.5, 4.25), (6, 4), NV12_INTERPOLATED);
-        check_nv12(&picture, Part::new(1.25, 0.75, 6.5, 4.25), (21, 14), NV12_INTERPOLATED);
-        check_nv12(&picture, Part::new(3.0, 1.0, 7.0, 4.0), (16, 9), NV12_INTERPOLATED);
-        check_nv12(&picture, Part::whole((9, 7)), (25, 20), NV12_INTERPOLATED);
-        check_nv12(&picture, Part::whole((9, 7)), (5, 4), NV12_INTERPOLATED);
-        check_nv12(&picture, Part::new(4.25, 2.25, 4.5, 2.5), (1, 1), NV12_INTERPOLATED);
+        check_nv12(&picture, Part::new(1.25, 0.75, 6.5, 4.25), (6, 4));
+        check_nv12(&picture, Part::new(1.25, 0.75, 6.5, 4.25), (21, 14));
+        check_nv12(&picture, Part::new(3.0, 1.0, 7.0, 4.0), (16, 9));
+        check_nv12(&picture, Part::whole((9, 7)), (25, 20));
+        check_nv12(&picture, Part::whole((9, 7)), (5, 4));
+        check_nv12(&picture, Part::new(4.25, 2.25, 4.5, 2.5), (1, 1));
         // Nothing at all, at the far corner: the pixel that is closest.
         let ([y, ..], [cb, cr, ..]) = (picture.luma.at(8, 6), picture.chroma.at(4, 3));
         let expected = rgb([y, cb, cr].map(f64::from), picture.matrix);
@@ -2256,6 +2290,8 @@ pub mod tests {
     fn nv12_state_is_put_back() {
         let Some(context) = Context::new() else { return };
         let gl = &context.gl;
+        // Before the state is made unusual: finding it out draws.
+        let tolerance = context.nv12_interpolated();
         let picture = Nv12Picture::pattern((7, 5));
         let part = Part::whole((7, 5));
         let corners = part.corners(|u, v| (1.0 - v, u), (7, 5));
@@ -2314,7 +2350,7 @@ pub mod tests {
                 let copy = context.read(copy, (5, 7));
                 for (x, y) in (0..7).flat_map(|y| (0..5).map(move |x| (x, y))) {
                     let expected = picture.color(6.5 - f64::from(y), f64::from(x) + 0.5, part);
-                    assert_close(copy.at(x, y), expected, NV12_INTERPOLATED, &format!("pixel {x},{y}"));
+                    assert_close(copy.at(x, y), expected, tolerance, &format!("pixel {x},{y}"));
                 }
 
                 let before = state(&context);

@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 
 use super::*;
-use crate::gpu_pass::tests::{assert_close, Nv12Picture, Orientation, Part, NV12_INTERPOLATED, ORIENTATIONS};
+use crate::gpu_pass::tests::{assert_close, Nv12Picture, Orientation, Part, ORIENTATIONS};
 use crate::gpu_pass::Matrix;
 
 const SIZE: (u32, u32) = (WIDTH, HEIGHT);
@@ -93,12 +93,13 @@ impl Fixture {
     ) {
         let (_, image) = &self.state.images[&self.surface.id()];
         assert_eq!((image.size().width, image.size().height), size);
+        let tolerance = self.context.nv12_interpolated();
         let copy = self.context.read(self.copies()[0], size);
         let places = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
         for ((x, y), color) in places.zip(copy.pixels) {
             let fraction = |place: u32, length: u32| (f64::from(place) + 0.5) / f64::from(length);
             let (left, top) = part.point(orientation, fraction(x, size.0), fraction(y, size.1));
-            assert_close(color, picture.color(left, top, part), NV12_INTERPOLATED, &format!("pixel {x},{y}"));
+            assert_close(color, picture.color(left, top, part), tolerance, &format!("pixel {x},{y}"));
         }
     }
 
