@@ -73,6 +73,11 @@ include!(concat!(env!("OUT_DIR"), "/shell_surface_item.rs"));
 
 /// The seeds that run without settings.
 const DEFAULT_SEEDS: std::ops::Range<u64> = 0..450;
+/// Seeds that run after those, for a case none of them reaches: one of two buttons goes up while a
+/// window is moved, which follows the pointer once more and gets away from under it, so that its item
+/// lets go of the other button (`left` at `Event::Release` in `Fixture::follow()`). Without that in the
+/// model both break the rule "pointer". When the operations of a seed change, look for others that do.
+const MOVE_ENDS_EARLY_SEEDS: [u64; 2] = [1919, 3887];
 /// The operations of a sequence.
 const STEPS: usize = 300;
 /// How many failures of a search are made shorter, which takes longer than finding them.
@@ -1797,13 +1802,21 @@ fn main() {
 
     let replay = setting("REPLAY");
     let seconds = setting("SECONDS").filter(|_| replay.is_none());
-    let first = replay.or(setting("SEED")).unwrap_or(DEFAULT_SEEDS.start);
-    let seeds = if replay.is_some() { 1 } else { DEFAULT_SEEDS.end - DEFAULT_SEEDS.start };
+    let chosen = replay.or(setting("SEED"));
+    let first = chosen.unwrap_or(DEFAULT_SEEDS.start);
+    let last = match (replay, seconds) {
+        (Some(seed), _) => seed,
+        (None, Some(_)) => u64::MAX,
+        (None, None) => first.saturating_add(DEFAULT_SEEDS.end - DEFAULT_SEEDS.start - 1),
+    };
+    let more: &[u64] = if chosen.is_none() && seconds.is_none() { &MOVE_ENDS_EARLY_SEEDS } else { &[] };
     let began = Instant::now();
     let (mut count, mut steps) = (0, 0);
     let mut failed: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    while seconds.map_or(count < seeds, |seconds| began.elapsed() < Duration::from_secs(seconds)) {
-        let seed = first + count;
+    for seed in (first..=last).chain(more.iter().copied()) {
+        if seconds.is_some_and(|seconds| began.elapsed() >= Duration::from_secs(seconds)) {
+            break;
+        }
         count += 1;
         let (setup, ops) = write(seed);
         let Some((broken, begun)) = play(setup, &ops, replay.is_some()) else {
@@ -1820,7 +1833,9 @@ fn main() {
         failed.entry(broken.rule).or_default().push(seed);
     }
 
-    println!("random_input: {count} seeds from {first} on, {steps} operations, in {:?}", began.elapsed());
+    let and_more = if more.is_empty() { String::new() } else { format!(" and {more:?}") };
+    let took = began.elapsed();
+    println!("random_input: {count} seeds, from {first} on{and_more}, {steps} operations, in {took:?}");
     for (rule, seeds) in &failed {
         println!("{rule}: {} seeds, {:?}", seeds.len(), &seeds[..seeds.len().min(20)]);
     }
