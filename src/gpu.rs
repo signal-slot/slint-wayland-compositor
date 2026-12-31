@@ -2677,7 +2677,7 @@ mod offer_tests {
         if tells_what_is_external_only(importer) {
             return importer.nv12_support();
         }
-        eprintln!("SKIPPED, the formats of this driver were not looked at: EGL does not tell what is external only");
+        eprintln!("LEFT OUT, the formats of this driver were not looked at: EGL does not tell what is external only");
         let textures = plane_formats().into_iter().collect();
         Nv12Facts { textures: &textures, ..importer.nv12_facts() }.check()
     }
