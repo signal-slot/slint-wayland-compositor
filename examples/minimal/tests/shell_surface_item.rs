@@ -2106,6 +2106,87 @@ fn wheel_after_a_resize_with_two_buttons() {
     assert_eq!(fixture.take(), [PointerScrolled(0.0, 60.0), PointerMoved(1, 30.0, 40.0)]);
 }
 
+/// The second window is moved or resized with two buttons, of which the left one goes up over the first
+/// window.
+fn left_button_goes_up_over_the_first(moving: bool) -> Fixture {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.press(SECOND, 150.0, 80.0, PointerEventButton::Right);
+    fixture.press(SECOND, 150.0, 80.0, PointerEventButton::Left);
+    fixture.change(1, |toplevel| {
+        (toplevel.moving, toplevel.resizing) = (moving, !moving);
+        toplevel.resize_edges = if moving { 0 } else { 10 };
+    });
+    // Or the window would follow the pointer to there.
+    fixture.ui.set_move_enabled(false);
+    fixture.move_to(FIRST, 5.0, 6.0);
+    fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Left);
+    assert_eq!(fixture.take().last(), Some(&PointerMoved(1, 5.0, 6.0)));
+    fixture
+}
+
+/// The window that is resized goes, or is minimized, while the pointer is on another one: the compositor
+/// took no notice of that one during the resize, and has to be told again, or the wheel does nothing.
+fn window_that_is_resized_goes_beside_the_pointer() {
+    // The button that went up can go down again there.
+    for (again, minimized) in [(false, false), (true, false), (false, true)] {
+        let context = format!("again: {again}, minimized: {minimized}");
+        let fixture = left_button_goes_up_over_the_first(false);
+        if again {
+            fixture.press(FIRST, 5.0, 6.0, PointerEventButton::Left);
+        }
+        fixture.take();
+        if minimized {
+            fixture.change(1, |toplevel| (toplevel.resizing, toplevel.minimized) = (false, true));
+        } else {
+            fixture.toplevels.remove(1);
+        }
+        assert_eq!(fixture.take(), [PointerMoved(1, 5.0, 6.0)], "{context}");
+        let position = LogicalPosition::new(FIRST.0 + 5.0, FIRST.1 + 6.0);
+        fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+        assert_eq!(fixture.take()[0], PointerScrolled(0.0, 60.0), "{context}");
+    }
+}
+
+/// The pointer goes back to the window that is moved from another one, which had it: that one is left,
+/// as the compositor is told of no pointer on a window that is moved. The wheel and another button would
+/// be for the other one.
+fn pointer_goes_back_to_a_window_that_is_moved() {
+    let fixture = left_button_goes_up_over_the_first(true);
+    fixture.move_to(SECOND, 150.0, 80.0);
+    assert_eq!(fixture.take(), [PointerLeft, Dragged(2, 0.0, 0.0)]);
+    fixture.move_to(SECOND, 151.0, 80.0);
+    assert_eq!(fixture.take(), [Dragged(2, 1.0, 0.0)], "left once");
+
+    // Without a motion before the press.
+    let fixture = left_button_goes_up_over_the_first(true);
+    fixture.press(SECOND, 150.0, 80.0, PointerEventButton::Left);
+    let calls = fixture.take();
+    let place = |call| calls.iter().position(|other| *other == call);
+    assert!(place(PointerLeft).is_some_and(|left| Some(left) < place(PointerButton(LEFT, true))), "{calls:?}");
+}
+
+/// A window that is moved, and has become smaller than where it was taken by, comes under a pointer that
+/// rests. Slint follows the wheel with a motion, with which the window is away again: the pointer comes
+/// and goes within one event, and the button that is left goes up.
+fn smaller_window_follows_away_from_the_wheel() {
+    let fixture = left_button_goes_up_over_the_first(true);
+    fixture.ui.set_move_enabled(true);
+    fixture.change(1, |toplevel| {
+        (toplevel.width, toplevel.height) = (100.0, 60.0);
+        (toplevel.input_width, toplevel.input_height) = (100.0, 60.0);
+    });
+    // The pointer is 50, 6 from the corner of the second window then, and beside the first one.
+    fixture.ui.set_desk_x(-345.0);
+    fixture.take();
+    let position = LogicalPosition::new(FIRST.0 + 5.0, FIRST.1 + 6.0);
+    fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
+    let calls = fixture.take();
+    assert!(calls.contains(&Dragged(2, -100.0, -74.0)), "{calls:?}");
+    assert_eq!(buttons(calls.clone()), [PointerButton(RIGHT, false)], "{calls:?}");
+    let left = calls.iter().rposition(|call| *call == PointerLeft);
+    assert!(left > calls.iter().position(|call| *call == PointerButton(RIGHT, false)), "{calls:?}");
+}
+
 /// Two fingers on the window move together, which is no gesture to Slint, and the second lifts: the
 /// first has been down all the time, however far it is by now.
 fn two_fingers_move_together() {
@@ -2770,6 +2851,9 @@ const TESTS: &[(&str, fn())] = &[
     ("tap_after_more_fingers_during_a_held_press", tap_after_more_fingers_during_a_held_press),
     ("held_press_ends_elsewhere_beside_a_menu", held_press_ends_elsewhere_beside_a_menu),
     ("wheel_after_a_resize_with_two_buttons", wheel_after_a_resize_with_two_buttons),
+    ("window_that_is_resized_goes_beside_the_pointer", window_that_is_resized_goes_beside_the_pointer),
+    ("pointer_goes_back_to_a_window_that_is_moved", pointer_goes_back_to_a_window_that_is_moved),
+    ("smaller_window_follows_away_from_the_wheel", smaller_window_follows_away_from_the_wheel),
     ("two_fingers_move_together", two_fingers_move_together),
     ("pinch_with_a_finger_beside_the_window", pinch_with_a_finger_beside_the_window),
     ("gesture_ends_without_a_motion", gesture_ends_without_a_motion),
