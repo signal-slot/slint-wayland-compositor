@@ -1993,22 +1993,33 @@ impl State {
 
     /// Where the item of a toplevel takes the pointer, relative to the window geometry: one rectangle
     /// around the window geometry, the popups, the subsurfaces and what the input region of the main
-    /// surface adds, within the surface. Clients that decorate themselves have the edges to resize the
-    /// window by outside of the geometry: in the shadow, like those of GTK, or in subsurfaces around
-    /// the window, like foot. What is subtracted from a region is not looked at, and neither are gaps:
-    /// where the client takes no input within the rectangle, a press still goes to this toplevel and
-    /// not to a window behind it.
+    /// surface adds, within the surface, or all of that surface if it has no input region. Clients
+    /// that decorate themselves have the edges to resize the window by outside of the geometry: in the
+    /// shadow, like those of GTK, or in subsurfaces around the window, like foot. What is subtracted
+    /// from a region is not looked at, and neither are gaps: where the client takes no input within
+    /// the rectangle, a press still goes to this toplevel and not to a window behind it.
     fn input_area(&self, entry: &ToplevelEntry) -> Rectangle<i32, Logical> {
         let surface = entry.surface();
         let geometry = entry.window.geometry();
         let mut input = Rectangle::from_size(geometry.size);
+        let is_shown = |s: &WlSurface| self.images.contains_key(&s.id());
         with_states(surface, |states| {
             let renderer = states.data_map.get::<RendererSurfaceStateUserData>();
             let size = renderer.and_then(|data| data.lock().unwrap().surface_size());
             let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            // Without a region the whole surface takes input, shadows and all: the item then
-            // keeps to the window.
-            let (Some(size), Some(region)) = (size, &attributes.current().input_region) else { return };
+            let Some(size) = size else { return };
+            let Some(region) = &attributes.current().input_region else {
+                // Without a region the whole surface takes input, shadows and all. Avalonia has
+                // the edges to resize its windows by there and says nothing about it.
+                let mut whole = Rectangle::from_size(size);
+                whole.loc -= geometry.loc;
+                // Like for the pointer, what is not shown takes nothing: the size of a refused
+                // buffer can be anything.
+                if let Some(whole) = within_limits(whole).filter(|_| is_shown(surface)) {
+                    input = input.merge(whole);
+                }
+                return;
+            };
             for (kind, area) in &region.rects {
                 let added = area.intersection(Rectangle::from_size(size)).filter(|area| !area.is_empty());
                 if let (RectangleKind::Add, Some(mut area)) = (kind, added) {
@@ -2017,7 +2028,6 @@ impl State {
                 }
             }
         });
-        let is_shown = |s: &WlSurface| self.images.contains_key(&s.id());
         add_subsurface_input(surface, Point::default() - geometry.loc, is_shown, &mut input);
         for (popup, location) in crate::popup_order::bottom_to_top(surface) {
             let popup_geometry = crate::popup_order::popup_geometry(&popup, |s, states| self.counts(s, states));
@@ -3046,8 +3056,7 @@ impl State {
     /// about is above one it did not. Otherwise it is the one that was activated last.
     ///
     /// A toplevel is where its window is, and where a popup or something else of it that takes the
-    /// pointer reaches out of that. The latter only within what its item covers, as without a drag:
-    /// a surface without an input region takes input in its shadow, too, but the item does not.
+    /// pointer reaches out of that. The latter only within what its item covers, as without a drag.
     fn toplevel_at(&self, x: f32, y: f32) -> Option<(u32, f32, f32)> {
         let recency = |id: u32| self.activation_order.iter().rposition(|other| *other == id);
         self.toplevels
@@ -4831,7 +4840,7 @@ fn add_subsurface_input(
             None => TraversalAction::SkipChildren,
         },
         |child, states, location| {
-            // The main surface is done by the caller, which keeps to the window without a region.
+            // The main surface is done by the caller.
             // What is not shown takes nothing, but what is in it may.
             if child == surface || !is_shown(child) {
                 return;

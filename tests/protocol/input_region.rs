@@ -69,16 +69,18 @@ pub fn resize_in_the_shadow() {
 pub fn area_without_a_region() {
     let fixture = Fixture::new();
     let (client, toplevel) = window_with_a_shadow(&fixture);
-    // The whole surface takes input then, but the item keeps to the window.
-    assert_eq!(input_area(&toplevel), (0.0, 0.0, 160.0, 60.0));
+    // The whole surface takes input then, its shadow included.
+    assert_eq!(input_area(&toplevel), (-20.0, -20.0, 200.0, 100.0));
+    fixture.compositor.pointer_motion(toplevel.id, -5.0, 30.0);
+    fixture.wait("the pointer", || client.log(|log| log.pointer == [PointerEvent::Enter(15.0, 50.0)]));
 
-    set_input_region(&client, &[[0, 0, 200, 100]], &[]);
-    wait_for_input_area(&fixture, (-20.0, -20.0, 200.0, 100.0));
+    set_input_region(&client, &[[20, 20, 160, 60]], &[]);
+    wait_for_input_area(&fixture, (0.0, 0.0, 160.0, 60.0));
     client.run(|state, _| {
         state.surface().set_input_region(None);
         state.surface().commit();
     });
-    wait_for_input_area(&fixture, (0.0, 0.0, 160.0, 60.0));
+    wait_for_input_area(&fixture, (-20.0, -20.0, 200.0, 100.0));
 
     // A region within the window does not make the area smaller.
     set_input_region(&client, &[[0, 0, 200, 100]], &[]);

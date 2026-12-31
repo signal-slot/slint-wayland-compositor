@@ -217,11 +217,29 @@ pub fn popup_that_reaches_out_of_its_window() {
     assert_eq!(scene.drag_ends(), ["performed", "finished"]);
 }
 
-/// What is behind the shadow of a window gets the drag, as it gets the pointer: the item keeps to
-/// the window if the client says nothing about its input.
+/// The shadow of a window gets the drag, as it gets the pointer, if the client says nothing about
+/// its input.
+pub fn shadow_without_an_input_region() {
+    let scene = Scene::new();
+    let behind = scene.window_behind(100.0);
+    // The shadow is what is left of the window now, from 280 to 300.
+    move_content(&scene);
+    scene.drag_to(290.0, 60.0);
+    assert_eq!(told(&scene.target), ["enter 10 60"]);
+    assert_eq!(told(&behind), [""; 0]);
+}
+
+/// What is behind the shadow of a window gets the drag, as it gets the pointer, if the client takes
+/// no input there.
 pub fn window_behind_a_shadow() {
     let scene = Scene::new();
     let behind = scene.window_behind(100.0);
+    scene.target.run(|state, qh| {
+        let region = state.compositor().create_region(qh, ());
+        region.add(20, 0, 180, 100);
+        state.surface().set_input_region(Some(&region));
+        region.destroy();
+    });
     // The shadow is what is left of the window now, from 280 to 300.
     move_content(&scene);
     scene.drag_to(290.0, 60.0);

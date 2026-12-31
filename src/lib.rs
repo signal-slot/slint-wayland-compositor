@@ -229,11 +229,11 @@ pub struct Toplevel {
     pub resize_edges: u32,
     /// Left edge of the area in which pointer events are of interest, relative to the
     /// toplevel, in logical pixels. It is one rectangle around the window, its popups, what
-    /// its subsurfaces take input in and, if the client set an input region, what that takes
-    /// in of the surface outside of the window: clients that decorate themselves have the
-    /// edges to resize the window by there, in a shadow or in subsurfaces around it. It takes
-    /// the pointer in all of it, also where the client does not, so a window behind does not
-    /// get it there.
+    /// its subsurfaces take input in and what the main surface takes outside of the window: what
+    /// its input region takes in there, or all of the surface if the client set none. Clients
+    /// that decorate themselves have the edges to resize the window by outside of it, in a
+    /// shadow or in subsurfaces around it. The item takes the pointer in all of it, also where the
+    /// client does not, so a window behind does not get it there.
     pub input_x: f32,
     /// Top edge of that area, relative to the toplevel, in logical pixels.
     pub input_y: f32,

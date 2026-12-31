@@ -466,8 +466,6 @@ impl Model {
         let trees = self.trees();
         for (surface, rect) in &trees[0] {
             match &self.surfaces[surface].region {
-                // The shadow of the window takes none unless the client says so.
-                None if *surface == 0 => {}
                 None => input = input.around(*rect),
                 Some(region) => {
                     let added = region.iter().filter(|(added, _)| *added);
