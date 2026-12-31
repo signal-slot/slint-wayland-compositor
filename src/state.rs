@@ -856,6 +856,9 @@ pub struct State {
     /// The toplevel the pointer was last reported to and where on it, until it leaves or is
     /// taken away for a move or resize.
     pointer_over: Option<(u32, f32, f32)>,
+    /// If the item with the pointer moves, that does not tell where on it the pointer is by then: the
+    /// UI said so with `pointer-is-finger`, for an item that is scaled or rotated or for a finger.
+    pub pointer_stays_on_item: bool,
     /// What the pointer was on after it moved last, and where that is, as smithay does not tell
     /// the latter: the surface that has the pointer, and the one that is given it when a drag
     /// ends without another motion. Only `pointer_on()` is to ask this.
@@ -1092,6 +1095,7 @@ impl State {
             told_drag_position: None,
             pointer_position: None,
             pointer_over: None,
+            pointer_stays_on_item: false,
             pointer_origins: [None, None],
             look_under_pointer: false,
             window_changed: false,
@@ -3216,9 +3220,11 @@ impl State {
         }
         let Some((id, mut x, mut y)) = self.pointer_over.or(self.kept_from_drag) else { return };
         // The item may have moved since the pointer was reported, which did not move. If the item
-        // did not either, rounding must not make another position of it.
+        // did not either, rounding must not make another position of it. Below a drag, `toplevel_at()`
+        // worked the place out from those of the items, so it changes with them in any case.
+        let item_tells = !self.pointer_stays_on_item || self.has_drag_grab();
         if let (Some((at_x, at_y)), Some((left, top))) = (self.pointer_position, self.item_positions.get(&id)) {
-            if (left + x, top + y) != (at_x, at_y) {
+            if item_tells && (left + x, top + y) != (at_x, at_y) {
                 (x, y) = (at_x - left, at_y - top);
             }
         }

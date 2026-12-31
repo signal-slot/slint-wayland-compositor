@@ -2274,7 +2274,14 @@ impl Compositor {
         let c = self.clone();
         global.on_resize(move |id, width, height| c.resize(id as u32, width, height));
         let (c, pointer, at_rest) = (self.clone(), nudge.clone(), resting.clone());
-        global.on_pointer_moved(move |id, x, y| at_rest.pointer_moved(&pointer, &c, id as u32, x, y));
+        let ui = component.as_weak();
+        global.on_pointer_moved(move |id, x, y| {
+            if let Some(ui) = ui.upgrade() {
+                let is_finger = ui.global::<ui::WaylandCompositor>().get_pointer_is_finger();
+                c.inner.core.borrow_mut().state.pointer_stays_on_item = is_finger;
+            }
+            at_rest.pointer_moved(&pointer, &c, id as u32, x, y)
+        });
         let c = self.clone();
         global.on_pointer_left(move || nudge.pointer_left(&c));
         let c = self.clone();
