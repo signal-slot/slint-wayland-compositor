@@ -8,9 +8,10 @@
 # cargo test prints a line with "SKIPPED" and counts them as passed, so they are run here with
 # and without the bind-wayland-display feature, and their output is looked at.
 #
-# Fails when a test fails, when one says that it was skipped and when fewer tests run than are
-# expected, as after a renaming. A test that imported its dmabufs and only left out a part that
-# this Mesa cannot answer prints "LEFT OUT" instead: such parts are listed at the end.
+# Fails when a test fails, when one says that it was skipped and when not as many tests are found
+# and pass as are expected, as after a renaming. A test that imported its dmabufs and only left
+# out a part that this Mesa cannot answer prints "LEFT OUT" instead: such parts are listed at the
+# end.
 #
 # Needs what building the library needs, Mesa's EGL and software rasterizer (Debian: libegl1
 # libegl-mesa0 libgl1-mesa-dri) and read and write access to /dev/udmabuf, which comes from the
@@ -19,9 +20,13 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-# The tests with real dmabufs have this in their names, and there are at least so many of them.
-filter=planes_of_a_dmabuf
-expected=2
+# The tests that import real dmabufs: those with planes_of_a_dmabuf in their names, and one that
+# tries NV12 with a buffer of our own on the way to what it is about. That one passes also where
+# nothing is imported, and does not say so. Other tests with _of_a_dmabuf in their names check
+# numbers or stand something else in the place of a dmabuf, and need no script.
+filters="planes_of_a_dmabuf nv12_is_not_offered_without_the_program"
+# How many tests that is, with and without bind-wayland-display. A new one has to be counted here.
+expected=5
 
 fail() {
     echo "error: $*" >&2
@@ -52,23 +57,24 @@ for features in "" bind-wayland-display; do
     echo "Tests with real dmabufs, $with:"
     set -- test --locked -p slint-wayland-compositor --lib ${features:+--features "$features"}
 
-    list=$(cargo "$@" -- --list "$filter") || fail "could not list the tests ($with)"
+    # $filters is split into one argument for each.
+    list=$(cargo "$@" -- --list $filters) || fail "could not list the tests ($with)"
     tests=$(printf '%s\n' "$list" | sed -n 's/: test$//p')
     found=$(printf '%s\n' "$tests" | grep -c . || true)
     printf '%s\n' "$tests" | sed 's/^/  /'
-    [ "$found" -ge "$expected" ] ||
-        fail "$found tests have $filter in their names, expected $expected ($with): was one renamed?"
+    [ "$found" -eq "$expected" ] ||
+        fail "$found tests match $filters, expected $expected ($with): was one renamed, added or removed?"
 
     # One after the other, so that what a test prints is next to its name.
     status=0
-    cargo "$@" -- --nocapture --test-threads=1 "$filter" >"$log" 2>&1 || status=$?
+    cargo "$@" -- --nocapture --test-threads=1 $filters >"$log" 2>&1 || status=$?
     cat "$log"
     [ "$status" = 0 ] || fail "the tests failed ($with)"
     if grep -q SKIPPED "$log"; then
         fail "a test was skipped ($with), see the line with SKIPPED above"
     fi
     passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log")
-    [ "${passed:-0}" -ge "$expected" ] || fail "${passed:-0} tests passed, expected $expected ($with)"
+    [ "${passed:-0}" -eq "$expected" ] || fail "${passed:-0} tests passed, expected $expected ($with)"
     # The name of the test is at the start of what it printed.
     left_out=$left_out$(awk -v with="$with" '
         $1 == "test" && $3 == "..." { name = $2 }
