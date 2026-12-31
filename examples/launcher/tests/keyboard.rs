@@ -757,6 +757,24 @@ fn tap_that_activates_a_window_does_not_stand_for_its_cursor() {
     assert_in_sight(&fixture, LOW, "after going back");
 }
 
+/// What was tapped says nothing about the text field that is back after another window was in use.
+fn window_left_after_a_tap_comes_back_with_the_cursor_in_sight() {
+    for fill in [false, true] {
+        let (fixture, _) = window_to_tap(fill);
+        fixture.move_cursor(LOW);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, "before the tap");
+        tap_at(&fixture, LOW - 300.0);
+        fixture.go_to(2, None);
+        fixture.wait(3 * A_MOMENT);
+        fixture.go_to(1, Some("normal"));
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown(), "no keyboard after going back, fill: {fill}");
+        assert_in_sight(&fixture, LOW, "after going back");
+    }
+}
+
 /// A tap that opens a menu, or a popup beside a text field, does not move the window under it. Nor does
 /// one in the popup once that is closed.
 fn tap_that_opens_a_popup_moves_no_window() {
@@ -5618,6 +5636,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "tap_that_activates_a_window_does_not_stand_for_its_cursor",
         tap_that_activates_a_window_does_not_stand_for_its_cursor,
+    ),
+    (
+        "window_left_after_a_tap_comes_back_with_the_cursor_in_sight",
+        window_left_after_a_tap_comes_back_with_the_cursor_in_sight,
     ),
     ("tap_that_opens_a_popup_moves_no_window", tap_that_opens_a_popup_moves_no_window),
     ("tap_in_a_menu_does_not_stand_for_the_cursor", tap_in_a_menu_does_not_stand_for_the_cursor),

@@ -474,6 +474,9 @@ component ClientWindow inherits Rectangle {
         if root.active {
             root.raise();
             Launcher.activated(toplevel.id);
+        } else {
+            // What was tapped says nothing about the text field in use when the window is back.
+            root.tapped = false;
         }
     }
     property <int> choices: Launcher.choices;
