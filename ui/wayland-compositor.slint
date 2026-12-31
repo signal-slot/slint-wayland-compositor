@@ -341,8 +341,19 @@ global Items {
     public function seek-pointer() {
         if self.pointer-on != 0 {
             self.sought = self.pointer-toplevel;
+            self.in-hand-sought = self.in-hand;
             self.asked += 1;
         }
+    }
+    // The toplevel that is moved or resized, until the last button goes up. The compositor takes no
+    // notice of the pointer on another one during a resize, nor of where it was when a move began. If
+    // this ends without a release, as when that toplevel goes, the item with the pointer tells it again.
+    in-out property <int> in-hand;
+    in-out property <int> in-hand-sought;
+    in-out property <int> told-again;
+    public function let-go() {
+        self.in-hand = 0;
+        self.told-again += 1;
     }
     property <int> toplevel-count: WaylandCompositor.toplevels.length;
     changed toplevel-count => {
@@ -500,6 +511,25 @@ export component ShellSurfaceItem {
         }
     }
 
+    // The item followed the pointer while Slint does not follow that for it. This can take the item from
+    // under the pointer, as when it became smaller, within the motion that brought the pointer: `has-hover`
+    // is then the same as before by the time Slint looks for changes.
+    property <bool> hover-in-doubt;
+    changed hover-in-doubt => {
+        if root.hover-in-doubt && !input.has-hover && Items.pointer-on == root.number && HeldPress.toplevel == 0 {
+            root.lose-pointer();
+        }
+        root.hover-in-doubt = false;
+    }
+    // The pointer is not on the item anymore, nor on another one.
+    function lose-pointer() {
+        Items.pointer-on = 0;
+        if ButtonsDown.adrift && HeldPress.toplevel == 0 {
+            root.release-all-buttons();
+        }
+        WaylandCompositor.pointer-left();
+    }
+
     // Where a step of one pixel to the right, and one down, leads in the window. That is another
     // one if something around the item has a transform-scale or a transform-rotation.
     origin := Rectangle { x: 0; y: 0; width: 0; height: 0; }
@@ -550,6 +580,23 @@ export component ShellSurfaceItem {
     // request of the client to move or resize the window is handled, and not move again.
     function has-come-from-press() -> bool {
         return root.press-goes-on && (root.pointer-in-window-x() != root.press-window-x || root.pointer-in-window-y() != root.press-window-y);
+    }
+    property <bool> in-hand: root.toplevel.moving || root.toplevel.resizing;
+    changed in-hand => {
+        if root.in-hand {
+            Items.in-hand = root.toplevel.id;
+        } else if Items.in-hand == root.toplevel.id {
+            Items.let-go();
+        }
+    }
+    property <int> told-again: Items.told-again;
+    changed told-again => {
+        if Items.pointer-on == root.number && !root.in-hand && !root.toplevel.minimized {
+            // The item can have moved since.
+            let x = root.pointer-in-window-x() - root.window-x;
+            let y = root.pointer-in-window-y() - root.window-y;
+            WaylandCompositor.pointer-moved(root.toplevel.id, root.in-item-x(x, y), root.in-item-y(x, y));
+        }
     }
     property <bool> moving: root.toplevel.moving;
     changed moving => {
@@ -828,6 +875,10 @@ export component ShellSurfaceItem {
         if down {
             WaylandCompositor.pointer-button(root.button-code(button), false);
         }
+        if !root.is-any-down() {
+            // The item under the pointer tells where that is with the release.
+            Items.in-hand = 0;
+        }
     }
 
     // Releases all buttons: what Slint cancelled, as it does not say which, or whose release would
@@ -868,6 +919,9 @@ export component ShellSurfaceItem {
         if Items.sought == root.toplevel.id {
             Items.sought = 0;
         }
+        if Items.in-hand-sought == root.toplevel.id {
+            Items.in-hand-sought = 0;
+        }
     }
     property <int> answered: Items.answered;
     changed answered => {
@@ -877,6 +931,12 @@ export component ShellSurfaceItem {
                 root.leave-gone-toplevel();
             }
             Items.sought = 0;
+        }
+        if root.answered == Items.asked && Items.in-hand-sought != 0 {
+            if Items.in-hand-sought == Items.in-hand {
+                Items.let-go();
+            }
+            Items.in-hand-sought = 0;
         }
     }
 
@@ -1095,6 +1155,9 @@ export component ShellSurfaceItem {
         if Items.sought == root.toplevel.id {
             Items.sought = 0;
         }
+        if Items.in-hand-sought == root.toplevel.id {
+            Items.in-hand-sought = 0;
+        }
         // The item that had the keyboard may be gone, and has not said so.
         if Items.activated == root.toplevel.id {
             Items.activated = 0;
@@ -1229,6 +1292,11 @@ export component ShellSurfaceItem {
             if event.kind != PointerEventKind.cancel {
                 // A release alone does not report where the pointer is.
                 if event.kind != PointerEventKind.up {
+                    // Another one had the pointer meanwhile, and nothing tells that it is on one that is
+                    // moved: the wheel and buttons would still be for the other.
+                    if root.toplevel.moving && Items.pointer-on != 0 && Items.pointer-toplevel != root.toplevel.id {
+                        WaylandCompositor.pointer-left();
+                    }
                     Items.pointer-on = root.number;
                     Items.pointer-toplevel = root.toplevel.id;
                 }
@@ -1252,6 +1320,7 @@ export component ShellSurfaceItem {
             if event.kind == PointerEventKind.move {
                 if root.toplevel.moving {
                     root.shift(root.pointer-x - root.press-x, root.pointer-y - root.press-y);
+                    root.hover-in-doubt = !root.followed;
                 } else if root.toplevel.resizing {
                     root.tell-resize();
                 } else {
@@ -1369,11 +1438,7 @@ export component ShellSurfaceItem {
             } else if tapped && Items.pointer-on == root.number && !ButtonsDown.adrift {
                 Items.leaving = root.number;
             } else if !self.has-hover && Items.pointer-on == root.number {
-                Items.pointer-on = 0;
-                if ButtonsDown.adrift && HeldPress.toplevel == 0 {
-                    root.release-all-buttons();
-                }
-                WaylandCompositor.pointer-left();
+                root.lose-pointer();
             }
         }
     }

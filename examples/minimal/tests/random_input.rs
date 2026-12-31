@@ -30,10 +30,6 @@
 //! - Of two buttons that are down, the one released last stays down if that happens beside all
 //!   items: Slint lets go of the item with the first release.
 //! - When the toplevel of a press goes, the compositor ends the press by itself.
-//! - When a toplevel goes that is resized, and one of two buttons went up over another one before, the
-//!   wheel is not for that one until the pointer moves: the compositor took no notice of the pointer
-//!   during the resize, and nothing tells it again (`World::untold`). For a move, only this model is
-//!   like that.
 //! - A mouse that moves or scrolls while a press is held back is ignored, as the item cannot tell it
 //!   from the end of a gesture of two fingers. The mouse here waits until the press is given up.
 //! - A modifier that is held while the keyboard moves on without a click is not told to the next
@@ -546,8 +542,6 @@ struct World {
 
     /// What the item told, last of each kind.
     pointer: Option<(i32, f32, f32)>,
-    /// The toplevel the pointer was reported to in vain, while another one was moved or resized.
-    untold: Option<i32>,
     /// The buttons that are down for the compositor, and those it released by itself, for which a
     /// release may still come.
     buttons: Vec<i32>,
@@ -728,13 +722,13 @@ impl World {
             Call::PointerButton(button, true) => self.button_pressed(button),
             Call::PointerButton(button, false) => self.button_released(button),
             Call::PointerScrolled(..) => match self.event {
-                // The compositor does nothing with the wheel while a window is moved or resized.
-                Some(Event::Wheel { .. }) if self.in_hand() => (),
+                // The compositor gives the wheel to nobody during a resize, and during a move only to
+                // another window, which must not have the pointer still.
+                Some(Event::Wheel { .. }) if self.in_hand() && self.pointer.is_none() => (),
                 Some(Event::Wheel { at, .. }) => {
                     let on = self.pointer.map(|(id, ..)| Target::Item(id));
                     let expected = self.grab.unwrap_or_else(|| self.item_at(at));
-                    let untold = on.is_none() && self.untold.map(Target::Item) == Some(expected);
-                    if !self.grab_cancelled && !untold && on != Some(expected) {
+                    if !self.grab_cancelled && on != Some(expected) {
                         self.broken("wheel", format!("scrolled with the pointer on {on:?}"));
                     }
                 }
@@ -761,17 +755,21 @@ impl World {
         self.windows.iter().any(|window| window.moving || window.resizing)
     }
 
+    /// The compositor takes no notice of the pointer during a resize, nor on a window that is moved.
+    fn ignores_pointer(&self, id: i32) -> bool {
+        self.windows.iter().any(|window| window.resizing || window.moving && window.id == id)
+    }
+
     fn pointer_moved(&mut self, id: i32, x: f32, y: f32) {
-        // The compositor takes no notice while a window is moved or resized.
-        if !self.in_hand() {
-            (self.pointer, self.untold) = (Some((id, x, y)), None);
-        } else if !self.window(id).is_some_and(|window| window.moving || window.resizing) {
-            self.untold = Some(id);
+        if !self.ignores_pointer(id) {
+            self.pointer = Some((id, x, y));
         }
         let at = match self.event {
             Some(
                 Event::Press { at, .. } | Event::Release { at, .. } | Event::Move { at } | Event::Wheel { at, .. },
             ) => Some(at),
+            // Where it is, told again as a resize or a move is over without a release.
+            None if self.hovered == Target::Item(id) => Some(self.last_at),
             _ => None,
         };
         if self.window(id).is_some() && at.is_some_and(|at| is_near(self.within(id, at), (x, y))) {
@@ -833,8 +831,6 @@ impl World {
         }
         self.buttons.retain(|down| *down != button);
         if self.buttons.is_empty() {
-            // From here on the item can tell where the pointer is, and has to.
-            self.untold = None;
             self.end_press();
         }
     }
@@ -958,7 +954,6 @@ impl Fixture {
             keyboard_of: 0,
             give_back: None,
             pointer: None,
-            untold: None,
             buttons: vec![],
             released_already: HashSet::new(),
             pressed: None,
@@ -1704,7 +1699,13 @@ impl World {
     }
 
     fn expect_pointer(&mut self, id: i32, at: (f32, f32)) {
-        if self.window(id).is_none() || self.in_hand() {
+        if self.window(id).is_none() {
+            return;
+        }
+        if self.ignores_pointer(id) {
+            if let Some((on, ..)) = self.pointer {
+                self.broken("pointer", format!("still on {on}, and is on {id}, which is moved or resized"));
+            }
             return;
         }
         let (x, y) = self.within(id, at);
