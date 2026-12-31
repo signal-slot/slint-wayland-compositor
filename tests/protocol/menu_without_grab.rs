@@ -98,6 +98,27 @@ pub fn is_left_by_a_press_on_nothing() {
     assert_eq!(entered(&client), 3, "the popup is gone");
 }
 
+/// After a move no surface has the pointer until it is reported again, but it still is on the window.
+pub fn is_not_left_by_a_press_after_a_move() {
+    let fixture = Fixture::new();
+    let (client, one) = window_with_keyboard(&fixture);
+    open_popup(&fixture, &client, "one", false);
+    fixture.compositor.pointer_motion(one.id, 10.0, 10.0);
+    fixture.compositor.pointer_button(BTN_LEFT, true);
+    fixture.settle();
+    client.run(|state, _| state.start_move(state.button_serial()));
+    fixture.wait_for_toplevel("one", |t| t.moving);
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    fixture.wait_for_toplevel("one", |t| !t.moving);
+
+    fixture.compositor.pointer_button(BTN_LEFT, true);
+    fixture.compositor.pointer_button(BTN_LEFT, false);
+    fixture.settle();
+    assert_eq!(entered(&client), 1, "the press was on the window");
+    press_on_nothing(&fixture);
+    assert_eq!(entered(&client), 2);
+}
+
 /// The press closes it, and the keyboard goes from the menu to the window, once.
 pub fn does_not_change_those_with_a_grab() {
     let fixture = Fixture::new();

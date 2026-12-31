@@ -4585,6 +4585,7 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("menu_focus_leaves_the_submenu_of_an_input_method_open", menu_focus::leaves_the_submenu_of_an_input_method_open),
     ("menu_without_grab_is_left_by_a_press_on_nothing", menu_without_grab::is_left_by_a_press_on_nothing),
+    ("menu_without_grab_is_not_left_by_a_press_after_a_move", menu_without_grab::is_not_left_by_a_press_after_a_move),
     ("menu_without_grab_does_not_change_those_with_a_grab", menu_without_grab::does_not_change_those_with_a_grab),
     ("menu_without_grab_keeps_the_text_field", menu_without_grab::keeps_the_text_field),
     (
