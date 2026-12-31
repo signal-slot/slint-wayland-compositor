@@ -146,6 +146,14 @@ mod tests {
         dmabuf_with(size, Modifier::Linear, planes)
     }
 
+    /// Any number of planes, all in one file of 1 MiB or each of the files in turn.
+    fn spread(files: usize, modifier: Modifier, places: &[Place]) -> Dmabuf {
+        let files: Vec<File> = (0..files).map(|_| memory(1 << 20)).collect();
+        let planes = places.iter().zip(files.iter().cycle());
+        let planes = planes.map(|(&place, file)| (file.try_clone().unwrap().into(), place));
+        dmabuf_with((64, 32), modifier, planes.collect())
+    }
+
     /// Each plane in a file of its own.
     fn in_two_files(size: (i32, i32), bytes: (u64, u64), luma: Place, chroma: Place) -> Dmabuf {
         let planes = vec![(memory(bytes.0).into(), luma), (memory(bytes.1).into(), chroma)];
@@ -199,23 +207,24 @@ mod tests {
         assert_eq!(check(4096 + 2560, 512 + 1279), Some(Refusal::Memory));
     }
 
-    #[test]
-    fn nv12_rows_do_not_overlap() {
-        let check = |size, luma, chroma| refusal(&in_two_files(size, (1 << 20, 1 << 20), (0, luma), (0, chroma)));
-        assert_eq!(check((64, 32), 64, 64), None);
-        assert_eq!(check((64, 32), 63, 64), Some(Refusal::Stride));
-        assert_eq!(check((64, 32), 64, 63), Some(Refusal::Stride));
-        assert_eq!(check((64, 32), 0, 64), Some(Refusal::Stride));
-        assert_eq!(check((64, 32), 64, 0), Some(Refusal::Stride));
-        // A row of chroma is a byte longer than one of luma if the width is odd.
-        assert_eq!(check((63, 32), 63, 64), None);
-        assert_eq!(check((63, 32), 63, 63), Some(Refusal::Stride));
-    }
-
     /// In one file and in two, with far more memory than is needed.
     fn refusals(size: (i32, i32), luma: Place, chroma: Place) -> [Option<Refusal>; 2] {
         let bytes = 1 << 20;
         [refusal(&in_one_file(size, bytes, luma, chroma)), refusal(&in_two_files(size, (bytes, bytes), luma, chroma))]
+    }
+
+    #[test]
+    fn nv12_rows_do_not_overlap() {
+        // Chroma after luma, at an even offset, so that only the strides can be wrong.
+        let check = |size, luma, chroma| refusals(size, (0, luma), (4096, chroma));
+        assert_eq!(check((64, 32), 64, 64), [None; 2]);
+        assert_eq!(check((64, 32), 63, 64), [Some(Refusal::Stride); 2]);
+        assert_eq!(check((64, 32), 64, 63), [Some(Refusal::Stride); 2]);
+        assert_eq!(check((64, 32), 0, 64), [Some(Refusal::Stride); 2]);
+        assert_eq!(check((64, 32), 64, 0), [Some(Refusal::Stride); 2]);
+        // A row of chroma is a byte longer than one of luma if the width is odd.
+        assert_eq!(check((63, 32), 63, 64), [None; 2]);
+        assert_eq!(check((63, 32), 63, 63), [Some(Refusal::Stride); 2]);
     }
 
     #[test]
@@ -414,18 +423,27 @@ mod tests {
 
     #[test]
     fn nv12_has_two_planes() {
+        // Luma, chroma after it, and more after that.
+        let places = [(0, 64), (2048, 64), (3072, 64), (4096, 64)];
         for count in 1..=4 {
-            let planes = (0..count).map(|_| (memory(1 << 20).into(), (0, 64))).collect();
             let expected = (count != 2).then_some(Refusal::Planes);
-            assert_eq!(refusal(&dmabuf_with((64, 32), Modifier::Linear, planes)), expected, "{count}");
+            // In one file, each plane in its own, and more than two spread over two.
+            for files in [1, count, count.min(2)] {
+                let buffer = spread(files, Modifier::Linear, &places[..count]);
+                assert_eq!(refusal(&buffer), expected, "{count} planes in {files} files");
+            }
         }
     }
 
     #[test]
     fn nv12_is_linear() {
-        for modifier in [Modifier::Invalid, Modifier::Broadcom_vc4_t_tiled, Modifier::Broadcom_uif] {
-            let planes = (0..2).map(|_| (memory(1 << 20).into(), (0, 64))).collect();
-            assert_eq!(refusal(&dmabuf_with((64, 32), modifier, planes)), Some(Refusal::Modifier), "{modifier:?}");
+        for files in [1, 2] {
+            let check = |modifier| refusal(&spread(files, modifier, &[(0, 64), (2048, 64)]));
+            // Nothing but the modifier is wrong with those below.
+            assert_eq!(check(Modifier::Linear), None, "{files}");
+            for modifier in [Modifier::Invalid, Modifier::Broadcom_vc4_t_tiled, Modifier::Broadcom_uif] {
+                assert_eq!(check(modifier), Some(Refusal::Modifier), "{modifier:?} in {files} files");
+            }
         }
     }
 
