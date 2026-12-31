@@ -550,6 +550,12 @@ pub fn newly_applied_commits(states: &SurfaceData) -> u64 {
     applied.saturating_sub(seen.0.swap(applied, Ordering::Relaxed))
 }
 
+/// How many damage rectangles came with the commits of a surface that were applied. This also grows with
+/// damage that comes without a buffer, of which smithay 0.7.0 tells only once there is another buffer.
+pub fn applied_damage(states: &SurfaceData) -> u64 {
+    states.cached_state.get::<Sent>().current().damage
+}
+
 /// Counts a frame callback that was added to a surface.
 pub fn count_callback(surface: &WlSurface) -> Result<(), &'static str> {
     with_states(surface, |states| {

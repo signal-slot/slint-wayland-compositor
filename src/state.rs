@@ -81,8 +81,8 @@ use crate::gpu::{could_be_imported, GpuImporter};
 use crate::idle::IdleInhibit;
 use crate::keymap::{is_character, on_same_keypad_key, KeyLocation, Keymap};
 use crate::limits::{
-    bound_applied_damage, forget_queued_commit, newly_applied_commits, KeptCopies, PoolSums, QueuedCommits, Regions,
-    SelectionDevices, ShmPools,
+    applied_damage, bound_applied_damage, forget_queued_commit, newly_applied_commits, KeptCopies, PoolSums,
+    QueuedCommits, Regions, SelectionDevices, ShmPools,
 };
 use crate::measured::MeasuredWindow;
 use crate::objects::{self, Objects};
@@ -254,9 +254,25 @@ struct Source {
     shm: Option<ShmLayout>,
     /// The buffer if that was one on the GPU, whose texture the image borrows, unless it is a copy.
     gpu: Option<ObjectId>,
+    /// What tells whether the client can have drawn into that buffer since.
+    drawings: Option<Drawings>,
     /// If the image is a copy of a part of that buffer, or upright unlike the buffer, or if that is
-    /// in NV12: what was drawn, and what [`attached_buffers`] told then.
-    drawn: Option<(GpuPart, usize)>,
+    /// in NV12: what was drawn.
+    drawn: Option<GpuPart>,
+}
+
+/// How often a surface got a buffer, and how much damage. A client that draws into the buffer it has
+/// says so with either: the commit counter of smithay 0.7.0 advances only with both.
+#[derive(Clone, Copy, PartialEq)]
+struct Drawings {
+    buffers: usize,
+    damage: u64,
+}
+
+impl Drawings {
+    fn of(states: &SurfaceData) -> Self {
+        Self { buffers: attached_buffers(states), damage: applied_damage(states) }
+    }
 }
 
 impl Source {
@@ -2372,7 +2388,7 @@ impl State {
                 // another one then. Nor is it known whether that takes less memory.
                 let importer = self.importer.as_ref()?;
                 let part = importer.part_to_draw(&importer.content_of(buffer.id()), &data, self.scale);
-                let is_new = is_new || part.map(|part| (part, attached_buffers(states))) != seen.drawn;
+                let is_new = is_new || part != seen.drawn || seen.drawings != Some(Drawings::of(states));
                 return is_new.then_some(NewerPicture::AsLarge);
             }
             let before = seen.shm?;
@@ -2393,6 +2409,7 @@ impl State {
             return;
         }
         let was_shown = self.images.contains_key(&surface.id());
+        let needed = self.needed_buffers(surface);
         let Self {
             images,
             importer,
@@ -2411,9 +2428,8 @@ impl State {
         let shown = with_states(surface, |states| {
             let data = states.data_map.get::<RendererSurfaceStateUserData>()?.lock().unwrap();
             let id = surface.id();
-            // Set again below if that is what the surface shows. If it is not, and the client
-            // has destroyed the buffer, only a frame can free what is kept for it.
-            *needs_redraw |= gpu_buffers.remove(&id).is_some() && !dead_buffers.is_empty();
+            // Set again below if that is what the surface shows.
+            gpu_buffers.remove(&id);
             let Some(buffer) = data.buffer() else {
                 images.remove(&id);
                 *shm_freed |= shm_memory.remove(surface);
@@ -2428,6 +2444,7 @@ impl State {
                 commit: Some(data.current_commit()),
                 shm: shm_layout(&data),
                 gpu: on_gpu.then(|| content.clone()),
+                drawings: on_gpu.then(|| Drawings::of(states)),
                 drawn: None,
             };
             if matches!(kind, Some(BufferType::SinglePixel)) {
@@ -2444,8 +2461,8 @@ impl State {
                 Some(Ok(()))
             } else if on_gpu {
                 // A buffer on the GPU. Its texture shows what the client draws without
-                // further ado. A buffer that comes back is the same image to Slint
-                // though, so it has to be told.
+                // further ado. A buffer that comes back, or that the client has drawn into, is
+                // the same image to Slint though, so it has to be told.
                 let mut image = match importer {
                     Some(importer) if *rendering => {
                         let knew = importer.knows(&content);
@@ -2460,7 +2477,6 @@ impl State {
                         importer.image(&content)
                     }
                     Some(importer) => {
-                        *needs_redraw = true;
                         gpu_buffers.insert(id.clone(), content.clone());
                         importer.image(&content)
                     }
@@ -2469,10 +2485,14 @@ impl State {
                 if let Some(importer) = importer {
                     // Only of a surface that does not show all of its buffer the way it is, or NV12.
                     let part = importer.part_to_draw(&content, &data, *scale);
-                    source.drawn = part.map(|part| (part, attached_buffers(states)));
-                    if source.drawn.is_some() && images.get(&id).is_some_and(|(seen, _)| *seen == source) {
+                    source.drawn = part;
+                    // Nothing new, as when the parent has committed or an idle client goes on
+                    // committing: a frame would show the same. What has no image, or was to be a copy
+                    // and could not be drawn, is not the same and is tried again.
+                    if images.get(&id).is_some_and(|(seen, _)| *seen == source) {
                         return None;
                     }
+                    *needs_redraw |= !*rendering;
                     if !*rendering && (image.is_none() || part.is_some()) {
                         // Textures can only be created and drawn into while Slint renders. Until
                         // then the surface keeps showing what it showed. It is the surface that
@@ -2559,6 +2579,11 @@ impl State {
                 }
             }
         }
+        // Only a frame can free what is kept for a buffer that its client has destroyed. One that the
+        // surface goes on showing stays, however often it is committed.
+        let still_needed = self.needed_buffers(surface);
+        let mut left = needed.iter().flatten().filter(|buffer| !still_needed.iter().flatten().any(|b| b == *buffer));
+        self.needs_redraw |= left.any(|buffer| self.dead_buffers.contains(buffer));
         self.forget_unused_copies(&surface.id());
         // A popup or subsurface takes the pointer only while it is shown, and this can change without a
         // commit: its texture was made, or there is room for it again. Only for the toplevel the
@@ -2574,6 +2599,13 @@ impl State {
         if was_shown != is_shown {
             self.look_under_pointer |= self.pointer_over.is_some_and(|(over, ..)| toplevel == Some(over));
         }
+    }
+
+    /// The buffers on the GPU that have to stay for a surface: the one it shows or is to show, and that
+    /// of its image, which is the one before while the other waits.
+    fn needed_buffers(&self, surface: &WlSurface) -> [Option<ObjectId>; 2] {
+        let id = surface.id();
+        [self.gpu_buffers.get(&id).cloned(), self.images.get(&id).and_then(|(source, _)| source.gpu.clone())]
     }
 
     /// Lets go of the copies of a surface whose image is none of them, or that has no image. They
@@ -5642,7 +5674,7 @@ mod tests {
 
         // All of them appear at once: in the order they were made, not in that of their ids.
         for entry in &state.toplevels {
-            let source = Source { commit: None, shm: None, gpu: None, drawn: None };
+            let source = Source { commit: None, shm: None, gpu: None, drawings: None, drawn: None };
             state.images.insert(entry.surface().id(), (source, Image::default()));
         }
         state.mark_all_dirty();
