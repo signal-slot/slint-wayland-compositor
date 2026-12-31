@@ -23,6 +23,10 @@ use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner};
 use super::*;
 use crate::dmabuf_requests::tests::ANY_FILE_IS_A_DMABUF;
 
+/// More of it, for what the tests here did not notice when it was broken.
+#[path = "teardown_gap_tests.rs"]
+mod teardown_gap_tests;
+
 const SIZE: (u32, u32) = (WIDTH, HEIGHT);
 
 /// What a window shows before it commits a dmabuf.
