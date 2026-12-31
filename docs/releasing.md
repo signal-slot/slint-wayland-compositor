@@ -422,15 +422,18 @@ It does not have these:
   advisory, a yanked version or a higher minimum Rust version. Nor does any check build with Skia
   from a fresh resolution.
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
-- Known faults in tests, seen on 32-bit ARM and 64-bit on the reTerminal (V3D 4.2, commit
-  `88e9d8e`) and not fixed: `cargo test --lib --features bind-wayland-display` crashes there, as the
-  `Server` of the tests in `src/dmabuf_requests.rs` drops its display before the EGL importer (the
-  library drops them the other way round); three NV12 pixel tests are too strict for that GPU;
-  `hostile_piles_popups_without_a_surface` takes about the 20 s it has in a debug build
-  (`hostile_piles_copies_of_positions` did too, and has had 120 s since `92671f3`); and
-  `hostile_fifo_limits_*` can see `ECONNRESET` where it expects `ENOMEM`.
-- `gpu::offer_tests::nv12_is_not_offered_without_the_program` fails with the Mesa 25.0.7 of Debian
-  trixie drawing in software, on x86-64 and on armv7 (2026-12-30). Not looked into.
+- The unit tests of the library passed on the reTerminal (V3D 4.2, Mesa 25.0.7-2+rpt3, 64-bit
+  release builds) with the change of `24408ee`, built on `d1893a1`: 409 without features and 424
+  with `bind-wayland-display`, none failed, one ignored in each. It fixed a crash with that feature
+  and four pixel tests that were too strict for that GPU. 32-bit ARM was not run again.
+- Known fault in tests: with llvmpipe on a CPU without SSSE3, six NV12 tests fail, among them
+  `random_gpu`. llvmpipe then cuts off each step of an interpolation instead of rounding it, and
+  colours come out further off than `NV12_INTERPOLATED` in `src/gpu_pass.rs` allows. It was seen on
+  x86-64 with SSE switched off (Mesa 25.0.7 and 25.2.8). Five NV12 pixel tests also failed with
+  software rendering on 32-bit ARM (`88e9d8e`), most likely for the same reason.
+- On Debian trixie, `scripts/test-real-dmabufs.sh` should report an error (not run there): Mesa
+  25.0.7 drawing in software does not say which dmabuf formats are external only, so since
+  `ab4c57e` two tests print `SKIPPED` for that part, and the script fails on a skip.
 - The end of `cursor_follows_the_client` (`examples/minimal/tests/client_cursor.rs`) waits only
   100 ms before it checks that the cursor did not change. *Holds up: no* (on a stalled machine it
   can pass wrongly, but it does not fail wrongly).
