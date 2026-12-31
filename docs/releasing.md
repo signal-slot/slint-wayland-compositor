@@ -303,11 +303,11 @@ Nothing here has to be decided or done before publishing.
 `README.md` ("What does not") has these: touchpad scrolling moves a quarter as far as it should;
 dialogs are not tied to their windows (`set_parent` needs new API); a menu stays open after a click
 on the desktop, and after one on a title bar or a task bar only if the UI activates no other window
-on that click (`dismiss_popups()`,
+on that click (the examples work around it on a press beside the windows; `dismiss_popups()`,
 [Q16](api-review.md#q16-closing-a-menu-from-outside-of-the-toplevels)); programs with less than
 version 3 of `wl_data_device_manager` can neither be dropped on nor drag to other programs (a drag
 passes over their windows); there is no pointer lock although browsers
-claim it; characters without a key in the clients' keymap are lost; a tab dragged out of Chrome
+claim it; characters without a key in the clients' keymap that dead keys do not compose are lost; a tab dragged out of Chrome
 gets its window only when the button is released, as smithay 0.7.0 does not implement
 `xdg_toplevel_drag_v1`; dragging to an EFL 1.27 test program did not work (not tried again).
 

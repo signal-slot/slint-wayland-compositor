@@ -794,6 +794,7 @@ found to close it and leave the windows as they are is to fake a press that hits
 `pointer-left()`, `pointer-button(272, false)`, `pointer-left()`, `pointer-button(272, true)`,
 `pointer-button(272, false)` (tried). The first release ends a press that may still count as going
 on for a finger that was lifted; a `dismiss_popups()` would not depend on the state of the button.
+Both examples do this on a press beside the windows.
 
 **Proposal.** `Compositor::dismiss_popups()` and `callback dismiss-popups();` in
 `WaylandCompositor`. The application calls it, as only it knows which presses count: one on an
