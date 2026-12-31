@@ -170,6 +170,7 @@ global Accents {
 component CharacterKeys inherits HorizontalLayout {
     in property <[string]> characters;
     in property <length> key-width;
+    in property <length> key-height;
     // With the place of the key in the window.
     callback typed(character: string, x: length, y: length);
     // As those of KeyCap.
@@ -181,6 +182,7 @@ component CharacterKeys inherits HorizontalLayout {
 
     for character in root.characters: KeyCap {
         width: root.key-width;
+        height: root.key-height;
         text: character;
         tapped => {
             root.typed(character, self.absolute-position.x, self.absolute-position.y);
@@ -784,6 +786,9 @@ export component Keyboard inherits Rectangle {
     }
 
     property <length> gap: 6px;
+    // Of every key on every page. Each has to be told: `KeyCap` is 48px high by itself, and a key without
+    // a height of its own would get what the layouts leave, which is not the same for all of them.
+    in property <length> key-height: 48px;
     property <length> key-width: (root.width - 2 * root.gap - 9 * root.gap) / 10;
     // Two of these and seven keys are as wide as ten keys.
     property <length> wide-key-width: 1.5 * root.key-width + 0.5 * root.gap;
@@ -812,7 +817,7 @@ export component Keyboard inherits Rectangle {
 
     visible: root.shown;
     // With a row more for what programs like a terminal cannot do without.
-    height: root.by-keys-shown ? 5 * 48px + 6 * root.gap : 4 * 48px + 5 * root.gap;
+    height: root.by-keys-shown ? 5 * root.key-height + 6 * root.gap : 4 * root.key-height + 5 * root.gap;
     // Drawn anew only when a key changes and not with every frame of a client, which small GPUs
     // are slow at. An animation in here would undo that.
     cache-rendering-hint: true;
@@ -842,6 +847,7 @@ export component Keyboard inherits Rectangle {
             spacing: root.gap;
 
             KeyCap {
+                height: root.key-height;
                 horizontal-stretch: 1;
                 text: "Esc";
                 tapped => {
@@ -850,6 +856,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 horizontal-stretch: 1;
                 text: "Tab";
                 tapped => {
@@ -858,6 +865,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 horizontal-stretch: 1;
                 text: "Ctrl";
                 highlighted: root.control;
@@ -872,6 +880,7 @@ export component Keyboard inherits Rectangle {
                 { sign: "↑", key: Key.UpArrow },
                 { sign: "→", key: Key.RightArrow },
             ]: KeyCap {
+                height: root.key-height;
                 horizontal-stretch: 1;
                 text: arrow.sign;
                 tapped => {
@@ -885,6 +894,7 @@ export component Keyboard inherits Rectangle {
 
         HorizontalLayout {
             CharacterKeys {
+                key-height: root.key-height;
                 characters: root.characters[0];
                 key-width: root.key-width;
                 typed(character, x, y) => {
@@ -906,6 +916,7 @@ export component Keyboard inherits Rectangle {
             alignment: center;
 
             CharacterKeys {
+                key-height: root.key-height;
                 characters: root.characters[1];
                 key-width: root.key-width;
                 typed(character, x, y) => {
@@ -927,6 +938,7 @@ export component Keyboard inherits Rectangle {
             spacing: root.gap;
 
             KeyCap {
+                height: root.key-height;
                 width: root.wide-key-width;
                 text: root.page == "letters" ? "Shift" : "More";
                 highlighted: root.shift;
@@ -936,6 +948,7 @@ export component Keyboard inherits Rectangle {
             }
 
             CharacterKeys {
+                key-height: root.key-height;
                 characters: root.characters[2];
                 key-width: root.key-width;
                 typed(character, x, y) => {
@@ -953,6 +966,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 width: root.wide-key-width;
                 text: "Backspace";
                 font-size: min(20px, self.width / 6);
@@ -969,6 +983,7 @@ export component Keyboard inherits Rectangle {
             spacing: root.gap;
 
             KeyCap {
+                height: root.key-height;
                 width: root.wide-key-width;
                 text: root.page == "letters" ? "?123" : "abc";
                 tapped => {
@@ -977,6 +992,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 width: root.key-width;
                 text: "Hide";
                 font-size: min(20px, self.width / 2.6);
@@ -987,6 +1003,7 @@ export component Keyboard inherits Rectangle {
             }
 
             if !root.by-keys-shown: KeyCap {
+                height: root.key-height;
                 width: root.key-width;
                 text: "Edit";
                 font-size: min(20px, self.width / 2.6);
@@ -996,6 +1013,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 width: root.key-width;
                 text: ",";
                 tapped => {
@@ -1004,6 +1022,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 horizontal-stretch: 1;
                 text: "Space";
                 tapped => {
@@ -1012,6 +1031,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 width: root.key-width;
                 text: ".";
                 tapped => {
@@ -1020,6 +1040,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 width: root.wide-key-width;
                 text: "Return";
                 font-size: min(20px, self.width / 4);
@@ -1047,6 +1068,7 @@ export component Keyboard inherits Rectangle {
                 { label: "Copy", letter: "c" },
                 { label: "Paste", letter: "v" },
             ]: KeyCap {
+                height: root.key-height;
                 width: (root.width - 6 * root.gap) / 5;
                 text: action.label;
                 font-size: min(20px, self.width / 5.5);
@@ -1063,6 +1085,7 @@ export component Keyboard inherits Rectangle {
             spacing: root.gap;
 
             for move in row: KeyCap {
+                height: root.key-height;
                 horizontal-stretch: 1;
                 text: move.sign;
                 tapped => {
@@ -1078,6 +1101,7 @@ export component Keyboard inherits Rectangle {
             spacing: root.gap;
 
             KeyCap {
+                height: root.key-height;
                 width: root.wide-key-width;
                 text: "abc";
                 tapped => {
@@ -1086,6 +1110,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 width: root.key-width;
                 text: "Hide";
                 font-size: min(20px, self.width / 2.6);
@@ -1096,6 +1121,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 horizontal-stretch: 1;
                 text: "Tab";
                 tapped => {
@@ -1104,6 +1130,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 width: root.wide-key-width;
                 text: "Backspace";
                 font-size: min(20px, self.width / 6);
@@ -1131,6 +1158,7 @@ export component Keyboard inherits Rectangle {
                 ["7", "8", "9", "*", "#"],
                 [",", "0", ".", "(", ")"],
             ]: CharacterKeys {
+                key-height: root.key-height;
                 characters: row;
                 key-width: root.pad-key-width;
                 typed(character, x, y) => {
@@ -1153,6 +1181,7 @@ export component Keyboard inherits Rectangle {
             spacing: root.gap;
 
             KeyCap {
+                height: root.key-height;
                 text: "Backspace";
                 font-size: min(20px, self.width / 6);
                 tapped => {
@@ -1164,6 +1193,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 text: "Space";
                 tapped => {
                     root.type(" ");
@@ -1174,6 +1204,7 @@ export component Keyboard inherits Rectangle {
                 spacing: root.gap;
 
                 KeyCap {
+                    height: root.key-height;
                     width: (root.pad-side-width - root.gap) / 2;
                     text: "abc";
                     tapped => {
@@ -1182,6 +1213,7 @@ export component Keyboard inherits Rectangle {
                 }
 
                 KeyCap {
+                    height: root.key-height;
                     width: (root.pad-side-width - root.gap) / 2;
                     text: "Hide";
                     on-release: true;
@@ -1192,6 +1224,7 @@ export component Keyboard inherits Rectangle {
             }
 
             KeyCap {
+                height: root.key-height;
                 text: "Return";
                 tapped => {
                     root.press(Key.Return);

@@ -2127,9 +2127,11 @@ fn called_up(fill: bool) -> Fixture {
     fixture
 }
 
-/// The y of the upper end of the keys, which `Keyboard` has at the bottom with five rows of them.
+/// The y of the upper end of the keys, which `Keyboard` has at the bottom with five rows of them. They are
+/// lower on a low screen.
 fn top_of_keys(fixture: &Fixture) -> f32 {
-    fixture.ui.window().size().height as f32 - 276.0
+    let height = fixture.ui.window().size().height as f32;
+    height - if height < 480.0 { 236.0 } else { 276.0 }
 }
 
 /// A window that fills the area by request of its client is beside the keys for scrolling and right clicks,
@@ -2152,6 +2154,127 @@ fn filling_window_is_beside_the_touch_keys() {
         let room = (640.0 - left, top_of_keys(&fixture) - top);
         assert_eq!(asked, Some(room), "maximized: {maximized}");
         fixture.tap_window(1);
+    }
+}
+
+/// On a low screen some lines of a window are in sight above the keyboard that sends keys, below its title bar,
+/// be it called up or there for a terminal. The window cannot get lower than 200px, like that of weston-terminal.
+fn window_is_in_sight_on_a_low_screen() {
+    for (mode, least) in [("full screen", 120.0), ("maximized", 48.0), ("floating", 48.0)] {
+        for terminal in [false, true] {
+            let fixture = Fixture::new();
+            fixture.ui.window().set_size(LogicalSize::new(640.0, 360.0));
+            fixture.wait(A_WHILE);
+            if mode == "full screen" {
+                fixture.full_screen();
+            }
+            fixture.change(1, |toplevel| {
+                toplevel.server_decorated = true;
+                toplevel.maximized = mode == "maximized";
+            });
+            draw(&fixture, 200.0, 0.0);
+            fixture.wait(A_WHILE);
+            if terminal {
+                fixture.move_cursor(180.0);
+                fixture.enter_field(1, "terminal");
+            } else {
+                fixture.tap("Keyboard");
+            }
+            fixture.wait(A_WHILE);
+            assert_eq!(fixture.rows(), 5);
+
+            let case = format!("{mode}, terminal: {terminal}");
+            let top = fixture.place(1).1;
+            // The keys for scrolling and right clicks would be over a window that floats.
+            let scroll = fixture.find("Scroll").filter(|_| mode != "full screen").map(|key| key.y - 24.0);
+            // Not top_of_keys(), which only knows how high the keyboard is to be.
+            let first = fixture.item(AccessibleRole::Button, "Esc").unwrap();
+            let keys = fixture.position_of("Esc").y - first.geometry().size.height / 2.0 - 6.0;
+            let bottom = scroll.unwrap_or(keys);
+            let seen = bottom - top.max(0.0);
+            assert!(seen >= least, "{case}: {seen} from {top}");
+            if terminal {
+                assert!(top + 180.0 >= 0.0 && top + 196.0 <= bottom, "{case}: the cursor is at {}", top + 180.0);
+            }
+            // Nothing is lost for good.
+            fixture.tap("Hide");
+            fixture.wait(A_WHILE);
+            assert!(fixture.find("Scroll").is_some(), "{case}: no key for scrolling after Hide");
+        }
+    }
+}
+
+/// The rows of keys on a page of the keyboard: every key there is, by its label.
+type Page = Vec<Vec<&'static str>>;
+
+fn page(rows: &[&'static str]) -> Page {
+    rows.iter().map(|row| row.split(' ').collect()).collect()
+}
+
+/// Only a screen that is lower than 480px has lower rows of keys, and every key of every page is as high as
+/// its row: a layout gives keys without a height of their own what is left, which can be a pixel or three off.
+fn rows_are_lower_on_a_low_screen_only() {
+    let sends = "Esc Tab Ctrl ← ↓ ↑ →";
+    let letters = ["q w e r t y u i o p", "a s d f g h j k l", "Shift z x c v b n m Backspace"];
+    let capitals = ["Q W E R T Y U I O P", "A S D F G H J K L", "Shift Z X C V B N M Backspace"];
+    let symbols = ["1 2 3 4 5 6 7 8 9 0", "@ # $ % & * - _ + =", "More / ! ? : ; ' \" Backspace"];
+    let last = ["?123 Hide Edit , Space . Return", "abc Hide Edit , Space . Return"];
+    let last_sending = ["?123 Hide , Space . Return", "abc Hide , Space . Return"];
+    let mut edit = page(&["Undo", "Home ↑ End", "← ↓ →", "abc Hide Tab Backspace"]);
+    edit[0] = vec!["Undo", "Select all", "Cut", "Copy", "Paste"];
+    let more = |first: &[&'static str], rows: [&'static str; 3], last| page(&[first, &rows, &[last]].concat());
+    // The purpose of the text field, and what is tapped from there on with the page that is there then.
+    let pages: [(&str, Vec<(&str, Page)>); 3] = [
+        (
+            "normal",
+            vec![
+                ("", more(&[], letters, last[0])),
+                ("Shift", more(&[], capitals, last[0])),
+                ("?123", more(&[], symbols, last[1])),
+                ("Edit", edit),
+            ],
+        ),
+        (
+            "number",
+            vec![("", page(&["1 2 3 - + Backspace", "4 5 6 / : Space", "7 8 9 * # abc Hide", ", 0 . ( ) Return"]))],
+        ),
+        (
+            "terminal",
+            vec![("", more(&[sends], letters, last_sending[0])), ("?123", more(&[sends], symbols, last_sending[1]))],
+        ),
+    ];
+
+    let low = [(640.0, 360.0), (800.0, 479.0)];
+    let others = [(480.0, 640.0), (640.0, 480.0), (800.0, 480.0), (853.0, 480.0), (1024.0, 600.0), SCREEN];
+    let screens = low.map(|screen| (screen, 40.0)).into_iter().chain(others.map(|screen| (screen, 48.0)));
+    for ((width, height), key_height) in screens {
+        for (purpose, pages) in &pages {
+            let fixture = Fixture::new();
+            fixture.ui.window().set_size(LogicalSize::new(width, height));
+            fixture.wait(A_WHILE);
+            // The buttons beside the keyboard are for a finger that does not look, on any screen.
+            for label in ["Keyboard", "Scroll", "Right click"] {
+                let button = fixture.item(AccessibleRole::Button, label).unwrap_or_else(|| panic!("no \"{label}\""));
+                assert_eq!(button.geometry().size.height, 48.0, "\"{label}\" at {width}x{height}");
+            }
+            fixture.enter_field(1, purpose);
+            fixture.wait(A_WHILE);
+            for (tapped, rows) in pages {
+                if !tapped.is_empty() {
+                    fixture.tap(tapped);
+                }
+                for (row, keys) in rows.iter().enumerate() {
+                    let from_below = (rows.len() - row) as f32 * (key_height + 6.0);
+                    for label in keys {
+                        let case = format!("\"{label}\" after \"{tapped}\", {purpose} at {width}x{height}");
+                        let key = fixture.item(AccessibleRole::Button, label).unwrap_or_else(|| panic!("no {case}"));
+                        let geometry = key.geometry();
+                        assert_eq!(geometry.size.height, key_height, "height of {case}");
+                        assert_eq!(key.map_to_window(geometry.origin).y, height - from_below, "y of {case}");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5122,6 +5245,8 @@ const TESTS: &[(&str, fn())] = &[
     ("list_that_closes_does_not_end_hiding", list_that_closes_does_not_end_hiding),
     ("popup_is_seen_with_a_keyboard_that_was_called_up", popup_is_seen_with_a_keyboard_that_was_called_up),
     ("filling_window_is_beside_the_touch_keys", filling_window_is_beside_the_touch_keys),
+    ("window_is_in_sight_on_a_low_screen", window_is_in_sight_on_a_low_screen),
+    ("rows_are_lower_on_a_low_screen_only", rows_are_lower_on_a_low_screen_only),
     ("keyboard_gives_way_to_a_menu", keyboard_gives_way_to_a_menu),
     ("popup_opened_by_keys_moves_above_the_keyboard", popup_opened_by_keys_moves_above_the_keyboard),
     ("popup_with_a_text_field_moves_above_the_keyboard", popup_with_a_text_field_moves_above_the_keyboard),

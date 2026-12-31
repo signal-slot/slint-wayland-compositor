@@ -138,6 +138,13 @@ program in the terminal.
 On a low screen in full screen mode the window covers the tabs while keys are typed, for a program
 like a terminal to have its prompt above the keyboard. Hide brings the tabs back.
 
+The smallest screen the launcher is made for is 640x360, after the scale factor. On one that is less than 480
+high the rows of the keyboard are 40 pixels high instead of 48, which leaves at least three lines of a
+terminal in sight above the keyboard that sends keys. Scroll and Right click are not there while windows
+float on such a small screen and the keyboard is up: Hide brings them back. A program that neither gets as
+low as that nor tells where its text cursor is, like weston-terminal, shows its upper part: once it is full,
+its last line is behind the keyboard until Hide.
+
 Backspace and the arrows repeat while a finger holds them, for three seconds at the most; the
 other keys, and an arrow or Backspace after Ctrl, type once. In a text field or a terminal, holding a letter
 offers its accents: after half a second they are shown above the key, and the finger slides sideways to one and
