@@ -383,6 +383,10 @@ It does not have these:
   `7464fd3` on Ubuntu 24.04 with kernel 6.8: with a trial limit of 128 per connection, seven
   connections were harmless and nine were not. `wl_seat` versions 5, 7 and 9 are affected alike.
 - `mpv --vo=wlshm` may hit the limit of 512 pools after a stall of about 11 seconds (extrapolated).
+- Slint 1.19 panics when rows of a model go while the elements for them are made, so `bind()`, and
+  whatever else can take away a toplevel or a view, must not be called from the `init` of such an
+  element, also not through an event handler that runs there. The documentation of `bind()` says so.
+  It is Slint's fault to report: [upstream-reports.md](upstream-reports.md), entry 2.
 
 ### Not tried
 
