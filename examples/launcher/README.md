@@ -109,6 +109,11 @@ not come, so as not to cover it, and is back after it unless it was put away. Th
 up the keyboard that sends keys over such a list. The list is told by the text cursor Qt reports, which
 is as wide as an entry.
 
+Qt tells the cursor of a newly focused text field where the one before was, so the compositor asks it
+again. Qt 6.8.2 goes from one field to the next without saying that it is another one and is not
+asked: a lower field can stay behind the keyboard until the first letter (reTerminal, 2026-12-30,
+commit 4855dea, Slint 1.19.0; Qt 6.12.0 was fine there).
+
 It comes by itself for clients with the protocol text-input-v3 or text-input-v1. Slint has the
 former, and so were GTK 3, GTK 4 and Qt 6.12 seen to have; Qt 6.4 has the latter, Qt 5.15 and
 weston-terminal have neither. For those the Keyboard button calls it up: the button is there
@@ -120,6 +125,10 @@ higher than the room above the keyboard is therefore asked to be as low as that,
 back half a second after the keys have gone. If it cannot get that low, its upper part is shown,
 and if it got lower at all, without the title bar meanwhile. A height that the user or the program
 chooses while the keys are there stays.
+
+Where keys are sent, only what the clients' keymap has a key or dead keys for arrives. All layouts
+in `XKB_DEFAULT_LAYOUT` are searched: with `us,ru` or `ru,us` the keyboard's Latin letters arrive,
+with `ru` alone they do not.
 
 That keyboard also comes by itself, like the one for text fields, for terminals that tell of a text
 field with the purpose `terminal`, as foot and xfce4-terminal do. What is typed without Ctrl arrives
@@ -156,7 +165,8 @@ about 300 pixels wide, after the scale factor, they are too narrow for a finger.
 A window of an input method client floats above the others, also in full screen mode. It
 appears at the bottom, beside the list if it fits there, and gets no keys. It is moved by its
 title bar, which the launcher draws unless the client draws its own decoration. Minimized, it
-comes back like any other window.
+comes back like any other window. The same goes for a window that the program opens through a
+further connection, as one that types through the first may.
 
 ## On a board, without a windowing system
 
@@ -175,10 +185,11 @@ systemd unit that runs it on `tty1` with the panel rotated to landscape (on the 
 a monitor on HDMI), and a udev rule that rotates the touches to match. The unit sets
 `SLINT_SCALE_FACTOR=1.5` and `--fill`, so that controls are large enough for a finger on the
 5 inch panel and windows take the size that is left beside the list. The binaries go to
-`/opt/slint-demo`.
+`/opt/slint-demo`. Keys of a keyboard do not end it, and stopping the unit brings the login prompt
+back.
 
 `deploy/stm32mp257f-dk/` and `deploy/rpi5/` have such a unit for the STM32MP257F-DK, in place of
-Weston, and for the Raspberry Pi 5, each with a README of its own.
+Weston, and for the Raspberry Pi 5. Each of the three folders has a README.
 
 ## Assets
 
