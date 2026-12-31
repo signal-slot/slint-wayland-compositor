@@ -157,8 +157,13 @@ gh workflow run slint-latest.yml --ref main
 - The name is free if <https://index.crates.io/sl/in/slint-wayland-compositor> answers 404 (it did
   on 2026-12-27).
 - A new release of any dependency can raise the minimum Rust version. Without a lock file, this
-  built on 1.96 on 2026-12-28 (Slint 1.19.1, smithay 0.7.1). In a clone that is thrown away, outside
-  your checkout, where `git status` would list it:
+  built on 1.96 on 2026-12-28 (Slint 1.19.1, smithay 0.7.1). The same day, at `872dd05` with every
+  dependency updated to what `Cargo.toml` allows (those versions, Rust 1.100.1), clippy with all
+  features, the library's unit and protocol tests with and without `bind-wayland-display`, the tests
+  of both examples, the smoke test and the package check passed (the one unit test that needs
+  `/dev/udmabuf` under `sudo`); smithay 0.7.1 differs from 0.7.0 only in its DRM compositor, which
+  this crate does not use. To try 1.96, in a clone that is thrown away, outside your checkout, where
+  `git status` would list it:
 
 ```sh
 git clone https://github.com/signal-slot/slint-wayland-compositor ../fresh && cd ../fresh
@@ -218,9 +223,14 @@ slint = { version = "1.19", default-features = false, features = ["std", "compat
 slint-build = { version = "1.19", default-features = false, features = ["compat-1-18", "experimental-module-builds"] }
 ```
 
-Nobody with a plain `slint = "1.19"` notices. All local checks passed with it at `618fe06`; at
-`7a0ade5` the library and the workspace still build with it. If you take it, `README.md` has to say
-that with `default-features = false` one chooses a backend and a renderer oneself.
+A user with a plain `slint = "1.19"` gets the same features and crates as before. One with
+`default-features = false` and no backend still builds, but the program fails at start with "No
+default Slint platform was selected"; winit without a renderer does not compile. Today one who asks
+for the software renderer alone gets FemtoVG. All local checks passed with the change at `d999c35`
+(2026-12-28) and `Cargo.lock` stayed as it was; the packaged lock file then no longer has
+`owned_ttf_parser`, so of the six warnings above `cargo package` prints the other five. If you take
+it, `README.md` has to say that with `default-features = false` one chooses a backend and a renderer
+oneself.
 
 ### Decide: the public API
 
@@ -266,8 +276,10 @@ that with `default-features = false` one chooses a backend and a renderer onesel
 
 `"1.19"` also allows 1.20 and later, which may break `experimental-module-builds`. If you prefer
 `"~1.19"`, `slint-build` and `i-slint-backend-testing` need it too, and the weekly job against the
-newest Slint then fails on purpose as soon as there is a 1.20. Slint's development branch (1.20.0,
-commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository.
+newest Slint then fails on purpose, before it builds, as soon as there is a 1.20 (simulated at
+`d999c35`; with 1.19.1 it passed). An application that needs a later Slint then cannot use this
+version of the crate at all, and `README.md`'s section "Slint versions" has to say so. Slint's
+development branch (1.20.0, commit `8c40384`) passed on 2026-12-24 with an earlier commit of this repository.
 
 ### Decide: started programs
 
@@ -350,8 +362,8 @@ It does not have these:
   that was released for them already). Looking for such a release earlier could leave a renamed key
   down, which the client would repeat.
 - The popups of one client cost the square of their number in steps: an agent measured about 0.3 s
-  for 2000 in a release build. The limit of 4096 surfaces and other listed objects per client
-  bounds them.
+  for 2000 in a release build. The limits of 4096 toplevels and popups and of 4096 surfaces and
+  other listed objects per client bound them.
 - After Escape gave up a drag whose window is gone, hovering and scrolling reach no client until a
   button is pressed.
 - With Mesa before 26.2.4 clients get no dmabufs, and use shared memory, if another window of the
@@ -384,8 +396,11 @@ It does not have these:
 
 - Five direct requirements do not resolve together at their lowest versions. Bounds that would:
   `libc` 0.2.183, `async-io` 2.3.2, `wayland-client` 0.31.10, `wayland-protocols` 0.32.8,
-  `wayland-protocols-misc` 0.3.8.
-- `categories` is `["gui"]`; `"os::linux-apis"` and `"rendering"` are other valid slugs.
+  `wayland-protocols-misc` 0.3.8. For the whole workspace to resolve, `examples/minimal` needs
+  those of `libc`, `wayland-client` and `wayland-protocols` too. With them the unit and protocol
+  tests of the library passed at those versions (`d999c35`, 2026-12-28).
+- `categories` is `["gui"]`; `"os::linux-apis"` and `"rendering"` are other valid slugs (checked
+  2026-12-28).
 
 ### CI and tests
 
@@ -425,13 +440,15 @@ It does not have these:
 
 ### Rare faults and later work
 
-- `Compositor::new()` panics when no thread can be made (`async-io`).
+- `Compositor::new()` returns an error when the two threads of async-io and smithay cannot be
+  started, but panics if others take the last threads between its check and their start.
 - There is no limit on connections per program.
 - A pool that its client shrank is reported as `RefusalReason::TooLarge`; a reason of its own would
   be new API.
 - The cost of an event grows with the number of windows, at most about 35 microseconds with twenty.
-- With Slint's software renderers, `gpu_buffers_unavailable_reason()` says "Slint has not started
-  to render" also while it renders (the text is in `src/state.rs`).
+- With Skia drawing in software, or on wgpu without Slint's `unstable-wgpu` features,
+  `gpu_buffers_unavailable_reason()` says "Slint has not told of rendering with OpenGL yet" also
+  while it renders.
 - `WaylandCompositor.pointer-button` passes a negative button on as a large number, as documented
   ([Q14](api-review.md#q14-raw-input-in-the-global)).
 - The examples in the crate's documentation are marked `ignore`, so doc tests check nothing.

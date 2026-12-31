@@ -328,7 +328,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   answer.
 - What a client can pile up on its surfaces is limited: how deep and how large trees of subsurfaces
   are, the commits that wait for the parent of a subsurface or for their turn (fifo-v1), the
-  rectangles of regions, frame callbacks, presentation feedback and pools of shared memory. The
+  rectangles of regions and the copies of them that are kept, frame callbacks, presentation
+  feedback, pools of shared memory, toplevels and popups, and offers of the clipboard, the primary
+  selection and drags. The
   limits are far above what toolkits need. A client that goes beyond one is disconnected, the
   others are served as before.
 - Some of what clients should not do is checked: a number of invalid values end the client or are
@@ -509,7 +511,9 @@ HEVC decoder gives a format that is not taken (see below).
   the time is taken before the frame is handed to the display, without refresh rate, counter and
   the flags that would promise more. On the STM32MP257F-DK it was a median of 12 to 27 ms before
   the picture could be on the screen. With renderers of Slint that do not tell when they have
-  rendered, no commit is ever said to have been shown.
+  rendered (its software renderer, Skia's software surface), no commit is ever said to have been
+  shown, and clients that pace themselves by this, like `weston-presentation-shm -p`, get only
+  about two answers per second. A queued fifo-v1 commit can be skipped now and then there.
 - Video: of YUV only 8-bit NV12 is taken, as a linear dmabuf or in shared memory (see [Video](#video)).
   Other formats, like 10-bit P010, are not, nor is NV12 in a tiled or column layout or interlaced
   NV12; buffers of clients otherwise have to be RGB (ARGB8888, XRGB8888, ABGR8888 and XBGR8888). The
