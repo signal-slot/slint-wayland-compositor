@@ -451,6 +451,13 @@ HEVC decoder gives a format that is not taken (see below).
   nothing, after the end of a press that may count as going on for a finger that was lifted. Both
   examples do this for a press beside the windows.
 - The clipboard and the primary selection are gone when the client they were copied in exits.
+- There is no data-control protocol, so clipboard managers and `wl-paste --watch` do not work.
+  `wl-copy` and `wl-paste` (wl-clipboard 2.2.1) do, by opening a window of their own for a moment to
+  get the keyboard focus, which the user interface is told about like any other.
+- Not every client deletes what an input method asks it to (`delete_surrounding_text`): Slint 1.19
+  programs ignore it, as winit 0.30 does not pass it on, Chrome 159 did not delete as asked, and
+  Firefox 162 deleted too little after the cursor had been moved with keys in text with accented
+  letters.
 - A compositor that runs as a client has a clipboard of its own: Weston 13 and cage 0.1.5 make no
   `wl_data_device` on the compositor they run in, so what is copied outside cannot be pasted inside
   them, nor the other way round.

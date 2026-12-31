@@ -239,9 +239,11 @@ oneself.
   and the type of `pid` ([Q12](api-review.md#q12-starting-programs)), which it wants done before
   0.1.0; and [Q20](api-review.md#q20-a-toplevel-whose-buffer-is-refused), what happens to a window
   whose buffer is refused. It also wants [Q22](api-review.md#q22-copy-on-textinput), `Copy` on
-  `TextInput`, decided before 0.1.0. For [Q2](api-review.md#q2-bind-and-set_event_handler) you also
-  have to decide what a later handler learns about existing windows: `bind()` shows them all and the
-  first handler gets what is current, but a handler that replaces one is not told.
+  `TextInput`, decided before 0.1.0, and so [Q23](api-review.md#q23-an-identity-for-view), whether
+  `View` gets an identity, unless it becomes `#[non_exhaustive]` ([Q1](api-review.md#q1-non_exhaustive)).
+  For [Q2](api-review.md#q2-bind-and-set_event_handler) you also have to decide what a later handler
+  learns about existing windows: `bind()` shows them all and the first handler gets what is current,
+  but a handler that replaces one is not told.
 - The work that prepared this release (plan #745) began after `2b969d2`. Its packaging,
   documentation and test commits leave behaviour alone. Its later fixes change behaviour. It adds to
   the public API `impl Debug for Compositor`, from a documentation commit, and the in-out property
