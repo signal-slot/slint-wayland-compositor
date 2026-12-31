@@ -2,6 +2,7 @@
 //! gone, or leave a lot behind when they go. The limits are in `src/limits.rs`.
 
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
@@ -88,33 +89,51 @@ pub fn copies_of_regions_of_surfaces_that_are_gone() {
 /// Every commit that waits has the position of every subsurface.
 pub fn copies_of_positions() {
     const CHILDREN: usize = 1000;
-    // Every commit copies that many positions, and reaching the limit takes a thousand commits:
-    // seconds in a debug build, and many times that where other processes want the processor too.
-    const LIMIT: Duration = Duration::from_secs(120);
-    fn parent(state: &State, qh: &QueueHandle<State>) -> WlSurface {
-        let (parent, _) = state.empty_subsurface(qh);
-        for _ in 0..CHILDREN {
-            state.make_subsurface(qh, &state.compositor().create_surface(qh, ()), &parent);
+    /// Every commit copies that many positions, and reaching the limit takes a thousand commits:
+    /// seconds in a debug build, and many times that where other processes want the processor too.
+    /// So there is a limit for each so many of them, and of the children that are made.
+    const PART: usize = 50;
+    const CHILDREN_PART: usize = 250;
+    /// The commit that applies all that wait is one step for the compositor.
+    const APPLY_LIMIT: Duration = Duration::from_secs(120);
+    /// A subsurface of the window with `CHILDREN` of its own.
+    fn parent(scene: &Scene) -> WlSurface {
+        let (send, made) = channel();
+        scene.send(move |state, qh, _| send.send(state.empty_subsurface(qh).0).unwrap());
+        let parent: WlSurface = made.try_recv().expect("the parent");
+        for made in (0..CHILDREN).step_by(CHILDREN_PART) {
+            let parent = parent.clone();
+            scene.send(move |state, qh, _| {
+                for _ in made..CHILDREN.min(made + CHILDREN_PART) {
+                    state.make_subsurface(qh, &state.compositor().create_surface(qh, ()), &parent);
+                }
+            });
         }
         parent
     }
-    let scene = Scene::new();
-    scene.send_within(LIMIT, |state, qh, connection| {
-        let parent = parent(state, qh);
-        // They are given back when they are applied.
-        for _ in 0..2 {
-            repeat(connection, MAX_KEPT / CHILDREN, || parent.commit());
-            state.commit();
+    /// Commits it as often as its copies may be kept.
+    fn commit_to_the_limit(scene: &Scene, parent: &WlSurface) {
+        let commits = MAX_KEPT / CHILDREN;
+        for done in (0..commits).step_by(PART) {
+            let parent = parent.clone();
+            scene.send(move |_, _, connection| repeat(connection, PART.min(commits - done), || parent.commit()));
         }
-    });
+    }
+    let scene = Scene::new();
+    let first = parent(&scene);
+    // They are given back when they are applied.
+    for _ in 0..2 {
+        commit_to_the_limit(&scene, &first);
+        scene.send_within(APPLY_LIMIT, |state, _, _| state.commit());
+    }
     scene.expect_not_disturbed();
 
     let scene = Scene::new();
-    scene.send_too_much_within(LIMIT, |state, qh, connection| {
-        let parent = parent(state, qh);
-        repeat(connection, MAX_KEPT / CHILDREN, || parent.commit());
+    let last = parent(&scene);
+    commit_to_the_limit(&scene, &last);
+    scene.send_too_much(move |_, _, connection| {
         assert!(connection.backend().last_error().is_none());
-        parent.commit();
+        last.commit();
     });
     scene.expect_no_memory("wl_surface");
 }
@@ -159,18 +178,26 @@ pub fn toplevels_on_one_surface() {
 }
 
 pub fn popups_without_a_surface() {
+    /// How many are made within one limit.
+    const PART: usize = 512;
+    /// A popup whose surface is destroyed, unless it is the last one.
+    fn make(state: &State, qh: &QueueHandle<State>, is_last: bool) {
+        let surface = state.compositor().create_surface(qh, ());
+        state.make_popup(qh, &state.xdg_surface_of(qh, &surface), None);
+        if !is_last {
+            surface.destroy();
+        }
+    }
     let scene = Scene::new();
-    scene.send_too_much(|state, qh, connection| {
-        let make = |is_last: bool| {
-            let surface = state.compositor().create_surface(qh, ());
-            state.make_popup(qh, &state.xdg_surface_of(qh, &surface), None);
-            if !is_last {
-                surface.destroy();
-            }
-        };
-        repeat(connection, MAX_ROLES - 1, || make(false));
+    let mut left = MAX_ROLES - 1;
+    while left > PART {
+        scene.send(|state, qh, connection| repeat(connection, PART, || make(state, qh, false)));
+        left -= PART;
+    }
+    scene.send_too_much(move |state, qh, connection| {
+        repeat(connection, left, || make(state, qh, false));
         assert!(connection.backend().last_error().is_none());
-        make(true);
+        make(state, qh, true);
     });
     scene.expect_no_memory("xdg_surface");
 }
