@@ -6,6 +6,8 @@ use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buff
 
 use super::*;
 
+delegate_noop!(Picture: ignore wayland_client::protocol::wl_callback::WlCallback);
+
 const SIZE: (u32, u32) = (WIDTH, HEIGHT);
 
 impl Fixture {
@@ -304,4 +306,234 @@ fn a_surface_without_copies_asks_for_no_frame_to_free_them() {
     f.frame();
     f.commit(|_, _| ());
     assert!(!f.state.needs_redraw);
+}
+
+impl Window {
+    /// Has the client of a surface commit a buffer, without damage. The surface shows all of it from then
+    /// on, or a part that is turned. A subsurface waits for its parent.
+    fn set_up(&mut self, part: &Part, buffer: &WlBuffer, is_copy: bool) {
+        with_states(&part.server, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            attributes.pending().buffer = Some(BufferAssignment::NewBuffer(buffer.clone()));
+            attributes.pending().buffer_transform = if is_copy { WlTransform::_180 } else { WlTransform::Normal };
+            let mut viewport = states.cached_state.get::<ViewportCachedState>();
+            viewport.pending().src = is_copy.then(|| source(2.0, 0.0, 4.0, 6.0)).flatten();
+            viewport.pending().dst = Some(if is_copy { (4, 6) } else { (WIDTH as i32, HEIGHT as i32) }.into());
+        });
+        part.client.commit();
+        self.dispatch();
+    }
+
+    /// The window itself.
+    fn main(&self) -> Part {
+        Part { client: self.main.client.clone(), server: self.main.server.clone() }
+    }
+
+    /// A buffer its client has not destroyed. The fixture destroys its buffers as they are made, which the
+    /// state is told with the next requests, and which asks for a frame by itself.
+    fn living_buffer(&mut self, number: u8) -> WlBuffer {
+        assert!(self.f.state.dead_buffers.is_empty() && !self.f.state.needs_redraw);
+        let buffer = self.f.buffer(number, false);
+        // Without any effect, but destructors run only if there is something to read.
+        self.main.client.damage(0, 0, 0, 0);
+        self.dispatch();
+        assert_eq!(std::mem::take(&mut self.f.state.dead_buffers), [buffer.id()]);
+        self.f.state.needs_redraw = false;
+        buffer
+    }
+
+    /// Whether what was committed asks for a frame, which it then gets.
+    fn asks_for_a_frame(&mut self) -> bool {
+        self.dispatch();
+        self.f.state.refresh();
+        let asks = self.f.state.needs_redraw;
+        assert!(asks || self.f.state.pending_imports.is_empty(), "waits for a frame that nobody asks for");
+        self.f.frame();
+        self.f.state.refresh();
+        assert!(!self.f.state.needs_redraw, "asks for one frame after the other");
+        asks
+    }
+
+    /// A window with a subsurface that both show a buffer, all of it or a part. The parts are the window
+    /// and the subsurface.
+    fn with_subsurface(is_copy: bool) -> Option<(Self, Part, [WlBuffer; 2])> {
+        let mut w = Self::new()?;
+        let part = w.subsurface(&w.main.client.clone(), 1, 1);
+        // The window shows one that is destroyed.
+        w.f.frame();
+        w.f.state.dead_buffers.clear();
+        let buffers = [1, 2].map(|number| w.living_buffer(number));
+        w.set_up(&part, &buffers[1], is_copy);
+        w.set_up(&w.main(), &buffers[0], is_copy);
+        assert!(w.asks_for_a_frame());
+        for surface in [&w.main.server, &part.server] {
+            assert_eq!(w.f.state.images[&surface.id()].0.drawn.is_some(), is_copy);
+        }
+        Some((w, part, buffers))
+    }
+}
+
+/// Programs were seen to commit many times per second while nothing happens, and each frame costs as much
+/// as one that shows something new. The subsurface is looked at with every commit of its parent.
+#[test]
+fn a_commit_without_anything_new_asks_for_no_frame() {
+    for is_copy in [false, true] {
+        let Some((mut w, part, _buffers)) = Window::with_subsurface(is_copy) else { return };
+        let copies = [&w.main.server, &part.server].map(|surface| w.copies(surface));
+        for _ in 0..3 {
+            w.main.client.commit();
+            assert!(!w.asks_for_a_frame(), "of the window, copies: {is_copy}");
+            part.client.commit();
+            w.main.client.commit();
+            assert!(!w.asks_for_a_frame(), "of both, copies: {is_copy}");
+        }
+        assert_eq!([&w.main.server, &part.server].map(|surface| w.copies(surface)), copies, "drawn for nothing");
+    }
+}
+
+/// What is kept for a destroyed buffer cannot be freed while a surface shows it, so a frame is of no use
+/// before that shows something else.
+#[test]
+fn a_destroyed_buffer_that_stays_asks_for_no_frame() {
+    for is_copy in [false, true] {
+        let Some((mut w, part, buffers)) = Window::with_subsurface(is_copy) else { return };
+        for buffer in &buffers {
+            w.f.state.buffer_destroyed(buffer);
+        }
+        assert!(w.asks_for_a_frame(), "it could be one that nobody shows");
+        for _ in 0..3 {
+            w.main.client.commit();
+            assert!(!w.asks_for_a_frame(), "copies: {is_copy}");
+        }
+        part.client.attach(None, 0, 0);
+        part.client.commit();
+        w.main.client.commit();
+        assert!(w.asks_for_a_frame());
+        assert!(w.f.importer().knows(&buffers[0].id()) && !w.f.importer().knows(&buffers[1].id()));
+    }
+}
+
+/// The image can be of a destroyed buffer while the surface waits for the texture of the next one. If the
+/// surface then loses its content, it is the image that let go of the destroyed one.
+#[test]
+fn a_destroyed_buffer_goes_with_the_image_from_before() {
+    let Some((mut w, part, buffers)) = Window::with_subsurface(false) else { return };
+    let next = w.f.buffer_without_texture();
+    w.set_up(&part, &next, false);
+    w.main.client.commit();
+    w.dispatch();
+    w.f.state.buffer_destroyed(&buffers[1]);
+    w.f.state.refresh();
+    assert!(w.f.state.images[&part.server.id()].0.gpu == Some(buffers[1].id()));
+    // As if the frame were still to come.
+    w.f.state.needs_redraw = false;
+    part.client.attach(None, 0, 0);
+    part.client.commit();
+    w.main.client.commit();
+    assert!(w.asks_for_a_frame());
+    assert!(!w.f.importer().knows(&buffers[1].id()));
+}
+
+/// All of these can come with another picture, though the image is the same to Slint or none is made yet.
+#[test]
+fn a_commit_that_can_change_the_picture_asks_for_a_frame() {
+    for is_copy in [false, true] {
+        let Some((mut w, part, buffers)) = Window::with_subsurface(is_copy) else { return };
+        let another = w.living_buffer(3);
+        for is_part in [false, true] {
+            let what = format!("copies: {is_copy}, subsurface: {is_part}");
+            let main = w.main();
+            let (shown, buffer) = if is_part { (&part, &buffers[1]) } else { (&main, &buffers[0]) };
+            w.set_up(shown, buffer, is_copy);
+            w.main.client.commit();
+            assert!(w.asks_for_a_frame(), "the same buffer again, {what}");
+
+            for _ in 0..2 {
+                let copies = w.copies(&shown.server);
+                shown.client.damage(0, 0, 1, 1);
+                shown.client.commit();
+                w.main.client.commit();
+                assert!(w.asks_for_a_frame(), "damage alone, {what}");
+                assert!(!is_copy || w.copies(&shown.server) != copies, "shows a copy of what was there before, {what}");
+                // smithay keeps such damage until there is another buffer.
+                w.main.client.commit();
+                assert!(!w.asks_for_a_frame(), "after damage alone, {what}");
+            }
+
+            w.set_up(shown, &another, is_copy);
+            w.main.client.commit();
+            assert!(w.asks_for_a_frame(), "another buffer, {what}");
+            assert_eq!(w.f.state.images[&shown.server.id()].0.gpu, Some(another.id()));
+        }
+    }
+}
+
+/// A client can do this thousands of times per second, like attaching.
+#[test]
+fn damage_alone_waits_like_a_new_buffer_while_minimized() {
+    let Some((mut w, _part, buffers)) = Window::with_subsurface(true) else { return };
+    let id = w.f.state.toplevels[0].id;
+    w.f.state.set_minimized(id, true);
+    let holds_pictures = |w: &Window| w.f.state.toplevels[0].holds_pictures;
+    w.set_up(&w.main(), &buffers[0], true);
+    assert!(w.asks_for_a_frame() && !holds_pictures(&w), "the first is due at once");
+    let copies = w.copies(&w.main.server);
+    w.main.client.commit();
+    assert!(!w.asks_for_a_frame() && !holds_pictures(&w), "nothing new");
+    w.main.client.damage(0, 0, 1, 1);
+    w.main.client.commit();
+    assert!(!w.asks_for_a_frame() && holds_pictures(&w));
+    assert_eq!(w.copies(&w.main.server), copies);
+    // Until the next one is due.
+    w.f.state.start -= WHILE_MINIMIZED;
+    assert!(w.asks_for_a_frame() && !holds_pictures(&w));
+    assert_ne!(w.copies(&w.main.server), copies);
+}
+
+/// Nothing is rendered for such a commit, so the timer has to serve who waits for its callback.
+#[test]
+fn a_callback_without_anything_new_comes_from_the_timer() {
+    let Some((mut w, _part, _buffers)) = Window::with_subsurface(false) else { return };
+    // Slint has told of a frame.
+    w.f.state.send_frames(Occasion::Rendered);
+    let waiting = |w: &Window| {
+        with_states(&w.main.server, |states| {
+            states.cached_state.get::<SurfaceAttributes>().current().frame_callbacks.len()
+        })
+    };
+    w.main.client.frame(&w.queue.handle(), ());
+    w.main.client.commit();
+    w.dispatch();
+    w.f.state.refresh();
+    assert!(!w.f.state.needs_redraw && waiting(&w) == 1);
+    let started = std::time::Instant::now();
+    while waiting(&w) > 0 {
+        assert!(started.elapsed() < Duration::from_secs(5), "never answered");
+        // As the timer of the compositor does.
+        let due = w.f.state.frames_waiting().expect("the timer would sleep");
+        std::thread::sleep(due.max(Duration::from_millis(1)));
+        w.f.state.send_frames(Occasion::Timer);
+        w.f.state.refresh();
+    }
+    assert!(!w.f.state.needs_redraw);
+}
+
+/// The clients may be paused, and nothing else has their copies drawn for the new scale.
+#[test]
+fn all_copies_are_drawn_again_for_a_new_scale() {
+    let Some((mut w, part, _buffers)) = Window::with_subsurface(true) else { return };
+    let another = w.subsurface(&w.main.client.clone(), 2, 2);
+    let buffer = w.living_buffer(3);
+    let surfaces = [w.main.server.clone(), part.server.clone(), another.server.clone()];
+    w.set_up(&another, &buffer, true);
+    w.main.client.commit();
+    assert!(w.asks_for_a_frame());
+    for (scale, size) in [(0.5, (2, 3)), (1.0, (4, 6))] {
+        w.f.state.set_output_scale(scale);
+        assert!(w.asks_for_a_frame());
+        for surface in &surfaces {
+            let image = &w.f.state.images[&surface.id()].1;
+            assert_eq!((image.size().width, image.size().height), size, "at a scale of {scale}");
+        }
+    }
 }
