@@ -103,6 +103,8 @@ A test helper that has a display and an EGL importer drops the importer first, a
 
 Of the Scroll and Right click keys, `tests/windows.rs` of the launcher covers what clients are told of a finger with and without them, menus, panned windows, windows of input methods, drags, windows that go during a scroll, and the place of the keys on small screens. `tests/keyboard.rs` also covers the keyboard staying while a list of completions has the keys, and going for what a press or Return opens.
 
+Both also cover a launcher whose own window changes size: windows, menus, the text cursor and the window of an input method stay in reach, and a window that is moved or has a menu open is made to fit only afterwards.
+
 `scripts/smoke-test.sh` tests that the `.slint` side draws. It builds `examples/minimal` and its client `examples/minimal/examples/solid-window.rs` (one window of 320x240 in `#ff00ff`, in shared memory), starts them on a private Xvfb with a screen of 1280x800 and reads the pixels of that screen.
 
 - It waits, for 90 s at the most, until `#ff00ff` fills exactly 48,76 to 367,315 (every pixel of it, and none anywhere else on the screen) and the compositor has printed its `Clients …` line. It then watches for 2 s for a panic in the output and for the compositor or the client to end, and looks at the pixels once more.
