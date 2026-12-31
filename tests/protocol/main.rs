@@ -106,6 +106,7 @@ mod event_handler;
 mod fifo;
 mod frame_callbacks;
 mod gaps;
+mod gaps_focus;
 mod gaps_late;
 mod gaps_more;
 mod gaps_pointer;
@@ -5484,6 +5485,40 @@ const TESTS: &[(&str, fn())] = &[
     (
         "gaps_late_a_size_the_client_chose_outlasts_a_lower_limit",
         gaps_late::a_size_the_client_chose_outlasts_a_lower_limit,
+    ),
+    (
+        "gaps_focus_activating_the_active_window_again_releases_no_key",
+        gaps_focus::activating_the_active_window_again_releases_no_key,
+    ),
+    ("gaps_focus_the_last_of_two_requests_is_followed", gaps_focus::the_last_of_two_requests_is_followed),
+    (
+        "gaps_focus_a_request_for_the_active_window_ends_an_earlier_one",
+        gaps_focus::a_request_for_the_active_window_ends_an_earlier_one,
+    ),
+    ("gaps_focus_activating_an_input_method_keeps_a_request", gaps_focus::activating_an_input_method_keeps_a_request),
+    (
+        "gaps_focus_a_menu_gets_the_pointer_where_it_is_shown_beside_a_shadow",
+        gaps_focus::a_menu_gets_the_pointer_where_it_is_shown_beside_a_shadow,
+    ),
+    (
+        "gaps_focus_a_window_activated_with_a_token_can_be_minimized",
+        gaps_focus::a_window_activated_with_a_token_can_be_minimized,
+    ),
+    (
+        "gaps_focus_a_press_on_an_input_method_after_a_menu_gets_its_release",
+        gaps_focus::a_press_on_an_input_method_after_a_menu_gets_its_release,
+    ),
+    (
+        "gaps_focus_a_menu_left_behind_does_not_hold_the_keys_of_another",
+        gaps_focus::a_menu_left_behind_does_not_hold_the_keys_of_another,
+    ),
+    (
+        "gaps_focus_a_menu_left_behind_does_not_hold_the_pointer",
+        gaps_focus::a_menu_left_behind_does_not_hold_the_pointer,
+    ),
+    (
+        "gaps_focus_a_menu_left_behind_refuses_no_menu_of_another",
+        gaps_focus::a_menu_left_behind_refuses_no_menu_of_another,
     ),
     ("hostile_limits_subsurfaces_nested_from_the_root_down", hostile_limits::subsurfaces_nested_from_the_root_down),
     ("hostile_limits_subsurfaces_nested_from_the_leaf_up", hostile_limits::subsurfaces_nested_from_the_leaf_up),

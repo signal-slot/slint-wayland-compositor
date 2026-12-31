@@ -52,24 +52,28 @@ impl PointerGrabOfPopup {
         self.handed_over.store(true, Ordering::Relaxed);
     }
 
-    /// Whether the popup is still there and belongs to another client than the surface.
-    pub fn is_of_another_client(&self, surface: &WlSurface) -> bool {
-        !self.popup.has_ended()
-            && self.popup.current_grab().is_some_and(|popup| !popup.id().same_client_as(&surface.id()))
-    }
-
-    /// The grab, if none of its popups is there anymore.
+    /// Whether none of the popups of the grab is there anymore.
     ///
     /// `PopupGrab::has_ended()` is not enough to go by: all grabs of the seat share their popups,
     /// and one that was closed counts until its client has destroyed it, which can take forever.
+    /// Asks only the popups, as it is called from within the grab, where the pointer is locked.
+    fn is_over(&self) -> bool {
+        self.popup.has_ended() || self.popup.current_grab() == self.popup.keyboard_grab_start_data().focus
+    }
+
+    /// Whether the popup is still there and belongs to another client than the surface.
+    pub fn is_of_another_client(&self, surface: &WlSurface) -> bool {
+        !self.is_over() && self.popup.current_grab().is_some_and(|popup| !popup.id().same_client_as(&surface.id()))
+    }
+
+    /// The grab, if none of its popups is there anymore.
     pub fn without_popup(&self) -> Option<PopupGrab<State>> {
-        let root = &self.popup.keyboard_grab_start_data().focus;
-        (self.popup.has_ended() || self.popup.current_grab() == *root).then(|| self.popup.clone())
+        self.is_over().then(|| self.popup.clone())
     }
 
     /// The grab, to close its popups with, as long as there are any.
     pub fn open_menu(&self) -> Option<PopupGrab<State>> {
-        (!self.popup.has_ended()).then(|| self.popup.clone())
+        (!self.is_over()).then(|| self.popup.clone())
     }
 
     /// The grab, if a press at this focus closes its menu.
@@ -83,8 +87,8 @@ impl PointerGrabOfPopup {
 
     /// Whether what happens at this focus is none of the grab's business.
     fn spares(&self, focus: &PointerFocus) -> bool {
-        // A grab that has ended still has to be cleaned up, which smithay does.
-        !self.popup.has_ended()
+        // A grab that is over still has to be cleaned up.
+        !self.is_over()
             && focus
                 .as_ref()
                 .and_then(|(surface, _)| surface.client())
@@ -96,10 +100,13 @@ impl PointerGrab<State> for PointerGrabOfPopup {
     fn motion(&mut self, state: &mut State, handle: &mut Handle<'_>, focus: PointerFocus, event: &MotionEvent) {
         if self.spares(&focus) {
             handle.motion(state, focus, event);
+        } else if self.is_over() {
+            // Left to itself, smithay gives the pointer to this focus where the pointer was before, and
+            // forgets this motion. A finger makes no other one before its press. The keyboard's part
+            // ends in unset().
+            handle.unset_grab(self, state, event.serial, event.time, false);
+            handle.motion(state, focus, event);
         } else {
-            if self.popup.has_ended() {
-                state.end_keyboard_grab(&self.popup);
-            }
             self.grab.motion(state, handle, focus, event);
         }
     }
@@ -108,12 +115,16 @@ impl PointerGrab<State> for PointerGrabOfPopup {
         let focus = handle.current_focus();
         if self.spares(&focus) {
             handle.button(state, event);
+        } else if self.is_over() {
+            // This gives the pointer to what is under it, which then gets the press.
+            handle.unset_grab(self, state, event.serial, event.time, true);
+            handle.button(state, event);
         } else {
             // A press outside of the client closes the popup.
             let is_outside = !focus.is_some_and(|(surface, _)| {
                 self.popup.current_grab().is_some_and(|popup| popup.id().same_client_as(&surface.id()))
             });
-            if self.popup.has_ended() || (event.state == ButtonState::Pressed && is_outside) {
+            if event.state == ButtonState::Pressed && is_outside {
                 state.end_keyboard_grab(&self.popup);
             }
             self.grab.button(state, handle, event);
