@@ -1877,12 +1877,13 @@ fn popup_that_leaves_the_screen_does_not_end_a_press() {
         // The popup of a window that is not active is not the compositor's to close.
         fixture.touch(0, TouchPhase::Ended, finger);
         let calls = of_the_pointer(fixture.take());
-        assert_eq!(calls[..2], [PointerButton(false), PointerLeft], "{case}");
+        assert_eq!(calls[0], PointerButton(false), "{case}");
         let closed = [PointerButton(true), PointerButton(false)];
         assert_eq!(calls.ends_with(&closed), !other_window, "{calls:?}, {case}");
+        // The pointer leaves the client once no second tap can follow.
         fixture.wait(A_WHILE);
         assert_ne!(fixture.place(1), place, "the window did not move, {case}");
-        assert_eq!(of_the_pointer(fixture.take()), [], "{case}");
+        assert_eq!(of_the_pointer(fixture.take()), [PointerLeft], "{case}");
     }
 }
 

@@ -2427,6 +2427,8 @@ component TouchKeys inherits Rectangle {
     property <length> gap: 6px;
     property <length> font-size: root.width < 180px ? 13px : 16px;
 
+    // Drawn anew only when a key changes, as the keyboard is.
+    cache-rendering-hint: true;
     height: 48px;
 
     KeyCap {
@@ -3132,6 +3134,7 @@ export component LauncherWindow inherits Window {
         visible: !root.keys-under-menu;
         text: "Keyboard";
         on-release: true;
+        cache-rendering-hint: true;
         tapped => {
             keyboard.bring-back();
         }

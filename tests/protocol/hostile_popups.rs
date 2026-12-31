@@ -1,10 +1,16 @@
 //! Clients that use popups to get at the keys of others, or to keep the compositor busy.
 
+use std::sync::atomic::Ordering;
+
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::QueueHandle;
+use wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
 use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
 use wayland_protocols::xdg::shell::client::xdg_wm_base;
 
 use super::client::{Client, State};
+use super::hostile_devices::ALLOCATED;
+use super::hostile_requests::Scene;
 use super::{input_method_client, Fixture, BLUE, BTN_LEFT, KEY_A, RED};
 
 /// How many popups can be nested.
@@ -256,4 +262,238 @@ pub fn is_made_twice() {
         state.make_popup(qh, &xdg_surface, None);
         state.make_popup(qh, &xdg_surface, None);
     });
+}
+
+/// A popup with all it is made of.
+struct Popup {
+    surface: WlSurface,
+    xdg_surface: XdgSurface,
+    popup: XdgPopup,
+}
+
+impl Popup {
+    /// In another popup, or in the window.
+    fn new(state: &State, qh: &QueueHandle<State>, parent: Option<&Popup>) -> Self {
+        let surface = state.compositor().create_surface(qh, ());
+        Self::on(state, qh, surface, parent)
+    }
+
+    fn on(state: &State, qh: &QueueHandle<State>, surface: WlSurface, parent: Option<&Popup>) -> Self {
+        let xdg_surface = state.xdg_surface_of(qh, &surface);
+        let popup = state.make_popup(qh, &xdg_surface, parent.map(|parent| &parent.xdg_surface));
+        Self { surface, xdg_surface, popup }
+    }
+
+    /// The surface stays, and can become a popup again.
+    fn close(self) -> WlSurface {
+        self.popup.destroy();
+        self.xdg_surface.destroy();
+        self.surface
+    }
+
+    fn close_and_destroy(self) {
+        self.close().destroy();
+    }
+}
+
+type Request = fn(&State, &QueueHandle<State>);
+
+/// Surfaces that were a popup, or the parent of one, and are neither anymore.
+pub fn are_made_again() {
+    let cases: [Request; 7] = [
+        |state, qh| {
+            let mut surface = Popup::new(state, qh, None).close();
+            for _ in 0..3 {
+                surface = Popup::on(state, qh, surface, None).close();
+            }
+            Popup::on(state, qh, surface, None);
+        },
+        // The popups in it went first, all of them.
+        |state, qh| {
+            let parent = Popup::new(state, qh, None);
+            let children = [(); 3].map(|_| Popup::new(state, qh, Some(&parent)));
+            children.into_iter().for_each(|child| drop(child.close()));
+            Popup::on(state, qh, parent.close(), None);
+        },
+        // The popup in it went last, and after its own surface.
+        |state, qh| {
+            let parent = Popup::new(state, qh, None);
+            let child = Popup::new(state, qh, Some(&parent));
+            let surface = parent.close();
+            child.surface.destroy();
+            child.popup.destroy();
+            Popup::on(state, qh, surface, None);
+        },
+        // The popup in it is in another one now.
+        |state, qh| {
+            let [first, second] = [(); 2].map(|_| Popup::new(state, qh, None));
+            let child = Popup::new(state, qh, Some(&first)).close();
+            Popup::on(state, qh, child, Some(&second));
+            Popup::on(state, qh, first.close(), None);
+        },
+        // The parent is gone altogether before the popup in it.
+        |state, qh| {
+            let parent = Popup::new(state, qh, None);
+            let child = Popup::new(state, qh, Some(&parent));
+            parent.close_and_destroy();
+            let other = Popup::new(state, qh, None);
+            Popup::on(state, qh, child.close(), Some(&other));
+        },
+        // Without a parent, and then with one.
+        |state, qh| {
+            let (surface, xdg_surface) = state.new_xdg_surface(qh);
+            let positioner = state.positioner(qh);
+            positioner.set_size(20, 20);
+            positioner.set_anchor_rect(1, 1, 1, 1);
+            let popup = xdg_surface.get_popup(None, &positioner, qh, ());
+            let popup = Popup { surface, xdg_surface, popup };
+            let child = Popup::new(state, qh, Some(&popup));
+            child.close();
+            Popup::on(state, qh, popup.close(), None);
+        },
+        // The two trade places.
+        |state, qh| {
+            let parent = Popup::new(state, qh, None);
+            let child = Popup::new(state, qh, Some(&parent)).close();
+            let parent = parent.close();
+            let child = Popup::on(state, qh, child, None);
+            Popup::on(state, qh, parent, Some(&child));
+        },
+    ];
+    for case in cases {
+        let scene = Scene::new();
+        scene.send(move |state, qh, _| case(state, qh));
+        scene.expect_not_disturbed();
+    }
+}
+
+/// Which error the client gets. The words that go with it do not reach the tests, as
+/// libwayland-client only prints them.
+pub fn are_refused() {
+    const IS_POPUP: xdg_wm_base::Error = xdg_wm_base::Error::Role;
+    const IS_PARENT: xdg_wm_base::Error = xdg_wm_base::Error::InvalidPopupParent;
+    const TOO_DEEP: xdg_wm_base::Error = xdg_wm_base::Error::InvalidPopupParent;
+    let cases: [(xdg_wm_base::Error, Request); 10] = [
+        (IS_POPUP, |state, qh| {
+            let popup = Popup::new(state, qh, None);
+            state.make_popup(qh, &popup.xdg_surface, None);
+        }),
+        // Again, after it was one before.
+        (IS_POPUP, |state, qh| {
+            let popup = Popup::on(state, qh, Popup::new(state, qh, None).close(), None);
+            state.make_popup(qh, &popup.xdg_surface, None);
+        }),
+        // That it has popups comes second.
+        (IS_POPUP, |state, qh| {
+            let popup = Popup::new(state, qh, None);
+            Popup::new(state, qh, Some(&popup));
+            state.make_popup(qh, &popup.xdg_surface, None);
+        }),
+        (IS_PARENT, |state, qh| {
+            let (_, xdg_surface) = state.new_xdg_surface(qh);
+            state.make_popup(qh, &xdg_surface, Some(&xdg_surface));
+        }),
+        // It was none yet when it became the parent.
+        (IS_PARENT, |state, qh| {
+            let (_, xdg_surface) = state.new_xdg_surface(qh);
+            let (_, child) = state.new_xdg_surface(qh);
+            state.make_popup(qh, &child, Some(&xdg_surface));
+            state.make_popup(qh, &xdg_surface, None);
+        }),
+        (IS_PARENT, |state, qh| {
+            let parent = Popup::new(state, qh, None);
+            Popup::new(state, qh, Some(&parent));
+            Popup::on(state, qh, parent.close(), None);
+        }),
+        // One of the two in it is left.
+        (IS_PARENT, |state, qh| {
+            let parent = Popup::new(state, qh, None);
+            let [first, _second] = [(); 2].map(|_| Popup::new(state, qh, Some(&parent)));
+            first.close_and_destroy();
+            Popup::on(state, qh, parent.close(), None);
+        }),
+        // The one in it has no surface anymore, but is there.
+        (IS_PARENT, |state, qh| {
+            let parent = Popup::new(state, qh, None);
+            Popup::new(state, qh, Some(&parent)).surface.destroy();
+            Popup::on(state, qh, parent.close(), None);
+        }),
+        // The one in it came from another popup.
+        (IS_PARENT, |state, qh| {
+            let [first, second] = [(); 2].map(|_| Popup::new(state, qh, None));
+            let child = Popup::new(state, qh, Some(&first)).close();
+            Popup::on(state, qh, child, Some(&second));
+            Popup::on(state, qh, second.close(), None);
+        }),
+        (TOO_DEEP, |state, qh| drop(nest(state, qh, None, MAX_LEVELS + 1))),
+    ];
+    for (error, case) in cases {
+        let scene = Scene::new();
+        scene.send_too_much(move |state, qh, _| case(state, qh));
+        scene.expect_error("xdg_wm_base", error as u32);
+    }
+}
+
+/// A popup whose surface is gone already is in itself. With libwayland-server the client of such a
+/// surface is not known anymore: the popup is refused, but the client is not told.
+pub fn without_a_surface_is_its_own_parent() {
+    let attack = |state: &mut State, qh: &QueueHandle<State>| {
+        let (surface, xdg_surface) = state.new_xdg_surface(qh);
+        surface.destroy();
+        state.make_popup(qh, &xdg_surface, Some(&xdg_surface));
+    };
+    let scene = Scene::new();
+    if cfg!(feature = "bind-wayland-display") {
+        scene.send(move |state, qh, _| attack(state, qh));
+        scene.expect_not_disturbed();
+    } else {
+        scene.send_too_much(move |state, qh, _| attack(state, qh));
+        scene.expect_error("xdg_wm_base", xdg_wm_base::Error::InvalidPopupParent as u32);
+    }
+}
+
+/// Nothing is remembered of the popups of clients that are gone, in whatever order they went and
+/// whether or not the last one was refused.
+pub fn of_clients_that_left_are_forgotten() {
+    const CLIENTS: usize = 10;
+    const PAIRS: usize = 300;
+    /// What a surface takes in a table at the very least, the number of its object included.
+    const BYTES: usize = 24;
+
+    let fixture = Fixture::new();
+    let visit = |is_refused: bool| {
+        let (visitor, _) = fixture.client_with_window("visitor", 50, 50, RED);
+        visitor.run(move |state, qh| {
+            for i in 0..PAIRS {
+                let parent = Popup::new(state, qh, None);
+                let child = Popup::new(state, qh, Some(&parent));
+                match i % 5 {
+                    0 => parent.close_and_destroy(),
+                    1 => child.close_and_destroy(),
+                    2 => child.surface.destroy(),
+                    3 => parent.surface.destroy(),
+                    _ => {}
+                }
+            }
+            state.paint(qh, 60, 60, RED);
+        });
+        fixture.wait_for_toplevel("visitor", |t| t.width == 60.0);
+        if is_refused {
+            visitor.run(|state, qh| {
+                let parent = Popup::new(state, qh, None);
+                let child = Popup::new(state, qh, Some(&parent));
+                state.make_popup(qh, &child.xdg_surface, None);
+            });
+        } else {
+            drop(visitor);
+        }
+        fixture.wait("the visitor to leave", || fixture.toplevel("visitor").is_none());
+    };
+    // Whatever is only allocated once is there after some.
+    (0..4).for_each(|i| visit(i % 2 == 0));
+    let before = ALLOCATED.load(Ordering::Relaxed);
+    (0..CLIENTS).for_each(|i| visit(i % 2 == 0));
+    // The threads of the visitors may still be about to end.
+    let limit = before + CLIENTS * PAIRS * 2 * BYTES;
+    fixture.wait("the memory of the popups to be freed", || ALLOCATED.load(Ordering::Relaxed) < limit);
 }

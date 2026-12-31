@@ -41,6 +41,9 @@ const DIGITS: [&[&str]; 5] = [
     &["Space", "Backspace", "Return"],
 ];
 
+/// Longer than the keyboard outlasts a text field.
+const A_WHILE: Duration = Duration::from_millis(300);
+
 struct Typing {
     fixture: Fixture,
     calls: Rc<RefCell<Vec<Call>>>,
@@ -151,7 +154,78 @@ fn comes_with_a_text_field() {
     assert_eq!(typing.rows(), LETTERS, "the input method is gone");
 
     typing.set_field(false);
+    mock_elapsed_time(A_WHILE);
+    typing.fixture.settle();
     assert_eq!(typing.rows(), Vec::<Vec<String>>::new(), "the text field is gone");
+}
+
+/// Between two text fields there is none for a moment, as the compositor tells it: everything about the text
+/// field is what it is without one. The keyboard stays as it is.
+fn stays_from_one_text_field_to_the_next() {
+    let typing = Typing::new();
+    let global = typing.fixture.ui.global::<WaylandCompositor>();
+    let leave = || {
+        global.set_text_input_purpose("normal".into());
+        typing.set_field(false);
+    };
+    let enter = |purpose: &str| {
+        global.set_text_input_purpose(purpose.into());
+        typing.set_field(true);
+    };
+    let wait = |time| {
+        mock_elapsed_time(time);
+        typing.fixture.settle();
+    };
+
+    // Shift is for the next letter, which is one for the next text field. Again and again, as the time counts
+    // from the last text field.
+    typing.tap("Shift");
+    let shifted = typing.rows();
+    assert_eq!(shifted[0].concat(), "QWERTYUIOP");
+    for _ in 0..5 {
+        leave();
+        for _ in 0..4 {
+            assert_eq!(typing.rows(), shifted, "without a text field");
+            // It would go to whatever has the keyboard.
+            for key in ["A", "Space", "Backspace", "Return"] {
+                assert_eq!(typing.tap(key), [], "{key}");
+            }
+            wait(Duration::from_millis(20));
+        }
+        enter("normal");
+        assert_eq!(typing.rows(), shifted, "in the next text field");
+        wait(Duration::from_millis(100));
+    }
+    assert_eq!(typing.tap("A"), text("A"));
+
+    // The digits stay as well, and make room only for a text field that wants letters.
+    enter("number");
+    leave();
+    assert_eq!(typing.rows(), DIGITS);
+    wait(Duration::from_millis(50));
+    assert_eq!(typing.rows(), DIGITS);
+    enter("number");
+    assert_eq!(typing.rows(), DIGITS);
+    assert_eq!(typing.tap("1"), text("1"));
+    leave();
+    enter("normal");
+    assert_eq!(typing.rows(), LETTERS);
+
+    // An input method has it go at once, also in between.
+    leave();
+    global.set_input_method_connected(true);
+    typing.fixture.settle();
+    assert_eq!(typing.rows(), Vec::<Vec<String>>::new(), "with an input method");
+    global.set_input_method_connected(false);
+    enter("normal");
+
+    // Without another text field it goes, and begins anew with the next one.
+    typing.tap("Shift");
+    leave();
+    wait(A_WHILE);
+    assert_eq!(typing.rows(), Vec::<Vec<String>>::new(), "the text field is gone");
+    enter("normal");
+    assert_eq!(typing.rows(), LETTERS);
 }
 
 fn page_goes_by_the_purpose() {
@@ -453,6 +527,7 @@ fn slipping_fingers_move_no_pointer() {
 
 pub const TESTS: &[(&str, fn())] = &[
     ("keyboard_comes_with_a_text_field", comes_with_a_text_field),
+    ("keyboard_stays_from_one_text_field_to_the_next", stays_from_one_text_field_to_the_next),
     ("keyboard_page_goes_by_the_purpose", page_goes_by_the_purpose),
     ("keyboard_keys_type_what_they_show", keys_type_what_they_show),
     ("keyboard_shift_is_for_one_letter", shift_is_for_one_letter),

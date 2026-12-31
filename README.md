@@ -224,8 +224,10 @@ PATH=$PWD/target/slint-demos/release:$PATH cargo run --release -p launcher
 [`examples/minimal`](https://github.com/signal-slot/slint-wayland-compositor/tree/main/examples/minimal)
 shows a small on-screen keyboard while a text field of a client has the focus:
 [`keyboard.slint`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/examples/minimal/ui/keyboard.slint)
-is all there is to it. It stays away while an input method client is connected, which is expected to
-bring a keyboard of its own: `--input-method <command>` starts one.
+has its keys, and `main.slint` next to it shows it, also for a quarter of a second after the text
+field is gone, as there is none for a moment on the way from one to the next. It stays away while an
+input method client is connected, which is expected to bring a keyboard of its own:
+`--input-method <command>` starts one.
 
 It is a small example. The windows it decorates cannot be resized by their borders, its task bar
 covers the bottom of popups and tall dialogs, and its on-screen keyboard can cover them too. The
@@ -249,6 +251,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - Typing into the text fields of clients from the user interface (text-input-v3), as an on-screen
   keyboard written in `.slint` does: `WaylandCompositor.text-input-active` and its neighbours tell
   about the text field, `commit-text()`, `set-preedit-text()` and `delete-surrounding-text()` type.
+  When the user goes from one text field straight to another, `text-input-active` can be false for a
+  few hundredths of a second, so that a keyboard that was put away can come back: one that is shown
+  should outlast that.
   Programs that only know the older text-input-v1, like those of Qt 6.4 to 6.6, are served as well.
   GTK 3 and GTK 4 use text-input-v3 by default, and Qt from 6.7 on (6.12.1 was run, 6.4.2 does not
   have it). A client whose `GTK_IM_MODULE` or `QT_IM_MODULE` selects another input method may use
@@ -328,7 +333,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   answer.
 - What a client can pile up on its surfaces is limited: how deep and how large trees of subsurfaces
   are, the commits that wait for the parent of a subsurface or for their turn (fifo-v1), the
-  rectangles of regions, frame callbacks, presentation feedback and pools of shared memory. The
+  rectangles of regions and the copies of them that are kept, frame callbacks, presentation
+  feedback, pools of shared memory, toplevels and popups, and offers of the clipboard, the primary
+  selection and drags. The
   limits are far above what toolkits need. A client that goes beyond one is disconnected, the
   others are served as before.
 - Some of what clients should not do is checked: a number of invalid values end the client or are
@@ -344,12 +351,13 @@ windowing system on:
 | Board | GPU | Result |
 |---|---|---|
 | Raspberry Pi 5 | V3D 7.1, Mesa | 60 fps at 1280x720 and 1920x1080 for the launcher alone and with a Slint demo as client, with FemtoVG and with Skia |
-| STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; with a Slint demo drawing with Skia and redrawing every frame, 42 to 47 in a window and 39 to 60 in full screen mode; 34 and 30 with energy-monitor on FemtoVG. 1920x1080 with energy-monitor on Skia: 30 in a window, 23 in full screen mode |
+| STM32MP257F-DK | Vivante | Launcher on Skia, 1280x720: 60 fps alone; with a Slint demo drawing with Skia and redrawing every frame, about 40 to 45 in a window and 40 to 59 in full screen mode; 34 and 30 with energy-monitor on FemtoVG. 1920x1080 with energy-monitor on Skia: 30 in a window, 23 in full screen mode |
 | reTerminal (Raspberry Pi CM4) | V3D 4.2, Mesa | 1280x720 (rotated panel), launcher on Skia: 59 fps with one Slint demo, at scale factors 1 and 1.5; with three demos redrawing, 59 to 60 at 1 and 39 at 1.5. Launcher on FemtoVG: 59 in full screen mode; one window 59 at 1 and 48 to 50 at 1.5. Touch was tried with uinput only, not with a finger; can be set up to boot into the launcher |
 
 All with Slint 1.19.0. Raspberry Pi 5: 2026-12-25, commit 79af26a, nine entries in the launcher's
 list (three demos and six placeholders), the demo in full screen mode. STM32MP257F-DK: 2026-12-25,
-commit 18f8187, ten entries in the list (three demos and seven placeholder scripts). reTerminal:
+commit 18f8187, ten entries in the list (three demos and seven placeholder scripts), but for the rates
+with a demo drawing with Skia at 1280x720: 2026-12-30, commit e3b53dd, the same list. reTerminal:
 2026-12-25, commit 27bd90d, ten demos in the list, the demos built with Skia, with an HDMI display
 connected.
 
@@ -508,7 +516,9 @@ HEVC decoder gives a format that is not taken (see below).
   the time is taken before the frame is handed to the display, without refresh rate, counter and
   the flags that would promise more. On the STM32MP257F-DK it was a median of 12 to 27 ms before
   the picture could be on the screen. With renderers of Slint that do not tell when they have
-  rendered, no commit is ever said to have been shown.
+  rendered (its software renderer, Skia's software surface), no commit is ever said to have been
+  shown, and clients that pace themselves by this, like `weston-presentation-shm -p`, get only
+  about two answers per second. A queued fifo-v1 commit can be skipped now and then there.
 - Video: of YUV only 8-bit NV12 is taken, as a linear dmabuf or in shared memory (see [Video](#video)).
   Other formats, like 10-bit P010, are not, nor is NV12 in a tiled or column layout or interlaced
   NV12; buffers of clients otherwise have to be RGB (ARGB8888, XRGB8888, ABGR8888 and XBGR8888). The

@@ -18,6 +18,8 @@
 //!   is longer than a press is held back for a finger.
 //! - pointer, wheel: they go to the toplevel under the pointer or to the one that was pressed, at the
 //!   right place. The pointer goes elsewhere only for the release of a press that is given up.
+//! - tap: after a tap the pointer stays for 500 ms, the time of a double click, and no longer. A second
+//!   tap on the same item within that time comes without a leave (`World::leaving`).
 //! - click: a press that is given up is not released on the window, nor on a menu while one is open.
 //! - focus, key: keys go to the toplevel that was clicked or activated last, and to no other.
 //! - position, resize, stacking: the item is where it should be and tells so, also while it is moved
@@ -572,6 +574,9 @@ struct World {
     left_in: i32,
     /// The events are those of a finger.
     is_finger: bool,
+    /// A finger was lifted from a toplevel that has the pointer still: in how many milliseconds that
+    /// has to leave.
+    leaving: Option<u64>,
     /// The pointer was told to be where it is not, which only a release can be the reason for.
     pointed_away: bool,
 
@@ -709,8 +714,11 @@ impl World {
                     }
                 }
             }
-            Call::PointerMoved(id, x, y) => self.pointer_moved(id, x, y),
-            Call::PointerLeft => self.pointer = None,
+            Call::PointerMoved(id, x, y) => {
+                self.leaving = None;
+                self.pointer_moved(id, x, y);
+            }
+            Call::PointerLeft => (self.pointer, self.leaving) = (None, None),
             Call::PointerButton(button, true) => self.button_pressed(button),
             Call::PointerButton(button, false) => self.button_released(button),
             Call::PointerScrolled(..) => match self.event {
@@ -960,6 +968,7 @@ impl Fixture {
             grab_cancelled: false,
             hovered: Target::Nothing,
             holds_back: false,
+            leaving: None,
             pressed_finger: None,
             finger_lifted: false,
             held_at: None,
@@ -1050,11 +1059,41 @@ impl Fixture {
             }
         };
         let calls_before = self.world.borrow().calls.len();
+        let (waited, no_tap) = {
+            let world = self.world.borrow();
+            (world.leaving.is_some(), world.dragged || world.holds_back || before.in_hand)
+        };
         self.send(window_event);
         // The rest comes with the `changed` callbacks.
         let told = self.world.borrow().calls[calls_before..].to_vec();
         self.settle();
         let world = &mut *self.world.borrow_mut();
+        let left = told.contains(&Call::PointerLeft) || world.pointer.is_none();
+        match (&events[..], &before.targets[..]) {
+            // Only the end of a press by the finger that is lifted waits for another tap.
+            (&[Event::Release { at, .. }, Event::Exit], &[target @ Target::Item(id), _]) if is_finger => {
+                let is_tap = before.buttons == [LEFT] && before.pointer.is_some_and(|(on, ..)| on == id) && !no_tap;
+                let stays = world.window(id).is_some() && world.target_at(at) == target;
+                if is_tap && stays && left {
+                    world.broken("tap", format!("the pointer leaves {id} at once"));
+                }
+                if is_tap && world.pointer.is_some() {
+                    world.leaving = Some(500);
+                }
+            }
+            (&[Event::Press { .. }], &[Target::Item(id)])
+                if is_finger
+                    && waited
+                    && before.pointer.is_some_and(|(on, ..)| on == id)
+                    && told
+                        .iter()
+                        .take_while(|call| !matches!(call, Call::PointerButton(..)))
+                        .any(|c| *c == Call::PointerLeft) =>
+            {
+                world.broken("tap", format!("{id} is left between two taps"));
+            }
+            _ => {}
+        }
         for (index, event) in events.iter().enumerate() {
             self.follow(world, *event, before.targets[index], &before, &told, index + 1 == events.len());
         }
@@ -1349,9 +1388,18 @@ impl Fixture {
     }
 
     fn elapse(&self, time: u64) {
+        let leaving = self.world.borrow().leaving;
         mock_elapsed_time(Duration::from_millis(time));
         self.settle();
         let world = &mut *self.world.borrow_mut();
+        if let Some(left) = leaving {
+            if time < left && world.leaving.is_none() {
+                world.broken("tap", format!("the pointer leaves {} ms too early", left - time));
+            } else if time >= left && world.pointer.is_some() {
+                world.broken("tap", format!("the pointer is on {:?} {time} ms after a tap", world.pointer));
+            }
+            world.leaving = world.leaving.map(|left| left.saturating_sub(time));
+        }
         if time >= 600 {
             // No press is held back for longer.
             if world.holds_back && world.grab.is_none() && self.buttons.is_empty() && !world.buttons.is_empty() {
@@ -1555,7 +1603,7 @@ impl Fixture {
         world.stackings.remove(&id);
         world.activated_before.retain(|before| *before != id);
         if world.pointer.is_some_and(|(on, ..)| on == id) {
-            world.pointer = None;
+            (world.pointer, world.leaving) = (None, None);
         }
         if world.hovered == Target::Item(id) {
             world.hovered = Target::Nothing;
@@ -1676,7 +1724,7 @@ impl World {
     }
 
     fn expect_no_pointer(&mut self) {
-        if !self.holds_back && self.pointer.is_some() {
+        if !self.holds_back && self.leaving.is_none() && self.pointer.is_some() {
             self.broken("pointer", format!("should be on no toplevel, and was told as {:?}", self.pointer));
         }
     }
