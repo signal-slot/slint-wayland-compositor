@@ -155,7 +155,8 @@ are sent there are none.
 
 To its clients a finger is the left button of a mouse, with which most programs neither scroll nor open
 a context menu. Two keys at the bottom left change that. While Scroll is on, a drag over a window
-scrolls what is below the finger, and a tap is still a click. Right click makes the next tap a click
+scrolls what is below the finger, and a tap is still a click, two quick ones a double click.
+Right click makes the next tap a click
 with the right button; a drag before that does nothing. A second tap on either key turns it off, and both
 go off with the last window. They leave an open menu and the text field in use alone. While Scroll is on,
 a drag does nothing else: no text is selected, sliders and scroll bars do not follow the finger, nothing
