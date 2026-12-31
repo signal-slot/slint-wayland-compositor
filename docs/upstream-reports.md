@@ -1562,6 +1562,13 @@ its clients.
 - In a test build that calls `gr_context.perform_deferred_cleanup(Duration::from_secs(5), None)`
   before `swap_buffers` in `opengl_surface.rs`, the same work stayed at 119 to 128 MB.
 
+A later session on the same board (2026-12-31, commit `53f900a`, Slint 1.19.0, Mesa 26.2.2,
+1920x1080, scale 1, windows mode) ran 600 clients in three rounds of 200, mixing shared memory and
+dmabufs. With Skia, GPU memory went from 56864 kB at the start to 305200, 306000 and 304144 kB after
+the three rounds; with FemtoVG, from 64112 kB to 64160 kB after each. Skia's cache then held
+268089328 bytes of its limit of 268435456, and emptying it took the process to 46560 kB, below its
+start.
+
 **Run on a desktop** (virtual machine, 8 cores, Xvfb, Mesa 25.2.8's software rasterizer, no GPU). The
 rasterizer keeps textures in the memory of the process, so `RssAnon` shows them. This is not GPU
 memory.
@@ -1693,6 +1700,9 @@ the OpenGL surface; the wgpu surfaces were not compiled with it.
   not counted, and it was not run on the board.
 - The call runs only when a frame is rendered: a window that then stays still keeps what it had.
 - Its cost per frame was not measured.
+- When trying it, draw more frames before reading the kernel's figure: Mesa keeps freed buffers and
+  lets go of old ones only when another buffer is released. In the session of 2026-12-31 the figure
+  was still 305200 kB 0.5 s after the cache was emptied, and fell only after more frames were drawn.
 
 **Known upstream?** Yes, in part: [#13834](https://github.com/slint-ui/slint/issues/13834), open, is
 about layers for `opacity` that stay in the same cache up to the same limit. A maintainer wrote there
