@@ -4091,7 +4091,12 @@ impl State {
             // No shortcut is made with a dead key.
             let composed =
                 if with_shortcut_modifier { None } else { keymap.compose(text, self.held_levels(keymap).0, caps_lock) };
+            // Slint names the release of a composed letter by what its key types alone.
+            let alone = composed.and_then(|keys| keymap.typed_alone(keys[1].0));
             self.note_gone_press(text.to_lowercase());
+            if let Some(name) = alone {
+                self.note_gone_press(name);
+            }
             if let Some(keys) = composed {
                 self.tap(keys);
             }

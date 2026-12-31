@@ -667,6 +667,42 @@ pub fn a_composed_letter_is_not_held_and_leaves_other_keys_alone() {
     assert_eq!(typist.typed().down, []);
 }
 
+/// The release of a composed letter, which has the name of the letter alone, is that of a press
+/// that left nothing down: a key that is held goes on being held.
+pub fn the_release_of_a_composed_letter_leaves_held_keys_down() {
+    let typist = Typist::new("fr");
+    typist.keys(&[("w", true), ("ê", true), ("e", false)]);
+    assert_eq!(typist.composed(), "wê");
+    assert_eq!(typist.typed().down.len(), 1, "that of w");
+    typist.keys(&[("w", false)]);
+    assert_eq!(typist.typed().down, []);
+
+    // A capital, whose release is named E.
+    let typist = Typist::new("fr");
+    typist.keys(&[(SHIFT, true), ("W", true), ("Ê", true), ("E", false)]);
+    assert_eq!(typist.composed(), "WÊ");
+    assert_eq!(typist.typed().down.len(), 2, "those of Shift and w");
+    typist.keys(&[("W", false), (SHIFT, false)]);
+    assert_eq!(typist.typed().down, []);
+}
+
+/// A letter pressed by itself goes up with its release, although a composed letter had a release
+/// of that name to come or was never released.
+pub fn a_letter_goes_up_after_it_was_composed_with() {
+    let typist = Typist::new("fr");
+    typist.keys(&[("w", true), ("ê", true), ("e", true)]);
+    assert_eq!(typist.typed().down.len(), 2);
+    typist.keys(&[("e", false)]);
+    assert_eq!(typist.typed().down.len(), 1, "that of w");
+    typist.keys(&[("ê", true), ("e", false), ("e", true)]);
+    assert_eq!(typist.typed().down.len(), 2);
+    typist.keys(&[("e", false)]);
+    assert_eq!(typist.typed().down.len(), 1, "that of w");
+    typist.keys(&[("w", false)]);
+    assert_eq!(typist.composed(), "wêeêe");
+    assert_eq!(typist.typed().down, []);
+}
+
 pub fn nothing_is_composed_with_control_or_without_dead_keys() {
     let typist = Typist::new("fr");
     typist.keys(&[(CONTROL, true), ("ê", true), ("ê", false), (CONTROL, false)]);

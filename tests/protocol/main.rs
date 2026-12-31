@@ -3845,6 +3845,11 @@ const TESTS: &[(&str, fn())] = &[
         key_levels::a_composed_letter_is_not_held_and_leaves_other_keys_alone,
     ),
     (
+        "key_levels_the_release_of_a_composed_letter_leaves_held_keys_down",
+        key_levels::the_release_of_a_composed_letter_leaves_held_keys_down,
+    ),
+    ("key_levels_a_letter_goes_up_after_it_was_composed_with", key_levels::a_letter_goes_up_after_it_was_composed_with),
+    (
         "key_levels_nothing_is_composed_with_control_or_without_dead_keys",
         key_levels::nothing_is_composed_with_control_or_without_dead_keys,
     ),
