@@ -530,4 +530,96 @@ mod tests {
             assert_eq!(server.kept(), 1);
         }
     }
+
+    /// Events of `wl_output` with a string.
+    const OUTPUT_NAME: u32 = 4;
+    const OUTPUT_DESCRIPTION: u32 = 5;
+
+    #[test]
+    fn every_xdg_output_is_told_of_a_change() {
+        let mut server = Server::new();
+        let mut clients = [server.connect(4, 3), server.connect(4, 2)];
+        for client in &mut clients {
+            for number in 0..3 {
+                client.get_xdg_output(XDG_OUTPUT + number);
+            }
+            server.dispatch(client);
+        }
+        server.state.set_output_size(800, 600);
+        for client in &mut clients {
+            let messages = server.dispatch(client);
+            for object in XDG_OUTPUT..XDG_OUTPUT + 3 {
+                let told = messages.iter().any(|(sender, opcode, _)| (*sender, *opcode) == (object, SIZE));
+                assert!(told, "object {object}: {messages:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn name_and_description_are_those_of_the_wl_output() {
+        let mut server = Server::new();
+        let mut client = server.connect(4, 3);
+        client.get_xdg_output(XDG_OUTPUT);
+        server.dispatch(&mut client);
+        // What follows the string up to the next word can be anything.
+        let string = |sender: u32, opcode: u32| {
+            let message = client.read.iter().find(|message| (message.0, message.1) == (sender, opcode));
+            let (length, words) = message.expect("a string").2.split_first().expect("a length");
+            let bytes = words.iter().flat_map(|word| word.to_ne_bytes()).take(*length as usize);
+            String::from_utf8(bytes.collect()).expect("UTF-8")
+        };
+        assert_eq!(string(XDG_OUTPUT, NAME), string(WL_OUTPUT, OUTPUT_NAME));
+        assert_eq!(string(XDG_OUTPUT, DESCRIPTION), string(WL_OUTPUT, OUTPUT_DESCRIPTION));
+    }
+
+    /// `done` came with version 2 of `wl_output`.
+    #[test]
+    fn every_wl_output_that_knows_done_is_sent_it() {
+        for output_version in [2, 3, 4] {
+            let mut server = Server::new();
+            let mut client = server.connect(output_version, 3);
+            client.get_xdg_output(XDG_OUTPUT);
+            assert!(told(&server.dispatch(&mut client)).contains(&output_done()), "version {output_version}");
+        }
+    }
+
+    #[test]
+    fn done_goes_to_the_wl_output_that_was_named() {
+        const SECOND: u32 = XDG_OUTPUT;
+        let mut server = Server::new();
+        let mut client = server.connect(4, 3);
+        let globals = client.read.clone();
+        // One that has no `done`, and would not know what to make of it.
+        client.bind(&globals, "wl_output", 1, SECOND);
+        server.dispatch(&mut client);
+        client.get_xdg_output(SECOND + 1);
+        let messages = server.dispatch(&mut client);
+        assert!(messages.iter().all(|(sender, _, _)| *sender != SECOND), "{messages:?}");
+        assert!(messages.contains(&output_done()));
+    }
+
+    #[test]
+    fn xdg_outputs_stay_when_their_manager_is_destroyed() {
+        let mut server = Server::new();
+        let mut client = server.connect(4, 3);
+        client.get_xdg_output(XDG_OUTPUT);
+        client.send(MANAGER, 0, &[]);
+        server.dispatch(&mut client);
+        server.state.set_output_size(800, 600);
+        assert_eq!(size(&server.dispatch(&mut client)), (800, 600));
+        assert_eq!(client.error(), None);
+    }
+
+    /// As when a window moves to a screen with twice the pixels per length.
+    #[test]
+    fn a_change_that_leaves_the_mode_as_it_is_is_told() {
+        for version in [1, 2, 3] {
+            let mut server = Server::new();
+            let mut client = server.connect(4, version);
+            client.get_xdg_output(XDG_OUTPUT);
+            server.dispatch(&mut client);
+            server.state.set_output(960, 540, 2.0);
+            assert_eq!(size(&server.dispatch(&mut client)), (960, 540), "version {version}");
+        }
+    }
 }
