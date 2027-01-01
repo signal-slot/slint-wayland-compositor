@@ -143,8 +143,20 @@ impl Client {
     /// The interface and the code of the error the client is ended with, if it is.
     fn error(&mut self) -> Option<(String, u32)> {
         self.queue.roundtrip(&mut self.told).err()?;
+        Some(self.protocol_error())
+    }
+
+    /// The same for one that has been sent already. Nothing is asked for: the compositor hangs up
+    /// without reading it, and libwayland-client from 1.23 on may then tell of that instead. This
+    /// waits for the error, for as long as [`serve`] lets it.
+    fn sent_error(&mut self) -> (String, u32) {
+        while self.queue.blocking_dispatch(&mut self.told).is_ok() {}
+        self.protocol_error()
+    }
+
+    fn protocol_error(&self) -> (String, u32) {
         let error = self.connection.protocol_error().expect("no other error");
-        Some((error.object_interface, error.code))
+        (error.object_interface, error.code)
     }
 }
 
@@ -997,8 +1009,8 @@ fn a_file_that_is_cut_short_ends_its_client() {
         file
     });
     assert!(fixture.image().is_none());
-    let error = fixture.run(|client| client.error());
-    assert_eq!(error, Some(("wl_buffer".into(), wl_shm::Error::InvalidFd as u32)));
+    let error = fixture.run(Client::sent_error);
+    assert_eq!(error, ("wl_buffer".into(), wl_shm::Error::InvalidFd as u32));
 }
 
 /// The same with a file that only lacks the end of the second plane.
@@ -1015,8 +1027,8 @@ fn a_file_without_its_last_page_ends_its_client() {
         file
     });
     assert!(fixture.image().is_none());
-    let error = fixture.run(|client| client.error());
-    assert_eq!(error, Some(("wl_buffer".into(), wl_shm::Error::InvalidFd as u32)));
+    let error = fixture.run(Client::sent_error);
+    assert_eq!(error, ("wl_buffer".into(), wl_shm::Error::InvalidFd as u32));
 }
 
 const TRANSFORMS: [WlTransform; 8] = [
@@ -1129,8 +1141,8 @@ fn a_file_without_the_last_colours_ends_its_client() {
         for limit in [0, 1 << 20] {
             let mut fixture = with_short_file(picture, end - 2, limit, |_| ());
             assert!(fixture.image().is_none());
-            let error = fixture.run(|client| client.error());
-            assert_eq!(error, Some(("wl_buffer".into(), wl_shm::Error::InvalidFd as u32)), "{width}x{height} {limit}");
+            let error = fixture.run(Client::sent_error);
+            assert_eq!(error, ("wl_buffer".into(), wl_shm::Error::InvalidFd as u32), "{width}x{height} {limit}");
         }
     }
 }
@@ -1161,16 +1173,6 @@ fn pool_that_cannot_grow(
     (file, pool, buffer)
 }
 
-/// The error of a client that was ended. It only reads: writing would fail before the error is
-/// read.
-fn error_of_ended(fixture: &mut Fixture) -> (String, u32) {
-    fixture.run(|client| {
-        while client.queue.blocking_dispatch(&mut client.told).is_ok() {}
-        let error = client.connection.protocol_error().expect("no other error");
-        (error.object_interface, error.code)
-    })
-}
-
 #[test]
 fn a_pool_that_cannot_be_mapped_again_shows_nothing() {
     let mut fixture = Fixture::new();
@@ -1188,7 +1190,7 @@ fn a_pool_that_cannot_be_mapped_again_shows_nothing() {
     // Both requests are in the socket by now, and are read in one go.
     fixture.display.dispatch_clients(&mut fixture.state).unwrap();
     assert!(fixture.image().is_none());
-    assert_eq!(error_of_ended(&mut fixture), ("wl_shm_pool".into(), wl_shm::Error::InvalidFd as u32));
+    assert_eq!(fixture.run(Client::sent_error), ("wl_shm_pool".into(), wl_shm::Error::InvalidFd as u32));
     // The compositor goes on.
     assert!(fixture.image().is_none());
 }
@@ -1214,7 +1216,7 @@ fn a_buffer_of_a_pool_without_memory_is_not_read() {
         client.connection.flush().unwrap();
     });
     fixture.display.dispatch_clients(&mut fixture.state).unwrap();
-    assert_eq!(error_of_ended(&mut fixture), ("wl_shm_pool".into(), wl_shm::Error::InvalidFd as u32));
+    assert_eq!(fixture.run(Client::sent_error), ("wl_shm_pool".into(), wl_shm::Error::InvalidFd as u32));
     assert!(image_from_buffer(&buffer, &layout, None).is_none());
     assert!(!is_showable(&buffer));
     assert!(!is_small_enough(&buffer));
