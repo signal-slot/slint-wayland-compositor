@@ -2001,6 +2001,117 @@ fn window_stays_while_it_has_a_menu() {
     }
 }
 
+/// GTK 4 gives up its text field when a dropdown is pressed, and opens the list when the finger is lifted,
+/// a moment later. The window must not move back in between, or the list opens away from where the
+/// finger was.
+fn window_stays_for_a_popup_that_follows_its_text_field() {
+    for fill in [false, true] {
+        // How long a finger is on the window after the text field went, without one for a mouse. The first
+        // is shorter than the keyboard takes to go, which then goes right after the lift.
+        for press in [None, Some(220), Some(400)] {
+            for delay in [16, 100] {
+                let case = format!("full screen mode: {fill}, press: {press:?} ms, popup after {delay} ms");
+                let (fixture, place) = window_to_move_up(fill);
+                fixture.move_cursor(low_cursor(fill));
+                fixture.enter_field(1, "normal");
+                fixture.wait(A_WHILE);
+                let lifted = fixture.place(1);
+                assert!(lifted.1 < place.1, "not moved up: {lifted:?}");
+
+                if press.is_some() {
+                    fixture.down_at(1, lifted.0 + 10.0, lifted.1 + 300.0);
+                }
+                fixture.leave_field();
+                if let Some(press) = press {
+                    fixture.wait(Duration::from_millis(press));
+                    fixture.up(1);
+                }
+                // up() has let 20 ms go by already.
+                mock_elapsed_time(Duration::from_millis(if press.is_some() { delay.max(20) - 20 } else { delay }));
+                fixture.settle();
+                assert_eq!(fixture.place(1), lifted, "before the popup, {case}");
+                fixture.open_popup(1);
+                fixture.wait(A_WHILE);
+                assert!(!fixture.shown(), "the keyboard is still there, {case}");
+                assert_eq!(fixture.place(1), lifted, "with the popup, {case}");
+            }
+        }
+    }
+}
+
+/// Without a popup the window goes back and the keyboard goes, a moment after the finger that is on the
+/// window is lifted. Hide does not wait.
+fn window_goes_back_when_no_popup_follows_the_text_field() {
+    for fill in [false, true] {
+        for finger in [false, true] {
+            let case = format!("full screen mode: {fill}, finger: {finger}");
+            let (fixture, place) = window_to_move_up(fill);
+            fixture.move_cursor(low_cursor(fill));
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+            if finger {
+                let lifted = fixture.place(1);
+                fixture.down_at(1, lifted.0 + 10.0, lifted.1 + 300.0);
+                fixture.leave_field();
+                fixture.wait(A_WHILE);
+                assert_eq!(fixture.place(1), lifted, "under the finger, {case}");
+                fixture.up(1);
+            } else {
+                fixture.leave_field();
+            }
+            fixture.wait(A_WHILE);
+            assert!(!fixture.shown(), "the keyboard is still there, {case}");
+            assert_eq!(fixture.place(1), place, "{case}");
+        }
+
+        let (fixture, place) = window_to_move_up(fill);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        fixture.leave_field();
+        // A finger that was just on the window does not make Hide wait.
+        let lifted = fixture.place(1);
+        fixture.down_at(1, lifted.0 + 10.0, lifted.1 + 300.0);
+        fixture.up(1);
+        fixture.tap("Hide");
+        assert!(!fixture.shown(), "the keyboard is still there after Hide, full screen mode: {fill}");
+        assert_eq!(fixture.place(1), place, "after Hide, full screen mode: {fill}");
+    }
+}
+
+/// The window waits after a lifted finger only while the keyboard goes. It moves up for one that comes, and
+/// follows a screen that gets lower, with the keyboard and without, at once.
+fn window_does_not_wait_after_a_finger_unless_the_keyboard_goes() {
+    for fill in [false, true] {
+        // The text field is pressed, and the keyboard comes right after the lift.
+        let (fixture, place) = window_to_move_up(fill);
+        fixture.down_at(1, place.0 + 10.0, place.1 + 300.0);
+        fixture.move_cursor(low_cursor(fill));
+        fixture.enter_field(1, "normal");
+        fixture.wait(Duration::from_millis(200));
+        fixture.up(1);
+        fixture.wait(Duration::from_millis(60));
+        assert!(fixture.shown(), "no keyboard, full screen mode: {fill}");
+        assert!(fixture.place(1).1 < place.1, "not moved up at once, full screen mode: {fill}");
+    }
+
+    for keyboard in [false, true] {
+        let fixture = in_mode(true);
+        if keyboard {
+            fixture.enter_field(1, "normal");
+            fixture.wait(A_WHILE);
+        }
+        assert_eq!(fixture.shown(), keyboard);
+        let place = fixture.place(1);
+        fixture.down_at(1, place.0 + 10.0, place.1 + 10.0);
+        fixture.up(1);
+        fixture.take();
+        fixture.ui.window().set_size(LogicalSize::new(SCREEN.0, SCREEN.1 - 150.0));
+        let calls = fixture.take();
+        assert!(calls.iter().any(|call| matches!(call, Resize(1, ..))), "keyboard: {keyboard}, {calls:?}");
+    }
+}
+
 /// A popup need not take the keyboard from the text field: the field can be in it, or it lists
 /// completions. The window moves up as it does without one.
 fn window_with_a_popup_shows_its_cursor() {
@@ -5835,6 +5946,12 @@ const TESTS: &[(&str, fn())] = &[
         window_resized_beyond_the_top_is_back_after_the_keyboard,
     ),
     ("window_stays_while_it_has_a_menu", window_stays_while_it_has_a_menu),
+    ("window_stays_for_a_popup_that_follows_its_text_field", window_stays_for_a_popup_that_follows_its_text_field),
+    ("window_goes_back_when_no_popup_follows_the_text_field", window_goes_back_when_no_popup_follows_the_text_field),
+    (
+        "window_does_not_wait_after_a_finger_unless_the_keyboard_goes",
+        window_does_not_wait_after_a_finger_unless_the_keyboard_goes,
+    ),
     ("window_with_a_popup_shows_its_cursor", window_with_a_popup_shows_its_cursor),
     ("window_with_a_popup_goes_back_without_the_keyboard", window_with_a_popup_goes_back_without_the_keyboard),
     ("list_of_a_combo_box_is_not_behind_the_keyboard", list_of_a_combo_box_is_not_behind_the_keyboard),
