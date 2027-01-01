@@ -731,6 +731,14 @@ const TESTS: &[(&str, fn())] = &[
     ("window_that_closes_when_it_is_pressed", resting_pointer::window_that_closes_when_it_is_pressed),
     ("pointer_that_left_is_not_looked_for", resting_pointer::pointer_that_left_is_not_looked_for),
     (
+        "pointer_that_leaves_after_its_window_closed_is_not_looked_for",
+        resting_pointer::pointer_that_leaves_after_its_window_closed_is_not_looked_for,
+    ),
+    (
+        "window_is_waited_for_after_the_one_with_the_pointer_went",
+        resting_pointer::window_is_waited_for_after_the_one_with_the_pointer_went,
+    ),
+    (
         "last_window_that_closes_leaves_nothing_to_look_for",
         resting_pointer::last_window_that_closes_leaves_nothing_to_look_for,
     ),
