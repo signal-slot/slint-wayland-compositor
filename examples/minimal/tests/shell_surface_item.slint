@@ -34,6 +34,10 @@ export component TestWindow inherits Window {
     in property <bool> hides-minimized;
     // Scales what the items are in, around its top left corner.
     in property <float> zoom: 1;
+    // Turns what the items are in, around the same corner.
+    in property <angle> turn;
+    // Scales each item by itself.
+    in property <float> item-zoom: 1;
     // Shows every toplevel in a second item, 300 below the first.
     in property <bool> twin;
     // Shown by themselves, in something that scrolls.
@@ -70,6 +74,7 @@ export component TestWindow inherits Window {
         clip: root.clips;
         transform-origin: { x: 0, y: 0 };
         transform-scale: root.zoom;
+        transform-rotation: root.turn;
 
         for toplevel[index] in WaylandCompositor.toplevels: ShellSurfaceItem {
             x: 100px + index * root.apart + root.shift;
@@ -77,6 +82,7 @@ export component TestWindow inherits Window {
             toplevel: toplevel;
             focus-on-create: root.focus-on-create;
             move-enabled: root.move-enabled;
+            transform-scale: root.item-zoom;
             stacking: root.stacking;
             visible: !root.hides-minimized || !toplevel.minimized;
             property <bool> asked: root.focus-asked == toplevel.id;
