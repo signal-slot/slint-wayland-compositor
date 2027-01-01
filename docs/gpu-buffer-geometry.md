@@ -169,8 +169,9 @@ XRGB8888, except the translucent ones below.
 
 Both on 2026-12-30, with Slint 1.19.0, the launcher on Skia and on FemtoVG, ten entries in its list and
 scale 1. The copies had the size of the source then
-([smaller ones](#smaller-copies-on-the-stm32mp257f-dk) of cropped and turned buffers were measured later, on the
-STM32MP257F-DK). The frame rates are in full screen mode (`--fill`), of a client whose pictures are shown in
+(smaller ones of cropped and turned buffers were measured later, on the
+[STM32MP257F-DK](#smaller-copies-on-the-stm32mp257f-dk) and the [reTerminal](#smaller-copies-on-the-reterminal)).
+The frame rates are in full screen mode (`--fill`), of a client whose pictures are shown in
 902x668 of a 1280x720 output, or in 1542x1028 of a 1920x1080 one.
 
 **reTerminal** (V3D 4.2, Mesa 25.0.7), commit 20782ec, DSI panel rotated to 1280x720, dmabufs:
@@ -204,8 +205,24 @@ STM32MP257F-DK). The frame rates are in full screen mode (`--fill`), of a client
   Without the pass, the cropped picture ran at 60 on Skia at 1280x720.
 - **Memory:** descriptors and the driver's memory came back after 100 clients and 200 sizes.
 
-Not tried on either board: translucent buffers with the pass, and popups, cursors or drag icons beside such a
-surface.
+Translucent buffers with the pass, and popups, subsurfaces, cursors and drag icons beside such a surface, were
+looked at later, with ten entries in the launcher's list, on Skia and on FemtoVG. The counts are per renderer.
+
+- **reTerminal**, commit b9ab86a (ten placeholder scripts), dmabufs, full screen mode (`--fill`): the pass does
+  not change translucent values (224 of 224 steps the same as without it). They are too dark with and without
+  it, by up to 64 of 255. A popup, subsurface, cursor and drag icon beside a cropped or turned window or
+  subsurface (336 of 336 steps), and ones that were cropped or turned themselves (420 of 420), were identical
+  to the same scene in shared memory at scale 1, and on Skia at scale 1.5 as well. Of the drag icon, the part
+  under Slint's arrow differs from the expected picture. Translucent buffers that are also reduced were not
+  tried.
+- **STM32MP257F-DK**, commit df479d4 (nine placeholder scripts and `weston-terminal`), `wl_viv` buffers:
+  translucent ones were the same with and without the pass in all 16 colours, and too dark either way.
+  Popups, subsurfaces, cursors and drag icons beside a cropped or turned surface (312 of 312 steps), and ones
+  cropped or turned themselves, also with the buffer destroyed right after its commit, or before the parent of
+  a synchronized subsurface committed, were right. Only drags without a source were tried. In full screen mode
+  a cropped 1280x720 picture shown in 902x668 ran at 48 to 49 flips per second on Skia and 31 to 32 on FemtoVG,
+  and with a plain popup and cursor image standing beside it at 54 and 35. With a popup and cursor that were
+  cropped and turned themselves it ran at 45 and 30.
 
 ### Smaller copies on the STM32MP257F-DK
 
@@ -229,6 +246,28 @@ scripts and `weston-terminal`. Flips per second, f0e28e3 → a2a6a0b, means of t
 - **Changes of size:** with a surface cropped and turned that went through 120 destinations, every frame was
   right with both renderers, with the client drawing and paused.
 - **Memory:** no noticeable saving, and descriptors came back.
+
+### Smaller copies on the reTerminal
+
+Commit b9ab86a against f0e28e3 (copies of the size of the part), dmabufs, full screen mode (`--fill`), panel
+1280x720, scale 1, ten placeholder scripts in the launcher's list. Pictures were shown in 902x668. GPU time of
+the launcher in ms per frame, for pictures drawn beforehand, f0e28e3 → b9ab86a:
+
+| Launcher, picture | neither | cropped | turned 90° | both |
+|---|---|---|---|---|
+| Skia, 1280x720 | 1.87 → 1.85 | 4.19 → 3.39 | 4.18 → 3.38 | 4.20 → 3.39 |
+| Skia, 1920x1080 | 2.52 → 2.51 | 7.64 → 4.00 | 7.61 → 4.00 | 7.64 → 3.98 |
+| FemtoVG, 1280x720 | 11.07 → 11.07 | 13.37 → 12.64 | 13.36 → 12.64 | 13.37 → 12.64 |
+| FemtoVG, 1920x1080 | 11.07 → 11.07 | 16.17 → 13.25 | 16.15 → 13.26 | 16.15 → 13.22 |
+
+- **Speed:** with a client that draws each 1920x1080 picture as well, FemtoVG went from 44.8 to 57.9 flips per
+  second cropped, from 44.8 to 59.8 turned and from 44.7 to 58.0 both. All other cases ran at 59.76 before and
+  after.
+- **Pixels:** reduced pictures differed from those of f0e28e3 by at most 4 of 255 on Skia and 5 on FemtoVG (in
+  noise); ones that were not reduced were identical.
+- **Changes of size:** 123 of 123 frames were right in each of four runs (two per renderer) through 120
+  destinations.
+- **Memory:** nothing leaked over 100 clients.
 
 ## NV12
 

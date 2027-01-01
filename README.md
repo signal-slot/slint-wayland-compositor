@@ -183,11 +183,14 @@ take 512 MiB and those of all connections 1 GiB, and one that asks for more is d
 can take all of it, and others that then ask are disconnected while the compositor goes on); the
 default of `Compositor::set_shm_memory_limit()` is 512 MiB instead of 1 GiB, and an application
 that raises it can still run out of addresses. i686 was run on a 64-bit kernel, with the unit and
-protocol tests of the library, without a Slint renderer, a GPU driver or `bind-wayland-display`.
+protocol tests of the library, without a Slint renderer, a GPU driver or `bind-wayland-display`;
+the rendered tests and those of the examples also passed there, with Mesa's software rasterizer
+(commit 083333b).
 32-bit ARM (`armv7-unknown-linux-gnueabihf`) ran on the reTerminal, as a 32-bit process on its
 64-bit kernel: the unit and protocol tests of the library, and the launcher on linuxkms with Skia
 and with FemtoVG, whose clients used dmabufs at about 60 frames per second (2026-12-30, commit
-88e9d8e, Slint 1.19.0, ten entries in the launcher's list). The test faults this showed are in
+88e9d8e, Slint 1.19.0, ten entries in the launcher's list). At commit 145ff82 the unit tests
+passed there, and a few protocol tests failed for faults of the tests, which are in
 [docs/releasing.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/releasing.md#ci-and-tests).
 Nothing was run on 32-bit hardware or a 32-bit kernel.
 
@@ -309,7 +312,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   FemtoVG, at 60 fps for a 1920x1080 picture, the copy taking about 2.2 ms of GPU time per frame
   (2026-12-25, commit ba9950e, Slint 1.19.0, when the copy still had the size of the part). They were right on the reTerminal (V3D 4.2) and, with
   the protocol of its driver, on the STM32MP257F-DK, too, with both renderers
-  ([figures](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/gpu-buffer-geometry.md#on-the-other-boards)).
+  ([figures](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/gpu-buffer-geometry.md#on-the-other-boards)),
+  and so were popups, subsurfaces, cursors and drag icons beside them. Translucent buffers on the GPU
+  are too dark there, with the copy as without it.
   The copy costs that board frames: for a 1280x720 picture shown cropped or turned in 902x668 on a
   1280x720 output in full screen mode, use Skia and expect 46 to 49 frames per second, not 60 (2026-12-30, commit a2a6a0b,
   Slint 1.19.0, ten entries in the launcher's list). If OpenGL cannot draw the copy, the buffer is
@@ -323,7 +328,8 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - single-pixel-buffer: the areas of one color that clients make of one pixel and a viewport.
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter), and learn the output's logical position
-  and size (xdg-output).
+  and size (xdg-output). Tried under Xvfb at scales 1, 1.5 and 2, Qt 5 and 6, SDL 3 and GTK 4 got
+  the right screen size; GTK 3 at 1.5 only until the output changed (not fixed, commit df479d4).
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
