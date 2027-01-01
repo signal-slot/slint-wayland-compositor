@@ -1182,7 +1182,7 @@ mod tests {
             let spawn = |mark: &str| std::process::Command::new("env").args([mark, "sh", "-c", script]).spawn();
             let mut shell = spawn(&mark(start)).unwrap();
             let process = Process::new(shell.id(), start);
-            let _leftovers = Leftovers(vec![process]);
+            let mut leftovers = Leftovers(vec![process]);
             let program = sleepers(process, count)[0];
             if ends {
                 shell.wait().unwrap();
@@ -1192,6 +1192,8 @@ mod tests {
             let mut other = std::process::Command::new("env").args([&mark(start + 50), "sleep", "60"]).spawn().unwrap();
             // It has its mark once `env` has executed `sleep`, which a stopped one might never do.
             assert!(waited(|| Process::new(other.id(), start + 50).began(other.id())));
+            // A stopped one does not end by itself, should an assertion fail.
+            leftovers.0.extend([Process::new(unmarked.id(), start + 50), Process::new(other.id(), start + 50)]);
             // Stopped, all of them show without waiting that they were not ended.
             for pid in [program.pid, unmarked.id(), other.id()] {
                 stop(pid);
