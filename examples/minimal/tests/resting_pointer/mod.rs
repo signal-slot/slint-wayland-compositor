@@ -308,6 +308,48 @@ pub fn pointer_that_left_is_not_looked_for() {
     assert_eq!(motions.get(), 0);
 }
 
+/// Nor if it left right after the window it was on had gone.
+pub fn pointer_that_leaves_after_its_window_closed_is_not_looked_for() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, upper, ui) = covered(&compositor);
+    upper.close.store(true, SeqCst);
+    wait_for_windows(&ui, 1);
+    run_event_loop_for(Duration::from_millis(10));
+    move_to(&ui, super::NOWHERE);
+    let motions = count_mouse_motions();
+    run_event_loop_for(LONG);
+    assert_eq!(motions.get(), 0);
+    let told = heard(&lower);
+    assert!(!matches!(told.last(), Some(Heard::Enter(..) | Heard::Motion(..))), "{told:?}");
+}
+
+/// The mouse gets to a window before the compositor has looked for the one under it, and the client of
+/// that one does not answer: it is waited for as long as ever, not looked at over and over without a pause.
+pub fn window_is_waited_for_after_the_one_with_the_pointer_went() {
+    let compositor = Compositor::new().unwrap();
+    let (lower, _upper, ui) = covered(&compositor);
+    let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+    let (below, above) = (toplevels.row_data(0).unwrap().id, toplevels.row_data(1).unwrap().id);
+    lower.ignores_configures.store(true, SeqCst);
+    compositor.resize(below as u32, (WIDTH + 50) as f32, HEIGHT as f32);
+    run_event_loop_for(LONG);
+    let latest = std::rc::Rc::new(std::cell::Cell::new(None));
+    let motion = latest.clone();
+    let hook: i_slint_core::context::WindowEventHook = Box::new(move |_, event, _| {
+        if matches!(event, WindowEvent::PointerMoved { .. }) {
+            motion.set(Some(Instant::now()));
+        }
+    });
+    i_slint_core::context::set_window_event_hook(Some(hook)).unwrap();
+    let begin = Instant::now();
+    compositor.set_minimized(above as u32, true);
+    // No turn of the event loop in between.
+    move_to(&ui, place());
+    // Twenty waits of 100 ms come before the motion that is made up.
+    let waited = || latest.get().is_some_and(|latest| latest - begin >= Duration::from_secs(1));
+    wait("the look after the waiting", waited);
+}
+
 /// Once nothing is under the pointer it can move without anybody hearing of it, so a window that opens
 /// later, where it was, is not told.
 pub fn last_window_that_closes_leaves_nothing_to_look_for() {

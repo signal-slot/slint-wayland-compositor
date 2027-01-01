@@ -11,7 +11,9 @@
 //! What that leads to is told to the clients, unless it is what they know already. If the pointer
 //! is not on any toplevel anymore, that is all: it may move from there on without anybody hearing
 //! of it, so nothing is known about it until it is on one again. For the same reason, where it was on
-//! a toplevel that is gone is only good for one look.
+//! a toplevel that is gone is only good for one look. That look comes at once, or the mouse could
+//! have gone on to where no item is, of which nobody is told. It still takes one turn of the event
+//! loop, in which that can happen, as Slint does not tell where the mouse is when it is on no item.
 //!
 //! A finger does not rest: it is down, or it is gone, and Slint tells so at once. Nothing is made up
 //! for one, as that would be the motion of a mouse, see `CursorNudge`.
@@ -22,8 +24,9 @@ use std::time::Duration;
 
 use super::{ui, Compositor, CursorNudge, Inner};
 
-/// How long the windows have to stay what they are. A UI that gives a window another place and
-/// asks for another size does the former at once, and the client draws later.
+/// How long the windows have to stay what they are, unless the one with the pointer is gone. A UI
+/// that gives a window another place and asks for another size does the former at once, and the
+/// client draws later.
 const SETTLE_TIME: Duration = Duration::from_millis(100);
 /// For how many times that a client that has not answered is waited for.
 const MAX_WAITS: u32 = 20;
@@ -67,7 +70,9 @@ impl RestingPointer {
         self.waits.set(0);
         let (resting, nudge) = (Rc::downgrade(self), Rc::downgrade(nudge));
         let (inner, component) = (inner.clone(), component.clone());
-        self.timer.start(slint::TimerMode::Repeated, SETTLE_TIME, move || {
+        // At once for a window that is gone, see the top of this file.
+        let after = if self.left_behind.get().is_some() { Duration::ZERO } else { SETTLE_TIME };
+        self.timer.start(slint::TimerMode::Repeated, after, move || {
             let (Some(resting), Some(nudge)) = (resting.upgrade(), nudge.upgrade()) else { return };
             if let (Some(inner), Some(component)) = (inner.upgrade(), component.upgrade()) {
                 resting.look(&nudge, inner, &component);
@@ -87,6 +92,9 @@ impl RestingPointer {
             let waits = self.waits.get();
             if waits < MAX_WAITS && inner.core.borrow().state.is_changing(id) {
                 self.waits.set(waits + 1);
+                // The timer may have been started to look at once, for a window that went before the
+                // mouse came to this one. It must not go on without a pause.
+                self.timer.set_interval(SETTLE_TIME);
                 return;
             }
         }
