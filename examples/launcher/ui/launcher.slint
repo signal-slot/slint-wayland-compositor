@@ -501,7 +501,20 @@ component ClientWindow inherits Rectangle {
     property <bool> under-finger: Menus.finger-on == toplevel.id;
     in property <KeyboardRoom> room-now;
     property <KeyboardRoom> room-before;
-    property <KeyboardRoom> room: root.under-finger ? root.room-before : root.room-now;
+    // Nor does it move back right as the finger is lifted: GTK 4 gives up its text field when a dropdown is
+    // pressed, which takes the keyboard, and opens the list only after the release. The window stays for a
+    // moment, and then for the list. Not after Hide.
+    property <bool> finger-just-here;
+    Timer {
+        interval: 250ms;
+        running: root.finger-just-here && !root.under-finger;
+        triggered => {
+            root.finger-just-here = false;
+        }
+    }
+    property <KeyboardRoom> room: root.under-finger
+        || (root.finger-just-here && !root.keyboard-put-away && root.room-before.typed-into && !root.room-now.typed-into)
+        ? root.room-before : root.room-now;
     changed room => {
         root.room-before = root.room;
     }
@@ -509,6 +522,7 @@ component ClientWindow inherits Rectangle {
     property <bool> reveal-waits;
     changed under-finger => {
         if root.under-finger {
+            root.finger-just-here = true;
             return;
         }
         if root.reveal-waits {
