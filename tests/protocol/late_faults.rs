@@ -92,12 +92,11 @@ pub fn focus_within_a_client_with_many_objects() {
     );
 }
 
-/// How long the compositor takes when a client destroys the roles of many subsurfaces at once.
-fn time_to_destroy_roles(fixture: &Fixture, client: &Client) -> Duration {
-    const ROLES: usize = 1000;
+/// How long the compositor takes when a client destroys the roles of this many subsurfaces at once.
+fn time_to_destroy_roles(fixture: &Fixture, client: &Client, count: usize) -> Duration {
     let (sender, made) = channel();
     client.run(move |state, qh| {
-        sender.send((0..ROLES).map(|_| state.empty_subsurface(qh)).collect::<Vec<_>>()).unwrap();
+        sender.send((0..count).map(|_| state.empty_subsurface(qh)).collect::<Vec<_>>()).unwrap();
         state.set_title("made");
     });
     wait_for_toplevel(fixture, "made");
@@ -125,8 +124,8 @@ pub fn many_subsurfaces_destroyed_next_to_many_toplevels() {
     const TOPLEVELS: usize = 4000;
     let fixture = Fixture::new();
     let (client, _) = fixture.client_with_window("one", 100, 100, RED);
-    let fastest = || (0..ROUNDS).map(|_| time_to_destroy_roles(&fixture, &client)).min().unwrap();
-    let next_to_none = fastest();
+    let fastest = |count| (0..ROUNDS).map(|_| time_to_destroy_roles(&fixture, &client, count)).min().unwrap();
+    let next_to_none = fastest(1000);
 
     let (other, _) = fixture.client_with_window("other", 100, 100, BLUE);
     other.run(|state, qh| {
@@ -136,11 +135,14 @@ pub fn many_subsurfaces_destroyed_next_to_many_toplevels() {
         state.set_title("done");
     });
     wait_for_toplevel(&fixture, "done");
-    let next_to_many = fastest();
+    // Being told of all toplevels once takes its time on a slow machine.
+    let one_next_to_many = fastest(1);
+    let next_to_many = fastest(1000);
     assert!(client.is_connected() && other.is_connected());
     assert!(
-        next_to_many < 5 * next_to_none + Duration::from_millis(100),
-        "took {next_to_many:?} next to {TOPLEVELS} toplevels, {next_to_none:?} without them"
+        next_to_many < 5 * next_to_none + 2 * one_next_to_many + Duration::from_millis(100),
+        "took {next_to_many:?} next to {TOPLEVELS} toplevels, {one_next_to_many:?} for a single one there, \
+         {next_to_none:?} without them"
     );
 }
 

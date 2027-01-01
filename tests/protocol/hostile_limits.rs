@@ -2,6 +2,7 @@
 //! that stay just below that. The limits are in `src/limits.rs`.
 
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -46,11 +47,30 @@ pub fn wait_until_handled(connection: &Connection) {
     }
 }
 
+/// Takes the error of a compositor that has hung up from the socket. It is `ECONNRESET` where
+/// requests were left unread, and libwayland-client from 1.23 on loses for it what it has read
+/// just before, the error it was sent included. Once there is something to read, hanging up
+/// follows at once, or, with libwayland-server, maybe not at all.
+fn take_reset(connection: &Connection) {
+    let backend = connection.backend();
+    let mut poll = libc::pollfd { fd: backend.poll_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let (mut error, mut size) = (0i32, size_of::<i32>() as libc::socklen_t);
+    // SAFETY: the socket is open as long as there is the backend, and there is room for the number.
+    unsafe {
+        if libc::poll(&raw mut poll, 1, 1) > 0 {
+            poll.events = 0;
+            libc::poll(&raw mut poll, 1, 100);
+        }
+        libc::getsockopt(poll.fd, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut error).cast(), &raw mut size);
+    }
+}
+
 /// Reads until the compositor has disconnected the client. Nothing may be sent meanwhile: that
 /// fails when the compositor is faster, and then this is the error the connection remembers.
 fn wait_for_error(connection: &Connection) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while connection.backend().last_error().is_none() && Instant::now() < deadline {
+        take_reset(connection);
         match connection.prepare_read() {
             Some(guard) => drop(guard.read()),
             None => drop(connection.backend().dispatch_inner_queue()),

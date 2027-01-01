@@ -247,6 +247,8 @@ pub fn offers_that_are_kept() {
             select(state, qh);
         });
         scene.expect_no_memory(interface);
+        // It has thousands of pipes open, which the next client must not find missing.
+        scene.fixture.disconnect(scene.hostile);
     }
 }
 
