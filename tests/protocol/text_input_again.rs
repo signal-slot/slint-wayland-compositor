@@ -956,3 +956,259 @@ pub fn is_not_asked_forever() {
     say_places(&fixture, &client, &[15]);
     take_text_input(&fixture, &client, &["leave", "enter"]);
 }
+
+/// What GTK 3 says when a press gives a text field the focus: where the cursor was before, and that twice.
+fn enable_as_gtk(field: &ZwpTextInputV3, y: i32) {
+    field.enable();
+    for _ in 0..2 {
+        say_as_gtk(field, y);
+    }
+}
+
+fn say_as_gtk(field: &ZwpTextInputV3, y: i32) {
+    field.set_surrounding_text(format!("line {y}"), 0, 0);
+    field.set_text_change_cause(ChangeCause::Other);
+    field.set_content_type(ContentHint::None, ContentPurpose::Normal);
+    field.set_cursor_rectangle(26, y, 0, 17);
+    field.commit();
+}
+
+/// The same as an answer.
+fn answer_as_gtk(field: &ZwpTextInputV3, y: i32) {
+    field.disable();
+    field.commit();
+    field.enable();
+    say_as_gtk(field, y);
+}
+
+/// A client of GTK 3 whose text field has lost the focus to a button, with the cursor at a height of 60.
+fn client_of_gtk(fixture: &Fixture) -> Client {
+    let (client, _) = client_with_text_field(fixture);
+    client.run(|state, _| say_as_gtk(&state.text_inputs[0], 60));
+    leave_field(fixture, &client);
+    client
+}
+
+fn leave_field(fixture: &Fixture, client: &Client) {
+    client.run(|state, _| {
+        state.text_inputs[0].disable();
+        state.text_inputs[0].commit();
+    });
+    fixture.settle_for_ticks();
+    assert!(!fixture.text_input.borrow().enabled);
+    client.log.lock().unwrap().text_input.clear();
+}
+
+/// GTK 3 tells where the cursor was before the press that brings a text field into use. It is asked once
+/// the button is up, and once for each such press.
+pub fn field_of_a_press_is_asked_for() {
+    let fixture = Fixture::new();
+    let client = client_of_gtk(&fixture);
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let (events, last) = (told.clone(), fixture.text_input.clone());
+    fixture.compositor.set_event_handler(move |event| {
+        if let Event::TextInputChanged(text_input) = event {
+            events.borrow_mut().push((text_input.enabled, Instant::now()));
+            *last.borrow_mut() = text_input;
+        }
+    });
+    let button = |pressed| fixture.compositor.pointer_button(BTN_LEFT, pressed);
+    let run = |say: fn(&ZwpTextInputV3)| {
+        client.run(move |state, _| say(&state.text_inputs[0]));
+        fixture.settle_for_ticks();
+    };
+    // Without a press the text field is where its client says.
+    for y in [10, 60] {
+        client.run(move |state, _| enable_as_gtk(&state.text_inputs[0], y));
+        fixture.settle_for_ticks();
+        take_text_input(&fixture, &client, &[]);
+        assert_eq!(top(&fixture), Some(y as f32));
+        leave_field(&fixture, &client);
+    }
+    told.borrow_mut().clear();
+
+    button(true);
+    run(|field| enable_as_gtk(field, 60));
+    // The cursor can still move.
+    take_text_input(&fixture, &client, &[]);
+    assert!(fixture.text_input.borrow().enabled);
+    assert_eq!(top(&fixture), None, "a place that may be old is told");
+    button(false);
+    fixture.settle_for_ticks();
+    take_text_input(&fixture, &client, &["leave", "enter"]);
+    run(|field| answer_as_gtk(field, 10));
+    assert_eq!(top(&fixture), Some(10.0));
+    assert_eq!(fixture.text_input.borrow().cursor.map(|cursor| cursor.x), Some(26.0));
+
+    // Not for another press in it, nor when it goes on to say something.
+    press(&fixture);
+    run(|field| say_as_gtk(field, 40));
+    take_text_input(&fixture, &client, &[]);
+    assert_eq!(top(&fixture), Some(40.0));
+    let told = take_told(&told);
+    assert!(told.iter().all(|enabled| *enabled), "the text field is gone meanwhile: {told:?}");
+
+    // A tap can be over before the client has read of it. Another one may follow before it is asked.
+    leave_field(&fixture, &client);
+    press(&fixture);
+    client.run(|state, _| enable_as_gtk(&state.text_inputs[0], 40));
+    fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+    press(&fixture);
+    fixture.settle_for_ticks();
+    take_text_input(&fixture, &client, &["leave", "enter"]);
+    // The place may be right.
+    run(|field| answer_as_gtk(field, 40));
+    take_text_input(&fixture, &client, &[]);
+    assert_eq!(top(&fixture), Some(40.0));
+
+    // It is left before it is asked.
+    leave_field(&fixture, &client);
+    button(true);
+    run(|field| enable_as_gtk(field, 10));
+    leave_field(&fixture, &client);
+    button(false);
+    fixture.settle_for_ticks();
+    take_text_input(&fixture, &client, &[]);
+}
+
+/// Once something is typed the client is not asked, which would end a composition.
+pub fn field_of_a_press_is_not_asked_for_while_typing() {
+    let fixture = Fixture::new();
+    let client = client_of_gtk(&fixture);
+    let compositor = &fixture.compositor;
+    let text = || compositor.commit_text("a");
+    let preedit = || compositor.set_preedit_text("a", None);
+    let key = || press_key(&fixture, "a");
+    let ways: [&dyn Fn(); 3] = [&text, &preedit, &key];
+    for type_letter in ways {
+        // With the button down, and when it has just gone up.
+        for is_down in [true, false] {
+            compositor.pointer_button(BTN_LEFT, true);
+            client.run(|state, _| enable_as_gtk(&state.text_inputs[0], 10));
+            fixture.wait("the text field", || fixture.text_input.borrow().enabled);
+            assert_eq!(top(&fixture), None);
+            if is_down {
+                type_letter();
+            }
+            compositor.pointer_button(BTN_LEFT, false);
+            if !is_down {
+                type_letter();
+            }
+            fixture.settle_for_ticks();
+            client.log(|log| {
+                let asked = log.text_input.iter().any(|(_, event)| event == "leave" || event == "enter");
+                assert!(!asked, "asked while somebody types: {:?}", log.text_input);
+            });
+            // It is not known to be wrong.
+            assert_eq!(top(&fixture), Some(10.0));
+            leave_field(&fixture, &client);
+        }
+    }
+
+    // What is typed after the question is for the text field, and the client is not asked again.
+    press(&fixture);
+    client.run(|state, _| enable_as_gtk(&state.text_inputs[0], 10));
+    fixture.wait("the question", || client.log(|log| log.text_input.len() == 2));
+    compositor.commit_text("a");
+    client.run(|state, _| answer_as_gtk(&state.text_inputs[0], 60));
+    fixture.settle_for_ticks();
+    client.log(|log| {
+        let events: Vec<_> = log.text_input.iter().map(|(_, event)| event.as_str()).collect();
+        assert!(matches!(events[..], ["leave", "enter", "commit a", _]), "{events:?}");
+    });
+    assert_eq!(top(&fixture), Some(60.0));
+}
+
+/// Whoever says with the release where the cursor is, like GTK 4, and who gives no reason for a change of
+/// the text, like Chromium and Slint, is not asked.
+pub fn field_of_a_press_is_believed_of_others() {
+    let fixture = Fixture::new();
+    let client = client_of_gtk(&fixture);
+    type Say = fn(&ZwpTextInputV3);
+    let others: [(Say, Say); 3] = [
+        (
+            |field| enable_as_gtk(field, 60),
+            |field| {
+                field.enable();
+                say_as_gtk(field, 10);
+            },
+        ),
+        (|field| enable_as_gtk(field, 60), |field| say_as_gtk(field, 10)),
+        (
+            |field| {
+                field.enable();
+                field.set_cursor_rectangle(0, 0, 0, 0);
+                field.set_text_change_cause(ChangeCause::Other);
+                field.commit();
+            },
+            |field| say_as_gtk(field, 10),
+        ),
+    ];
+    for (index, (pressed, released)) in others.into_iter().enumerate() {
+        fixture.compositor.pointer_button(BTN_LEFT, true);
+        client.run(move |state, _| pressed(&state.text_inputs[0]));
+        fixture.settle();
+        // Read before the timer ticks.
+        client.run(move |state, _| released(&state.text_inputs[0]));
+        fixture.wait("the place", || top(&fixture) == Some(10.0));
+        fixture.compositor.pointer_button(BTN_LEFT, false);
+        fixture.settle_for_ticks();
+        take_text_input(&fixture, &client, &[]);
+        assert_eq!(top(&fixture), Some(10.0), "client {index}");
+        leave_field(&fixture, &client);
+    }
+
+    press(&fixture);
+    client.run(|state, _| {
+        let field = &state.text_inputs[0];
+        field.enable();
+        field.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        field.set_surrounding_text("one".into(), 0, 0);
+        field.set_cursor_rectangle(2, 40, 0, 15);
+        field.commit();
+    });
+    fixture.settle_for_ticks();
+    take_text_input(&fixture, &client, &[]);
+    assert_eq!(top(&fixture), Some(40.0));
+}
+
+/// An input method hears of the text the cursor is in after the press as of a change in the same text field.
+/// What it types before the answer arrives.
+pub fn field_of_a_press_with_an_input_method() {
+    let fixture = Fixture::new();
+    let client = client_of_gtk(&fixture);
+    let typist = input_method_client(&fixture);
+    fixture.settle();
+    let wait = |expected: &[&str]| wait_for_input_method(&fixture, &typist, expected);
+    let field = ["activate", "surrounding \"line 60\" 0 0", "cause Other", "type 0 Normal", "done"];
+    let again = ["surrounding \"line 60\" 0 0", "cause Other", "type 0 Normal", "done"];
+    let go = || {
+        press(&fixture);
+        client.run(|state, _| enable_as_gtk(&state.text_inputs[0], 60));
+        wait(&[&field[..], &again[..]].concat());
+        take_text_input(&fixture, &client, &["leave", "enter"]);
+    };
+    go();
+    client.run(|state, _| answer_as_gtk(&state.text_inputs[0], 10));
+    wait(&["surrounding \"line 10\" 0 0", "cause Other", "type 0 Normal", "done"]);
+    assert_eq!(top(&fixture), Some(10.0));
+    // The compositor knows what there is to be deleted.
+    fixture.compositor.delete_surrounding_text(0, 9);
+    fixture.settle();
+    client.log(|log| assert_eq!(log.text_input[0].1, "delete 0 7"));
+    leave_field(&fixture, &client);
+    wait(&["deactivate", "done"]);
+
+    go();
+    // It has had four `done`, one as the text field was left, and two since.
+    typist.run(|state, _| {
+        state.input_methods[0].set_preedit_string("n".into(), 1, 1);
+        state.input_methods[0].commit(6);
+    });
+    fixture.wait("what is composed", || client.log(|log| log.text_input.len() == 2));
+    client.run(|state, _| answer_as_gtk(&state.text_inputs[0], 10));
+    fixture.settle_for_ticks();
+    wait(&[]);
+    client.log(|log| assert_eq!(log.text_input.len(), 2, "the composition is ended: {:?}", log.text_input));
+    assert_eq!(top(&fixture), Some(10.0));
+}

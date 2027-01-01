@@ -2901,7 +2901,7 @@ impl State {
     pub fn frames_waiting(&mut self) -> Option<Duration> {
         let now = self.start.elapsed();
         let follows = self.follows_rendering;
-        let again = self.presentation.is_waiting() || self.text_inputs.between.is_waiting();
+        let again = self.presentation.is_waiting() || self.text_inputs.is_waiting();
         let mut next = again.then_some(Duration::ZERO);
         let mut add = |due: Option<Duration>| next = next.into_iter().chain(due).min();
         add(self.held_pointer.as_ref().map(|held| next_look(&held.surface, now)));
@@ -2991,7 +2991,7 @@ impl State {
             Occasion::Rendered => self.presentation.rendered(&self.output),
             Occasion::Timer => {
                 self.presentation.discard_expired();
-                self.text_inputs.between.tick();
+                self.text_inputs.tick();
             }
         }
         if self.held_pointer.as_ref().is_some_and(|held| !is_behind(&held.surface)) {
@@ -3778,7 +3778,7 @@ impl State {
         // A click with Shift means something else.
         self.give_back_modifiers();
         if pressed {
-            self.text_inputs.between.pressed();
+            self.text_inputs.pressed(true);
             // smithay would close it as well, but the press would then get no grab, unlike any other.
             let focus = pointer.current_focus();
             let closed = |_, grab: &dyn PointerGrab<Self>| {
@@ -3822,6 +3822,7 @@ impl State {
             self.pressed_toplevel = focus.map_or(self.pointer_taken_from, |surface| self.toplevel_of(&surface));
         }
         if self.buttons_down.is_empty() {
+            self.text_inputs.pressed(false);
             self.pressed_toplevel = None;
             self.menu_press = None;
             self.press_serial = None;
@@ -4051,7 +4052,7 @@ impl State {
             }
         }
         if pressed {
-            self.text_inputs.between.key(text);
+            self.text_inputs.key(text);
         }
         let Some(keymap) = &self.keymap else { return };
         if !pressed {

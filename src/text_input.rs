@@ -417,8 +417,8 @@ const ASK_PAUSE: Duration = Duration::from_secs(1);
 /// With version 3, Qt (seen with 6.12) goes by whatever had the focus last in any window of the program,
 /// text field or not, or by the top left corner of the window if there was nothing. That can be
 /// anywhere, so it is asked for every text field, also the first one after it got the keyboard. Others
-/// are not, as an `enter` in the middle of a composition has GTK drop its preedit text. One that is
-/// taken for Qt is asked more often than it has to be.
+/// are not, except once after a press (see [`Tap`]), as an `enter` in the middle of a composition has GTK
+/// drop its preedit text. One that is taken for Qt is asked more often than it has to be.
 ///
 /// Qt 6.7 to 6.10 go from one text field of a window straight to another, without `disable` and `enable`
 /// (seen with 6.7.3 and 6.8.2, 6.10 from its source). They tell by their commits: first comes one that says
@@ -461,6 +461,11 @@ pub struct Asked {
     rectangle: Option<Rectangle>,
     /// Preedit text was sent since.
     composing: bool,
+    /// Anything was.
+    typed: bool,
+    /// It was brought into use by a press, see [`Tap`]: the cursor can be in another part of the text, of
+    /// which clients tell the line or paragraph the cursor is in.
+    of_press: bool,
 }
 
 impl Asked {
@@ -472,7 +477,7 @@ impl Asked {
         const SECRET: ContentHint = ContentHint::HiddenText.union(ContentHint::SensitiveData);
         let Some(said) = said else { return true };
         let (hint, purpose) = self.content_type;
-        said.surrounding.as_ref().is_none_or(|surrounding| *surrounding == self.surrounding)
+        (self.of_press || said.surrounding.as_ref().is_none_or(|surrounding| *surrounding == self.surrounding))
             && said.content_type.is_none_or(|(now, of)| of == purpose && now & SECRET == hint & SECRET)
     }
 }
@@ -529,6 +534,54 @@ impl Between {
     }
 }
 
+/// Whether a press has brought a text field into use whose client may have told the place the cursor had
+/// before the press.
+///
+/// GTK 3 enables a text field when the press gives it the focus, which is before the press moves the
+/// cursor, and says nothing when that has happened. It enables it once more when the button goes up, but
+/// not if the cursor has moved by more than its height (`gtk_im_context_wayland_set_cursor_location()`
+/// then resets the gesture that would), nor after a selection was dragged. Seen with GTK 3.24.41 and
+/// 3.24.49. An `enter` has it tell where the cursor is now, so it is asked like in [`Doubt`], but only once
+/// the button is up, as the cursor can move until then.
+///
+/// Nothing tells GTK 3 from others for certain, but it says that it was not an input method that changed
+/// the text. So do GTK 4, which enables the text field again with the release and is not asked then, and
+/// Firefox, which can name no place with a press and the right one when it is asked (seen with 162.0.2).
+/// Whoever names another place by itself is not asked, and nobody once something was typed: an `enter` has
+/// GTK drop its preedit text. Chromium and Slint give no cause and are right by themselves.
+#[derive(Default)]
+struct Tap {
+    /// A button is down.
+    is_down: bool,
+    /// The last press has brought no text field into use yet, and nothing was typed since.
+    counts: bool,
+    /// The active text field was brought into use by it and its client is to be asked. The number is how
+    /// often the timer has ticked since the button is up, by which GTK has moved the cursor and others
+    /// have said what they say with the release.
+    ticks: Option<u32>,
+}
+
+impl Tap {
+    /// How often the timer has to tick before the client is asked. The first time may be right away.
+    const TICKS: u32 = 2;
+
+    /// A text field is enabled, whose place may be that from before the press.
+    fn enabled(&mut self, may_be_old: bool) {
+        self.ticks = (self.counts && may_be_old).then_some(0);
+        self.counts = false;
+    }
+
+    /// Something was typed.
+    fn typed(&mut self) {
+        (self.counts, self.ticks) = (false, None);
+    }
+
+    /// Whether the client is to be asked now, which is so once.
+    fn take_due(&mut self) -> bool {
+        self.ticks.take_if(|ticks| !self.is_down && *ticks >= Self::TICKS).is_some()
+    }
+}
+
 /// The text inputs of all clients, of which at most one is active.
 pub struct TextInputs {
     /// The surface with the keyboard focus.
@@ -543,6 +596,8 @@ pub struct TextInputs {
     pub doubt: Doubt,
     /// Whether the UI hears of no text field on the way from one to the next.
     pub between: Between,
+    /// Whether the client has to be asked once more when the button is up.
+    tap: Tap,
     /// What the UI knows.
     told: TextInput,
     /// The client that types, next to the UI. Whatever changes `active` tells it.
@@ -564,8 +619,38 @@ impl TextInputs {
             sessions: 0,
             doubt: Doubt::default(),
             between: Between::default(),
+            tap: Tap::default(),
             told: TextInput::default(),
             input_method: InputMethod::default(),
+        }
+    }
+
+    /// A button goes down, or the last one goes up.
+    pub fn pressed(&mut self, pressed: bool) {
+        if pressed {
+            self.between.pressed();
+        }
+        self.tap.is_down = pressed;
+        self.tap.counts |= pressed;
+        self.tap.ticks = self.tap.ticks.map(|_| 0);
+    }
+
+    /// A key was pressed, by the name Slint has for it.
+    pub fn key(&mut self, text: &str) {
+        self.between.key(text);
+        self.tap.typed();
+    }
+
+    /// Whether the timer has to tick.
+    pub fn is_waiting(&self) -> bool {
+        self.between.is_waiting() || self.tap.ticks.is_some() && !self.tap.is_down
+    }
+
+    /// The timer ticks.
+    pub fn tick(&mut self) {
+        self.between.tick();
+        if !self.tap.is_down {
+            self.tap.ticks = self.tap.ticks.map(|ticks| ticks + 1);
         }
     }
 
@@ -614,6 +699,7 @@ impl TextInputs {
     /// The same without a word to the client of the text input, whose objects may be about to go.
     pub fn end(&mut self) {
         self.note_row();
+        self.tap.ticks = None;
         self.doubt.disabled = None;
         self.doubt.went_on = false;
         self.active = None;
@@ -639,8 +725,12 @@ impl TextInputs {
         let is_misplaced = std::mem::take(&mut self.doubt.is_misplaced);
         self.doubt.bare_commits = 0;
         let went_on = std::mem::take(&mut self.doubt.went_on);
-        if std::mem::take(&mut self.doubt.is_new) && (is_misplaced || self.is_in_doubt()) || went_on {
-            self.ask_for_cursor();
+        // Before the button is up, the answer may be the old place.
+        let is_new = std::mem::take(&mut self.doubt.is_new) && self.tap.ticks.is_none();
+        if is_new && (is_misplaced || self.is_in_doubt()) || went_on {
+            self.ask_for_cursor(false);
+        } else if self.tap.take_due() {
+            self.ask_for_cursor(true);
         }
         self.note_row();
     }
@@ -669,12 +759,12 @@ impl TextInputs {
 
     /// Has the client of the active text input say again where the cursor is. The text input stays the
     /// active one: what is typed meanwhile comes after the `enter`, by which clients take text again.
-    fn ask_for_cursor(&mut self) {
+    fn ask_for_cursor(&mut self, of_press: bool) {
         let Some(focus) = self.focus.as_ref().filter(|focus| focus.is_alive()) else { return };
         let Some(active) = &mut self.active else { return };
-        let composing = match self.doubt.asked.take() {
+        let (composing, typed) = match self.doubt.asked.take() {
             // It has not answered yet. When it does, that will be about the text field it has now.
-            Some(asked) => asked.composing,
+            Some(asked) => (asked.composing, asked.typed),
             None => {
                 let now = Instant::now();
                 if self.doubt.last.replace(now).is_none_or(|last| now.duration_since(last) > ASK_PAUSE) {
@@ -694,7 +784,7 @@ impl TextInputs {
                         object.enter(focus);
                     }
                 }
-                false
+                (false, false)
             }
         };
         self.doubt.asked = Some(Asked {
@@ -704,6 +794,8 @@ impl TextInputs {
             // The UI is told no place that is in doubt, or the cursor would seem to move twice.
             rectangle: active.rectangle.take(),
             composing,
+            typed,
+            of_press,
         });
     }
 
@@ -723,6 +815,14 @@ impl TextInputs {
         match said.rectangle {
             Some(rectangle) => active.set_rectangle(rectangle),
             None => active.rectangle = active.rectangle.or(asked.rectangle),
+        }
+        // The cursor has moved after all. If something was typed since, the client tells its text again as
+        // soon as it has read that.
+        if let Some(surrounding) = said.surrounding.filter(|_| asked.of_press && !asked.typed) {
+            if active.surrounding != surrounding {
+                active.surrounding = surrounding;
+                self.input_method.update(self.active.as_ref(), true);
+            }
         }
     }
 
@@ -762,7 +862,9 @@ impl TextInputs {
                 self.start(object);
                 self.doubt.is_new = true;
                 self.doubt.is_misplaced = is_qt;
+                let names_old = pending.cause == Some(ChangeCause::Other) && pending.rectangle.is_some();
                 self.update(pending);
+                self.tap.enabled(was_disabled && names_old);
             }
         }
     }
@@ -787,6 +889,7 @@ impl TextInputs {
     /// Makes a text input the active one, about which nothing is known yet.
     pub fn start(&mut self, object: TextInputObject) {
         self.sessions += 1;
+        self.tap.ticks = None;
         self.active = Some(ActiveTextInput {
             object,
             session: self.sessions,
@@ -845,11 +948,14 @@ impl TextInputs {
             (Some(active), Some((toplevel, origin))) => TextInput {
                 enabled: true,
                 toplevel: Some(toplevel),
-                cursor: active.rectangle.map(|(position, width, height)| TextCursor {
-                    x: position.x.saturating_add(origin.x) as f32,
-                    y: position.y.saturating_add(origin.y) as f32,
-                    width: width as f32,
-                    height: height as f32,
+                // Nor is the UI told one before the client is asked.
+                cursor: active.rectangle.filter(|_| self.tap.ticks.is_none()).map(|(position, width, height)| {
+                    TextCursor {
+                        x: position.x.saturating_add(origin.x) as f32,
+                        y: position.y.saturating_add(origin.y) as f32,
+                        width: width as f32,
+                        height: height as f32,
+                    }
                 }),
                 purpose: active.purpose.into(),
                 hints: active.hint.into(),
@@ -867,7 +973,9 @@ impl TextInputs {
     pub fn edit(&mut self, edit: Edit) {
         let Some(active) = &mut self.active else { return };
         self.between.typed();
+        self.tap.typed();
         if let Some(asked) = &mut self.doubt.asked {
+            asked.typed = true;
             asked.composing = edit.preedit.as_ref().is_some_and(|preedit| !preedit.text.is_empty());
         }
         let object = match &active.object {
@@ -1047,6 +1155,7 @@ impl TextInputs {
     /// Takes what the client of the active text input says about it now.
     pub fn update(&mut self, pending: Pending) {
         let Some(active) = &mut self.active else { return };
+        let before = active.rectangle;
         active.cause = pending.cause.unwrap_or(ChangeCause::InputMethod);
         if let Some(surrounding) = pending.surrounding {
             active.surrounding = surrounding;
@@ -1056,6 +1165,10 @@ impl TextInputs {
         }
         if let Some(rectangle) = pending.rectangle {
             active.set_rectangle(rectangle);
+            // It tells by itself. GTK 3 says the old place twice.
+            if before != active.rectangle {
+                self.tap.ticks = None;
+            }
         }
         let interrupted = active.cause != ChangeCause::InputMethod;
         self.input_method.update(self.active.as_ref(), interrupted);
