@@ -615,6 +615,8 @@ impl Client {
         let Some(number) = self.slots[slot] else { return };
         let (surface, subsurface) = (self.surface(), self.subcompositor.clone().expect("wl_subcompositor"));
         let qh = self.qh.clone();
+        let mut others = self.windows.iter().filter(|(other, _)| **other != number);
+        let another_grabs = others.any(|(_, window)| window.popups.iter().any(|popup| popup.grabs));
         let window = self.windows.get_mut(&number).expect("a window");
         match doing {
             Do::Open { .. } => unreachable!("see above"),
@@ -680,8 +682,10 @@ impl Client {
                     number,
                 );
                 positioner.destroy();
-                // The protocol wants the parent of one with a grab to be the topmost of those.
-                let grabs = grab && self.serial != 0 && parent.is_none_or(|parent| parent.grabs);
+                // The parent of one with a grab has to be the topmost of those, of all windows of the client:
+                // smithay ends a client that opens a menu in one window before that of another is closed.
+                let may_grab = !another_grabs && parent.is_none_or(|parent| parent.grabs);
+                let grabs = grab && self.serial != 0 && may_grab;
                 if grabs {
                     role.grab(self.seat.as_ref().expect("wl_seat"), self.serial);
                 }
