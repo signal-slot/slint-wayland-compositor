@@ -1964,9 +1964,15 @@ impl Compositor {
     /// all toplevels there are. The component bound before shows none from then on, and the
     /// other properties of its global stay what they were.
     ///
-    /// An event handler can call this, too. For a component that was bound before, the callbacks
-    /// and the rendering notifier are then set in the next turn of the event loop, as they may be
-    /// what is running. A frame that is being rendered then may show no toplevels, the next one does.
+    /// Every call sets a new list of toplevels and empties the one before, also for the same
+    /// component. Models made of it, like a `slint::SortModel`, have to be made after `bind()`
+    /// and again after every further call: those made earlier stay empty. Making them in a pure
+    /// callback of the component does that, see "Sorting and filtering the windows" in the README.
+    ///
+    /// An event handler can call this, too. The list and the handler are then replaced at once.
+    /// For a component that was bound before, the callbacks and the rendering notifier are set
+    /// in the next turn of the event loop, by the last such call only, as they may be what is
+    /// running. A frame that is being rendered then may show no toplevels, the next one does.
     ///
     /// Do not call this from the `init` callback of an element that is made for one of the
     /// `toplevels` or `views`: it removes them all, and Slint 1.19 panics when rows of a model go

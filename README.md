@@ -95,6 +95,51 @@ Without the direct dependency, and with the macro, the build fails with
 `Cannot find requested import "@wayland_compositor" in the library search path`, which does not say
 why.
 
+### Editors, viewer and preview
+
+`slint-lsp`, its live preview and `slint-viewer` do not run cargo, so they do not know where
+`@wayland_compositor` is and report `Cannot find requested import`. Tell them with a
+`slint-project.json` next to your `Cargo.toml`:
+
+```json
+{
+    "edition": "1.19",
+    "main": "ui/main.slint",
+    "library-paths": { "wayland_compositor": "wayland-compositor.slint" }
+}
+```
+
+and a link to the library's file, which you make again after updating the crate (keep it out of
+version control, and do not edit what it points to):
+
+```sh
+ln -sfn "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "slint-wayland-compositor") | .manifest_path | rtrimstr("Cargo.toml")')ui/wayland-compositor.slint" wayland-compositor.slint
+```
+
+The language server finds the project file by itself if the folder your editor has open contains
+it. The viewer has to be told: `slint-viewer .`, or `slint-viewer --project-root . ui/other.slint`.
+No windows of clients are shown there. Your build does not change.
+
+Without a project file, give the absolute path of `ui/wayland-compositor.slint`:
+`slint-viewer -L wayland_compositor=/path/to/it`, `slint-lsp -L wayland_compositor=/path/to/it`, or
+in VS Code the setting `slint.libraryPaths`, `{"wayland_compositor": "/path/to/it"}` (from the
+extension's source; not tried in VS Code itself).
+
+To run your application with Slint's live preview (`SLINT_LIVE_PREVIEW=1` when building, and
+Slint's `live-preview` feature), its build script has to pass the path on, or the application builds
+and then fails to start with the same `Cannot find requested import`:
+
+```rust
+// For the live preview, in build.rs
+fn main() {
+    println!("cargo:rerun-if-env-changed=DEP_WAYLAND_COMPOSITOR_SLINT_LIBRARY_SOURCE");
+    let library = std::env::var_os("DEP_WAYLAND_COMPOSITOR_SLINT_LIBRARY_SOURCE").unwrap();
+    let paths = std::collections::HashMap::from([("wayland_compositor".to_string(), library.into())]);
+    let config = slint_build::CompilerConfiguration::new().with_library_paths(paths);
+    slint_build::compile_with_config("ui/main.slint", config).unwrap();
+}
+```
+
 ## Requirements
 
 The crate is for Linux and needs Rust 1.96 or newer: Slint 1.19 declares less, but some of the
@@ -191,6 +236,42 @@ and with FemtoVG, whose clients used dmabufs at about 60 frames per second (2026
 [docs/releasing.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/releasing.md#ci-and-tests).
 Nothing was run on 32-bit hardware or a 32-bit kernel.
 
+## Sorting and filtering the windows
+
+`WaylandCompositor.toplevels` works with Slint's model adapters. Make them in a pure callback of
+your window, and they are made anew when `bind()` sets another list; one made earlier stays empty.
+
+```slint excerpt
+// In MainWindow. Import WaylandToplevel from "@wayland_compositor" as well.
+pure callback sorted([WaylandToplevel]) -> [WaylandToplevel];
+
+VerticalLayout {
+    for toplevel in root.sorted(WaylandCompositor.toplevels): Text {
+        text: toplevel.title;
+    }
+}
+```
+
+```rust
+// In main(), before ui.run()
+use slint::{ModelExt, ModelRc};
+use slint_wayland_compositor::ui::WaylandToplevel;
+
+ui.on_sorted(|toplevels| {
+    ModelRc::new(toplevels.sort_by(|a: &WaylandToplevel, b: &WaylandToplevel| a.title.cmp(&b.title)))
+});
+```
+
+- Use `SortModel` for task bars and lists, not for `ShellSurfaceItem`. When a row changes its place,
+  Slint makes its element anew: the window loses its position and, with `focus-on-create`, takes
+  the keyboard. To change which window is on top, set `z` and `stacking` instead.
+- `FilterModel`, `MapModel` and `ReverseModel` keep the elements of the rows that stay. A window
+  that is filtered out and comes back gets a new element, so hide minimized windows with `visible`
+  instead of filtering them out.
+- The closures should only read. What changes a window, like `activate()` or `set_minimized()`, can
+  make Slint panic there: call it from `slint::Timer::single_shot()` with a duration of zero, and not
+  for every row that changes, or it never ends.
+
 ## Slint versions
 
 The crate works with Slint 1.19. The workspace build (the library and the examples, which import
@@ -208,6 +289,24 @@ builds the workspace and runs the protocol tests, the unit tests of the library 
 examples with the newest published Slint to notice such a break. It runs
 [`scripts/test-latest-slint.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/test-latest-slint.sh),
 which you can run yourself; it leaves `Cargo.lock` as it was.
+
+## Slint backends
+
+The crate is made for Slint's winit backend, which is the default, and its linuxkms backend.
+
+The Qt backend (feature `backend-qt` of `slint`) works with limits. Clients use shared memory only.
+Their frame callbacks come from a timer at about 60 per second, whatever Slint renders, and no commit
+is ever said to have been shown. One notch of a mouse wheel scrolls two in clients. Accents typed
+with dead keys are lost. At a scale factor other than 1, clients are told a smaller screen at scale 1
+and are enlarged, so they look blurry. (Seen with Slint 1.19.0 and Qt 6.4.2 on Xvfb.)
+
+Slint 1.19 builds the Qt backend only with that feature, and then picks it without being asked if it
+finds Qt. Any crate in your dependency tree can turn the feature on:
+`cargo tree -e features -i i-slint-backend-qt` shows which one did, and finds no such package if the
+feature is off. To use winit all the same, call
+`slint::BackendSelector::new().backend_name("winit".into()).select()?` before you create your window,
+or set `SLINT_BACKEND=winit`, which the programs the compositor starts inherit.
+`SLINT_DEBUG_PERFORMANCE=refresh_lazy,console` prints which backend runs.
 
 ## Try it
 
@@ -507,25 +606,39 @@ HEVC decoder gives a format that is not taken (see below).
 - With Slint's linuxkms backend, every cursor a client asks for by name, like that of a text field,
   is drawn as the same arrow (seen on the STM32MP257F-DK).
 - Media keys do not reach clients, as Slint has no name for them, and neither do F13 to F24: the
-  keymap clients get has no key for them with the US layout.
+  keymap clients get has no key for them, with any of the layouts tried.
 - With Slint's winit backend, a keypad 5 that is held while Num Lock is switched off is not released
   for the client, which may go on repeating it: winit and Slint have no name for what the key is
   then, and the release is lost.
 - Keys are found by the text Slint reports for them, not by key code, which Slint does not report.
   The keymap clients get is xkbcommon's default, a US layout unless `XKB_DEFAULT_LAYOUT` and its
-  neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor. All its layouts are searched,
-  the first before the others, so with `ru,us` Latin letters arrive too. A character that no key
-  has is sent as a dead key and another key, for the client to compose, where the first layout has
-  such a dead key and the compositor's locale composes the two (not for Ctrl and Alt shortcuts):
-  so `^` and `` ` `` arrive with a German layout, as its dead key twice. Any other such character is
-  dropped. With the US layout that is every accented letter and every letter of scripts like
-  Cyrillic, and so also the Ctrl and Alt shortcuts typed on a Cyrillic layout: set
-  `XKB_DEFAULT_LAYOUT` to the layout of your keyboard. With Slint's winit
-  backend a dead key followed by space types a space. That backend does not report Caps Lock
-  either, so it does not reach clients (a capital typed with it arrives with Shift), and Num Lock
-  never does. Keys of the keypad arrive as the main keys: a digit as that of the top row, Enter as
-  Return. Right Alt arrives as Left Alt where the host's layout has it as an Alt, as Slint has no
-  name of its own for it.
+  neighbours, like `XKB_DEFAULT_VARIANT`, are set for the compositor: set it to the layout of your
+  keyboard. With the US layout every accented letter and every letter of scripts like Cyrillic is
+  dropped, and so are the Ctrl and Alt shortcuts typed on a Cyrillic layout. In detail:
+  - For a layout without Latin letters, add one that has them as the second, as in
+    `XKB_DEFAULT_LAYOUT=ru,us`: Latin letters then arrive too, and programs understand shortcuts like
+    Ctrl+С as Ctrl+C. All layouts are searched, the first before the others, and the crate picks the
+    one for each key, so options that switch layouts, like `grp:alt_shift_toggle`, have no lasting
+    effect.
+  - A character that no key has is sent as a dead key and another key, for the client to compose,
+    where the first layout has such a dead key and the compositor's locale composes the two (not with
+    Ctrl, Alt or Super held): the ê of a French keyboard, or `^` with a German layout, as its dead
+    key twice. That takes the compose tables of libX11 (`/usr/share/X11/locale`, on Debian in
+    `libx11-data`) and the same locale for compositor and clients. A program that does not compose
+    types the letter without its accent, holding the key does not repeat it, and what takes two dead
+    keys, like ǟ, is dropped, as is any other character without a key.
+  - Characters that need more than Shift and AltGr, as on the fifth and higher levels of Neo,
+    `de(e1)` or `ca(multix)`, are dropped unless a dead key composes them.
+  - Space is passed on with the Shift and AltGr that are held: where the clients' layout has another
+    character there, like a no-break space, they get that.
+  - If a character is on two keys, a shortcut with it may arrive as the other key.
+  - With Slint's winit backend a dead key followed by space types a space. That backend does not
+    report Caps Lock either, so it does not reach clients: a capital typed with it arrives with
+    Shift, and one that only Caps Lock makes, like É on a French layout, is lost. Num Lock never
+    reaches them.
+  - Keys of the keypad arrive as the main keys: a digit as that of the top row, Enter as Return.
+    Right Alt arrives as Left Alt where the host's layout has it as an Alt, as Slint has no name of
+    its own for it.
 - A tab dragged out of Chrome gets a window of its own only when the button is released: no window
   follows the pointer before that, as the compositor offers no `xdg_toplevel_drag_v1`.
 - Where windows overlap, what is dragged goes to the one the UI says is on top: the `stacking`

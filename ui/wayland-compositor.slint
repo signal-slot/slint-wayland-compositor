@@ -93,6 +93,10 @@ export global WaylandCompositor {
     // The windows of all clients that have something to show, in the order they showed up.
     // When one goes, those after it move up: a position bound to the index in a `for` moves
     // their windows then. Set it once, in `init`.
+    // Slint's FilterModel, MapModel and ReverseModel can be put over it. SortModel can, too, but
+    // it makes the element of a row anew when the row changes its place: do not use it for
+    // ShellSurfaceItems. Compositor::bind() sets a new list each time, and a model made of the
+    // one before stays empty.
     in property <[WaylandToplevel]> toplevels;
     // What clients want the pointer to look like while it is over a toplevel: a name of the
     // CSS property `cursor`, or "dnd-ask" or "all-resize", which the cursor-shape protocol
@@ -388,6 +392,9 @@ export component ShellSurfaceItem {
     in property <WaylandToplevel> toplevel;
     // Call activate() when the item is created. Without this, an item made for a toplevel that
     // is active already does not take the keyboard until it is clicked or activate() is called.
+    // An item is also created anew when a model like SortModel moves its row, or FilterModel
+    // shows it again, and then activates its window. Where windows have to be shown that way,
+    // set this to false, and call activate() only for a toplevel that is new or active.
     in property <bool> focus-on-create: true;
     // Follow the pointer when the client asks for the window to be moved, which is what
     // dragging a title bar drawn by the client does, and keep the other edges in place when
