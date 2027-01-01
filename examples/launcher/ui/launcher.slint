@@ -816,9 +816,24 @@ component ClientWindow inherits Rectangle {
         running: !root.under-finger && root.has-text-field && !root.typed-by-keys && root.window-pressed-last && !root.popup-seen-to && root.is-behind-keyboard();
         triggered => {
             root.popup-seen-to = true;
-            root.reveal-menu();
-            root.reveal-cursor();
+            if root.fits-above-keyboard() || root.popup-got-field() {
+                root.reveal-menu();
+                root.reveal-cursor();
+            } else {
+                root.make-room();
+            }
         }
+    }
+    // A menu that is higher than that would be cut off wherever the window is: the keyboard goes until it is
+    // closed. With the room reveal-menu() leaves beside it, and a window that fills the area cuts it off at its top.
+    pure function fits-above-keyboard() -> bool {
+        return root.menu-bottom - root.menu-top <= root.area-height - (root.fill ? root.bar-height + 20px : 12px);
+    }
+    // The client told of a place in the popup since the press that opened it: what is typed goes there, and not
+    // into a text field that the popup happens to cover.
+    pure function popup-got-field() -> bool {
+        return root.field-in-popup && (root.cursor-x != 0 || root.cursor-y != 0)
+            && (root.drawn-x != root.tapped-with-x || root.drawn-y != root.tapped-with-y);
     }
     // One that keys opened, or that the keyboard was called up for, is moved above it with its window, or
     // as much of it as there is room for. The window goes back when it is closed.
@@ -1154,7 +1169,7 @@ component ClientWindow inherits Rectangle {
 
     // Browsers do not tell where the text cursor is before the first letter: Chromium says nothing about it,
     // and Firefox that it is at 0,0 without a size. The place that was tapped stands in for the cursor of
-    // a text field that is told within a second, until the client tells it. A client may also tell the cursor
+    // a text field that is told within three seconds, until the client tells it. A client may also tell the cursor
     // of the text field that was in use when the other was tapped.
     property <length> tapped-y;
     property <bool> tapped;
@@ -1175,8 +1190,9 @@ component ClientWindow inherits Rectangle {
     // once, a window that fills the area keeps its height and moves up, until the keyboard goes: another
     // size meanwhile would move the text field again.
     property <bool> keeps-height;
+    // A browser on a busy machine was seen to take more than a second to answer.
     tap-counts := Timer {
-        interval: 1s;
+        interval: 3s;
         running: root.tapped;
         triggered => {
             root.tapped = false;
