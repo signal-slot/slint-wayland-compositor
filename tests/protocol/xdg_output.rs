@@ -23,6 +23,7 @@ const OF_THE_WINDOW_AND_THE_PROBE: usize = 6;
 #[derive(Debug, Clone, PartialEq)]
 enum Told {
     Geometry,
+    Mode(i32, i32),
     Position(i32, i32),
     Size(i32, i32),
     Name(String),
@@ -73,6 +74,7 @@ impl Dispatch<WlOutput, Probe> for State {
     ) {
         match event {
             wl_output::Event::Geometry { .. } => probe.lock().unwrap().told.push(Told::Geometry),
+            wl_output::Event::Mode { width, height, .. } => probe.lock().unwrap().told.push(Told::Mode(width, height)),
             wl_output::Event::Done => probe.lock().unwrap().told.push(Told::Done),
             _ => {}
         }
@@ -169,22 +171,48 @@ pub fn logical_position_and_size_follow_the_output() {
     assert_eq!(new_xdg_output(&fixture, &client, &probe), on_bind(1024, 768));
 
     let told = |what: &dyn Fn()| told_after(&fixture, &probe, what);
-    let size = |width, height| vec![Told::Size(width, height), Told::Done];
+    let whole =
+        |width, height, mode: (i32, i32)| vec![Told::Size(width, height), Told::Mode(mode.0, mode.1), Told::Done];
+    // At a fractional scale the size is told once more, after the mode.
+    let fractional = |width, height, mode| {
+        let mut told = whole(width, height, mode);
+        told.extend([Told::Size(width, height), Told::Done]);
+        told
+    };
     let compositor = &fixture.compositor;
-    assert_eq!(told(&|| compositor.set_output_size(800, 600)), size(800, 600));
+    assert_eq!(told(&|| compositor.set_output_size(800, 600)), whole(800, 600, (800, 600)));
     // The logical size stays, whatever the pixels are.
-    assert_eq!(told(&|| compositor.set_output_scale(2.0)), size(800, 600));
-    assert_eq!(told(&|| compositor.set_output_scale(1.5)), size(800, 600));
+    assert_eq!(told(&|| compositor.set_output_scale(2.0)), whole(800, 600, (1600, 1200)));
+    assert_eq!(told(&|| compositor.set_output_scale(1.5)), fractional(800, 600, (1200, 900)));
     // 961.5 by 721.5 pixels, which are rounded.
-    assert_eq!(told(&|| compositor.set_output_size(641, 481)), size(641, 481));
-    assert_eq!(told(&|| compositor.set_output_scale(1.25)), size(641, 481));
+    assert_eq!(told(&|| compositor.set_output_size(641, 481)), fractional(641, 481, (962, 722)));
+    assert_eq!(told(&|| compositor.set_output_scale(1.25)), fractional(641, 481, (801, 601)));
     // Below 1, pixels rounded back to logical ones would give 642.
-    assert_eq!(told(&|| compositor.set_output_scale(0.5)), size(641, 481));
+    assert_eq!(told(&|| compositor.set_output_scale(0.5)), fractional(641, 481, (321, 241)));
 
     // Whoever comes now is told the same.
     let (later, _) = fixture.client_with_window("two", 200, 100, RED);
     let probe = bind(&fixture, &later);
     assert_eq!(new_xdg_output(&fixture, &later, &probe), on_bind(641, 481));
+}
+
+/// GTK 3 takes the mode divided by `wl_output.scale` for the size, which is another one at a
+/// fractional scale, so the logical size has to come after the mode.
+pub fn logical_size_comes_after_the_mode() {
+    let fixture = Fixture::new();
+    fixture.compositor.set_output_size(1280, 800);
+    fixture.compositor.set_output_scale(1.5);
+    let (client, _) = fixture.client_with_window("one", 200, 100, RED);
+    let probe = bind(&fixture, &client);
+    new_xdg_output(&fixture, &client, &probe);
+    for (width, height) in [(1000_u16, 650_u16), (1280, 800)] {
+        let told = told_after(&fixture, &probe, || fixture.compositor.set_output_size(width.into(), height.into()));
+        let mode = told.iter().rposition(|told| matches!(told, Told::Mode(..))).expect("a mode");
+        let done = told.iter().rposition(|told| *told == Told::Done).expect("done");
+        assert!(mode < done && told[mode..done].contains(&Told::Size(width.into(), height.into())), "{told:?}");
+    }
+    let seen = probe.lock().unwrap();
+    assert_eq!(seen.told.iter().filter(|told| **told == Told::Geometry).count(), 1, "{:?}", seen.told);
 }
 
 pub fn geometry_is_told_once() {

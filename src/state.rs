@@ -1568,6 +1568,10 @@ impl State {
         // No transform and no location: smithay would send wl_output.geometry again for them, over
         // which SDL 2.30 crashes. The output starts with the ones it keeps.
         self.output.change_current_state(Some(mode), None, Some(scale), None);
+        // Again after the mode, which GTK 3 takes for the size otherwise, see `xdg_output`.
+        if self.scale.fract() != 0.0 {
+            objects::xdg_output::tell_size_again(&self.output);
+        }
         self.output.set_preferred(mode);
         // There is one mode, the one of the window.
         if let Some(previous) = previous {
