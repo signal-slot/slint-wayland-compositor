@@ -1930,6 +1930,9 @@ With `master`, and likewise with a scratch copy of 0.7.0 that has the change bel
 1539 bytes held (547 with `system`), and a change of scale takes 60 to 130 ns. 0.7.1 holds the same
 bytes as 0.7.0, with and without `system`, and after 100000 objects a change took 0.8 and 2.0 ms.
 
+Run again on another virtual machine, all of these gave the same bytes. The times of those that grow
+were higher there: after 100000 objects, 1.9 to 3.1 ms.
+
 **Fix.** That of `4e83feb9`, whose change applies to 0.7.0 with `patch -p1`: make the `XdgOutput` only
 if the output has none, and put that one into the user data of every object.
 
@@ -1965,5 +1968,5 @@ No issue asking for a release with this fix was found (titles with "release" sea
 keeps the objects itself and removes each when it is destroyed.
 
 **Importance: low.** A compositor on a released smithay that offers xdg-output grows by some tens of
-bytes for every such object a program ever had. A change of the output took about 0.1 ms after 10000
-objects and 1 to 2 ms after 100000.
+bytes for every such object a program ever had. A change of the output took 0.1 to 0.3 ms after 10000
+objects and 1 to 3 ms after 100000.
