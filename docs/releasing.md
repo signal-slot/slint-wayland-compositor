@@ -366,8 +366,6 @@ It does not have these:
 - The popups of one client cost the square of their number in steps: an agent measured about 0.3 s
   for 2000 in a release build. The limits of 4096 toplevels and popups and of 4096 surfaces and
   other listed objects per client bound them.
-- After Escape gave up a drag whose window is gone, hovering and scrolling reach no client until a
-  button is pressed.
 - With Mesa before 26.2.4 clients get no dmabufs, and use shared memory, if another window of the
   application was created before the first one that is bound has rendered, as Mesa forgets the
   device of its display (fixed there in `996dfc21d3d6`). Seen on Mesa's software renderer only.
