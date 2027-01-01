@@ -389,7 +389,6 @@ pub mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use smithay::backend::allocator::{dmabuf::DmabufFlags, Format, Fourcc, Modifier};
@@ -424,6 +423,7 @@ pub mod tests {
     impl Drop for Server {
         /// As a compositor does: EGL takes back what it offered in the display while there still is one.
         fn drop(&mut self) {
+            crate::tear_down(&mut self.display, &mut self.state);
             self.state.drop_importer();
         }
     }
@@ -476,8 +476,8 @@ pub mod tests {
         fn bind(&mut self, version: u32) -> (TestClient, u32, Vec<Message>) {
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
-            let data = Arc::new(ClientState::new(&server));
-            let client = self.display.handle().insert_client(server, data).unwrap();
+            let data = ClientState::new(&server);
+            let client = self.state.insert_test_client(server, data);
             let mut client = TestClient { stream, client };
 
             client.send(1, 1, &[REGISTRY], None);

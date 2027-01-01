@@ -2210,6 +2210,14 @@ impl State {
         !started.is_empty() && Process::descends_from(pid, &started)
     }
 
+    /// Takes a client as a unit test makes it, and notes it for `crate::tear_down()`.
+    #[cfg(test)]
+    pub fn insert_test_client(&mut self, stream: UnixStream, data: ClientState) -> Client {
+        let client = self.display_handle.insert_client(stream, Arc::new(data)).unwrap();
+        self.clients.push(client.id());
+        client
+    }
+
     /// Ends all connections and returns one of those that were ended, if there were any. The
     /// destructors are called by the next dispatch for it.
     pub fn disconnect_clients(&mut self) -> Option<ClientId> {
@@ -5579,7 +5587,6 @@ mod measure_tests;
 mod tests {
     use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -5650,7 +5657,7 @@ mod tests {
         let mut display = Display::<State>::new().unwrap();
         let mut state = State::new(display.handle());
         let (ours, theirs) = UnixStream::pair().unwrap();
-        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        state.insert_test_client(ours, ClientState::default());
 
         let client = std::thread::spawn(move || show(theirs));
         let (mut queue, surface) = serve(&mut display, &mut state, client);
@@ -5665,12 +5672,13 @@ mod tests {
         });
         let _queue = serve(&mut display, &mut state, client);
         assert!(state.images.is_empty());
+        crate::tear_down(&mut display, &mut state);
     }
 
     /// Has a client of its own make toplevels, and returns their ids and the connection.
     fn open_windows(display: &mut Display<State>, state: &mut State, count: usize) -> (Vec<u32>, Connection) {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        state.insert_test_client(ours, ClientState::default());
         let before = state.toplevels.len();
         let client = std::thread::spawn(move || crate::activation::tests::open_windows(theirs, count));
         let connection = serve(display, state, client);
@@ -5704,6 +5712,7 @@ mod tests {
             })
             .collect();
         assert_eq!(told, [1, i32::MAX as u32 - 1, i32::MAX as u32, 2, 3]);
+        crate::tear_down(&mut display, &mut state);
     }
 
     /// What is left of a toplevel that is gone must not be taken to mean a new one.
@@ -5719,6 +5728,7 @@ mod tests {
         state.activation.refer_to(Some(6), Some(7));
         let (ids, _connection) = open_windows(&mut display, &mut state, 1);
         assert_eq!(ids, [8]);
+        crate::tear_down(&mut display, &mut state);
     }
 
     #[test]

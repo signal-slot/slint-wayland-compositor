@@ -170,7 +170,6 @@ smithay::delegate_xdg_activation!(State);
 #[cfg(test)]
 pub(crate) mod tests {
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
 
     use smithay::reexports::wayland_server::Display;
     use smithay::wayland::shell::xdg::XdgShellHandler as _;
@@ -289,7 +288,7 @@ pub(crate) mod tests {
         let mut display = Display::<State>::new().unwrap();
         let mut state = State::new(display.handle());
         let (ours, theirs) = UnixStream::pair().unwrap();
-        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        state.insert_test_client(ours, ClientState::default());
 
         let client = std::thread::spawn(move || open_windows(theirs, 1));
         // No deadline: how long this takes is up to the machine. A client that fails ends its
@@ -313,5 +312,7 @@ pub(crate) mod tests {
             state.activation.requested()
         });
         assert_eq!(requested, window);
+        drop(surface);
+        crate::tear_down(&mut display, &mut state);
     }
 }

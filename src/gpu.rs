@@ -1885,6 +1885,18 @@ mod hold_tests {
         ids: [ObjectId; 2],
     }
 
+    /// Dropping a display calls no `destroyed()`, and only there does smithay let go of what it
+    /// keeps for a surface. So the client goes first.
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Not after a failure, where a second panic would end the whole test run.
+            if !std::thread::panicking() {
+                let _ = self.client.shutdown(std::net::Shutdown::Both);
+                let _ = self.display.dispatch_clients(&mut self.server);
+            }
+        }
+    }
+
     impl Fixture {
         /// With room for this many buffers.
         fn new(room: usize) -> Self {
