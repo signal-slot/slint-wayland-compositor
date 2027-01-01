@@ -523,6 +523,16 @@ impl Desk {
     fn open_menu(&mut self, buffer: &WlBuffer) -> WlSurface {
         self.press();
         self.f.state.pointer_button(BUTTON, false);
+        let window = self.active.role.clone();
+        self.open_popup(&window, buffer).1
+    }
+
+    /// A menu like that of `open_menu()`, or a submenu if the parent is a menu.
+    fn open_popup(
+        &mut self,
+        parent: &xdg_surface::XdgSurface,
+        buffer: &WlBuffer,
+    ) -> (xdg_surface::XdgSurface, WlSurface) {
         let qh = self.queue.handle();
         let compositor: wl_compositor::WlCompositor = self.globals.bind(&qh, 1..=1, ()).unwrap();
         let shell: xdg_wm_base::XdgWmBase = self.globals.bind(&qh, 1..=1, ()).unwrap();
@@ -532,8 +542,8 @@ impl Desk {
         positioner.set_anchor(Anchor::TopLeft);
         positioner.set_gravity(Gravity::BottomRight);
         let popup = compositor.create_surface(&qh, ());
-        let role = shell.get_xdg_surface(&popup, &qh, ()).get_popup(Some(&self.active.role), &positioner, &qh, ());
-        role.grab(&self.seat, 0);
+        let role = shell.get_xdg_surface(&popup, &qh, ());
+        role.get_popup(Some(parent), &positioner, &qh, ()).grab(&self.seat, 0);
         popup.commit();
         self.settle();
         let owner = self.active.server.client().unwrap();
@@ -544,7 +554,7 @@ impl Desk {
         assert!(self.f.state.open_menu().is_some());
         assert_eq!(self.keyboard(), Some(server.clone()));
         self.events();
-        server
+        (role, server)
     }
 }
 

@@ -369,6 +369,22 @@ fn a_drag_over_a_window_that_is_gone_reaches_the_one_behind_it() {
     assert_eq!(d.f.state.drag_over, Some(behind));
 }
 
+/// Nobody could tell what the submenu belongs to, and it would keep the keyboard.
+#[test]
+fn a_submenu_goes_with_the_menu_it_is_in() {
+    let Some(mut d) = Desk::new() else { return };
+    let (shm, window, buffer) = (d.shared_memory(), d.active.server.clone(), d.buffers[0].clone());
+    d.f.put_buffer(&window, &shm);
+    d.settle();
+    let role = d.active.role.clone();
+    let (menu, _) = d.open_popup(&role, &buffer);
+    let (_, submenu) = d.open_popup(&menu, &shm);
+    assert_eq!(d.tear_down(), [d.before.id]);
+    assert!(d.f.state.images.contains_key(&submenu.id()), "it has not lost its own picture");
+    assert!(d.f.state.open_menu().is_none());
+    assert_eq!(d.keyboard(), Some(window));
+}
+
 /// The UI can be about to take the item away, and may never tell that the button is up.
 #[test]
 fn a_press_that_is_told_of_a_window_that_is_gone_ends_at_once() {
