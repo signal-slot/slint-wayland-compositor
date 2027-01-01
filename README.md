@@ -330,7 +330,9 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
   The protocol tests render nothing, so they cover what happens without a frame;
   `tests/rendered_frames.rs` covers what follows one, without a screen. On the STM32MP257F-DK and
   the reTerminal of the table below, clients got one round of callbacks per rendered frame, also
-  below 60 Hz.
+  below 60 Hz. On the Raspberry Pi 5 they got one per page flip at 60 and 50 Hz, and one per second
+  while minimized (2026-12-31, commit 145ff82, Slint 1.19.0, launcher on Skia and on FemtoVG,
+  1920x1080, windows mode); 30 Hz was not tried, for want of a monitor that offers it.
 - fifo-v1: a client can queue frames that are shown one after the other, each for one that is
   rendered, or at the pace of the frame callbacks where there is none. SDL 3 only starts as a Wayland
   client by itself where this is offered, and otherwise prefers X11. SDL 2 programs that load GLEW,
@@ -338,7 +340,10 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - presentation-time: clients learn which of their commits were shown and which were not. The time
   is when Slint had rendered the frame, see below. The protocol tests cover which commits are
   discarded; what is reported as shown was seen on the STM32MP257F-DK, where every commit got one
-  answer.
+  answer, and on the Raspberry Pi 5, where every commit was answered but for the last one of a
+  client that was killed as it sent it, and new dmabufs were on the screen only after they were said
+  to be presented (2026-12-31, commit 145ff82, Slint 1.19.0, launcher on Skia and on FemtoVG,
+  1920x1080, windows mode).
 - What a client can pile up on its surfaces is limited: how deep and how large trees of subsurfaces
   are, the commits that wait for the parent of a subsurface or for their turn (fifo-v1), the
   rectangles of regions and the copies of them that are kept, frame callbacks, presentation
@@ -535,7 +540,9 @@ HEVC decoder gives a format that is not taken (see below).
 - What presentation-time tells is not when a frame reached the display, as Slint does not say:
   the time is taken before the frame is handed to the display, without refresh rate, counter and
   the flags that would promise more. On the STM32MP257F-DK it was a median of 12 to 27 ms before
-  the picture could be on the screen. With renderers of Slint that do not tell when they have
+  the picture could be on the screen. On the Raspberry Pi 5 new dmabufs reached the screen 13 to
+  20 ms after that time (2026-12-31, commit 145ff82, Slint 1.19.0, launcher on Skia and on FemtoVG,
+  1920x1080, windows mode). With renderers of Slint that do not tell when they have
   rendered (its software renderer, Skia's software surface), no commit is ever said to have been
   shown, and clients that pace themselves by this, like `weston-presentation-shm -p`, get only
   about two answers per second. A queued fifo-v1 commit can be skipped now and then there.
