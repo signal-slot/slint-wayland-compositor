@@ -96,7 +96,7 @@ pub(super) fn end(len: usize, data: &BufferData) -> Option<usize> {
 const SHIFT: u32 = 16;
 
 /// What [`CLAMP`] is offset by, so that no sum has a negative index into it. The sums are from
-/// -289 to 547 before they are clamped.
+/// -289 to 547 before they are clamped, those of full range from -238 to 491.
 const CLAMP_OFFSET: i32 = 384;
 
 /// The value of a colour from 0 to 255 for a sum of [`Factors`], without its bits after the point
@@ -118,7 +118,7 @@ static CLAMP: [u8; 1024] = {
     clamp
 };
 
-/// What makes red, green and blue of Y, Cb and Cr in limited range, as whole numbers: for each
+/// What makes red, green and blue of Y, Cb and Cr, as whole numbers: for each
 /// value of a byte, what it adds to a colour. Looking these up is faster than multiplying.
 pub struct Factors {
     /// With the half that rounds the result, and [`CLAMP_OFFSET`].
@@ -132,15 +132,16 @@ pub struct Factors {
 impl Factors {
     pub fn of(matrix: Matrix) -> Self {
         let fixed = |factor: f64| (factor * f64::from(1 << SHIFT)).round() as i32;
-        // Cb and Cr are 224 steps wide and the coefficients are for a width of one, Y is 219 steps
-        // wide. The results are to be 255 steps wide.
+        // The coefficients are for Cb and Cr of a width of one, and the results are to be 255 steps
+        // wide, which the levels see to for the range.
+        let levels = matrix.levels();
         let [red_cr, green_cb, green_cr, blue_cb] =
-            matrix.coefficients().map(|coefficient| fixed(f64::from(coefficient) * 255.0 / 224.0));
+            matrix.coefficients().map(|coefficient| fixed(f64::from(coefficient) * levels.chroma));
         // The largest of these products is below 2^25, so they and their sums fit.
         let table =
             |factor: i32, zero: i32, add: i32| std::array::from_fn(|value| factor * (value as i32 - zero) + add);
         Self {
-            luma: table(fixed(255.0 / 219.0), 16, (CLAMP_OFFSET << SHIFT) + (1 << (SHIFT - 1))),
+            luma: table(fixed(levels.luma), i32::from(levels.black), (CLAMP_OFFSET << SHIFT) + (1 << (SHIFT - 1))),
             red_cr: table(red_cr, 128, 0),
             green_cb: table(-green_cb, 128, 0),
             green_cr: table(-green_cr, 128, 0),
@@ -155,11 +156,17 @@ impl Factors {
         [self.red_cr[cr], self.green_cb[cb] + self.green_cr[cr], self.blue_cb[cb]]
     }
 
+    /// Where in [`CLAMP`] red, green and blue of a pixel are.
+    #[inline(always)]
+    fn sums(&self, y: u8, colour: [i32; 3]) -> [i32; 3] {
+        let y = self.luma[usize::from(y)];
+        colour.map(|colour| (y + colour) >> SHIFT)
+    }
+
     #[inline(always)]
     fn pixel(&self, y: u8, colour: [i32; 3]) -> Rgba8Pixel {
-        let y = self.luma[usize::from(y)];
         // The sums are within the table, the mask only tells the compiler so.
-        let [r, g, b] = colour.map(|colour| CLAMP[((y + colour) >> SHIFT) as usize % CLAMP.len()]);
+        let [r, g, b] = self.sums(y, colour).map(|sum| CLAMP[sum as usize % CLAMP.len()]);
         Rgba8Pixel { r, g, b, a: 255 }
     }
 
@@ -168,6 +175,13 @@ impl Factors {
     pub fn rgb(&self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
         let Rgba8Pixel { r, g, b, .. } = self.pixel(y, self.colour([cb, cr]));
         [r, g, b]
+    }
+
+    /// Whether the sums for a pixel are within the table of values, as [`Self::pixel`] takes for
+    /// granted.
+    #[cfg(test)]
+    pub fn is_within_table(&self, y: u8, cb: u8, cr: u8) -> bool {
+        self.sums(y, self.colour([cb, cr])).iter().all(|sum| usize::try_from(*sum).is_ok_and(|sum| sum < CLAMP.len()))
     }
 }
 
