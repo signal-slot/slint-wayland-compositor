@@ -28,9 +28,9 @@ virtual machine viewers) and 3D views (games, model viewers) need two things:
 
 The stable API can change how the cursor looks, and hide it (`mouse-cursor: none`), but it can
 neither move nor hold it. The public methods of `slint::Window` have nothing for that
-(`i-slint-core/api.rs:466` and the `impl` block it begins), and the pointer events of
-`slint::platform::WindowEvent` carry positions only (`i-slint-core/platform.rs:362`, `PointerMoved`
-at 378).
+(`i-slint-core/api.rs:466` and the `impl` block it begins), and pointer motion in
+`slint::platform::WindowEvent` carries a position only (`i-slint-core/platform.rs:362`,
+`PointerMoved` at 378).
 
 An application has two unstable ways. Both are behind feature flags and may change in a minor
 release (`slint/lib.rs:678-684`).
