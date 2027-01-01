@@ -472,6 +472,10 @@ export component ShellSurfaceItem {
     property <length> pointer-y;
     property <length> pointer-window-x;
     property <length> pointer-window-y;
+    // Where the pointer is in the window, worked out with the scale and rotation of that moment.
+    // For the picture of the cursor, which has to stay there whatever the item does.
+    property <length> pointer-at-x;
+    property <length> pointer-at-y;
     // Where the button went down, relative to the item.
     property <length> press-x;
     property <length> press-y;
@@ -1308,6 +1312,8 @@ export component ShellSurfaceItem {
                 root.pointer-y = self.y + self.mouse-y;
                 root.pointer-window-x = root.window-x;
                 root.pointer-window-y = root.window-y;
+                root.pointer-at-x = origin.absolute-position.x + root.pointer-x * root.right-x + root.pointer-y * root.below-x;
+                root.pointer-at-y = origin.absolute-position.y + root.pointer-x * root.right-y + root.pointer-y * root.below-y;
             }
             root.release-lost-buttons(event.kind, event.button);
             if event.kind == PointerEventKind.down {
@@ -1446,8 +1452,9 @@ export component ShellSurfaceItem {
     // The pointer as the client draws it. It stays where the pointer is when the item moves.
     if input.has-hover && WaylandCompositor.cursor-name == "" && !root.toplevel.moving && !root.toplevel.resizing: Image {
         accessible-role: none;
-        x: root.pointer-x + root.pointer-window-x - root.window-x - WaylandCompositor.cursor-hotspot-x;
-        y: root.pointer-y + root.pointer-window-y - root.window-y - WaylandCompositor.cursor-hotspot-y;
+        // `origin` and not window-x: a scale of the item itself moves what is in it, not the item.
+        x: root.in-item-x(root.pointer-at-x - origin.absolute-position.x, root.pointer-at-y - origin.absolute-position.y) - WaylandCompositor.cursor-hotspot-x;
+        y: root.in-item-y(root.pointer-at-x - origin.absolute-position.x, root.pointer-at-y - origin.absolute-position.y) - WaylandCompositor.cursor-hotspot-y;
         width: WaylandCompositor.cursor-width;
         height: WaylandCompositor.cursor-height;
         source: WaylandCompositor.cursor-image;

@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use i_slint_backend_testing::testing_backend::TestingWindow;
 use i_slint_core::cursor::MouseCursorInner;
 use i_slint_core::input::TouchPhase;
-use i_slint_core::items::BuiltInMouseCursor;
+use i_slint_core::item_tree::ItemRc;
+use i_slint_core::items::{BuiltInMouseCursor, ClippedImage, ImageItem};
 use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
@@ -52,6 +53,9 @@ const HEIGHT: i32 = 100;
 const ITEM: (f32, f32) = (100.0, 50.0);
 /// Where nothing is.
 const NOWHERE: (f32, f32) = (20.0, 20.0);
+/// The width and height of the picture of a cursor, and where in it the pointer is.
+const CURSOR: i32 = 10;
+const HOTSPOT: (i32, i32) = (3, 2);
 /// Which cursor the client wants depends on the half of its window.
 const TEXT: (f32, f32) = (ITEM.0 + 30.0, ITEM.1 + 40.0);
 const CROSSHAIR: (f32, f32) = (ITEM.0 + 150.0, ITEM.1 + 40.0);
@@ -109,6 +113,8 @@ struct Shared {
     close: AtomicBool,
     /// Destroy it when a button goes down on it.
     closes_on_press: AtomicBool,
+    /// Make a picture the cursor now.
+    picture: AtomicBool,
 }
 
 struct Client {
@@ -196,6 +202,12 @@ impl Client {
                     // Without content this asks for a configure, which `Client` answers by drawing.
                     surface.commit();
                 }
+                if client.shared.picture.swap(false, SeqCst) {
+                    let cursor = client.compositor.as_ref().expect("wl_compositor").create_surface(&qh, ());
+                    pointer.set_cursor(client.serial, Some(&cursor), HOTSPOT.0, HOTSPOT.1);
+                    cursor.attach(Some(&client.buffer(&qh, CURSOR, CURSOR)), 0, 0);
+                    cursor.commit();
+                }
                 if client.shared.close.swap(false, SeqCst) {
                     client.close();
                 }
@@ -237,6 +249,15 @@ impl Client {
 
     fn draw(&self, qh: &QueueHandle<Self>) {
         let (width, height) = self.size;
+        let buffer = self.buffer(qh, width, height);
+        let surface = self.surface.as_ref().expect("a window");
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, width, height);
+        surface.commit();
+    }
+
+    /// A white buffer.
+    fn buffer(&self, qh: &QueueHandle<Self>, width: i32, height: i32) -> wl_buffer::WlBuffer {
         // A file of its own for each buffer, as clients can draw at the same time.
         static BUFFERS: AtomicU32 = AtomicU32::new(0);
         let name = format!("pixels-{}", BUFFERS.fetch_add(1, SeqCst));
@@ -245,11 +266,7 @@ impl Client {
         std::fs::remove_file(&path).unwrap();
         file.write_all(&vec![0xff; (width * height * 4) as usize]).unwrap();
         let pool = self.shm.as_ref().expect("wl_shm").create_pool(file.as_fd(), width * height * 4, qh, ());
-        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, qh, ());
-        let surface = self.surface.as_ref().expect("a window");
-        surface.attach(Some(&buffer), 0, 0);
-        surface.damage(0, 0, width, height);
-        surface.commit();
+        pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Xrgb8888, qh, ())
     }
 }
 
@@ -701,7 +718,76 @@ fn item_with_a_twin_keeps_the_pointer() {
     keeps_the_pointer(&ui, &client, 1.0);
 }
 
+/// The picture of that size among an item and what is in it.
+fn picture_of(item: &ItemRc, (width, height): (i32, i32)) -> Option<ItemRc> {
+    let size = item.geometry().size;
+    let picture = item.downcast::<ImageItem>().is_some() || item.downcast::<ClippedImage>().is_some();
+    if picture && (size.width, size.height) == (width as f32, height as f32) {
+        return Some(item.clone());
+    }
+    std::iter::successors(item.first_child(), ItemRc::next_sibling)
+        .find_map(|child| picture_of(&child, (width, height)))
+}
+
+/// Where in the window a place in a picture of that size is.
+fn place_in(ui: &TestWindow, size: (i32, i32), (x, y): (i32, i32)) -> (f32, f32) {
+    let window = WindowInner::from_pub(ui.window());
+    // Has Slint make the items that are due, as drawing a frame does.
+    window.draw_contents(|_, _| ());
+    let root = ItemRc::new_root(window.component());
+    let picture = picture_of(&root, size).unwrap_or_else(|| panic!("a picture of {size:?}"));
+    let origin = picture.geometry().origin;
+    let place = picture.map_to_window(LogicalPoint::new(origin.x + x as f32, origin.y + y as f32));
+    (place.x, place.y)
+}
+
+/// The picture of a client for its cursor stays at a pointer that rests while the item under it is
+/// scaled or rotated and moves, or while that changes how it is scaled.
+fn picture_of_the_cursor_stays_at_the_pointer() {
+    // How what the item is in is scaled and turned, and how the item itself is scaled.
+    for (zoom, turn, item_zoom) in
+        [(1.0, 0.0, 1.0), (0.5, 0.0, 1.0), (2.0, 0.0, 1.0), (1.0, 30.0, 1.0), (1.0, 0.0, 0.5)]
+    {
+        let compositor = Compositor::new().unwrap();
+        let client = Client::start(&compositor);
+        let ui = bound_window(&compositor);
+        ui.set_zoom(zoom);
+        ui.set_turn(turn);
+        ui.set_item_zoom(item_zoom);
+        run_event_loop_for(Duration::from_millis(50));
+        let pointer = place_in(&ui, (WIDTH, HEIGHT), (30, 40));
+        move_to(&ui, pointer);
+        // Slint shows the named cursor of a scaled item with the next motion only.
+        wait("the name", || ui.global::<WaylandCompositor>().get_cursor_name() == "text");
+        client.picture.store(true, SeqCst);
+        wait("the picture", || {
+            let compositor = ui.global::<WaylandCompositor>();
+            compositor.get_cursor_name() == "" && compositor.get_cursor_width() == CURSOR as f32
+        });
+        let stays = |when: &str| {
+            run_event_loop_for(Duration::from_millis(300));
+            let hotspot = place_in(&ui, (CURSOR, CURSOR), HOTSPOT);
+            assert!(
+                (hotspot.0 - pointer.0).abs() < 0.01 && (hotspot.1 - pointer.1).abs() < 0.01,
+                "{when}, zoom {zoom}, turn {turn}, item zoom {item_zoom}: the hotspot is at {hotspot:?}, \
+                 the pointer at {pointer:?}"
+            );
+        };
+        stays("at first");
+        // An item that is not scaled has its client told, which then names a cursor again.
+        if (zoom, turn, item_zoom) != (1.0, 0.0, 1.0) {
+            ui.set_desk_x(-20.0);
+            ui.set_desk_y(10.0);
+            stays("moved");
+            ui.set_zoom(zoom * 0.8);
+            stays("zoomed");
+        }
+        hide_windows();
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
+    ("picture_of_the_cursor_stays_at_the_pointer", picture_of_the_cursor_stays_at_the_pointer),
     ("scaled_item_keeps_the_pointer", scaled_item_keeps_the_pointer),
     ("item_with_a_twin_keeps_the_pointer", item_with_a_twin_keeps_the_pointer),
     ("cursor_follows_the_client", cursor_follows_the_client),
