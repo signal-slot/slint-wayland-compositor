@@ -1444,10 +1444,15 @@ export component ShellSurfaceItem {
     }
 
     // The pointer as the client draws it. It stays where the pointer is when the item moves.
+    // Its place in the window is rounded to whole physical pixels, before that of the item is taken
+    // away, or a fractional scale smooths the picture. Halves go up, also where float noise makes
+    // them a little less. A scaled or rotated item has no such pixels to go by.
     if input.has-hover && WaylandCompositor.cursor-name == "" && !root.toplevel.moving && !root.toplevel.resizing: Image {
         accessible-role: none;
-        x: root.pointer-x + root.pointer-window-x - root.window-x - WaylandCompositor.cursor-hotspot-x;
-        y: root.pointer-y + root.pointer-window-y - root.window-y - WaylandCompositor.cursor-hotspot-y;
+        property <length> left: root.pointer-x + root.pointer-window-x - WaylandCompositor.cursor-hotspot-x;
+        property <length> top: root.pointer-y + root.pointer-window-y - WaylandCompositor.cursor-hotspot-y;
+        x: (root.transformed ? self.left : floor(self.left / 1phx + 0.51) * 1phx) - root.window-x;
+        y: (root.transformed ? self.top : floor(self.top / 1phx + 0.51) * 1phx) - root.window-y;
         width: WaylandCompositor.cursor-width;
         height: WaylandCompositor.cursor-height;
         source: WaylandCompositor.cursor-image;
@@ -1479,8 +1484,11 @@ export component DragIcon {
 
     if WaylandCompositor.drag-active && WaylandCompositor.drag-icon-width > 0: Image {
         accessible-role: none;
-        x: WaylandCompositor.drag-x + WaylandCompositor.drag-icon-offset-x - root.absolute-position.x;
-        y: WaylandCompositor.drag-y + WaylandCompositor.drag-icon-offset-y - root.absolute-position.y;
+        // In whole physical pixels of the window, as the cursor of ShellSurfaceItem.
+        x: floor((WaylandCompositor.drag-x + WaylandCompositor.drag-icon-offset-x) / 1phx + 0.51) * 1phx
+            - root.absolute-position.x;
+        y: floor((WaylandCompositor.drag-y + WaylandCompositor.drag-icon-offset-y) / 1phx + 0.51) * 1phx
+            - root.absolute-position.y;
         width: WaylandCompositor.drag-icon-width;
         height: WaylandCompositor.drag-icon-height;
         source: WaylandCompositor.drag-icon;
