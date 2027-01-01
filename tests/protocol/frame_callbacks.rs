@@ -45,6 +45,15 @@ fn synchronized_subsurface(state: &mut State, qh: &QueueHandle<State>) {
     callbacks.into_iter().for_each(forget);
 }
 
+/// All of a commit, and not only one of them.
+fn several_in_a_commit(state: &mut State, qh: &QueueHandle<State>) {
+    let surface = state.compositor().create_surface(qh, ());
+    let callbacks = [(); 3].map(|()| surface.frame(qh, ()));
+    surface.commit();
+    surface.destroy();
+    callbacks.into_iter().for_each(forget);
+}
+
 fn ids_do_not_climb(round: fn(&mut State, &QueueHandle<State>)) {
     let fixture = Fixture::new();
     let (client, _) = fixture.client_with_window("one", 50, 50, RED);
@@ -77,6 +86,10 @@ pub fn go_with_a_surface() {
 
 pub fn go_with_a_synchronized_subsurface() {
     ids_do_not_climb(synchronized_subsurface);
+}
+
+pub fn go_when_there_are_several_in_a_commit() {
+    ids_do_not_climb(several_in_a_commit);
 }
 
 /// The surfaces of a client that leaves go in any order, its callbacks before or after them.

@@ -280,6 +280,52 @@ pub fn subsurfaces_as_many_as_allowed() {
     scene.expect_not_disturbed();
 }
 
+/// All of both trees count, wherever they are joined.
+pub fn subsurfaces_too_many_in_two_trees() {
+    let subsurfaces = |state: &State, qh: &QueueHandle<State>, connection: &Connection, count| {
+        let root = new_surface(state, qh);
+        let below: Vec<_> = (0..count).map(|_| new_surface(state, qh)).collect();
+        for surface in &below {
+            state.make_subsurface(qh, surface, &root);
+            flush(connection);
+        }
+        (root, below)
+    };
+    // One tree has the number of surfaces that are left in the other, or one more.
+    for more in [0, 1] {
+        let scene = Scene::new();
+        let join = move |state: &mut State, qh: &QueueHandle<State>, connection: &Connection| {
+            let (_, below) = subsurfaces(state, qh, connection, MAX_TREE_SURFACES / 2 - 1);
+            let (root, _) = subsurfaces(state, qh, connection, MAX_TREE_SURFACES / 2 - 1 + more);
+            state.make_subsurface(qh, &root, &below[0]);
+        };
+        if more == 0 {
+            scene.send(join);
+            scene.expect_not_disturbed();
+        } else {
+            scene.send_too_much(join);
+            scene.expect_error("wl_subcompositor", BAD_PARENT);
+        }
+    }
+}
+
+/// The deepest one counts, whichever that is among those next to each other.
+pub fn subsurfaces_nested_by_joining_a_tree_with_one_deep_branch() {
+    for deepest in 0..3 {
+        let scene = Scene::new();
+        scene.send_too_much(move |state, qh, _| {
+            let upper = chain(state, qh, MAX_SUBSURFACE_DEPTH / 2 + 1, false);
+            let root = new_surface(state, qh);
+            for branch in 0..3 {
+                let length = if branch == deepest { MAX_SUBSURFACE_DEPTH / 2 } else { 1 };
+                state.make_subsurface(qh, &chain(state, qh, length, false)[0], &root);
+            }
+            state.make_subsurface(qh, &root, upper.last().unwrap());
+        });
+        scene.expect_error("wl_subcompositor", BAD_PARENT);
+    }
+}
+
 type Command = Box<dyn FnOnce(&mut State, &QueueHandle<State>, &Connection) + Send>;
 
 /// Commits a synchronized subsurface this often, and the window between the rounds.
@@ -335,6 +381,31 @@ pub fn regions_that_wait_with_commits() {
     let scene = Scene::new();
     scene.send_too_much(commit_subsurface_with_region(1, MAX_WAITING_RECTANGLES / MAX_REGION_RECTANGLES + 1));
     scene.expect_no_memory("wl_surface");
+}
+
+/// Opaque regions count as well, by the pieces that are kept of them.
+pub fn opaque_regions_that_wait_with_commits() {
+    const PIECES: usize = 256;
+    for more in [0, 1] {
+        let scene = Scene::new();
+        let commit = move |state: &mut State, qh: &QueueHandle<State>, connection: &Connection| {
+            let (surface, _) = state.empty_subsurface(qh);
+            let region = state.compositor().create_region(qh, ());
+            (0..PIECES as i32).for_each(|y| region.add(0, 2 * y, 1, 1));
+            surface.set_opaque_region(Some(&region));
+            for _ in 0..MAX_WAITING_RECTANGLES / PIECES + more {
+                surface.commit();
+                flush(connection);
+            }
+        };
+        if more == 0 {
+            scene.send(commit);
+            scene.expect_not_disturbed();
+        } else {
+            scene.send_too_much(commit);
+            scene.expect_no_memory("wl_surface");
+        }
+    }
 }
 
 pub fn regions_that_wait_within_the_limit() {

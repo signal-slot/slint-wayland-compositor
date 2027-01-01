@@ -235,7 +235,7 @@ fn close_files() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::fd::{AsFd, FromRawFd};
 
     #[test]
@@ -363,5 +363,69 @@ mod tests {
         for reader in &mut readers {
             assert_eq!(reader.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    /// A connection whose other end does not read what it was sent. Closing it waits for that, for
+    /// so many seconds at the most.
+    fn slow_to_close(seconds: libc::c_int) -> (OwnedFd, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (other, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        while stream.write(&[0; 1 << 16]).is_ok() {}
+        stream.set_nonblocking(false).unwrap();
+        let linger = libc::linger { l_onoff: 1, l_linger: seconds };
+        // SAFETY: the option is this structure, whose size is passed.
+        let result = unsafe {
+            let size = std::mem::size_of_val(&linger) as libc::socklen_t;
+            libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const linger).cast(), size)
+        };
+        assert_eq!(result, 0);
+        (stream.into(), other)
+    }
+
+    /// Neither the thread that has them closed nor the files of others wait for one that is slow,
+    /// and there are never more threads than allowed.
+    #[test]
+    fn slow_files_hold_up_nobody() {
+        let threads = || {
+            let tasks = std::fs::read_dir("/proc/self/task").unwrap().flatten();
+            let names = tasks.filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok());
+            names.filter(|name| name.trim() == "closing files").count()
+        };
+        let (slow, _other) = slow_to_close(5);
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let start = std::time::Instant::now();
+        close(slow);
+        close(writer.into());
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert!(start.elapsed().as_secs() < 4, "it took {:?}", start.elapsed());
+
+        let (slow, _others): (Vec<_>, Vec<_>) = (0..2 * MAX_CLOSERS).map(|_| slow_to_close(1)).unzip();
+        slow.into_iter().for_each(close);
+        let threads = threads();
+        assert!(threads <= MAX_CLOSERS, "{threads} threads");
+    }
+
+    /// Nothing is known about a file then, so it may be one that can block.
+    #[test]
+    fn no_file_is_safe_without_a_descriptor_to_look_at_it() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        // SAFETY: the child is a process of its own, which only makes system calls, reads two files
+        // and ends without running anything else of this one.
+        let status = unsafe {
+            let child = libc::fork();
+            assert!(child >= 0, "fork failed");
+            if child == 0 {
+                let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+                let is_limited = libc::setrlimit(libc::RLIMIT_NOFILE, &raw const none) == 0;
+                libc::_exit(if is_limited { is_safe(file.as_fd()).into() } else { 2 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(child, &raw mut status, 0), child);
+            status
+        };
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
     }
 }

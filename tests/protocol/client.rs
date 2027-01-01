@@ -1191,8 +1191,8 @@ impl State {
         qh: &QueueHandle<Self>,
         surface: &wl_surface::WlSurface,
         parent: &wl_surface::WlSurface,
-    ) {
-        self.subcompositor.as_ref().expect("wl_subcompositor").get_subsurface(surface, parent, qh, ());
+    ) -> wl_subsurface::WlSubsurface {
+        self.subcompositor.as_ref().expect("wl_subcompositor").get_subsurface(surface, parent, qh, ())
     }
 
     /// A chain of subsurfaces below a surface, each at this position in the one above it and

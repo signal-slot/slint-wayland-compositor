@@ -238,6 +238,17 @@ mod tests {
         }
     }
 
+    /// Nothing is subtracted here, which would cut down what there is too much of.
+    #[test]
+    fn lines_that_cross_make_no_more_pieces_than_there_can_be() {
+        let lines = (0..200).map(|i| add(if i % 2 == 0 { (0, i, 500, 1) } else { (i, 0, 1, 500) }));
+        let client = region(lines);
+        let pieces = replaced(&client);
+        assert!(pieces.rects.len() <= MAX_PIECES, "{} pieces", pieces.rects.len());
+        let allowed = contained(&client, 200);
+        assert!(cover(&pieces, 200).iter().zip(&allowed).all(|(cover, allowed)| *cover <= u32::from(*allowed)));
+    }
+
     #[test]
     fn subtracting_counts_after_as_many_rectangles_as_there_can_be() {
         let all = || add((0, 0, 100, 100));

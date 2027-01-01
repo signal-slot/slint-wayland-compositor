@@ -110,6 +110,7 @@ mod gaps_focus;
 mod gaps_late;
 mod gaps_more;
 mod gaps_pointer;
+mod gaps_requests;
 mod gaps_text;
 mod gaps_windows;
 mod globals_order;
@@ -3635,6 +3636,10 @@ const TESTS: &[(&str, fn())] = &[
         uncommitted_desync::position_of_one_below_goes_with_its_parent,
     ),
     (
+        "uncommitted_desync_position_in_one_that_still_waits_stays",
+        uncommitted_desync::position_in_one_that_still_waits_stays,
+    ),
+    (
         "uncommitted_desync_new_one_is_shown_where_it_is_going_to_be",
         uncommitted_desync::new_one_is_shown_where_it_is_going_to_be,
     ),
@@ -3650,6 +3655,20 @@ const TESTS: &[(&str, fn())] = &[
     ),
     ("frame_callbacks_go_with_a_surface", frame_callbacks::go_with_a_surface),
     ("frame_callbacks_go_with_a_synchronized_subsurface", frame_callbacks::go_with_a_synchronized_subsurface),
+    ("frame_callbacks_go_when_there_are_several_in_a_commit", frame_callbacks::go_when_there_are_several_in_a_commit),
+    ("answered_frame_callbacks_are_forgotten", gaps_requests::answered_frame_callbacks_are_forgotten),
+    ("destroyed_regions_are_forgotten", gaps_requests::destroyed_regions_are_forgotten),
+    ("destroyed_buffers_are_forgotten", gaps_requests::destroyed_buffers_are_forgotten),
+    (
+        "destroyed_objects_of_seats_and_outputs_are_forgotten",
+        gaps_requests::destroyed_objects_of_seats_and_outputs_are_forgotten,
+    ),
+    ("a_parent_size_of_zero_is_no_error", gaps_requests::a_parent_size_of_zero_is_no_error),
+    ("an_offset_to_the_left_and_up_moves_a_popup", gaps_requests::an_offset_to_the_left_and_up_moves_a_popup),
+    (
+        "anchor_rectangle_is_cut_down_to_what_is_within_the_limits",
+        gaps_requests::anchor_rectangle_is_cut_down_to_what_is_within_the_limits,
+    ),
     ("frame_callbacks_go_with_a_client", frame_callbacks::go_with_a_client),
     ("configure_nobody_answered_is_sent_without_a_frame", configure_nobody_answered_is_sent_without_a_frame),
     ("presentation_clock_is_told", presentation_clock_is_told),
@@ -5264,6 +5283,10 @@ const TESTS: &[(&str, fn())] = &[
         "busy_client_gets_what_was_scrolled_before_the_pointer_moves_on",
         busy_client::gets_what_was_scrolled_before_the_pointer_moves_on,
     ),
+    (
+        "busy_client_has_room_for_what_is_typed_after_the_pointer_moved",
+        busy_client::has_room_for_what_is_typed_after_the_pointer_moved,
+    ),
     ("busy_client_keeps_the_pointer_while_a_button_is_down", busy_client::keeps_the_pointer_while_a_button_is_down),
     ("busy_client_catches_up_with_a_drag", busy_client::catches_up_with_a_drag),
     ("busy_client_does_not_keep_a_drag", busy_client::does_not_keep_a_drag),
@@ -5470,6 +5493,14 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_fifo_limits_surfaces_of_commits_that_wait", fifo::hostile_limits_surfaces_of_commits_that_wait),
     ("hostile_fifo_limits_rectangles_of_commits_that_wait", fifo::hostile_limits_rectangles_of_commits_that_wait),
     ("hostile_fifo_limits_commits_made_by_changing_the_mode", fifo::hostile_limits_commits_made_by_changing_the_mode),
+    (
+        "fifo_subsurface_with_a_new_parent_stays_when_the_old_one_commits",
+        fifo::subsurface_with_a_new_parent_stays_when_the_old_one_commits,
+    ),
+    ("fifo_commits_that_have_waited_do_not_count", fifo::commits_that_have_waited_do_not_count),
+    ("fifo_commit_without_a_barrier_does_not_count", fifo::commit_without_a_barrier_does_not_count),
+    ("fifo_last_commits_of_surfaces_do_not_count", fifo::last_commits_of_surfaces_do_not_count),
+    ("hostile_fifo_limits_rectangles_of_many_surfaces", fifo::hostile_limits_rectangles_of_many_surfaces),
     ("fifo_others_are_served_while_commits_wait", fifo::others_are_served_while_commits_wait),
     ("drag_over_nothing_leaves", gaps::drag_over_nothing_leaves),
     ("keys_are_not_left_down", gaps::keys_are_not_left_down),
@@ -5554,10 +5585,16 @@ const TESTS: &[(&str, fn())] = &[
     ("hostile_limits_subsurfaces_nested_as_deep_as_allowed", hostile_limits::subsurfaces_nested_as_deep_as_allowed),
     ("hostile_limits_subsurfaces_too_many_in_a_tree", hostile_limits::subsurfaces_too_many_in_a_tree),
     ("hostile_limits_subsurfaces_as_many_as_allowed", hostile_limits::subsurfaces_as_many_as_allowed),
+    ("hostile_limits_subsurfaces_too_many_in_two_trees", hostile_limits::subsurfaces_too_many_in_two_trees),
+    (
+        "hostile_limits_subsurfaces_nested_by_joining_a_tree_with_one_deep_branch",
+        hostile_limits::subsurfaces_nested_by_joining_a_tree_with_one_deep_branch,
+    ),
     ("hostile_limits_commits_that_wait_for_the_parent", hostile_limits::commits_that_wait_for_the_parent),
     ("hostile_limits_commits_the_parent_takes_in_time", hostile_limits::commits_the_parent_takes_in_time),
     ("hostile_limits_regions_that_wait_with_commits", hostile_limits::regions_that_wait_with_commits),
     ("hostile_limits_regions_that_wait_within_the_limit", hostile_limits::regions_that_wait_within_the_limit),
+    ("hostile_limits_opaque_regions_that_wait_with_commits", hostile_limits::opaque_regions_that_wait_with_commits),
     ("hostile_limits_region_of_too_many_rectangles", hostile_limits::region_of_too_many_rectangles),
     ("hostile_limits_region_of_as_many_rectangles_as_allowed", hostile_limits::region_of_as_many_rectangles_as_allowed),
     (
@@ -5573,6 +5610,12 @@ const TESTS: &[(&str, fn())] = &[
     #[cfg(target_pointer_width = "32")]
     ("address_space_pools_that_grow_to_take_all_addresses", address_space::pools_that_grow_to_take_all_addresses),
     ("address_space_pools_of_large_windows", address_space::pools_of_large_windows),
+    ("address_space_refused_pools_leave_room", address_space::refused_pools_leave_room),
+    ("address_space_pool_that_grows_counts_once", address_space::pool_that_grows_counts_once),
+    (
+        "address_space_pools_that_were_just_destroyed_leave_room",
+        address_space::pools_that_were_just_destroyed_leave_room,
+    ),
     ("hostile_limits_pools_within_the_limit", hostile_limits::pools_within_the_limit),
     ("hostile_limits_pools_with_many_buffers", hostile_limits::pools_with_many_buffers),
     ("hostile_receive_of_the_clipboard", hostile_receive::clipboard),

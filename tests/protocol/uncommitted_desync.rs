@@ -168,9 +168,40 @@ pub fn position_of_one_below_goes_with_its_parent() {
             outer.role.set_desync();
         });
         assert_eq!(place(&toplevel), (10.0, 11.0), "desynchronized: {desynchronized}");
+        // Its own commit says nothing about where it is.
+        let toplevel = window.after(|_, _, _, inner| inner.surface.commit());
+        assert_eq!(place(&toplevel), (10.0, 11.0), "desynchronized: {desynchronized}");
         let toplevel = window.after(|_, _, outer, _| outer.surface.commit());
         assert_eq!(place(&toplevel), (20.0, 21.0), "desynchronized: {desynchronized}");
     }
+}
+
+/// The outer one becomes desynchronized, but the inner one still waits for it, and with it where
+/// that has a subsurface of its own.
+pub fn position_in_one_that_still_waits_stays() {
+    let window = Window::new();
+    // Relative to the inner one, which stays at 10, 12 of the window.
+    let place = |toplevel: &Toplevel| (toplevel.views[3].x - 10.0, toplevel.views[3].y - 12.0);
+    let (sender, receiver) = channel();
+    let toplevel = window.after(move |state, qh, outer, inner| {
+        let innermost = Sub::new(state, qh, &inner.surface);
+        innermost.surface.commit();
+        inner.surface.commit();
+        outer.surface.commit();
+        state.commit();
+        outer.surface.commit();
+        // These wait for the next commit of the outer one.
+        innermost.role.set_position(20, 21);
+        inner.surface.commit();
+        outer.role.set_desync();
+        sender.send(innermost).unwrap();
+    });
+    assert_eq!(place(&toplevel), (5.0, 6.0));
+    let innermost = receiver.recv().unwrap();
+    let toplevel = window.after(move |_, _, _, _| innermost.role.set_desync());
+    assert_eq!(place(&toplevel), (5.0, 6.0));
+    let toplevel = window.after(|_, _, outer, _| outer.surface.commit());
+    assert_eq!(place(&toplevel), (20.0, 21.0));
 }
 
 /// Its content is applied, but it is shown only once the window has committed that it is there.

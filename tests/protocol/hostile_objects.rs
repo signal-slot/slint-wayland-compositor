@@ -120,13 +120,15 @@ pub fn keyboards_whose_keymaps_are_not_read() {
     }
 }
 
-/// What was read does not count, however much it was.
+/// What was read does not count, however much it was. The compositor sees that only when the client
+/// has nothing else to read either, like a frame callback that has just come, so what is read in one
+/// go is far less than the limit.
 pub fn keyboards_whose_keymaps_are_read() {
     for release in [false, true] {
         let scene = Scene::new();
         scene.send(move |state, _, connection| {
-            for _ in 0..4 {
-                make_keyboards(state, MAX_UNREAD_DESCRIPTORS, release);
+            for _ in 0..16 {
+                make_keyboards(state, MAX_UNREAD_DESCRIPTORS / 4, release);
                 wait_until_handled(connection);
             }
         });
