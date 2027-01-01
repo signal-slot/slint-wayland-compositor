@@ -48,6 +48,9 @@ pub fn starter(case: &str) {
     if case.starts_with(super::hostile_files::REPLACED) {
         return super::hostile_files::run_replaced(case);
     }
+    if case == super::app_calls::NO_SOCKET {
+        return super::app_calls::run_no_socket();
+    }
     match case {
         NO_THREADS => return run_no_threads(),
         NO_THREADS_LATER => return run_no_threads_later(),
@@ -83,6 +86,9 @@ pub fn starter(case: &str) {
             // This prints the message of a panic of the standard library.
             assert!(compositor.spawn_input_method("/nonexistent/program", [""; 0]).is_err());
         }
+        super::app_calls::ENVIRONMENT => super::app_calls::run_environment(&compositor),
+        super::app_calls::REFUSAL_IS_KEPT => super::app_calls::run_refusal_is_kept(&compositor),
+        super::app_calls::REPORTS => super::app_calls::run_reports(&compositor),
         super::gaps_more::ACCEPT_REPORTS => super::gaps_more::run_accept_reports(&compositor),
         super::accept::NOBODY_WAITS => super::accept::run_nobody_waits(&compositor),
         _ => panic!("no such case"),

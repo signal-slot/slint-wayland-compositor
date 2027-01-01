@@ -177,6 +177,17 @@ pub fn when_the_geometry_changes_with_the_wheel() {
     assert_eq!(window.told(), [Motion(20.0, 10.0), scrolled()]);
 }
 
+/// So is typing, as when a client scrolls with a key.
+pub fn when_the_geometry_changes_with_a_key() {
+    let window = Window::with_pointer(false);
+    for x in 1..=5 {
+        window.fixture.compositor.key("a", true);
+        window.fixture.compositor.key("a", false);
+        window.change_geometry(x);
+        assert_eq!(window.told(), [Motion(10.0 + x as f64, 10.0)]);
+    }
+}
+
 /// What got the press keeps the pointer where it was until the button is up.
 pub fn after_a_press() {
     let window = Window::new(false);

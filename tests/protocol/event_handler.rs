@@ -173,6 +173,28 @@ pub fn binds_while_it_runs() {
     fixture.wait("the new size", || told()[1] == ("two".to_string(), 90.0, 30.0, 1));
 }
 
+/// The handler changes a window before it calls `bind()`. That the window changed is still to be told
+/// then, and must not put it before those that showed up earlier.
+pub fn binds_after_a_change_of_its_own() {
+    let fixture = Fixture::new();
+    let (one, _) = fixture.client_with_window("one", 50, 50, RED);
+    let (_two, two) = fixture.client_with_window("two", 50, 50, RED);
+    let ui = ui::DragIcon::new().expect("a component");
+    ui.window().set_size(PhysicalSize::new(800, 600));
+    let (compositor, component) = (fixture.compositor.clone(), ui.clone_strong());
+    fixture.compositor.set_event_handler(move |_| {
+        compositor.set_minimized(two.id, true);
+        compositor.bind(&component);
+    });
+    one.run(|state, _| state.set_title("renamed"));
+    let told = || {
+        let toplevels = ui.global::<ui::WaylandCompositor>().get_toplevels();
+        toplevels.iter().map(|t| (t.title.to_string(), t.minimized)).collect::<Vec<_>>()
+    };
+    fixture.wait("the model", || told().len() == 2);
+    assert_eq!(told(), [("renamed".to_string(), false), ("two".to_string(), true)]);
+}
+
 /// A handler that sets another one with every event it gets. Each of those gets the next event
 /// while the one before still runs, but not without end: a client decides how many events there
 /// are at once, and each level takes some of the stack.

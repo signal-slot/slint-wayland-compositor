@@ -8,7 +8,9 @@ mod activated_state;
 mod activation_order;
 mod activation_timing;
 mod address_space;
+mod app_calls;
 mod border_subsurfaces;
+mod bound_all;
 mod bound_ui;
 mod bounds;
 mod brackets;
@@ -3750,6 +3752,7 @@ const TESTS: &[(&str, fn())] = &[
     ("rebind_scale_and_size_are_told_together", rebind::scale_and_size_are_told_together),
     ("broken_stderr_does_not_end_the_compositor", broken_stderr::does_not_end_the_compositor),
     ("event_handler_binds_while_it_runs", event_handler::binds_while_it_runs),
+    ("event_handler_binds_after_a_change_of_its_own", event_handler::binds_after_a_change_of_its_own),
     (
         "event_handler_replaced_by_every_handler_does_not_nest_without_end",
         event_handler::replaced_by_every_handler_does_not_nest_without_end,
@@ -4976,6 +4979,7 @@ const TESTS: &[(&str, fn())] = &[
         "look_under_pointer_when_the_geometry_changes_with_the_wheel",
         look_under::when_the_geometry_changes_with_the_wheel,
     ),
+    ("look_under_pointer_when_the_geometry_changes_with_a_key", look_under::when_the_geometry_changes_with_a_key),
     ("look_under_pointer_after_a_press", look_under::after_a_press),
     ("look_under_pointer_repeats_nothing", look_under::repeats_nothing),
     ("look_under_pointer_repeats_nothing_in_a_menu", look_under::repeats_nothing_in_a_menu),
@@ -5321,6 +5325,39 @@ const TESTS: &[(&str, fn())] = &[
     ("bound_ui_rows_tell_what_the_window_is_like", bound_ui::rows_tell_what_the_window_is_like),
     ("bound_ui_callbacks_reach_the_clients", bound_ui::callbacks_reach_the_clients),
     ("bound_ui_negative_numbers_for_text_fields", bound_ui::negative_numbers_for_text_fields),
+    ("app_calls_sizes_are_rounded_and_limited", app_calls::sizes_are_rounded_and_limited),
+    ("app_calls_output_is_what_the_bound_window_is", app_calls::output_is_what_the_bound_window_is),
+    ("app_calls_starting_a_program_changes_nothing_here", app_calls::starting_a_program_changes_nothing_here),
+    ("app_calls_connection_goes_with_the_input_method", app_calls::connection_goes_with_the_input_method),
+    (
+        "app_calls_program_gets_the_environment_of_the_application",
+        app_calls::program_gets_the_environment_of_the_application,
+    ),
+    ("app_calls_what_goes_wrong_is_reported", app_calls::what_goes_wrong_is_reported),
+    (
+        "app_calls_runtime_directory_that_does_not_do_is_explained",
+        app_calls::runtime_directory_that_does_not_do_is_explained,
+    ),
+    ("app_calls_gpu_limit_is_not_that_of_shared_memory", app_calls::gpu_limit_is_not_that_of_shared_memory),
+    (
+        "app_calls_refusal_is_reported_although_the_handler_binds",
+        app_calls::refusal_is_reported_although_the_handler_binds,
+    ),
+    ("bound_all_keys_go_down_and_up", bound_all::keys_go_down_and_up),
+    ("bound_all_rows_tell_whose_the_window_is", bound_all::rows_tell_whose_the_window_is),
+    ("bound_all_the_row_that_goes_is_that_of_the_window", bound_all::the_row_that_goes_is_that_of_the_window),
+    ("bound_all_rows_tell_what_is_done_with_the_window", bound_all::rows_tell_what_is_done_with_the_window),
+    ("bound_all_cursor_is_told_with_its_size_and_hotspot", bound_all::cursor_is_told_with_its_size_and_hotspot),
+    (
+        "bound_all_text_field_is_told_with_its_place_and_purpose",
+        bound_all::text_field_is_told_with_its_place_and_purpose,
+    ),
+    ("bound_all_drag_is_told_with_the_place_of_its_icon", bound_all::drag_is_told_with_the_place_of_its_icon),
+    ("bound_all_callbacks_about_windows_reach_the_clients", bound_all::callbacks_about_windows_reach_the_clients),
+    ("bound_all_pointer_callbacks_reach_the_clients", bound_all::pointer_callbacks_reach_the_clients),
+    ("bound_all_items_that_move_and_are_stacked", bound_all::items_that_move_and_are_stacked),
+    ("bound_all_text_callbacks_reach_the_text_field", bound_all::text_callbacks_reach_the_text_field),
+    ("bound_all_shell_command_is_launched", bound_all::shell_command_is_launched),
     ("bound_ui_says_why_there_are_no_buffers_on_the_gpu", bound_ui::says_why_there_are_no_buffers_on_the_gpu),
     ("from_ui_distances_and_positions_that_are_no_numbers", from_ui::distances_and_positions_that_are_no_numbers),
     (

@@ -63,6 +63,8 @@ The other files there: `accept.rs` (running out of file descriptors), `activated
 
 `late_faults.rs` covers what a change of the focus and destroyed subsurfaces cost, where a popup goes that is opened together with a window that was hidden, and a UI that sets a state in every event. `dropped_seat.rs` covers that a dropped compositor closes its keymap file, also while clients have selection devices and during a drag, a resize or an open menu, and when it is dropped by its own event handler.
 
+`app_calls.rs` covers what an application gets from the functions it calls: sizes that are rounded and limited, the output that is what the bound window is, programs and input methods that are started (their environment and connection, and that the application's own environment stays), the two memory limits being apart, and what is printed on standard error, also why there is no socket. `bound_all.rs` binds the generated `ui::DragIcon` and covers what the rows of toplevels, the cursor, a text field and a drag tell the UI, and what the callbacks of `WaylandCompositor` do in clients.
+
 `gaps_requests.rs` covers that answered frame callbacks and destroyed regions, buffers and objects of seats and outputs are forgotten (by the live bytes of the test binary), and what a positioner is told: an anchor rectangle beyond the limits, a parent size of zero and an offset to the left and up.
 
 `tests/protocol` has its own runner (`harness = false`) because the testing backend can be set up only once per process and everything has to happen on the thread of the event loop: a new test is a function added to `TESTS` in `tests/protocol/main.rs`. The `Io error` lines it prints are clients noticing that their compositor is gone, not failures.
