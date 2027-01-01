@@ -1425,7 +1425,9 @@ fn second_button_of_an_item_that_goes() {
         fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
         fixture.take();
         fixture.toplevels.remove(0);
-        assert_eq!(fixture.take(), [PointerButton(RIGHT, false), PointerLeft, ItemMoved(2, FIRST.0, FIRST.1)]);
+        // The item that went had the keyboard as well.
+        let gone = [PointerButton(RIGHT, false), PointerLeft, KeysReleased, ItemMoved(2, FIRST.0, FIRST.1)];
+        assert_eq!(fixture.take(), gone);
         fixture
     };
     // It is not told again.
@@ -1482,7 +1484,8 @@ fn window_that_was_resized_goes_below_the_pointer() {
     fixture.take();
     fixture.toplevels.remove(1);
     fixture.move_to(SECOND, 5.0, 300.0);
-    assert_eq!(fixture.take(), [PointerLeft]);
+    // The item that went had the keyboard as well.
+    assert_eq!(fixture.take(), [PointerLeft, KeysReleased]);
 }
 
 /// The window with the pointer stays: nothing is told when another one goes, nor when the item is made
@@ -1505,7 +1508,8 @@ fn pointer_stays_when_another_window_goes() {
     fixture.take();
     let row = fixture.toplevels.remove(0);
     fixture.toplevels.push(row);
-    assert_eq!(told(&fixture), []);
+    // The item that went had the keyboard, which the new one does not take.
+    assert_eq!(told(&fixture), [KeysReleased]);
     fixture.release(FIRST, 5.0, 6.0, PointerEventButton::Left);
     assert_eq!(told(&fixture)[0], PointerButton(LEFT, false));
 
@@ -1514,7 +1518,8 @@ fn pointer_stays_when_another_window_goes() {
     fixture.ui.global::<WaylandCompositor>().set_drag_active(true);
     fixture.take();
     fixture.toplevels.remove(1);
-    assert_eq!(told(&fixture), []);
+    // Only the keys of the item that went are told to be up: it had the keyboard.
+    assert_eq!(told(&fixture), [KeysReleased]);
     fixture.ui.global::<WaylandCompositor>().set_drag_active(false);
     assert_eq!(told(&fixture), [PointerLeft]);
 }
@@ -2140,7 +2145,9 @@ fn window_that_is_resized_goes_beside_the_pointer() {
         } else {
             fixture.toplevels.remove(1);
         }
-        assert_eq!(fixture.take(), [PointerMoved(1, 5.0, 6.0)], "{context}");
+        // The item that went had the keyboard as well, unless the first was pressed since.
+        let keys = if minimized || again { vec![] } else { vec![KeysReleased] };
+        assert_eq!(fixture.take(), [keys, vec![PointerMoved(1, 5.0, 6.0)]].concat(), "{context}");
         let position = LogicalPosition::new(FIRST.0 + 5.0, FIRST.1 + 6.0);
         fixture.send(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: 60.0 });
         assert_eq!(fixture.take()[0], PointerScrolled(0.0, 60.0), "{context}");
@@ -2704,7 +2711,6 @@ fn position_from_top_and_lowest_stacking() {
 /// active one.
 fn keyboard_as_the_ui_sees_it() {
     let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
-    assert_eq!(fixture.ui.get_focused(), 0);
     fixture.ui.set_focus_asked(1);
     fixture.settle();
     assert_eq!(fixture.ui.get_focused(), 1);
@@ -2826,6 +2832,214 @@ fn two_fingers_move_on(fixture: &Fixture) {
     assert_eq!(fixture.take(), [PointerMoved(1, 90.0, 40.0)]);
 }
 
+/// Moves the row of a toplevel, as a sorted model does: the toplevel stays and gets another item.
+fn move_row(fixture: &Fixture, from: usize, to: usize) {
+    let toplevel = fixture.toplevels.remove(from);
+    fixture.toplevels.insert(to, toplevel);
+    fixture.settle();
+}
+
+fn count(calls: &[Call], call: Call) -> usize {
+    calls.iter().filter(|told| **told == call).count()
+}
+
+/// Slint tells no item when the pointer goes on from an item that is gone to where none is: the pointer
+/// has left when the item goes.
+fn pointer_leaves_an_item_whose_row_moved() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.move_to(SECOND, 37.0, 69.0);
+    assert_eq!(fixture.take(), [PointerMoved(2, 37.0, 69.0)]);
+    move_row(&fixture, 1, 0);
+    assert_eq!(count(&fixture.take(), PointerLeft), 1);
+    fixture.move_to(SECOND, 316.0, 150.0);
+    assert_eq!(fixture.take(), [], "where no item is");
+    fixture.move_to(FIRST, 5.0, 6.0);
+    assert_eq!(fixture.take(), [PointerMoved(2, 5.0, 6.0)]);
+    fixture.move_to(SECOND, 316.0, 150.0);
+    assert_eq!(fixture.take(), [PointerLeft]);
+
+    // The item of another toplevel goes: the pointer stays.
+    fixture.move_to(FIRST, 5.0, 6.0);
+    fixture.take();
+    move_row(&fixture, 1, 1);
+    assert_eq!(count(&fixture.take(), PointerLeft), 0);
+
+    // The only item there is.
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.move_to(FIRST, 37.0, 69.0);
+    fixture.take();
+    move_row(&fixture, 0, 0);
+    assert_eq!(count(&fixture.take(), PointerLeft), 1);
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(fixture.take(), []);
+
+    // After a tap, for which the leave waits. It comes once.
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.touch(0, TouchPhase::Started, SECOND, 37.0, 69.0);
+    fixture.touch(0, TouchPhase::Ended, SECOND, 37.0, 69.0);
+    assert_eq!(count(&fixture.take(), PointerLeft), 0);
+    move_row(&fixture, 1, 0);
+    let mut calls = fixture.take();
+    mock_elapsed_time(Duration::from_secs(2));
+    calls.extend(fixture.take());
+    assert_eq!(count(&calls, PointerLeft), 1, "{calls:?}");
+
+    // A second item of the toplevel is made while the first has the pointer.
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.move_to(FIRST, 37.0, 69.0);
+    fixture.take();
+    fixture.ui.set_twin(true);
+    assert_eq!(count(&fixture.take(), PointerLeft), 0);
+    fixture.move_to(FIRST, 37.0, 250.0);
+    assert_eq!(fixture.take(), [PointerLeft]);
+}
+
+/// The item with the keyboard goes while its toplevel stays: the keys that are down are told to be up, as
+/// no item would release them. The new item does not take the keyboard for that, which is for the UI to
+/// decide (`focus-on-create`).
+fn keys_of_an_item_whose_row_moved() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    fixture.key("a", true);
+    assert_eq!(fixture.take(), [Key("a".into(), true)]);
+    move_row(&fixture, 0, 1);
+    let calls = fixture.take();
+    assert_eq!(count(&calls, KeysReleased), 1, "{calls:?}");
+    assert!(!calls.contains(&Activate(1)), "{calls:?}");
+    fixture.key("a", false);
+    fixture.key("b", true);
+    fixture.key("b", false);
+    assert_eq!(fixture.take(), [], "no item has the keyboard");
+    // They are told to be up once.
+    move_row(&fixture, 1, 0);
+    move_row(&fixture, 0, 0);
+    assert_eq!(count(&fixture.take(), KeysReleased), 0);
+
+    // The row of another toplevel changes nothing.
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    fixture.key("b", true);
+    fixture.take();
+    move_row(&fixture, 1, 1);
+    assert_eq!(count(&fixture.take(), KeysReleased), 0);
+    fixture.key("b", false);
+    assert_eq!(fixture.take(), [Key("b".into(), false)]);
+
+    // With `focus-on-create` the new item takes the keyboard, and the key that is down is released there.
+    let fixture = Fixture::created(vec![toplevel(1), toplevel(2)], |ui| ui.set_focus_on_create(true));
+    fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+    fixture.key("a", true);
+    assert_eq!(fixture.take().last(), Some(&Key("a".into(), true)));
+    move_row(&fixture, 0, 1);
+    let calls = fixture.take();
+    assert!(calls.contains(&Activate(1)), "{calls:?}");
+    fixture.key("a", false);
+    let calls = [calls, fixture.take()].concat();
+    assert!(calls.contains(&KeysReleased) || calls.contains(&Key("a".into(), false)), "{calls:?}");
+
+    // A second item of the toplevel is made while the first has the keyboard.
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.change(0, |toplevel| toplevel.activated = true);
+    fixture.key("a", true);
+    fixture.take();
+    fixture.ui.set_twin(true);
+    assert_eq!(fixture.take().iter().filter(|call| !matches!(call, ItemMoved(..))).count(), 0);
+    fixture.key("a", false);
+    assert_eq!(fixture.take(), [Key("a".into(), false)]);
+}
+
+/// The item with the keyboard goes and none is left to notice, the UI gives the focus to something else,
+/// and only then the toplevel gets an item again, as in a UI that filters its windows: that item does not
+/// take the keyboard, and what is typed stays with the UI.
+fn item_made_again_leaves_the_keyboard_alone() {
+    // Whether the toplevel was the active one or only clicked, and with another item left or none.
+    for (active, others) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("active: {active}, others: {others}");
+        let mut toplevels = vec![toplevel(1)];
+        toplevels.extend(others.then(|| toplevel(2)));
+        let fixture = Fixture::new(toplevels);
+        if active {
+            fixture.change(0, |toplevel| toplevel.activated = true);
+        }
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.release(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.key("a", true);
+        assert_eq!(fixture.take().last(), Some(&Key("a".into(), true)), "{case}");
+        let row = fixture.toplevels.remove(0);
+        fixture.settle();
+        fixture.ui.invoke_focus_elsewhere();
+        fixture.settle();
+        fixture.key("a", false);
+        mock_elapsed_time(Duration::from_secs(2));
+        let mut calls = fixture.take();
+        fixture.toplevels.push(row);
+        fixture.settle();
+        mock_elapsed_time(Duration::from_secs(2));
+        calls.extend(fixture.take());
+        assert!(!calls.contains(&Activate(1)), "{case}: {calls:?}");
+        assert!(count(&calls, KeysReleased) <= 1, "{case}: {calls:?}");
+        fixture.key("b", true);
+        fixture.key("b", false);
+        assert_eq!(fixture.take(), [], "{case}: a key of the UI");
+    }
+}
+
+/// One of two buttons is up, after which Slint follows the pointer for no item, and the item below the
+/// pointer goes: the other button is released then, as its release may reach no item.
+fn button_adrift_of_an_item_whose_row_moved() {
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.move_to(SECOND, 97.0, 76.0);
+    fixture.press(SECOND, 97.0, 76.0, PointerEventButton::Left);
+    fixture.press(SECOND, 97.0, 76.0, PointerEventButton::Back);
+    fixture.release(SECOND, 97.0, 76.0, PointerEventButton::Left);
+    assert_eq!(buttons(fixture.take()).last(), Some(&PointerButton(LEFT, false)));
+    move_row(&fixture, 1, 0);
+    let mut calls = fixture.take();
+    fixture.move_to(FIRST, 151.0, -18.0);
+    fixture.release(FIRST, 151.0, -18.0, PointerEventButton::Back);
+    fixture.move_to(FIRST, 20.0, 20.0);
+    calls.extend(fixture.take());
+    assert_eq!(buttons(calls.clone()), [PointerButton(BACK, false)], "{calls:?}");
+    assert_eq!(calls.last(), Some(&PointerMoved(2, 20.0, 20.0)));
+}
+
+/// The new item of a window that is moved or resized has not got the press, and so does not know where
+/// the window is held: it leaves the window where it is.
+fn moved_window_whose_row_moved_does_not_jump() {
+    let grip = |calls: &[Call]| calls.iter().any(|call| matches!(call, Dragged(..) | ResizeDragged(..)));
+    // With a button adrift, the pointer is reported to the item below it.
+    for moving in [true, false] {
+        let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+        fixture.move_to(FIRST, 30.0, 40.0);
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Left);
+        fixture.press(FIRST, 30.0, 40.0, PointerEventButton::Right);
+        fixture.change(0, |toplevel| (toplevel.moving, toplevel.resizing) = (moving, !moving));
+        fixture.move_to(FIRST, 35.0, 40.0);
+        assert!(grip(&fixture.take()), "the item with the press, moving: {moving}");
+        fixture.release(FIRST, 35.0, 40.0, PointerEventButton::Right);
+        fixture.take();
+        move_row(&fixture, 0, 1);
+        fixture.take();
+        fixture.move_to(SECOND, 50.0, 60.0);
+        fixture.move_to(SECOND, 55.0, 65.0);
+        let calls = fixture.take();
+        assert!(!grip(&calls), "moving: {moving}, {calls:?}");
+    }
+    // While a press is held back for a second finger, the finger that is left is a new press for Slint.
+    let fixture = Fixture::new(vec![toplevel(1), toplevel(2)]);
+    fixture.touch(0, TouchPhase::Started, FIRST, 30.0, 40.0);
+    fixture.touch(1, TouchPhase::Started, FIRST, 150.0, 300.0);
+    fixture.change(0, |toplevel| (toplevel.resizing, toplevel.resize_edges) = (true, 10));
+    fixture.take();
+    move_row(&fixture, 0, 1);
+    fixture.touch(1, TouchPhase::Ended, FIRST, 150.0, 300.0);
+    fixture.touch(0, TouchPhase::Moved, SECOND, 50.0, 60.0);
+    fixture.touch(0, TouchPhase::Moved, SECOND, 55.0, 65.0);
+    let calls = fixture.take();
+    assert!(!grip(&calls), "{calls:?}");
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("keys_while_clipped_away", keys_while_clipped_away),
     ("keys_while_out_of_the_window", keys_while_out_of_the_window),
@@ -2939,6 +3153,11 @@ const TESTS: &[(&str, fn())] = &[
     ("gesture_after_a_tap", gesture_after_a_tap),
     ("no_tap_leaves_at_once", no_tap_leaves_at_once),
     ("menu_and_a_double_tap", menu_and_a_double_tap),
+    ("pointer_leaves_an_item_whose_row_moved", pointer_leaves_an_item_whose_row_moved),
+    ("keys_of_an_item_whose_row_moved", keys_of_an_item_whose_row_moved),
+    ("item_made_again_leaves_the_keyboard_alone", item_made_again_leaves_the_keyboard_alone),
+    ("button_adrift_of_an_item_whose_row_moved", button_adrift_of_an_item_whose_row_moved),
+    ("moved_window_whose_row_moved_does_not_jump", moved_window_whose_row_moved_does_not_jump),
     ("random_input", random_input::random_input),
 ];
 

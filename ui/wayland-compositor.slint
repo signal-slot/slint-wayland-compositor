@@ -342,13 +342,28 @@ global Items {
     changed asked => {
         self.answered = self.asked;
     }
+    // The item with the pointer and the one with the keyboard are asked for as well, until they answer: a
+    // toplevel whose row moves in the model stays, but gets another item, which knows nothing of the old one.
+    in-out property <int> sought-item;
+    in-out property <int> sought-keyboard;
     public function seek-pointer() {
         if self.pointer-on != 0 {
             self.sought = self.pointer-toplevel;
             self.in-hand-sought = self.in-hand;
+        }
+        if self.pointer-on != 0 || self.keyboard-on != 0 {
+            self.sought-item = self.pointer-on;
+            self.sought-keyboard = self.keyboard-on;
             self.asked += 1;
         }
     }
+    // The item that has the keyboard focus, zero if none has. An item that goes does not say so, and this
+    // is its number until the items that are left were asked: nothing but the release of the keys follows
+    // from it, and no item takes the keyboard for it.
+    in-out property <int> keyboard-on;
+    // Counts the presses that began with no button down. A move or resize goes by the place of such a
+    // press, which only the item that got it knows.
+    in-out property <int> presses;
     // The toplevel that is moved or resized, until the last button goes up. The compositor takes no
     // notice of the pointer on another one during a resize, nor of where it was when a move began. If
     // this ends without a release, as when that toplevel goes, the item with the pointer tells it again.
@@ -405,7 +420,9 @@ export component ShellSurfaceItem {
     // is active already does not take the keyboard until it is clicked or activate() is called.
     // An item is also created anew when a model like SortModel moves its row, or FilterModel
     // shows it again, and then activates its window. Where windows have to be shown that way,
-    // set this to false, and call activate() only for a toplevel that is new or active.
+    // set this to false, and call activate() only for a toplevel that is new or active. The item
+    // that is made anew then does not have the keyboard, even if the one before it had: the keys
+    // that were down are released, and the pointer has left until it moves or presses again.
     in property <bool> focus-on-create: true;
     // Follow the pointer when the client asks for the window to be moved, which is what
     // dragging a title bar drawn by the client does, and keep the other edges in place when
@@ -490,6 +507,12 @@ export component ShellSurfaceItem {
     // item moves under the pointer.
     property <length> press-window-x;
     property <length> press-window-y;
+    // Which press that was, see Items.presses. Another item of the toplevel, as the one it gets when its
+    // row moves in the model, has not got the press that a move or resize goes by: it leaves them alone.
+    property <int> press-of: -1;
+    pure function grips() -> bool {
+        return root.press-of == Items.presses;
+    }
     // Slint follows the pointer for this item, from a press to the first release, of any button.
     property <bool> followed;
     // Scrolling that waits for the pointer to be reported here, within the same event. Slint runs
@@ -933,6 +956,12 @@ export component ShellSurfaceItem {
         if Items.in-hand-sought == root.toplevel.id {
             Items.in-hand-sought = 0;
         }
+        if Items.sought-item == root.number {
+            Items.sought-item = 0;
+        }
+        if Items.sought-keyboard == root.number {
+            Items.sought-keyboard = 0;
+        }
     }
     property <int> answered: Items.answered;
     changed answered => {
@@ -949,6 +978,26 @@ export component ShellSurfaceItem {
             }
             Items.in-hand-sought = 0;
         }
+        // The item with the pointer is gone, while its toplevel may have another one: nothing tells
+        // that one, or any other, when the pointer goes on to where no item is.
+        if root.answered == Items.asked && Items.sought-item != 0 {
+            if Items.sought-item == Items.pointer-on {
+                root.leave-gone-item();
+            }
+            Items.sought-item = 0;
+        }
+        // The item with the keyboard is gone: no key that is down would ever be released, and its client
+        // would repeat it. The toplevel may have another item, as when its row moved in the model, which
+        // does not take the keyboard for that: the UI decides who has it (see focus-on-create), and may
+        // have given it to something else since.
+        if root.answered == Items.asked && Items.sought-keyboard != 0 {
+            if Items.sought-keyboard == Items.keyboard-on {
+                Items.keyboard-on = 0;
+                root.forget-modifiers();
+                WaylandCompositor.keys-released();
+            }
+            Items.sought-keyboard = 0;
+        }
     }
 
     // Does what the item of a toplevel that is gone would have done when the pointer left it. The release
@@ -957,6 +1006,20 @@ export component ShellSurfaceItem {
     // takes the pointer away when it ends.
     function leave-gone-toplevel() {
         if HeldPress.toplevel == 0 && (ButtonsDown.adrift || !WaylandCompositor.drag-active) {
+            Items.pointer-on = 0;
+            if ButtonsDown.adrift {
+                root.release-all-buttons();
+            }
+            WaylandCompositor.pointer-left();
+        }
+    }
+
+    // The same for an item that is gone while its toplevel stays, as when its row moves in the model. Slint
+    // tells no item when the pointer goes on to where none is, so it is told to have left now. Not while a
+    // button is down that Slint followed the pointer for: the client has the pointer for as long, and the
+    // release can still come to the new item, as a click.
+    function leave-gone-item() {
+        if HeldPress.toplevel == 0 && (ButtonsDown.adrift || (!WaylandCompositor.drag-active && !root.is-any-down())) {
             Items.pointer-on = 0;
             if ButtonsDown.adrift {
                 root.release-all-buttons();
@@ -1220,6 +1283,7 @@ export component ShellSurfaceItem {
         // The item that had the focus before may be gone, and has not said that it lost it.
         focus-gained => {
             root.forget-modifiers();
+            Items.keyboard-on = root.number;
         }
         key-pressed(event) => {
             root.release-modifiers(event.modifiers);
@@ -1251,6 +1315,9 @@ export component ShellSurfaceItem {
                 if Items.activated == root.toplevel.id {
                     Items.activated = 0;
                 }
+            }
+            if Items.keyboard-on == root.number {
+                Items.keyboard-on = 0;
             }
             root.forget-modifiers();
             WaylandCompositor.keys-released();
@@ -1332,10 +1399,14 @@ export component ShellSurfaceItem {
             }
             if event.kind == PointerEventKind.move {
                 if root.toplevel.moving {
-                    root.shift(root.pointer-x - root.press-x, root.pointer-y - root.press-y);
-                    root.hover-in-doubt = !root.followed;
+                    if root.grips() {
+                        root.shift(root.pointer-x - root.press-x, root.pointer-y - root.press-y);
+                        root.hover-in-doubt = !root.followed;
+                    }
                 } else if root.toplevel.resizing {
-                    root.tell-resize();
+                    if root.grips() {
+                        root.tell-resize();
+                    }
                 } else {
                     WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
                 }
@@ -1364,8 +1435,14 @@ export component ShellSurfaceItem {
                         root.cancel-held-press();
                     }
                 }
-                // A move or resize that goes on counts from the press it began with.
-                if !root.toplevel.moving && !root.toplevel.resizing {
+                let first = !root.is-any-down();
+                if first {
+                    Items.presses += 1;
+                }
+                // A move or resize that goes on counts from the press it began with. None goes on
+                // without a button.
+                if first || (!root.toplevel.moving && !root.toplevel.resizing) {
+                    root.press-of = Items.presses;
                     root.press-x = root.pointer-x;
                     root.press-y = root.pointer-y;
                     root.press-window-x = root.pointer-in-window-x();
@@ -1404,6 +1481,11 @@ export component ShellSurfaceItem {
                 // the wheel would do nothing. The compositor keeps to itself what a client knows.
                 if was-down && !root.followed && !root.is-any-down() && Items.pointer-on == root.number {
                     WaylandCompositor.pointer-moved(root.toplevel.id, root.pointer-x, root.pointer-y);
+                }
+                // The item that got the press, and has the pointer, may be gone: it was left alone
+                // until the press is over.
+                if was-down && !root.is-any-down() && Items.pointer-on != root.number {
+                    Items.seek-pointer();
                 }
             } else if event.kind == PointerEventKind.cancel {
                 // It is no click either, as when a Flickable around the item takes the press to pan. A

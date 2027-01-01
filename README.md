@@ -264,7 +264,9 @@ ui.on_sorted(|toplevels| {
 
 - Use `SortModel` for task bars and lists, not for `ShellSurfaceItem`. When a row changes its place,
   Slint makes its element anew: the window loses its position and, with `focus-on-create`, takes
-  the keyboard. To change which window is on top, set `z` and `stacking` instead.
+  the keyboard. Without `focus-on-create` it loses the keyboard, with the keys that are down
+  released, until it is clicked or `activate()` is called. To change which window is on top, set
+  `z` and `stacking` instead.
 - `FilterModel`, `MapModel` and `ReverseModel` keep the elements of the rows that stay. A window
   that is filtered out and comes back gets a new element, so hide minimized windows with `visible`
   instead of filtering them out.
