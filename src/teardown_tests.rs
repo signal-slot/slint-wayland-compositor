@@ -218,7 +218,7 @@ impl Fixture {
 
     fn connect(&mut self) -> Late {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        self.display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        self.state.insert_test_client(ours, ClientState::default());
         let client = std::thread::spawn(move || {
             let connection = Connection::from_socket(theirs).unwrap();
             registry_queue_init::<Asker>(&connection).unwrap()
@@ -405,7 +405,7 @@ impl Desk {
         let mut f = Fixture::new()?;
         f.state.has_handler = true;
         let (ours, theirs) = UnixStream::pair().unwrap();
-        f.display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        f.state.insert_test_client(ours, ClientState::default());
         let client = std::thread::spawn(move || {
             let connection = Connection::from_socket(theirs).unwrap();
             let (globals, mut queue) = registry_queue_init::<Picture>(&connection).unwrap();

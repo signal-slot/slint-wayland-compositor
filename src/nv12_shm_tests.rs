@@ -203,7 +203,7 @@ fn offer_nv12(state: &mut State) {
 /// A new client, and how the compositor has it.
 fn connect(display: &mut Display<State>, state: &mut State) -> (Client, smithay::reexports::wayland_server::Client) {
     let (ours, theirs) = UnixStream::pair().unwrap();
-    let peer = display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+    let peer = state.insert_test_client(ours, ClientState::default());
     (serve(display, state, std::thread::spawn(move || Client::new(theirs))), peer)
 }
 
@@ -213,6 +213,12 @@ struct Fixture {
     client: Option<Client>,
     /// The client as the compositor has it.
     peer: smithay::reexports::wayland_server::Client,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        crate::tear_down(&mut self.display, &mut self.state);
+    }
 }
 
 impl Fixture {

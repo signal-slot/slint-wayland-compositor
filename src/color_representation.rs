@@ -262,7 +262,6 @@ mod tests {
     use std::io::Read as _;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
 
     use smithay::backend::allocator::{Format, Modifier};
     use smithay::reexports::wayland_server::protocol::wl_shm;
@@ -314,6 +313,12 @@ mod tests {
         read: Vec<Message>,
     }
 
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            crate::tear_down(&mut self.display, &mut self.state);
+        }
+    }
+
     impl Fixture {
         fn new() -> Self {
             let display = Display::<State>::new().unwrap();
@@ -322,8 +327,8 @@ mod tests {
             create_global(&display.handle());
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
-            let data = Arc::new(ClientState::new(&server));
-            let client = display.handle().insert_client(server, data).unwrap();
+            let data = ClientState::new(&server);
+            let client = state.insert_test_client(server, data);
             let mut f = Self { display, state, client, stream, next: REGISTRY, globals: Vec::new(), read: Vec::new() };
             let registry = f.new_id();
             f.send(1, 1, &[registry]);
