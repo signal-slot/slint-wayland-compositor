@@ -722,7 +722,102 @@ fn damaged_areas(damage: &[Rectangle<i32, BufferCoord>], part: Area) -> Option<V
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::Write as _;
+    use std::os::fd::{AsFd as _, FromRawFd as _};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use smithay::reexports::wayland_server::Display;
+    use smithay::wayland::buffer::BufferHandler;
+    use smithay::wayland::shm::{ShmHandler, ShmState};
+    use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm as client_shm, wl_shm_pool};
+    use wayland_client::{Connection, Proxy as _};
+
     use super::*;
+
+    /// What a server needs for buffers in shared memory, and no more.
+    struct ShmServer(ShmState);
+
+    impl BufferHandler for ShmServer {
+        fn buffer_destroyed(&mut self, _: &WlBuffer) {}
+    }
+
+    impl ShmHandler for ShmServer {
+        fn shm_state(&self) -> &ShmState {
+            &self.0
+        }
+    }
+
+    smithay::delegate_shm!(ShmServer);
+
+    /// A client that reads nothing of what it is told.
+    struct Deaf;
+
+    wayland_client::delegate_noop!(Deaf: ignore wl_registry::WlRegistry);
+    wayland_client::delegate_noop!(Deaf: ignore client_shm::WlShm);
+    wayland_client::delegate_noop!(Deaf: wl_shm_pool::WlShmPool);
+    wayland_client::delegate_noop!(Deaf: ignore wl_buffer::WlBuffer);
+
+    /// Has `look` see a buffer of 2 by 1 pixels with these bytes, as a client makes it.
+    fn with_a_buffer<T>(bytes: [u8; 8], format: client_shm::Format, look: impl FnOnce(&WlBuffer) -> T) -> T {
+        let mut display = Display::<ShmServer>::new().unwrap();
+        let mut handle = display.handle();
+        let mut server = ShmServer(ShmState::new::<ShmServer>(&handle, SHM_FORMATS));
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let client = handle.insert_client(theirs, Arc::new(())).unwrap();
+        let connection = Connection::from_socket(ours).unwrap();
+        let queue = connection.new_event_queue::<Deaf>();
+        // SAFETY: the name is a string that ends with a NUL.
+        let fd = unsafe { libc::memfd_create(c"pixels".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: the descriptor was just made, and nothing else owns it.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(&bytes).unwrap();
+        let registry = connection.display().get_registry(&queue.handle(), ());
+        // `wl_shm` is the only global, and the first one has the name 1.
+        let shm: client_shm::WlShm = registry.bind(1, 1, &queue.handle(), ());
+        let pool = shm.create_pool(file.as_fd(), 8, &queue.handle(), ());
+        let buffer = pool.create_buffer(0, 2, 1, 8, format, &queue.handle(), ());
+        connection.flush().unwrap();
+        display.dispatch_clients(&mut server).unwrap();
+        look(&client.object_from_protocol_id(&handle, buffer.id().protocol_id()).expect("the buffer"))
+    }
+
+    /// The alpha of a format without one is not looked at, and neither is that of any format once
+    /// the client has said that all of the surface is opaque.
+    #[test]
+    fn a_buffer_is_opaque_by_its_format_or_by_what_the_client_says() {
+        use client_shm::Format;
+        for (format, on_server, has_alpha) in [
+            (Format::Argb8888, wl_shm::Format::Argb8888, true),
+            (Format::Xrgb8888, wl_shm::Format::Xrgb8888, false),
+            (Format::Abgr8888, wl_shm::Format::Abgr8888, true),
+            (Format::Xbgr8888, wl_shm::Format::Xbgr8888, false),
+        ] {
+            with_a_buffer([0; 8], format, |buffer| {
+                for opaque in [false, true] {
+                    let part = area(0, 0, 2, 1);
+                    let layout = ShmLayout {
+                        width: 2,
+                        height: 1,
+                        format: on_server,
+                        part,
+                        transform: Transform::Normal,
+                        opaque,
+                    };
+                    let image = image_from_buffer(buffer, &layout, None).unwrap();
+                    let alpha = if opaque || !has_alpha { 255 } else { 0 };
+                    let pixels = image.to_rgba8_premultiplied().unwrap();
+                    assert!(pixels.as_slice().iter().all(|pixel| pixel.a == alpha), "{format:?} {opaque}");
+                    // No such part of it: the layout is that of another buffer.
+                    for part in [area(0, 0, 3, 1), area(0, 0, 2, 2)] {
+                        assert!(image_from_buffer(buffer, &ShmLayout { part, ..layout }, None).is_none());
+                    }
+                }
+            });
+        }
+    }
 
     fn area(left: usize, top: usize, right: usize, bottom: usize) -> Area {
         Area { left, top, right, bottom }
@@ -1003,6 +1098,139 @@ mod tests {
             every_pixel_is_converted((7, 5), offset, padding, area(6, 0, 7, 5));
             // One that ends in the last row.
             every_pixel_is_converted((7, 5), offset, padding, area(3, 1, 7, 5));
+        }
+    }
+
+    #[test]
+    fn every_pixel_is_converted_in_several_turned_pieces() {
+        let size = (2 * TURNED_PIECE + 3, 2 * TURNED_PIECE + 5);
+        for (offset, padding) in [(0, 0), (8, 4)] {
+            every_pixel_is_converted(size, offset, padding, area(0, 0, size.0, size.1));
+            every_pixel_is_converted(size, offset, padding, area(1, 2, size.0 - 1, size.1 - 1));
+        }
+    }
+
+    /// What `extent()` makes of a buffer in a pool with as many bytes as its sizes ask for.
+    fn is_read(width: i32, height: i32, stride: i32) -> bool {
+        let data = BufferData { offset: 0, width, height, stride, format: wl_shm::Format::Argb8888 };
+        extent(usize::MAX, &data).is_some()
+    }
+
+    #[test]
+    fn buffers_are_read_up_to_their_limits() {
+        let (max, pixels) = (MAX_DIMENSION as i32, MAX_SHM_PIXELS as i32);
+        assert!(is_read(1, 1, 4));
+        assert!(is_read(max, 1, max * 4));
+        assert!(!is_read(max + 1, 1, (max + 1) * 4));
+        assert!(is_read(1, max, 4));
+        assert!(!is_read(1, max + 1, 4));
+        assert_eq!(pixels, 8192 * 8192);
+        assert!(is_read(8192, 8192, 8192 * 4));
+        assert!(is_read(max, pixels / max, max * 4));
+        assert!(!is_read(max, pixels / max + 1, max * 4));
+    }
+
+    #[test]
+    fn a_buffer_without_pixels_or_with_rows_that_overlap_is_not_read() {
+        assert!(!is_read(0, 1, 4));
+        assert!(!is_read(1, 0, 4));
+        assert!(!is_read(2, 2, 7));
+        assert!(!is_read(-1, 1, 4));
+        assert!(!is_read(1, -1, 4));
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_end_in_its_pool_is_not_read() {
+        // Two rows of two pixels, from byte 5 on, with 4 bytes of padding between them.
+        let data = BufferData { offset: 5, width: 2, height: 2, stride: 12, format: wl_shm::Format::Argb8888 };
+        assert_eq!(extent(25, &data).map(|extent| extent.end), Some(25));
+        assert!(extent(24, &data).is_none());
+    }
+
+    #[test]
+    fn the_copies_may_take_a_gibibyte_unless_told_otherwise() {
+        assert_eq!(DEFAULT_SHM_MEMORY_LIMIT, if usize::BITS == 32 { 512 << 20 } else { 1024 << 20 });
+    }
+
+    /// The pixel is the one the middle of the source is in, not the one it begins in.
+    #[test]
+    fn a_source_without_half_a_pixel_shows_the_one_in_its_middle() {
+        assert_eq!(part(30.7, 40.7, 0.6, 0.6), area(31, 41, 32, 42));
+    }
+
+    #[test]
+    fn a_buffer_of_a_negative_size_has_no_pixels() {
+        assert_eq!(shown_part(-5, -5, None), area(0, 0, 0, 0));
+        let source = Rectangle::new((0.0, 0.0).into(), (5.0, 5.0).into());
+        assert_eq!(shown_part(-5, 5, Some(source)), area(0, 0, 0, 5));
+        assert_eq!(shown_part(5, -5, Some(source)), area(0, 0, 5, 0));
+    }
+
+    /// Rows of eight pixels' cost each: a rectangle of 32 by 30 costs as much as all of 40 by 30.
+    #[test]
+    fn damage_that_costs_as_much_as_the_part_is_converted_with_all_of_it() {
+        let part = area(0, 0, 40, 30);
+        let damaged = |width| damaged_areas(&[Rectangle::new((0, 0).into(), (width, 30).into())], part);
+        assert_eq!(damaged(31), Some(vec![area(0, 0, 31, 30)]));
+        assert_eq!(damaged(32), None);
+    }
+
+    #[test]
+    fn damage_that_begins_before_the_buffer_counts_where_it_is_in_it() {
+        let rect = Rectangle::new((-5, -5).into(), (15, 11).into());
+        assert_eq!(damaged_areas(&[rect], area(0, 0, 100, 60)), Some(vec![area(0, 0, 10, 6)]));
+    }
+
+    /// The previous image is black and the buffer is not, so what was read from the buffer shows.
+    #[test]
+    fn only_the_damage_is_read_if_there_is_an_image_of_the_same_size_from_before() {
+        let src = [255; 40 * 30 * 4];
+        let data = BufferData { offset: 0, width: 40, height: 30, stride: 160, format: wl_shm::Format::Argb8888 };
+        let extent = extent(src.len(), &data).unwrap();
+        let damage = [Rectangle::new((3, 4).into(), (5, 6).into())];
+        let read = |width, height| {
+            let image = Image::from_rgba8_premultiplied(SharedPixelBuffer::new(width, height));
+            let previous = Previous { image: &image, damage: &damage };
+            let pixels = converted(&src, &extent, area(0, 0, 40, 30), Transform::Normal, Some(previous));
+            assert_eq!((pixels.width(), pixels.height()), (40, 30));
+            pixels.as_slice().iter().map(|pixel| pixel.r == 255).collect::<Vec<_>>()
+        };
+        let damaged: Vec<_> = (0..1200).map(|i| (3..8).contains(&(i % 40)) && (4..10).contains(&(i / 40))).collect();
+        assert_eq!(read(40, 30), damaged);
+        for (width, height) in [(39, 30), (40, 31), (30, 40)] {
+            assert_eq!(read(width, height), [true; 1200], "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn regions_that_differ_have_different_hashes() {
+        let hash = |rects: &[(RectangleKind, [i32; 4])]| {
+            let rects = rects.iter().map(|&(kind, [x, y, w, h])| (kind, Rectangle::new((x, y).into(), (w, h).into())));
+            region_hash(&RegionAttributes { rects: rects.collect() })
+        };
+        let (add, subtract) = (RectangleKind::Add, RectangleKind::Subtract);
+        let rect = [1, 2, 3, 4];
+        let regions: [&[_]; 12] = [
+            &[],
+            // The same numbers in another order, of the place and of the size.
+            &[(add, [2, 1, 3, 4])],
+            &[(add, [1, 2, 4, 3])],
+            // Nothing but its number tells this one from no rectangle at all.
+            &[(subtract, [0; 4])],
+            &[(add, rect)],
+            &[(subtract, rect)],
+            &[(add, [9, 2, 3, 4])],
+            &[(add, [1, 9, 3, 4])],
+            &[(add, [1, 2, 9, 4])],
+            &[(add, [1, 2, 3, 9])],
+            &[(add, rect), (add, rect)],
+            &[(add, rect), (subtract, rect)],
+        ];
+        let hashes: Vec<_> = regions.iter().map(|rects| hash(rects)).collect();
+        for (i, first) in hashes.iter().enumerate() {
+            for (j, second) in hashes.iter().enumerate().skip(i + 1) {
+                assert_ne!(first, second, "{i} and {j}");
+            }
         }
     }
 }
