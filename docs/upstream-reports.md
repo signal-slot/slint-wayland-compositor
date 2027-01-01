@@ -25,6 +25,10 @@ Entry 17, another of smithay, was added on 2026-12-31, with the same rustc and L
 with smithay 0.7.0, the same Wayland crates and wayland-protocols 0.32.13, and, to compare, with 0.7.1
 and the `master` of smithay that it names.
 
+Entry 18, one of winit, was added on 2027-01-01, with rustc 1.100.1 on Linux 6.8 and Xvfb 21.1.12.
+Its programs ran with winit 0.30.13, that of `Cargo.lock`, with 0.31.0-beta.5, the newest release,
+and with `master` at `c96635f1` (2027-01-01).
+
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
 Their entries here have facts and programs only: **write the text yourself**, and do not paste what
@@ -60,6 +64,7 @@ about others.
 | 15 | smithay | A client with many surfaces leaves slowly, more so when others have many | low to medium (partly worked around) |
 | 16 | Slint | Skia keeps textures of images that are gone, up to 256 MiB | low to medium (memory, small boards) |
 | 17 | smithay | Destroyed xdg-output objects are never forgotten (fixed on `master`, not released) | low (worked around here) |
+| 18 | winit | X11: no redraw while user events keep coming (0.30; 0.31 has no user events) | medium (X11 only) |
 
 ## 1. wayland-rs: panic over a client of another PID namespace
 
@@ -1970,3 +1975,280 @@ keeps the objects itself and removes each when it is destroyed.
 **Importance: low.** A compositor on a released smithay that offers xdg-output grows by some tens of
 bytes for every such object a program ever had. A change of the output took 0.1 to 0.3 ms after 10000
 objects and 1 to 3 ms after 100000.
+
+## 18. winit: on X11 a redraw waits for as long as user events keep coming
+
+**Versions.** 0.30.13, that of `Cargo.lock`, the newest stable release and the head of the branch
+`v0.30.x`: **has the fault**. 0.31.0-beta.5, the newest release of all, and `master` at `c96635f1`
+(2027-01-01): **winit no longer has the loop**, as 0.31 has no user events. A program that handles its
+own messages until none waits still gets no redraw, see below.
+
+**What happens.** On X11, `single_iteration()` in `src/platform_impl/linux/x11/mod.rs` handles user
+events until their channel is empty, and delivers `RedrawRequested` after that:
+
+```rust
+// Empty the user event buffer
+{
+    while let Ok(event) = self.user_receiver.try_recv() {
+        callback(Event::UserEvent(event), &self.event_processor.target);
+    }
+}
+// Empty the redraw requests, below
+```
+
+If handling one event takes longer than it takes another thread to send the next, the queue does not
+run empty, and a requested redraw is not delivered for as long as that goes on. Timers
+(`AboutToWait`, and `NewEvents` of the next iteration) wait as well.
+
+**Expected.** A redraw that was asked for comes after a bounded time, however fast events are sent.
+
+**Program** (`winit = "=0.30.13"`, default features; `cargo build --release`):
+
+```rust
+//! A thread sends a user event every 5 ms for 2 s, handling one takes 20 ms, and the window asks for
+//! a redraw with each. Prints every redraw: when it came and how long after the one before.
+use std::thread;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::window::{Window, WindowId};
+
+const SEND_EVERY: Duration = Duration::from_millis(5);
+const HANDLING_TAKES: Duration = Duration::from_millis(20);
+const SENT: u32 = 400;
+
+struct App {
+    window: Option<Window>,
+    start: Instant,
+    last: Instant,
+    handled: u32,
+}
+
+impl ApplicationHandler<()> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.window = Some(event_loop.create_window(Window::default_attributes()).unwrap());
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+        thread::sleep(HANDLING_TAKES);
+        self.handled += 1;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if event == WindowEvent::RedrawRequested {
+            let now = Instant::now();
+            println!(
+                "redraw at {:6} ms, {:6} ms after the one before, {:3} events handled",
+                (now - self.start).as_millis(),
+                (now - self.last).as_millis(),
+                self.handled
+            );
+            self.last = now;
+            if self.handled == SENT {
+                event_loop.exit();
+            }
+        }
+    }
+}
+
+fn main() {
+    let event_loop = EventLoop::<()>::with_user_event().build().unwrap();
+    let proxy = event_loop.create_proxy();
+    thread::spawn(move || {
+        // Lets the window open first.
+        thread::sleep(Duration::from_millis(500));
+        for _ in 0..SENT {
+            let _ = proxy.send_event(());
+            thread::sleep(SEND_EVERY);
+        }
+    });
+    let now = Instant::now();
+    event_loop.run_app(&mut App { window: None, start: now, last: now, handled: 0 }).unwrap();
+}
+```
+
+Run on a private X server, without a window manager:
+
+```sh
+Xvfb :97 -screen 0 1280x800x24 &
+DISPLAY=:97 env -u WAYLAND_DISPLAY ./target/release/redraw
+```
+
+Its output with winit 0.30.13. The first line is the window's first redraw. The thread starts to send
+0.5 s later and has sent all 400 events after little more than 2 s; no redraw comes until the last of
+them is handled, 8 s after the first. A second run printed 8545 ms.
+
+```text
+redraw at      0 ms,      0 ms after the one before,   0 events handled
+redraw at   8546 ms,   8546 ms after the one before, 400 events handled
+```
+
+**Wayland, from reading, not run.** `single_iteration()` in `wayland/event_loop/mod.rs` handles the
+events that the dispatch before it had collected (`pending_user_events`), and then the redraws. Events
+sent while it handles them wait for the next iteration.
+
+**Newer winit.** In 0.31, `EventLoopProxy::wake_up()` only sets a flag, and X11's `single_iteration()`
+(`winit-x11/src/event_loop.rs`) calls `proxy_wake_up()` once before the redraws. What the application
+does in that call is up to it. The documentation of `proxy_wake_up()` shows
+`for i in self.receiver.try_iter()`, which goes on for as long as messages come. The same program
+for 0.31 (`winit = "=0.31.0-beta.5"`, or `path = ".../winit/winit"` in a checkout of `master`):
+
+```rust
+//! The same for winit 0.31, which has no user events: a thread sends a message and wakes the loop
+//! every 5 ms for 2 s, and `proxy_wake_up` handles what waits, 20 ms each.
+use std::sync::mpsc::{Receiver, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowAttributes, WindowId};
+
+const SEND_EVERY: Duration = Duration::from_millis(5);
+const HANDLING_TAKES: Duration = Duration::from_millis(20);
+const SENT: u32 = 400;
+/// How many messages one `proxy_wake_up` handles at the most.
+const AT_MOST: usize = 16;
+
+struct App {
+    window: Option<Box<dyn Window>>,
+    messages: Receiver<()>,
+    proxy: EventLoopProxy,
+    start: Instant,
+    last: Instant,
+    handled: u32,
+}
+
+impl App {
+    fn handle(&mut self) {
+        thread::sleep(HANDLING_TAKES);
+        self.handled += 1;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        self.window = Some(event_loop.create_window(WindowAttributes::default()).unwrap());
+    }
+
+    fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
+        for _ in 0..AT_MOST {
+            if self.messages.try_recv().is_err() {
+                return;
+            }
+            self.handle();
+        }
+        self.proxy.wake_up();
+    }
+
+    fn window_event(&mut self, event_loop: &dyn ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if event == WindowEvent::RedrawRequested {
+            let now = Instant::now();
+            println!(
+                "redraw at {:6} ms, {:6} ms after the one before, {:3} events handled",
+                (now - self.start).as_millis(),
+                (now - self.last).as_millis(),
+                self.handled
+            );
+            self.last = now;
+            if self.handled == SENT {
+                event_loop.exit();
+            }
+        }
+    }
+}
+
+fn main() {
+    let event_loop = EventLoop::new().unwrap();
+    let proxy = event_loop.create_proxy();
+    let (sender, messages) = channel();
+    let own_proxy = proxy.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        for _ in 0..SENT {
+            let _ = sender.send(());
+            proxy.wake_up();
+            thread::sleep(SEND_EVERY);
+        }
+    });
+    let now = Instant::now();
+    let app = App { window: None, messages, proxy: own_proxy, start: now, last: now, handled: 0 };
+    event_loop.run_app(Box::new(app)).unwrap();
+}
+```
+
+With `AT_MOST` at 16, as printed, both printed 26 lines, here those of 0.31.0-beta.5 in part:
+
+```text
+redraw at      0 ms,      0 ms after the one before,   0 events handled
+redraw at    821 ms,    821 ms after the one before,  16 events handled
+redraw at   1143 ms,    321 ms after the one before,  32 events handled
+redraw at   1464 ms,    321 ms after the one before,  48 events handled
+...
+redraw at   8540 ms,    321 ms after the one before, 400 events handled
+```
+
+With `usize::MAX`, so that it handles until none waits, both printed two lines, here of beta.5:
+
+```text
+redraw at      0 ms,      0 ms after the one before,   0 events handled
+redraw at   8540 ms,   8540 ms after the one before, 400 events handled
+```
+
+**Proposed fix for 0.30.x.** Stop handling user events after a short time, and leave the rest for the
+next iteration. That one follows at once: `has_pending()` sees what is left and polls without waiting.
+Tried in a scratch copy of 0.30.13; the 10 ms are a choice:
+
+```diff
+         // Empty the user event buffer
+         {
++            let began = Instant::now();
+             while let Ok(event) = self.user_receiver.try_recv() {
+                 callback(Event::UserEvent(event), &self.event_processor.target);
++                // What is left waits for the next iteration, which follows at once.
++                if began.elapsed() >= Duration::from_millis(10) {
++                    break;
++                }
+             }
+         }
+```
+
+The program then printed a redraw after each event, 20 ms apart, 401 lines to the end at 8556 ms.
+Events that are quick to handle are still handled many to a redraw.
+
+Two other changes of that loop were tried with the same program:
+
+- **At most 16 events** (`for _ in 0..16`): a redraw every 321 ms. The bound is a number of events, so
+  the time between redraws grows with what one takes.
+- **Only as many as waited when the loop began** (collected first, then handled), which is what the
+  Wayland loop does: redraws at 520, 580, 821, 1786, 5583 and 8538 ms. Where events come faster than
+  they are handled for good, each batch is about four times the one before here, and so is the time
+  to the next redraw. It does help where a handler causes the next event itself and no queue builds
+  up (from reading, not run).
+
+None of them keeps the queue from growing while events come faster than they are handled; only the
+sender can.
+
+**Known upstream?** No issue or pull request about this was found (titles and texts searched by
+keywords on 2027-01-01 with GitHub's search, and on the web). Nearest by subject, and about other
+things: [#4668](https://github.com/rust-windowing/winit/issues/4668) (Wayland, no frames) and
+[#4653](https://github.com/rust-windowing/winit/pull/4653) (redraws starve on Windows with several
+windows). The loop went from 0.31 with
+[#3694](https://github.com/rust-windowing/winit/pull/3694), which removed user events.
+
+**This crate.** Its compositor runs in a task that a client can wake again and again, and with Slint's
+winit backend such a wake is a user event. A video player that committed faster than its pictures were
+converted left an old picture on the screen for up to 15.8 s (seen in a session of an agent under
+X11, not run again for this entry). The crate's workaround, a pause in that task so that the queue
+runs empty, is under way and not in the code at commit `58cbf07`.
+
+**Importance: medium, on X11 only** for an application whose user events can arrive faster than it
+handles them: its window stops changing although it is still busy drawing. 0.30 is what Slint 1.19.0
+uses.
