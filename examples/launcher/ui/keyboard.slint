@@ -353,6 +353,8 @@ export component Keyboard inherits Rectangle {
             root.from-field = true;
             root.dismissed = root.put-away-over-list && root.toplevel == WaylandCompositor.text-input-toplevel;
             root.see-to-dismissed();
+        } else {
+            root.keep-put-away();
         }
         root.called-over-list = false;
     }
@@ -416,6 +418,26 @@ export component Keyboard inherits Rectangle {
             root.put-away-over-list = false;
         }
     }
+    // Firefox leaves its text field for a context menu, and enters it again before or after that is closed,
+    // maybe twice. A keyboard that was put away stays so then, as with a list. Like `popup-open`, this is not
+    // for what is drawn.
+    property <bool> popup-lately;
+    function keep-put-away() {
+        if !root.told && root.dismissed && (root.popup-open || root.popup-lately) {
+            root.put-away-over-list = true;
+            root.put-away-row = root.cursor-row;
+            root.put-away-height = root.active-height;
+            // `changed told` decides, or the cursor could be looked at before it.
+            root.dismissed = false;
+        }
+    }
+    Timer {
+        interval: 400ms;
+        running: root.popup-lately && !root.popup-open;
+        triggered => {
+            root.popup-lately = false;
+        }
+    }
     Timer {
         interval: 400ms;
         running: root.put-away-over-list && !root.popup-open;
@@ -442,7 +464,9 @@ export component Keyboard inherits Rectangle {
         root.popup-there = root.popup-open;
         if !root.popup-open {
             root.making-room = false;
+            root.popup-lately = true;
         }
+        root.keep-put-away();
     }
 
     // The keys are there for the active window, which may take the place of the tabs for that. A terminal

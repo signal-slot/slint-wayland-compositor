@@ -709,6 +709,46 @@ fn tapped_low_field_whose_cursor_comes_late_keeps_the_height() {
     }
 }
 
+/// Chromium took more than a second to answer a tap on a busy machine.
+fn tapped_low_field_that_is_told_late_is_in_sight() {
+    for fill in [false, true] {
+        let late = Duration::from_millis(1500);
+        let (fixture, _) = window_to_tap(fill);
+        tap_at(&fixture, LOW);
+        fixture.wait(late);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        assert_in_sight(&fixture, LOW, "a while after the tap");
+
+        // The tap was for something else, and another text field is told meanwhile.
+        for (tapped, cursor) in [(LOW, HIGH), (HIGH, LOW)] {
+            let (fixture, _) = window_to_tap(fill);
+            tap_at(&fixture, tapped);
+            fixture.wait(late);
+            fixture.move_cursor(cursor);
+            fixture.enter_field(1, "normal");
+            fixture.wait(3 * A_WHILE);
+            assert_in_sight(&fixture, cursor, "another text field");
+        }
+
+        // The user types into the text field in use after a tap beside it. The next one is somewhere else.
+        let (fixture, place) = window_to_tap(fill);
+        fixture.move_cursor(HIGH);
+        fixture.enter_field(1, "normal");
+        fixture.wait(A_WHILE);
+        tap_at(&fixture, 300.0);
+        fixture.sent("a");
+        fixture.set_cursor(30.0, HIGH, 16.0);
+        fixture.wait(late);
+        fixture.leave_field();
+        fixture.wait(A_MOMENT);
+        enter_field_without_a_cursor(&fixture, 1, "normal");
+        fixture.wait(A_WHILE);
+        assert!(fixture.shown());
+        assert_eq!(fixture.place(1), place, "moved for a tap from before typing");
+    }
+}
+
 /// A tap beside the text field in use, of which the client tells nothing new, says nothing about its cursor.
 fn tap_beside_a_text_field_does_not_stand_for_its_cursor() {
     for fill in [false, true] {
@@ -1115,6 +1155,58 @@ fn new_text_field_ends_hiding() {
     fixture.enter_field(2, "normal");
     fixture.wait(A_WHILE);
     assert!(fixture.shown(), "no keyboard for the text field of another window");
+}
+
+/// Firefox leaves the text field for its context menu, and enters it again before or after that is closed, maybe
+/// twice. That is no other text field, unless its cursor is in another row.
+fn menu_over_a_text_field_does_not_end_hiding() {
+    for fill in [false, true] {
+        for field_first in [false, true] {
+            for again in [false, true] {
+                for (moved, back) in [(0.0, false), (60.0, true)] {
+                    let fixture = in_mode(fill);
+                    fixture.enter_field(1, "normal");
+                    fixture.wait(A_WHILE);
+                    fixture.tap("Hide");
+                    fixture.wait(A_WHILE);
+                    let row = fixture.cursor.get();
+
+                    fixture.tap_window(1);
+                    fixture.leave_field();
+                    fixture.wait(Duration::from_millis(40));
+                    fixture.open_popup(1);
+                    fixture.wait(A_WHILE);
+                    fixture.cursor.set(row + moved);
+                    if field_first {
+                        fixture.enter_field(1, "normal");
+                        fixture.wait(Duration::from_millis(40));
+                        fixture.close_popup(1);
+                    } else {
+                        fixture.close_popup(1);
+                        fixture.wait(Duration::from_millis(40));
+                        fixture.enter_field(1, "normal");
+                    }
+                    if again {
+                        fixture.wait(Duration::from_millis(20));
+                        fixture.leave_field();
+                        fixture.wait(Duration::from_millis(20));
+                        fixture.enter_field(1, "normal");
+                    }
+                    fixture.wait(A_WHILE);
+                    let case = format!("full screen mode: {fill}, field first: {field_first}, twice: {again}");
+                    assert_eq!(fixture.shown(), back, "cursor moved by {moved}, {case}");
+
+                    // A text field that comes later has nothing to do with the menu.
+                    fixture.leave_field();
+                    fixture.wait(A_MOMENT);
+                    fixture.cursor.set(row);
+                    fixture.enter_field(1, "normal");
+                    fixture.wait(A_WHILE);
+                    assert!(fixture.shown(), "no keyboard for the next text field, {case}");
+                }
+            }
+        }
+    }
 }
 
 /// Not every client says when the user goes to another text field, but the cursor is elsewhere.
@@ -2536,6 +2628,46 @@ fn popup_with_a_text_field_moves_above_the_keyboard() {
             fixture.move_cursor(20.0);
             fixture.wait(A_WHILE);
             assert_eq!(fixture.place(1), place, "after the popup, {case}");
+        }
+    }
+}
+
+/// A menu that is higher than the room above the keyboard makes that go until it is closed, as it would be cut
+/// off. The window does not move under the finger.
+fn keyboard_gives_way_to_a_menu_that_does_not_fit_above_it() {
+    for fill in [false, true] {
+        for tells_cursor in [false, true] {
+            let case = format!("full screen mode: {fill}, tells its cursor: {tells_cursor}");
+            let (fixture, place) = window_to_tap(fill);
+            tap_at(&fixture, HIGH);
+            if tells_cursor {
+                fixture.move_cursor(HIGH);
+                fixture.enter_field(1, "normal");
+            } else {
+                enter_field_without_a_cursor(&fixture, 1, "normal");
+            }
+            fixture.wait(2 * A_WHILE);
+            assert!(fixture.shown(), "no keyboard, {case}");
+            assert_eq!(fixture.place(1), place, "moved for a field at the top, {case}");
+
+            tap_at(&fixture, HIGH);
+            open_popup_at(&fixture, 30.0, 640.0);
+            fixture.wait(A_WHILE);
+            assert!(!fixture.shown(), "the keyboard covers the menu, {case}");
+            assert_eq!(fixture.place(1), place, "moved with the menu, {case}");
+            fixture.close_popup(1);
+            fixture.change(1, |toplevel| toplevel.input_height = SIZE.1);
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "the keyboard does not come back, {case}");
+            assert_eq!(fixture.place(1), place, "after the menu, {case}");
+
+            // One with a text field of its own needs the keyboard, as far as it is in sight.
+            tap_at(&fixture, HIGH);
+            open_popup_at(&fixture, 30.0, 640.0);
+            fixture.move_cursor(600.0);
+            fixture.wait(A_WHILE);
+            assert!(fixture.shown(), "no keyboard for a text field in a popup, {case}");
+            assert_in_sight(&fixture, 600.0, &case);
         }
     }
 }
@@ -5631,6 +5763,7 @@ const TESTS: &[(&str, fn())] = &[
         "tapped_low_field_whose_cursor_comes_late_keeps_the_height",
         tapped_low_field_whose_cursor_comes_late_keeps_the_height,
     ),
+    ("tapped_low_field_that_is_told_late_is_in_sight", tapped_low_field_that_is_told_late_is_in_sight),
     ("tap_beside_a_text_field_does_not_stand_for_its_cursor", tap_beside_a_text_field_does_not_stand_for_its_cursor),
     ("cursor_at_the_place_of_last_time_counts", cursor_at_the_place_of_last_time_counts),
     (
@@ -5657,6 +5790,7 @@ const TESTS: &[(&str, fn())] = &[
     ("backspace_and_return", backspace_and_return),
     ("hide_and_back", hide_and_back),
     ("new_text_field_ends_hiding", new_text_field_ends_hiding),
+    ("menu_over_a_text_field_does_not_end_hiding", menu_over_a_text_field_does_not_end_hiding),
     ("tap_on_another_text_field_ends_hiding", tap_on_another_text_field_ends_hiding),
     (
         "tap_on_a_text_field_that_tells_its_cursor_twice_ends_hiding",
@@ -5712,6 +5846,10 @@ const TESTS: &[(&str, fn())] = &[
     ("keyboard_gives_way_to_a_menu", keyboard_gives_way_to_a_menu),
     ("popup_opened_by_keys_moves_above_the_keyboard", popup_opened_by_keys_moves_above_the_keyboard),
     ("popup_with_a_text_field_moves_above_the_keyboard", popup_with_a_text_field_moves_above_the_keyboard),
+    (
+        "keyboard_gives_way_to_a_menu_that_does_not_fit_above_it",
+        keyboard_gives_way_to_a_menu_that_does_not_fit_above_it,
+    ),
     (
         "popup_with_a_text_field_is_seen_with_a_keyboard_that_was_called_up",
         popup_with_a_text_field_is_seen_with_a_keyboard_that_was_called_up,
