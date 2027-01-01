@@ -203,10 +203,13 @@ on boards, with Slint 1.19.0, on Skia and on FemtoVG:
 ### Not verified
 
 Nothing was run on a board or a GPU for this list itself. The latest board checks `CLAUDE.md` and
-`docs/gpu-buffer-geometry.md` record are of cropped and turned buffers (reTerminal at `20782ec`,
-STM32MP257F-DK at `db18da8` and `a2a6a0b`), of exits and client starts (`4855dea`) and of 32-bit ARM
-(`88e9d8e`, a 32-bit process on the reTerminal's 64-bit kernel, not 32-bit hardware). None of them
-looked at the damage limit (`e811e32`) or the later fixes to drags and menus.
+`docs/gpu-buffer-geometry.md` record include those of cropped and turned buffers (reTerminal at
+`20782ec` and `b9ab86a`, STM32MP257F-DK at `db18da8`, `a2a6a0b` and `df479d4`), of exits and client
+starts (`4855dea`), of frame callbacks and presentation-time (Raspberry Pi 5, `145ff82`) and of
+32-bit ARM (the launcher at `88e9d8e` and the tests at `145ff82`, as 32-bit processes on the
+reTerminal's 64-bit kernel, not 32-bit hardware). Of these, only the 32-bit tests at `145ff82`
+covered the damage limit (`e811e32`) and the fixes to drags and menus made by then, through the
+protocol tests, with no screen or real input. The other checks named here were not about them.
 
 ### Decide: Slint's default features
 
@@ -342,6 +345,10 @@ It does not have these:
   made, as it does not remove a timer of its event loop (valgrind, commit `7464fd3`, which found no
   memory error).
 - After a drag that ends where no window is, the pointer can keep the shape it had until it moves.
+- GTK 3 can take half the size of the screen after a change of the scale down to 1, as it divides the
+  output's mode by the scale it had before (GTK 3.24.41, `145ff82`: 960x600 for 1920x1200 after 1.25
+  to 1). `0f21521`, which tells the logical size again after the mode, does that at fractional scales
+  only.
 - A compositor once stopped answering as a drag started. An agent's handoff note puts it down to
   waiting for pages of memory (`filemap_fault` in `/proc/<pid>/stack`) on a machine short of memory
   or with a slow disk, not to the drag. It was not reproduced.
@@ -352,12 +359,18 @@ It does not have these:
 - 32-bit targets: one connection may have 512 MiB of shared memory pools and all together 1 GiB, so
   two can take all of it and others that then ask are disconnected, while the compositor goes on. An
   application that raises `set_shm_memory_limit()` (512 MiB by default there) can still have Slint
-  panic for want of addresses. On i686, on a 64-bit kernel, only the unit and protocol tests of the
-  library were run, without a Slint renderer or a GPU driver; all 978 protocol tests passed with
-  the change of `2cf4cb8`. armv7 ran those and the launcher on linuxkms with dmabuf
-  clients on the reTerminal (2026-12-30, commit `88e9d8e`, Slint 1.19.0, Skia and FemtoVG, ten
-  entries in the list): a 32-bit process on a 64-bit kernel. No 32-bit hardware or kernel was tried,
-  nor, on either target, a driver with a buffer protocol of its own.
+  panic for want of addresses. On i686, on a 64-bit kernel, the unit and protocol tests of the
+  library ran without a Slint renderer or a GPU driver (all 978 protocol tests passed with the
+  change of `2cf4cb8`), and at `083333b` `rendered_frames`, `second_window` and the tests of both
+  examples passed with Mesa's llvmpipe. armv7 ran on the reTerminal, as a 32-bit process on a
+  64-bit kernel: the unit and protocol tests (at `145ff82`, see "CI and tests"), and the launcher on
+  linuxkms with dmabuf clients (2026-12-30, commit `88e9d8e`, Slint 1.19.0, Skia and FemtoVG, ten
+  entries in the list). At `083333b` the rendered tests and the tests of the examples also ran as
+  armv7 programs under qemu-user 8.2.2 with llvmpipe: all passed but
+  `tells_what_cannot_be_started` of `--bin minimal`, as qemu does not report a program that fails to
+  start (the launcher's unit tests need a `kill` program, from `procps` in a slim container). No
+  32-bit hardware or kernel was tried, nor, on either target, a driver with a buffer protocol of its
+  own.
 - A key can keep repeating if Shift or AltGr turns it into a dead key while it is held.
 - A key that is held can go up early: if Shift or AltGr changes after it was pressed, and then the
   release comes of a press that left nothing down (a character the clients' keymap lacks, or a key
@@ -428,19 +441,30 @@ It does not have these:
 - A protocol test can fail now and then, more likely on a loaded machine: run it again.
 - The unit tests of the library passed on the reTerminal (V3D 4.2, Mesa 25.0.7-2+rpt3, 64-bit
   release builds) with the change of `24408ee`, built on `d1893a1`: 409 without features and 424
-  with `bind-wayland-display`, none failed, one ignored in each. It fixed a crash with that feature
-  and four pixel tests that were too strict for that GPU. 32-bit ARM was not run again.
-- With llvmpipe on a CPU without SSSE3 six NV12 unit tests failed, among them
-  `random_gpu`: llvmpipe then cuts off each step of an interpolation instead of rounding it. The
-  tests now draw a point that tells the two apart, and allow colours to be 7.1 of 255 off where it
-  is cut off, and 3.8 as before everywhere else. Checked on x86-64 only, with
-  `GALLIUM_OVERRIDE_CPU_CAPS=sse2 LIBGL_ALWAYS_SOFTWARE=1 REQUIRE_GPU_PASS_TESTS=1 cargo test --lib`
-  (Mesa 25.2.8): the six failed before and nothing fails now, with and without
-  `bind-wayland-display`. It was not run on ARM, where five NV12 pixel tests failed with software
-  rendering on 32 bits (`88e9d8e`), most likely for this reason.
-- On Debian trixie, `scripts/test-real-dmabufs.sh` should report an error (not run there): Mesa
-  25.0.7 drawing in software does not say which dmabuf formats are external only, so since
-  `ab4c57e` two tests print `SKIPPED` for that part, and the script fails on a skip.
+  with `bind-wayland-display`, none failed, one ignored in each. At `145ff82` they passed there as
+  32-bit ARM programs (release builds, Debian trixie armhf with Mesa 25.0.7, a 64-bit kernel) on
+  V3D and with software rendering: 436 without the feature and 451 with it, one ignored. The five
+  NV12 pixel tests that failed with software rendering at `88e9d8e` are among them.
+- Protocol tests can fail on that board because of the tests themselves (`145ff82`, 32-bit release
+  builds, three full runs each with and without `bind-wayland-display`: two or three failures a
+  run). Not fixed:
+  - `hostile_fifo_limits_commits_that_wait_for_a_barrier` and `..._made_by_changing_the_mode` get
+    `ECONNRESET` instead of the protocol error, as libwayland-client 1.23 and later lose the error
+    they have just read. Debian trixie has 1.23, and 64-bit programs fail alike.
+  - `hostile_piles_offers_that_are_gone_do_not_count` fails every time it runs right after
+    `offers_that_are_kept`, whose client still holds thousands of pipes, and
+    `hostile_piles_selections_with_many_objects` failed in 2 of 6 runs for the same reason.
+    `eece262` has since changed how the latter measures time; it was not run on the board again.
+  - `late_faults_many_subsurfaces_destroyed` allows a fixed 100 ms, which a loaded board does not
+    keep (3 of 3 full runs without the feature, none with it).
+  - The unit test `a_file_that_is_cut_short_ends_its_client` failed once at `b9ab86a`, most likely
+    as the fifo tests do; not reproduced.
+- AddressSanitizer found no memory error at `1c8de48` on Mesa's llvmpipe: the unit tests with and
+  without `bind-wayland-display`, `rendered_frames`, `second_window`, the tests with real dmabufs
+  and ten minutes of `random_gpu` (seeds 130000000 to 130002678). With leak detection on, four unit
+  tests failed (five with the feature), mostly over what their fixtures leak as they do not take the
+  compositor down as `Drop for Inner` does; the rest is kept by wayland-client, wayland-backend and
+  fontconfig. No real driver took part, and it does not find reads of uninitialised memory.
 - The end of `cursor_follows_the_client` (`examples/minimal/tests/client_cursor.rs`) waits only
   100 ms before it checks that the cursor did not change. *Holds up: no* (on a stalled machine it
   can pass wrongly, but it does not fail wrongly).
