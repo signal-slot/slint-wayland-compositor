@@ -630,7 +630,8 @@ HEVC decoder gives a format that is not taken (see below).
   - Characters that need more than Shift and AltGr, as on the fifth and higher levels of Neo,
     `de(e1)` or `ca(multix)`, are dropped unless a dead key composes them.
   - Space is passed on with the Shift and AltGr that are held: where the clients' layout has another
-    character there, like a no-break space, they get that.
+    character there, like a no-break space, they get that. Only where a layout has Space on nothing
+    but Shift, as Khmer does, is Shift added.
   - If a character is on two keys, a shortcut with it may arrive as the other key.
   - With Slint's winit backend a dead key followed by space types a space. That backend does not
     report Caps Lock either, so it does not reach clients: a capital typed with it arrives with
