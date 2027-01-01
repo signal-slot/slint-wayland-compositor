@@ -3965,6 +3965,13 @@ const TESTS: &[(&str, fn())] = &[
     ("text_input_is_asked_while_the_ui_types", text_input_again::is_asked_while_the_ui_types),
     ("text_input_preedit_text_is_not_left_behind", text_input_again::preedit_text_is_not_left_behind),
     ("text_input_question_without_an_answer", text_input_again::question_without_an_answer),
+    ("text_input_field_of_a_press_is_asked_for", text_input_again::field_of_a_press_is_asked_for),
+    (
+        "text_input_field_of_a_press_is_not_asked_for_while_typing",
+        text_input_again::field_of_a_press_is_not_asked_for_while_typing,
+    ),
+    ("text_input_field_of_a_press_is_believed_of_others", text_input_again::field_of_a_press_is_believed_of_others),
+    ("text_input_field_of_a_press_with_an_input_method", text_input_again::field_of_a_press_with_an_input_method),
     ("text_input_is_not_asked_forever", text_input_again::is_not_asked_forever),
     ("text_input_old_follows_a_menu", text_input_old::follows_a_menu),
     ("text_input_old_surface_is_destroyed", text_input_old::surface_is_destroyed),
