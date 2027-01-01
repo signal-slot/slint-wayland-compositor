@@ -10,7 +10,10 @@
 //! not counted.
 //!
 //! [`tell_size()`] has to be called before every change of the output's mode or scale, as smithay
-//! then ends with `wl_output.done`, which has to come after what is told here.
+//! then ends with `wl_output.done`, which has to come after what is told here. At a fractional scale
+//! [`tell_size_again()`] has to follow the change: GTK 3.24 takes the mode divided by the whole
+//! number of `wl_output.scale` for the size of the output, also where it has an xdg-output, so the
+//! logical size has to come after the mode as well. At whole scales the two are the same.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -53,11 +56,36 @@ pub fn tell_size(output: &Output, width: i32, height: i32) {
     let mut outputs = xdg_outputs(output);
     outputs.size = Some((width, height));
     for object in outputs.objects.values().filter_map(|object| object.upgrade().ok()) {
-        object.logical_size(width, height);
-        // From version 3 on, `wl_output.done` takes the place of this.
-        if object.version() < 3 {
-            object.done();
+        send_size(&object, width, height);
+    }
+}
+
+/// Tells the logical size of [`tell_size()`] once more, after the change, and ends it with
+/// `wl_output.done` for the clients that have an xdg-output. See the comment of the module.
+pub fn tell_size_again(output: &Output) {
+    let outputs = xdg_outputs(output);
+    let Some((width, height)) = outputs.size else { return };
+    let mut clients: Vec<Client> = Vec::new();
+    for object in outputs.objects.values().filter_map(|object| object.upgrade().ok()) {
+        send_size(&object, width, height);
+        // Once for each client, however many it has.
+        let new = object.client().filter(|client| clients.iter().all(|other| other.id() != client.id()));
+        clients.extend(new);
+    }
+    for client in &clients {
+        for wl_output in output.client_outputs(client) {
+            if wl_output.version() >= wl_output::EVT_DONE_SINCE {
+                wl_output.done();
+            }
         }
+    }
+}
+
+fn send_size(object: &ZxdgOutputV1, width: i32, height: i32) {
+    object.logical_size(width, height);
+    // From version 3 on, `wl_output.done` takes the place of this.
+    if object.version() < 3 {
+        object.done();
     }
 }
 
@@ -167,8 +195,8 @@ mod tests {
     const GEOMETRY: u32 = 0;
     const DONE: u32 = 2;
 
-    /// A change of the output, and the logical size it leads to.
-    type Change = (fn(&mut Server), [i32; 2]);
+    /// A change of the output, the logical size it leads to and how often that is told.
+    type Change = (fn(&mut Server), [i32; 2], usize);
 
     /// The sender, the opcode and the arguments.
     type Message = (u32, u32, Vec<u32>);
@@ -340,6 +368,8 @@ mod tests {
             let messages = server.dispatch(&mut client);
             assert_eq!(size(&messages), (1920, 1080));
             server.state.set_output_size(800, 600);
+            // At a fractional scale the size is told twice.
+            server.state.set_output_scale(1.5);
             let messages = [messages, server.dispatch(&mut client)].concat();
             assert_eq!(size(&messages), (800, 600));
             assert!(!told(&messages).contains(&output_done()), "version {version}");
@@ -353,19 +383,22 @@ mod tests {
             let mut client = server.connect(4, version);
             client.get_xdg_output(XDG_OUTPUT);
             server.dispatch(&mut client);
-            let changes: [Change; 3] = [
-                (|server| server.state.set_output_size(1280, 800), [1280, 800]),
-                (|server| server.state.set_output_scale(1.5), [1280, 800]),
-                (|server| server.state.set_output_scale(1.0), [1280, 800]),
+            // And how often: at a fractional scale once more, after the mode.
+            let changes: [Change; 5] = [
+                (|server| server.state.set_output_size(1280, 800), [1280, 800], 1),
+                (|server| server.state.set_output_scale(1.5), [1280, 800], 2),
+                (|server| server.state.set_output_size(1000, 650), [1000, 650], 2),
+                (|server| server.state.set_output_size(1000, 650), [1000, 650], 0),
+                (|server| server.state.set_output_scale(1.0), [1000, 650], 1),
             ];
-            for (change, size) in changes {
+            for (change, size, times) in changes {
                 change(&mut server);
                 let mut expected = vec![event(SIZE, &size)];
                 if version < 3 {
                     expected.push(event(XDG_DONE, &[]));
                 }
                 expected.push(output_done());
-                assert_eq!(told(&server.dispatch(&mut client)), expected, "version {version}");
+                assert_eq!(told(&server.dispatch(&mut client)), vec![expected; times].concat(), "version {version}");
             }
         }
     }
@@ -608,6 +641,18 @@ mod tests {
         server.state.set_output_size(800, 600);
         assert_eq!(size(&server.dispatch(&mut client)), (800, 600));
         assert_eq!(client.error(), None);
+    }
+
+    #[test]
+    fn a_client_without_an_xdg_output_is_sent_done_once() {
+        let mut server = Server::new();
+        let mut with = server.connect(4, 3);
+        let mut without = server.connect(4, 3);
+        with.get_xdg_output(XDG_OUTPUT);
+        server.dispatch(&mut with);
+        server.state.set_output_scale(1.5);
+        assert_eq!(told(&server.dispatch(&mut with)).iter().filter(|message| **message == output_done()).count(), 2);
+        assert_eq!(told(&server.dispatch(&mut without)), [output_done()]);
     }
 
     /// As when a window moves to a screen with twice the pixels per length.
