@@ -2603,6 +2603,64 @@ fn picture_of_a_drag() {
     assert_eq!(drawn(&fixture, 2), Some((313.0, 215.0, 24.0, 16.0)));
 }
 
+/// At a fractional scale the pictures of the cursor and of a drag are drawn on whole physical
+/// pixels, or they would be smoothed: wherever the pointer is, and also where the item begins between
+/// two pixels. Halves go up, the same way for every position.
+fn pictures_on_whole_pixels() {
+    const SCALE: f32 = 1.5;
+    // The physical pixel at which a picture begins.
+    let pixel = |fixture: &Fixture| {
+        let (x, y, ..) = drawn(fixture, 2).expect("drawn");
+        let pixel = (x * SCALE, y * SCALE);
+        assert!((pixel.0 - pixel.0.round()).abs() < 0.01 && (pixel.1 - pixel.1.round()).abs() < 0.01, "{pixel:?}");
+        (pixel.0.round() as i32, pixel.1.round() as i32)
+    };
+    let fixture = Fixture::new(vec![toplevel(1)]);
+    fixture.send(WindowEvent::ScaleFactorChanged { scale_factor: SCALE });
+    let global = fixture.ui.global::<WaylandCompositor>();
+    global.set_cursor_image(picture(2));
+    global.set_cursor_width(48.0);
+    global.set_cursor_height(48.0);
+    // Four and a half and seven and a half physical pixels.
+    global.set_cursor_hotspot_x(3.0);
+    global.set_cursor_hotspot_y(5.0);
+    global.set_cursor_name("".into());
+    // The item at a whole pixel, and between two.
+    for desk in [0.0, 1.0] {
+        fixture.ui.set_desk_x(desk);
+        fixture.ui.set_desk_y(desk);
+        for step in 0..12 {
+            // Where a mouse can be: on a physical pixel.
+            let (x, y) = (200 + step, 130 + 7 * step);
+            let position = LogicalPosition::new(x as f32 / SCALE, y as f32 / SCALE);
+            fixture.send(WindowEvent::PointerMoved { position });
+            assert_eq!(pixel(&fixture), (x - 4, y - 7), "cursor at {x}, {y} with the desk at {desk}");
+        }
+    }
+
+    // A whole logical position that is odd lies between two physical pixels, as a finger or a turned
+    // screen can report it.
+    fixture.send(WindowEvent::PointerMoved { position: LogicalPosition::new(201.0, 131.0) });
+    global.set_cursor_hotspot_x(0.0);
+    global.set_cursor_hotspot_y(0.0);
+    assert_eq!(pixel(&fixture), (302, 197));
+
+    // Nothing else is to be told by this width.
+    global.set_cursor_name("text".into());
+    global.set_drag_icon(picture(2));
+    global.set_drag_icon_width(48.0);
+    global.set_drag_icon_height(48.0);
+    global.set_drag_icon_offset_x(-3.0);
+    global.set_drag_icon_offset_y(-5.0);
+    global.set_drag_active(true);
+    for step in 0..12 {
+        let (x, y) = (600 + step, 300 + 7 * step);
+        global.set_drag_x(x as f32 / SCALE);
+        global.set_drag_y(y as f32 / SCALE);
+        assert_eq!(pixel(&fixture), (x - 4, y - 7), "drag icon at {x}, {y}");
+    }
+}
+
 /// Whatever edge or corner is dragged, the opposite one stays, also with the second size.
 fn resizing_by_each_edge() {
     // The edges, and how much of what the window grows by goes to the left and to the top.
@@ -2862,6 +2920,7 @@ const TESTS: &[(&str, fn())] = &[
     ("views_are_drawn_where_the_model_says", views_are_drawn_where_the_model_says),
     ("names_and_picture_of_the_cursor", names_and_picture_of_the_cursor),
     ("picture_of_a_drag", picture_of_a_drag),
+    ("pictures_on_whole_pixels", pictures_on_whole_pixels),
     ("resizing_by_each_edge", resizing_by_each_edge),
     ("position_from_top_and_lowest_stacking", position_from_top_and_lowest_stacking),
     ("keyboard_as_the_ui_sees_it", keyboard_as_the_ui_sees_it),
