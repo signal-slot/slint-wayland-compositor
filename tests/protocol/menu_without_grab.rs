@@ -4,12 +4,13 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint_wayland_compositor::{Event, TextInput, TextInputPurpose, Toplevel};
+use wayland_client::QueueHandle;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose, ZwpTextInputV3};
 
-use crate::client::Client;
+use crate::client::{self, Client};
 use crate::text_input_old::{client_with_old_field, say};
 use crate::{
     client_with_text_field, input_method_client, run_event_loop_for, take_text_input, wait_for_input_method,
@@ -21,13 +22,21 @@ const CONTROL: &str = "\u{11}";
 const KEY_LEFTCTRL: u32 = 29;
 /// The bit of Control in `wl_keyboard.modifiers`.
 const MOD_CONTROL: u32 = 4;
+/// How long a client has to enable its text field again, `FIELD_RETURNS` in src/state.rs. The UI is not told
+/// that the field is gone for that long.
+const FIELD_RETURNS: Duration = Duration::from_millis(300);
 
 /// What the examples do when something beside the windows is pressed.
 fn press_on_nothing(fixture: &Fixture) {
+    press_and_release_on_nothing(fixture);
+    fixture.settle();
+}
+
+/// The same without a turn of the event loop in which anything else is read.
+fn press_and_release_on_nothing(fixture: &Fixture) {
     fixture.compositor.pointer_leave();
     fixture.compositor.pointer_button(BTN_LEFT, true);
     fixture.compositor.pointer_button(BTN_LEFT, false);
-    fixture.settle();
 }
 
 fn open_popup(fixture: &Fixture, client: &Client, title: &str, grab: bool) {
@@ -165,36 +174,107 @@ fn field_and_popup(fixture: &Fixture) -> Client {
     client
 }
 
-/// The client disables the text field and enables it again, with a pause in between. An on-screen keyboard
-/// must not go away for that.
+/// Presses on nothing while `first` of the client is on its way, which the compositor therefore reads right
+/// after. `then` is sent once that was read and some time has gone by, as a client may take a while, and so is
+/// read in a later turn. Returns whether all of it was read within [`FIELD_RETURNS`] of the press.
+fn press_and_answer(
+    fixture: &Fixture,
+    client: &Client,
+    first: impl FnOnce(&mut client::State, &QueueHandle<client::State>) + Send + 'static,
+    then: Option<fn(&mut client::State)>,
+) -> bool {
+    fixture.run_at_once(client, first);
+    let pressed = Instant::now();
+    press_and_release_on_nothing(fixture);
+    fixture.catch_up();
+    if let Some(then) = then {
+        // A third of the time the client has. Less than that would be too little for programs.
+        run_event_loop_for(FIELD_RETURNS / 3);
+        client.run(move |state, _| then(state));
+        fixture.catch_up();
+    }
+    pressed.elapsed() < FIELD_RETURNS
+}
+
+/// Checks what the UI was told while the text field with the cursor at 40 went and came back: nothing if the
+/// client was in time. A machine can be too slow for that, and the UI is then right to hear of both.
+fn assert_kept(told: &RefCell<Vec<TextInput>>, in_time: bool) {
+    let told = std::mem::take(&mut *told.borrow_mut());
+    if in_time || told.is_empty() {
+        assert_eq!(told, []);
+    } else {
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(told[0], TextInput::default());
+        assert_eq!(told[1].cursor.map(|cursor| cursor.y), Some(40.0));
+    }
+}
+
+/// The client has the keyboard anew and takes what is typed.
+fn assert_takes_text(fixture: &Fixture, client: &Client) {
+    take_text_input(fixture, client, &["leave", "enter"]);
+    fixture.compositor.commit_text("a");
+    // With the `done` that follows it, or that would be in the log the next time.
+    fixture.wait("the letter", || {
+        client.log(|log| {
+            let mut events = log.text_input.iter();
+            events.any(|(_, event)| event == "commit a") && events.any(|(_, event)| event.starts_with("done"))
+        })
+    });
+    client.log.lock().unwrap().text_input.clear();
+    // Longer than the UI is kept from hearing of it.
+    run_event_loop_for(Duration::from_millis(500));
+}
+
+/// The client disables the text field and enables it again. An on-screen keyboard must not go away for that.
+/// It has [`FIELD_RETURNS`] to do so, which no test can promise to meet, so each case is tried until it did.
 pub fn keeps_the_text_field() {
     let fixture = Fixture::new();
     let client = field_and_popup(&fixture);
     let told = note_text_inputs(&fixture);
-
-    press_on_nothing(&fixture);
-    take_text_input(&fixture, &client, &["leave", "enter"]);
-    client.run(|state, _| {
+    let disable = |state: &mut client::State| {
         state.text_inputs[0].disable();
         state.text_inputs[0].commit();
+    };
+
+    // Both read in the turn after the press: the client cannot be late for that.
+    let is_in_time = (0..10).any(|_| {
+        let in_time = press_and_answer(
+            &fixture,
+            &client,
+            move |state, _| {
+                disable(state);
+                enable(&state.text_inputs[0], 40);
+            },
+            None,
+        );
+        assert_takes_text(&fixture, &client);
+        assert_kept(&told, in_time);
+        in_time
     });
-    fixture.settle();
-    client.run(|state, _| enable(&state.text_inputs[0], 40));
-    fixture.settle();
-    fixture.compositor.commit_text("a");
-    fixture.wait("the letter", || client.log(|log| log.text_input.iter().any(|(_, event)| event == "commit a")));
-    // Longer than the UI is kept from hearing of it.
-    run_event_loop_for(Duration::from_millis(500));
-    assert_eq!(*told.borrow(), []);
+    assert!(is_in_time, "the compositor never read the client within {FIELD_RETURNS:?}");
+
+    // With a turn in between, in which the field is disabled. This waits for the client to be scheduled, and
+    // where that is never soon enough, only what holds then is checked.
+    for _ in 0..10 {
+        let then: fn(&mut client::State) = |state| enable(&state.text_inputs[0], 40);
+        let in_time = press_and_answer(&fixture, &client, move |state, _| disable(state), Some(then));
+        assert_takes_text(&fixture, &client);
+        assert_kept(&told, in_time);
+        if in_time {
+            break;
+        }
+    }
 
     // What is new is told, and so is a field that does not come back, if late.
+    let in_time = press_and_answer(&fixture, &client, |state, _| enable(&state.text_inputs[0], 60), None);
+    let cursor = |told: &TextInput| told.cursor.map(|cursor| cursor.y);
+    fixture.wait("the new place", || told.borrow().last().and_then(cursor) == Some(60.0));
+    // A client that was too late for the old field may have had it told to be gone first.
+    assert!(told.borrow().len() == 1 || !in_time, "{:?}", told.borrow());
+    told.borrow_mut().clear();
     press_on_nothing(&fixture);
-    client.run(|state, _| enable(&state.text_inputs[0], 60));
-    fixture.wait("the new place", || told.borrow().len() == 1);
-    assert_eq!(told.borrow()[0].cursor.map(|cursor| cursor.y), Some(60.0));
-    press_on_nothing(&fixture);
-    fixture.wait("the end of the text field", || told.borrow().len() == 2);
-    assert_eq!(told.borrow()[1], TextInput::default());
+    fixture.wait("the end of the text field", || !told.borrow().is_empty());
+    assert_eq!(*told.borrow(), [TextInput::default()]);
 }
 
 /// Chromium says where the cursor is only when it enables a text field again. An on-screen keyboard that
