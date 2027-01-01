@@ -1,7 +1,7 @@
 //! Clients that have the compositor copy a lot with small requests, keep objects whose surface is
 //! gone, or leave a lot behind when they go. The limits are in `src/limits.rs`.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
@@ -273,28 +273,52 @@ pub fn offers_that_are_gone_do_not_count() {
     scene.expect_not_disturbed();
 }
 
-/// How long it takes at best to handle this in one go.
+/// The processor time the thread that calls this has used, which leaves out the time in which other
+/// processes had the processor.
+fn thread_time() -> Duration {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the pointer is to a timespec that lives for the call.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) }, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// How much processor time it takes at best to handle this in one go.
 fn time_at_once(scene: &Scene, what: fn(&mut State, &QueueHandle<State>)) -> Duration {
     let time = || {
+        static LAST: AtomicUsize = AtomicUsize::new(0);
+        let title = format!("done {}", LAST.fetch_add(1, Ordering::Relaxed));
+        let sent = title.clone();
         scene.fixture.settle();
-        scene.fixture.run_at_once(&scene.hostile, what);
-        let start = Instant::now();
-        run_event_loop_for(Duration::ZERO);
-        start.elapsed()
+        scene.fixture.run_at_once(&scene.hostile, move |state, qh| {
+            what(state, qh);
+            state.set_title(&sent);
+        });
+        let start = thread_time();
+        // The event loop may not have noticed the requests yet. The title is the last of them.
+        scene.fixture.wait("the requests to be handled", || scene.fixture.toplevel(&title).is_some());
+        thread_time() - start
     };
-    (0..3).map(|_| time()).min().unwrap()
+    let best = (0..3).map(|_| time()).min().unwrap();
+    // The scene knows the window by this.
+    scene.hostile.run(|state, _| state.set_title("hostile"));
+    scene.fixture.wait_for_toplevel("hostile", |_| true);
+    best
 }
 
 /// A client that sets a selection is offered it. That must not take a search of all it has.
 pub fn selections_with_many_objects() {
     const REGIONS: usize = 100_000;
+    /// How many are made within one limit.
+    const PART: usize = 10_000;
     let scene = Scene::new();
     give_keyboard(&scene);
     let select = |state: &mut State, qh: &QueueHandle<State>| (0..300).for_each(|_| state.copy(qh, "copied"));
     let with_few = time_at_once(&scene, select);
-    scene.send(|state, qh, connection| {
-        repeat(connection, REGIONS, || drop(state.compositor().create_region(qh, ())));
-    });
+    for _ in 0..REGIONS / PART {
+        scene.send(|state, qh, connection| {
+            repeat(connection, PART, || drop(state.compositor().create_region(qh, ())));
+        });
+    }
     let with_many = time_at_once(&scene, select);
     scene.expect_not_disturbed();
     assert!(with_many < 5 * with_few + Duration::from_millis(30), "{with_many:?}, {with_few:?} with few objects");
