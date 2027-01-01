@@ -4,12 +4,13 @@
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
-use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::protocol::{wl_shm::Format, wl_shm_pool::WlShmPool};
 use wayland_client::QueueHandle;
 
 use super::client::State;
 use super::hostile_limits::wait_until_handled;
 use super::hostile_requests::Scene;
+use super::BLUE;
 
 const MIB: i32 = 1 << 20;
 
@@ -105,4 +106,56 @@ pub fn pools_of_large_windows() {
         }
     });
     scene.expect_not_disturbed();
+}
+
+/// What a client is ended for is not mapped, so it does not count towards what all clients have.
+pub fn refused_pools_leave_room() {
+    const SIZE: i32 = 400 * MIB;
+    let read_only = |state: &State, qh: &QueueHandle<State>| {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        state.shm().create_pool(file.as_fd(), SIZE, qh, ());
+    };
+    // The pool goes with its client, and so does the buffer that is refused.
+    let bad_buffer = |state: &State, qh: &QueueHandle<State>| {
+        sparse_pool(state, qh, SIZE).create_buffer(0, 100, 100, 1, Format::Argb8888, qh, ());
+    };
+    for request in [read_only as fn(&State, &QueueHandle<State>), bad_buffer] {
+        let scene = Scene::new();
+        // Together they would take more than there is for all clients.
+        for title in ["one", "two", "three"] {
+            let (client, _) = scene.fixture.client_with_window(title, 50, 50, BLUE);
+            client.run(move |state, qh| request(state, qh));
+            scene.fixture.wait("the client to be ended", || scene.fixture.toplevel(title).is_none());
+        }
+        scene.send(|state, qh, _| drop(sparse_pool(state, qh, SIZE)));
+        scene.expect_not_disturbed();
+    }
+}
+
+/// Only what a pool grows by counts, as clients can make one larger for every image they load.
+pub fn pool_that_grows_counts_once() {
+    let scene = Scene::new();
+    scene.send(|state, qh, _| {
+        let pool = sparse_pool(state, qh, 300 * MIB);
+        (1..=20).for_each(|step| pool.resize((300 + step) * MIB));
+    });
+    scene.expect_not_disturbed();
+}
+
+/// Pools whose buffers are gone do not count, nor do those that smithay is still about to unmap.
+pub fn pools_that_were_just_destroyed_leave_room() {
+    for with_buffer in [true, false] {
+        let scene = Scene::new();
+        // All at once, so that the thread that unmaps them is behind.
+        scene.send(move |state, qh, _| {
+            for _ in 0..20 {
+                let pool = sparse_pool(state, qh, 200 * MIB);
+                if with_buffer {
+                    state.small_buffer(qh, &pool).destroy();
+                }
+                pool.destroy();
+            }
+        });
+        scene.expect_not_disturbed();
+    }
 }

@@ -472,6 +472,47 @@ pub fn subsurface_moves_with_the_commit_that_waits() {
     }
 }
 
+/// The commit that waits has a subsurface somewhere that got another parent since.
+pub fn subsurface_with_a_new_parent_stays_when_the_old_one_commits() {
+    let (fixture, client, _) = window();
+    let (outer, _) = add_subsurface(&fixture, &client, true);
+    let parent = outer.surface.clone();
+    let (inner, role) = make(&fixture, &client, move |state, qh| {
+        let (surface, role) = state.subsurface_in(qh, &parent, (1, 1));
+        role.set_desync();
+        attach(state, qh, &surface, 5);
+        surface.commit();
+        parent.commit();
+        (surface, role)
+    });
+    fixture.wait_for_toplevel("one", |t| t.views.len() == 3);
+    let moved = inner.clone();
+    fixture.run_at_once(&client, move |state, qh| {
+        outer.draw(state, qh, 21);
+        role.set_position(2, 2);
+        outer.draw(state, qh, 22);
+        role.destroy();
+        let role = state.make_subsurface(qh, &inner, state.surface());
+        role.set_position(50, 60);
+        role.set_desync();
+        inner.commit();
+        state.commit();
+    });
+    let toplevel = fixture.wait_for_toplevel("one", |t| t.views.iter().any(|view| view.width == 22.0));
+    let place = |toplevel: &Toplevel, width| {
+        let view = toplevel.views.iter().find(|view| view.width == width).expect("the subsurface that was moved");
+        (view.x, view.y)
+    };
+    assert_eq!(place(&toplevel, 5.0), (50.0, 60.0));
+    // Its own commit has smithay look where it is.
+    client.run(move |state, qh| {
+        attach(state, qh, &moved, 6);
+        moved.commit();
+    });
+    let toplevel = fixture.wait_for_toplevel("one", |t| t.views.iter().any(|view| view.width == 6.0));
+    assert_eq!(place(&toplevel, 6.0), (50.0, 60.0));
+}
+
 /// So does which of them is above the other.
 pub fn subsurfaces_are_restacked_with_the_commit_that_waits() {
     for desync in [true, false] {
@@ -775,6 +816,95 @@ pub fn hostile_limits_rectangles_of_commits_that_wait() {
     let scene = Scene::new();
     // Not many more, or there are too many copies of the regions, which ends the client as well.
     scene.send_too_much_unread(move |state, qh, _| commit_trees(state, qh, SUBSURFACES, RECTANGLES, 2 * most));
+    scene.expect_no_memory("wl_surface");
+}
+
+/// What waited does not count anymore, or a video player would be ended after some minutes.
+pub fn commits_that_have_waited_do_not_count() {
+    for (subsurfaces, rectangles) in [(1000, 0), (16, 1024)] {
+        let commits = MAX_QUEUED_SURFACES / 1024 - 2;
+        let scene = Scene::new();
+        let queue = make(&scene.fixture, &scene.hostile, move |state, qh| {
+            let region = state.compositor().create_region(qh, ());
+            (0..rectangles).for_each(|y| region.add(0, 2 * y, 1, 1));
+            for _ in 0..subsurfaces {
+                let (surface, _) = state.empty_subsurface(qh);
+                surface.set_input_region((rectangles > 0).then_some(&region));
+                surface.commit();
+            }
+            Queue::new(state, qh, state.surface())
+        });
+        for width in 101..105 {
+            let queue = queue.clone();
+            scene.send(move |state, qh, _| {
+                (0..commits).for_each(|_| queue.commit());
+                queue.draw(state, qh, width);
+            });
+            scene.fixture.wait_for_toplevel("hostile", |t| t.width as i32 == width);
+        }
+        scene.expect_not_disturbed();
+    }
+}
+
+/// The same if each is the last one of its surface, which nothing replaces.
+pub fn last_commits_of_surfaces_do_not_count() {
+    const SURFACES: usize = 200;
+    let scene = Scene::new();
+    for _ in 0..=MAX_QUEUED_COMMITS / SURFACES {
+        scene.fixture.settle();
+        let before = scene.hostile.log(|log| log.frames);
+        scene.send(|state, qh, connection| {
+            for _ in 0..SURFACES {
+                let (surface, role) = state.subsurface_in(qh, state.surface(), (0, 0));
+                role.set_desync();
+                let queue = Queue::new(state, qh, &surface);
+                queue.commit();
+                surface.frame(qh, ());
+                queue.commit();
+                flush(connection);
+            }
+        });
+        let all = before + SURFACES as u32;
+        scene.fixture.wait("the last commits to be applied", || scene.hostile.log(|log| log.frames >= all));
+    }
+    scene.expect_not_disturbed();
+}
+
+/// Nor does a commit that has nothing to wait for, whatever it takes along.
+pub fn commit_without_a_barrier_does_not_count() {
+    let scene = Scene::new();
+    scene.send(|state, qh, connection| {
+        let region = state.compositor().create_region(qh, ());
+        for y in 0..4096 {
+            region.add(0, 2 * y, 1, 1);
+            flush(connection);
+        }
+        for _ in 0..=MAX_QUEUED_RECTANGLES / 4096 {
+            let (surface, _) = state.empty_subsurface(qh);
+            surface.set_input_region(Some(&region));
+            surface.commit();
+        }
+        state.commit();
+    });
+    scene.expect_not_disturbed();
+}
+
+/// Those in the regions of the surfaces that commit count, not only those of their subsurfaces. No
+/// surface alone goes beyond a limit here.
+pub fn hostile_limits_rectangles_of_many_surfaces() {
+    const RECTANGLES: i32 = 4096;
+    let scene = Scene::new();
+    scene.send_too_much(|state, qh, connection| {
+        let region = state.compositor().create_region(qh, ());
+        for y in 0..RECTANGLES {
+            region.add(0, 2 * y, 1, 1);
+            flush(connection);
+        }
+        let queues = [(); 8].map(|()| Queue::new(state, qh, &state.compositor().create_surface(qh, ())));
+        queues.iter().for_each(|queue| queue.surface.set_input_region(Some(&region)));
+        // Five times the limit, as barriers are cleared meanwhile.
+        (0..40).for_each(|_| queues.iter().for_each(Queue::commit));
+    });
     scene.expect_no_memory("wl_surface");
 }
 

@@ -60,7 +60,7 @@ fn ask_for_drag(fixture: &Fixture, client: &Client, serial: u32) -> WlSurface {
 /// A drag that is ignored leaves the surface of its icon without a role, so that it can be given
 /// another one. For a surface that is an icon, this is a protocol error.
 fn expect_no_role(fixture: &Fixture, client: &Client, icon: WlSurface) {
-    client.run(move |state, qh| state.make_subsurface(qh, &icon, state.surface()));
+    client.run(move |state, qh| drop(state.make_subsurface(qh, &icon, state.surface())));
     fixture.settle();
     assert!(client.is_connected());
 }

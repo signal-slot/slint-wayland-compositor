@@ -134,6 +134,25 @@ pub fn gets_the_position_before_a_press_and_a_key() {
     });
 }
 
+/// What replaces nothing has to fit in after all that the pointer did, or the client is ended.
+pub fn has_room_for_what_is_typed_after_the_pointer_moved() {
+    // More than fits into a socket in which the pointer was let take most of the room, with what the
+    // backend keeps beyond that, and less than fits where it was held back in time.
+    const KEYS: usize = 150;
+    let fixture = Fixture::new();
+    let compositor = &fixture.compositor;
+    let (client, toplevel) = client_in_use(&fixture);
+    let busy = fixture.keep_busy(&client);
+    many_times(|step| compositor.pointer_motion(toplevel.id, 10.0 + step, 20.0));
+    for _ in 0..KEYS {
+        compositor.key("a", true);
+        compositor.key("a", false);
+    }
+    drop(busy);
+    fixture.wait("the keys", || client.log(|log| log.keys.len() >= 2 * KEYS));
+    assert!(client.is_connected());
+}
+
 /// Scrolling with Ctrl is zooming in many programs.
 pub fn gets_what_was_scrolled_with_a_modifier_before_it_is_released() {
     let fixture = Fixture::new();
