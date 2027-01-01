@@ -186,10 +186,12 @@ struct World {
     leaving: Option<u64>,
     /// How often the pointer was told to have left.
     left: usize,
-    /// The item with the pointer was made anew, and no item has told of the pointer since. A fault of the
-    /// item: if the pointer then goes to where no item is, or the finger is lifted, nobody tells that it
-    /// left. So that is not asked for, until an item tells of the pointer again.
-    unwatched: bool,
+    /// The item with the pointer went while its toplevel stayed, and nothing was told of the pointer since:
+    /// it waits for the end of a press, of a drag or of a press that is held back. A fault of the item is
+    /// left out for that long: the press or what is dragged stays with that window, and if the pointer then
+    /// goes to where no item is, or the finger is lifted there, no item hears of it and nobody tells that
+    /// it left.
+    remade: bool,
 }
 
 /// The input area is the window with its popups.
@@ -260,7 +262,7 @@ impl World {
             pointer: None,
             leaving: None,
             left: 0,
-            unwatched: false,
+            remade: false,
             on: None,
             pressed: 0,
             grip: Default::default(),
@@ -396,22 +398,6 @@ impl World {
             }
             MoveRow(from, to) if from.max(to) < count => {
                 let id = fixture.toplevels.row_data(from).unwrap().id;
-                // Left out for faults of the item. Nobody releases the keys that are down when the item with
-                // the keyboard is made anew, unless the new one takes the keyboard.
-                if self.focus == id && !self.keys_down.is_empty() && !fixture.ui.get_focus_on_create() {
-                    return false;
-                }
-                // And while a button is adrift: if the item with the pointer is made anew, the button stays
-                // down when the pointer goes to where no item is. That of a window that is moved or resized
-                // takes its corner, or that of the UI, for the place that was pressed, so the window jumps,
-                // also while a press is held back for a second finger, and once a button is adrift that went
-                // down in another window, which Slint follows the pointer for until then.
-                let grips = self.rows()[from].moving || self.rows()[from].resizing;
-                let adrift = self.adrift && !self.down.is_empty();
-                let elsewhere = self.followed && self.last_press != id;
-                if (self.on == Some(id) || grips) && adrift || grips && (self.held || elsewhere) {
-                    return false;
-                }
                 self.count_row(1, id);
                 let toplevel = self.fixture.toplevels.remove(from);
                 self.fixture.toplevels.insert(to, toplevel);
@@ -419,11 +405,7 @@ impl World {
                 if !self.down.is_empty() {
                     self.renewed.insert(id);
                 }
-                // The new item has the keyboard once it asks for it.
-                if self.focus == id {
-                    self.focus = 0;
-                }
-                self.unwatched |= self.on == Some(id);
+                self.remade |= self.on == Some(id);
             }
             FocusOnCreate => fixture.ui.set_focus_on_create(true),
             StartMove | StartResize(_)
@@ -473,10 +455,8 @@ impl World {
     }
 
     /// A client can ask for something with the press: its window is there, if maybe with another item.
-    /// That is left out where such an item would have the window jump, see `MoveRow`.
     fn has_press(&self) -> bool {
-        let jumps = self.renewed.contains(&self.pressed) && (self.adrift || self.held || self.followed);
-        !jumps && (self.orphaned.is_empty() || self.followed || !self.gone.contains(&self.pressed))
+        self.orphaned.is_empty() || self.followed || !self.gone.contains(&self.pressed)
     }
 
     fn count_row(&self, kind: usize, id: i32) {
@@ -528,11 +508,11 @@ impl World {
                     (self.active, self.focus) = (id, id);
                 }
                 PointerMoved(id, x, y) => {
-                    (self.pointer, self.on, self.unwatched) = (Some((id, x, y)), Some(id), false);
+                    (self.pointer, self.on, self.remade) = (Some((id, x, y)), Some(id), false);
                     self.leaving = None;
                 }
                 PointerLeft => {
-                    (self.pointer, self.on, self.unwatched) = (None, None, false);
+                    (self.pointer, self.on, self.remade) = (None, None, false);
                     self.leaving = None;
                     self.left += 1;
                 }
@@ -634,7 +614,7 @@ impl World {
             self.leaving = self.leaving.map(|left| left.saturating_sub(passed));
         }
         if matches!(op, TouchUp(_) | TouchCancel) && self.fingers.is_empty() && self.down.is_empty() {
-            self.leaving = self.pointer.filter(|_| !self.unwatched).map(|_| 500);
+            self.leaving = self.pointer.filter(|_| !self.remade).map(|_| 500);
         }
         // Slint follows a release and the wheel with a motion as well.
         if matches!(op, Move(..) | Release(_) | Wheel | TouchDown(..) | TouchMove(..) | TouchUp(_)) {
@@ -689,8 +669,15 @@ impl World {
         if self.on.as_ref().is_some_and(is_gone) && !held && !self.held && !drags {
             return wrong("the pointer is on a window that is gone");
         }
-        if let (RemoveLast | Remove(_), false, Some(on)) = (op, held, on) {
-            if !is_gone(&on) || drag && !adrift {
+        // An item that goes while its toplevel stays tells nothing either, and Slint tells no other item
+        // when the pointer goes on to where none is: the others do the same for it.
+        if self.remade && !held && !self.held && !drags && self.down.is_empty() {
+            return wrong("the pointer is on an item that is gone");
+        }
+        let remade = matches!(op, MoveRow(_, to) if Some(self.fixture.toplevels.row_data(to).unwrap().id) == on);
+        if let (RemoveLast | Remove(_) | MoveRow(..), false, Some(on)) = (op, held, on) {
+            let stays = if remade { !adrift && (drag || !down.is_empty()) } else { !is_gone(&on) || drag && !adrift };
+            if stays {
                 if told_buttons || told(&PointerLeft) {
                     return wrong("another window went");
                 }
@@ -711,11 +698,11 @@ impl World {
             }
         }
 
-        // A toplevel that only gets another item keeps the pointer and its press.
+        // A toplevel that only gets another item keeps the keyboard: the new item goes on with it.
         if let MoveRow(_, to) = op {
             let id = self.fixture.toplevels.row_data(to).unwrap().id;
             let takes = self.fixture.ui.get_focus_on_create();
-            if told_buttons || told(&PointerLeft) || told(&Activate(id)) != takes || told(&KeysReleased) && !takes {
+            if told(&Activate(id)) != takes || !takes && told(&KeysReleased) {
                 return wrong("a row moved");
             }
         }
@@ -805,7 +792,7 @@ impl World {
 
         match op {
             // Beside the windows, a mouse does not end the wait for another tap.
-            Move(..) if idle && self.pointer != hit && (hit.is_some() || self.leaving.is_none() && !self.unwatched) => {
+            Move(..) if idle && self.pointer != hit && (hit.is_some() || self.leaving.is_none() && !self.remade) => {
                 return wrong("not where the pointer is")
             }
             Wheel if idle && hit.is_some() != told(&PointerScrolled(3.0, 60.0)) => return wrong("the wheel"),
@@ -824,7 +811,7 @@ impl World {
                 && gripped.is_none()
                 && self.pointer.is_some()
                 && self.leaving.is_none()
-                && !self.unwatched =>
+                && !self.remade =>
             {
                 return wrong("the pointer is still there")
             }
