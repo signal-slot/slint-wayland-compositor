@@ -843,6 +843,44 @@ mod tests {
         start + Duration::from_secs(seconds)
     }
 
+    /// How long a busy machine gets to do what a test waits for. Shorter than every `sleep` of
+    /// the tests, so that none ends by itself and counts as ended by what is tested.
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    /// Whether the condition holds within `LIMIT`.
+    fn waited(mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + LIMIT;
+        while !condition() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    fn is_stopped(pid: u32) -> bool {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        stat.is_ok_and(|stat| stat.rsplit_once(") ").is_some_and(|(_, fields)| fields.starts_with('T')))
+    }
+
+    /// Whether the process, which `stop()` stopped, was sent neither SIGTERM nor SIGKILL since.
+    /// SIGKILL wakes it as that is sent. SIGTERM does not: it stays pending, and the process
+    /// stays stopped.
+    fn was_not_signalled(pid: u32) -> bool {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let pending =
+            status.lines().find_map(|line| u64::from_str_radix(line.strip_prefix("ShdPnd:")?.trim(), 16).ok());
+        let term = 1 << (rustix::process::Signal::TERM.as_raw() - 1);
+        is_stopped(pid) && pending.is_some_and(|pending| pending & term == 0)
+    }
+
+    /// Stops the process and waits for that: SIGTERM would still end it before.
+    fn stop(pid: u32) {
+        assert!(std::process::Command::new("kill").args(["-STOP", &pid.to_string()]).status().unwrap().success());
+        assert!(waited(|| is_stopped(pid)), "{pid} did not stop");
+    }
+
     /// A script that waits for the program, and one that starts it in the background and ends.
     #[test]
     fn finds_the_window_of_a_program_that_a_script_starts() {
@@ -868,10 +906,7 @@ mod tests {
                 std::fs::read_to_string(format!("/proc/{program}/comm")).is_ok_and(|name| name == "sleep\n")
                     && environment(program).is_some_and(|environment| !environment.is_empty())
             };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !executed() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            assert!(waited(executed), "{script}");
             let toplevels = VecModel::from(vec![window(1, program), window(2, std::process::id())]);
             let found = (process.windows(&toplevels), process.is_alive());
             // A window of its own counts, and then what it started does not.
@@ -882,11 +917,7 @@ mod tests {
             assert_eq!(found, (vec![1], true), "{script}");
             assert_eq!(own, if waits { vec![3] } else { vec![1] }, "{script}");
             // The program is no child of this one: somebody else reaps it, soon.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while process.is_alive() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(!process.is_alive(), "{script}");
+            assert!(waited(|| !process.is_alive()), "{script}");
             assert!(process.windows(&toplevels).is_empty(), "{script}");
         }
     }
@@ -1051,11 +1082,7 @@ mod tests {
         let successor_running = successor.is_running();
         child.kill().unwrap();
         // It is gone although nobody has waited for it yet, which is when its id is free again.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while process.is_running() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let ended = !process.is_running();
+        let ended = waited(|| !process.is_running());
         child.wait().unwrap();
         assert!(running && !successor_running && ended, "{running}, {successor_running}, {ended}");
         assert!(process.started_at > Some(0), "not a time: {:?}", process.started_at);
@@ -1081,16 +1108,9 @@ mod tests {
         all_of_a_script_is_ended_and_of_a_terminal_only_itself();
     }
 
-    /// Whether the child ends within the time.
-    fn ends(child: &mut std::process::Child, time: Duration) -> bool {
-        let deadline = Instant::now() + time;
-        while Instant::now() < deadline {
-            if child.try_wait().unwrap().is_some() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        false
+    /// Whether the child ends soon.
+    fn ends_soon(child: &mut std::process::Child) -> bool {
+        waited(|| child.try_wait().unwrap().is_some())
     }
 
     /// SIGTERM is enough for a program that runs, and one that is stopped is ended a second later. With an
@@ -1099,21 +1119,25 @@ mod tests {
         let start = || std::process::Command::new("sleep").arg("60").spawn().unwrap();
         let (mut running, mut stopped, mut other) = (start(), start(), start());
         let process = |child: &std::process::Child| Process::new(child.id(), 1);
-        std::process::Command::new("kill").args(["-STOP", &stopped.id().to_string()]).status().unwrap();
+        // `other` is stopped too, which shows without waiting that it was not signalled.
+        // A stopped one does not end by itself, should something fail.
+        let _leftovers = Leftovers(vec![process(&stopped), process(&other)]);
+        stop(stopped.id());
+        stop(other.id());
         let successor = Process { started_at: process(&other).started_at.map(|time| time - 1), ..process(&other) };
 
         for process in [process(&running), process(&stopped), successor] {
             process.end(false).unwrap();
         }
-        let by_sigterm = [ends(&mut running, Duration::from_secs(5)), ends(&mut stopped, Duration::from_millis(100))];
+        let by_sigterm = [ends_soon(&mut running), !is_stopped(stopped.id())];
         i_slint_backend_testing::mock_elapsed_time(Process::GRACE);
-        let by_sigkill = ends(&mut stopped, Duration::from_secs(5));
-        let other_ended = ends(&mut other, Duration::from_millis(100));
+        let by_sigkill = ends_soon(&mut stopped);
+        let other_signalled = !was_not_signalled(other.id());
         for child in [&mut running, &mut stopped, &mut other] {
             let _ = child.kill();
             child.wait().unwrap();
         }
-        assert_eq!((by_sigterm, by_sigkill, other_ended), ([true, false], true, false));
+        assert_eq!((by_sigterm, by_sigkill, other_signalled), ([true, false], true, false));
     }
 
     /// Kills what is left when a test is over, also when it failed.
@@ -1129,9 +1153,9 @@ mod tests {
 
     /// The processes that run `sleep` and have the mark of this start, once there are as many.
     fn sleepers(start: Process, count: usize) -> Vec<Process> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let found: Vec<Process> = std::fs::read_dir("/proc")
+        let mut found: Vec<Process> = Vec::new();
+        waited(|| {
+            found = std::fs::read_dir("/proc")
                 .unwrap()
                 .flatten()
                 .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
@@ -1141,21 +1165,15 @@ mod tests {
                 })
                 .map(|pid| Process::new(pid, start.start))
                 .collect();
-            if found.len() == count || Instant::now() >= deadline {
-                assert_eq!(found.len(), count, "start {}", start.start);
-                return found;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            found.len() == count
+        });
+        assert_eq!(found.len(), count, "start {}", start.start);
+        found
     }
 
     /// Whether the process ends soon. Somebody else may have to reap it, which does not count.
     fn is_gone(process: Process) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while process.is_running() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        !process.is_running()
+        waited(|| !process.is_running())
     }
 
     /// The window in question is that of a program that is stopped. A script that waits for it,
@@ -1175,7 +1193,7 @@ mod tests {
             let spawn = |mark: &str| std::process::Command::new("env").args([mark, "sh", "-c", script]).spawn();
             let mut shell = spawn(&mark(start)).unwrap();
             let process = Process::new(shell.id(), start);
-            let _leftovers = Leftovers(vec![process]);
+            let mut leftovers = Leftovers(vec![process]);
             let program = sleepers(process, count)[0];
             if ends {
                 shell.wait().unwrap();
@@ -1183,7 +1201,14 @@ mod tests {
             // Without a mark, and of another start.
             let mut unmarked = std::process::Command::new("sleep").arg("60").spawn().unwrap();
             let mut other = std::process::Command::new("env").args([&mark(start + 50), "sleep", "60"]).spawn().unwrap();
-            std::process::Command::new("kill").args(["-STOP", &program.pid.to_string()]).status().unwrap();
+            // It has its mark once `env` has executed `sleep`, which a stopped one might never do.
+            assert!(waited(|| Process::new(other.id(), start + 50).began(other.id())));
+            // A stopped one does not end by itself, should an assertion fail.
+            leftovers.0.extend([Process::new(unmarked.id(), start + 50), Process::new(other.id(), start + 50)]);
+            // Stopped, all of them show without waiting that they were not signalled.
+            for pid in [program.pid, unmarked.id(), other.id()] {
+                stop(pid);
+            }
 
             let (ui, toplevels) = launcher_with_toplevels();
             let window = |id, pid: u32| WaylandToplevel { id, pid: pid as i32, ..Default::default() };
@@ -1199,14 +1224,14 @@ mod tests {
             let names: Vec<_> = toplevels.iter().map(|toplevel| demos.name(&toplevel)).collect();
             // The window the user was asked about: that of the terminal, or of the program.
             demos.end(&toplevels.row_data(0).unwrap());
-            // Whoever is to answer SIGTERM has done so.
-            let by_sigterm = terminal || ends || is_gone(process) || name == "starts another";
+            // Whoever is to answer SIGTERM has done so. The script that starts another stays.
+            let by_sigterm = terminal || ends || name == "starts another" || is_gone(process);
             let later = (name == "starts another").then(|| sleepers(process, 2));
             i_slint_backend_testing::mock_elapsed_time(Process::GRACE);
 
             if terminal {
-                assert!(ends_within(&mut shell), "{name}: the terminal stays");
-                assert!(program.is_running(), "{name}: what was started in it went");
+                assert!(ends_soon(&mut shell), "{name}: the terminal stays");
+                assert!(was_not_signalled(program.pid), "{name}: what was started in it went");
                 // Without the terminal's window it counts as the demo's.
                 assert_eq!(names, [Some("Puzzle".into()), None, None], "{name}");
             } else {
@@ -1219,15 +1244,11 @@ mod tests {
                 assert!(!process.is_alive(), "{name}");
             }
             for child in [&mut unmarked, &mut other] {
-                assert_eq!(child.try_wait().unwrap(), None, "{name}: ended what is not of this start");
+                assert!(was_not_signalled(child.id()), "{name}: ended what is not of this start");
                 child.kill().unwrap();
                 child.wait().unwrap();
             }
         }
-    }
-
-    fn ends_within(child: &mut std::process::Child) -> bool {
-        ends(child, Duration::from_secs(5))
     }
 
     /// The process that was started has a window that puts it in question, and so has one it
@@ -1246,10 +1267,8 @@ mod tests {
             started.find(&last, &toplevels).map(|(title, _)| title)
         };
         // A shell tells the id of a child before that has its environment: look for it.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !process.began(from_it.id()) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // Neither has the mark before `env` has executed `sleep`.
+        assert!(waited(|| process.began(child.id()) && process.began(from_it.id())));
         let own = name(process, &[child.id()]);
         let inherited = name(process, &[from_it.id()]);
         let beside_own = name(process, &[child.id(), from_it.id()]);
@@ -1383,14 +1402,16 @@ mod tests {
             CatalogEntry { binary: "waits", title: "Waits", description: "", args: &["-c", "sleep 30 & wait"] };
         const ENDS: CatalogEntry =
             CatalogEntry { binary: "ends", title: "Ends", description: "", args: &["-c", "sleep 30 &"] };
-        for entry in [&WAITS, &ENDS] {
+        // Each with a start of its own: what an earlier test or entry has killed may not be gone
+        // yet, and must not be taken for the program of this one.
+        for (start, entry) in (300..).zip([&WAITS, &ENDS]) {
             let launching = Launching {
                 windows: Rc::new(Windows::new(compositor.clone())),
                 starting: Default::default(),
                 running: Default::default(),
                 started: Default::default(),
                 client_backend: "winit".into(),
-                starts: Default::default(),
+                starts: Cell::new(start),
             };
             let (ui, toplevels) = launcher_with_toplevels();
             let tap = || {
@@ -1407,15 +1428,14 @@ mod tests {
                     (name == "sleep\n" && script.began(pid)).then_some(pid)
                 })
             };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut found = find();
-            while found.is_none() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
+            let mut found = None;
+            waited(|| {
                 found = find();
-            }
+                found.is_some()
+            });
             let program = found.expect("the script has not started the program");
-            while entry.binary == ENDS.binary && script.is_running() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
+            if entry.binary == ENDS.binary {
+                assert!(waited(|| !script.is_running()), "the script has not ended");
             }
 
             launching.starting.look(&ui);
