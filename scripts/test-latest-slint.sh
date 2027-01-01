@@ -1,9 +1,11 @@
 #!/bin/sh
 # Builds the workspace and runs, against the newest published Slint, the protocol tests, the unit
-# tests of the library and the tests of examples/minimal and examples/launcher. None of them needs a
-# screen. Not run: the smoke test, the tests with --features bind-wayland-display, the unit tests of
-# the client examples/minimal/examples/nv12-window.rs, and the tests rendered_frames and
-# second_window, which render with OpenGL ES.
+# tests of the library, the tests of examples/minimal and examples/launcher, and the tests
+# rendered_frames and second_window. None of them needs a screen, but the last two render with
+# OpenGL ES on EGL (Mesa's software rasterizer will do). Where nothing can be drawn they print SKIPPED
+# and pass, unless REQUIRE_GPU_PASS_TESTS is set, which makes them fail, and with them the unit tests
+# that draw with OpenGL ES. Not run: the smoke test, the tests with --features bind-wayland-display and
+# the unit tests of the client examples/minimal/examples/nv12-window.rs.
 #
 # Only slint, slint-build and i-slint-backend-testing are updated. Slint's internal crates require
 # each other with exact versions, so cargo moves them along; everything else stays as locked unless
@@ -117,6 +119,9 @@ group "unit tests of the library" cargo test --locked --lib
 # Each of the examples has several test programs: run all of them, also after one failed.
 group "tests of minimal" cargo test --locked --no-fail-fast -p minimal
 group "tests of launcher" cargo test --locked --no-fail-fast -p launcher
+# These notice a change in Slint's rendering notifier, which Compositor::bind() depends on.
+group "rendered frames" cargo test --locked --test rendered_frames
+group "second window" cargo test --locked --test second_window
 
 echo
 [ -z "$failed" ] || fail "failed with the newest Slint: $failed"
