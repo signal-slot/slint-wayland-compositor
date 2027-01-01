@@ -64,7 +64,7 @@ void main() {
 
 /// `bounds` and `chroma_bounds` are those of [`FRAGMENT_SHADER`] for the two planes, and only there
 /// with [`NV12_CROPPED`] before this. `conversion` is [`Matrix::conversion`], and `offset` is
-/// [`Matrix::OFFSET`].
+/// [`Matrix::offset`].
 ///
 /// The points need high precision, as those of [`FRAGMENT_SHADER`] do, and are read at as they come
 /// from the vertex shader. For the colours medium precision will do: on a Vivante GPU they were off
@@ -127,7 +127,7 @@ pub struct Source {
     pub opaque: bool,
 }
 
-/// A picture in NV12 to copy from, 8 bits in limited range. The copy is opaque RGB.
+/// A picture in NV12 to copy from, 8 bits in the range that `matrix` names. The copy is opaque RGB.
 ///
 /// The two textures have to be different ones.
 #[derive(Clone, Copy, Debug)]
@@ -148,20 +148,39 @@ pub fn chroma_size((width, height): (u32, u32)) -> (u32, u32) {
     (width.div_ceil(2), height.div_ceil(2))
 }
 
-/// The standard that says how brightness and colour of a video make RGB.
+/// How brightness and colour of a video make RGB: the standard that says so, and the range of
+/// the numbers. In limited range Y is from 16 to 235 and Cb and Cr are from 16 to 240, in full
+/// range all three are from 0 to 255.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Matrix {
+    /// BT.601 in limited range.
     Bt601,
+    /// BT.709 in limited range.
     Bt709,
+    /// BT.601 in full range.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no client can ask for full range yet"))]
+    Bt601Full,
+    /// BT.709 in full range.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no client can ask for full range yet"))]
+    Bt709Full,
+}
+
+/// What it takes to make numbers from 0 to 255 of Y, Cb and Cr as a [`Matrix`] has them. No
+/// colour is 128 for Cb and Cr in either range.
+#[derive(Clone, Copy, Debug)]
+pub struct Levels {
+    /// Y of black.
+    pub black: u8,
+    /// What Y is multiplied by, once `black` is taken off it.
+    pub luma: f64,
+    /// What Cb and Cr are multiplied by, once 128 is taken off them.
+    pub chroma: f64,
 }
 
 impl Matrix {
-    /// Y of black, and Cb and Cr of no colour, in limited range: 16 to 235 for Y, 16 to 240 for the
-    /// others.
-    const OFFSET: [f32; 3] = [16.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0];
-
     /// The one to take for a buffer whose client did not say: BT.709 if it is at least 1280 wide
     /// or more than 576 high, as high definition is, and BT.601 otherwise. mpv has the same rule.
+    /// The range is always the limited one.
     pub fn for_size((width, height): (u32, u32)) -> Self {
         if width >= 1280 || height > 576 {
             Self::Bt709
@@ -173,8 +192,8 @@ impl Matrix {
     /// The shares of red, green and blue in the brightness, from the standards.
     fn shares(self) -> [f64; 3] {
         let (red, blue) = match self {
-            Self::Bt601 => (0.299, 0.114),
-            Self::Bt709 => (0.2126, 0.0722),
+            Self::Bt601 | Self::Bt601Full => (0.299, 0.114),
+            Self::Bt709 | Self::Bt709Full => (0.2126, 0.0722),
         };
         [red, 1.0 - red - blue, blue]
     }
@@ -187,12 +206,24 @@ impl Matrix {
         [cr, cb * blue / green, cr * red / green, cb].map(|coefficient: f64| coefficient as f32)
     }
 
-    /// What Y, Cb and Cr each add to red, green and blue, once [`Self::OFFSET`] is taken off them.
+    /// The range of the numbers: from black to white, and from the least of a colour to the most.
+    pub fn levels(self) -> Levels {
+        match self {
+            Self::Bt601 | Self::Bt709 => Levels { black: 16, luma: 255.0 / 219.0, chroma: 255.0 / 224.0 },
+            Self::Bt601Full | Self::Bt709Full => Levels { black: 0, luma: 1.0, chroma: 1.0 },
+        }
+    }
+
+    /// Y of black, and Cb and Cr of no colour, as the program reads them from the textures.
+    fn offset(self) -> [f32; 3] {
+        [f32::from(self.levels().black) / 255.0, 128.0 / 255.0, 128.0 / 255.0]
+    }
+
+    /// What Y, Cb and Cr each add to red, green and blue, once [`Self::offset`] is taken off them.
     /// These are the columns of a matrix, as OpenGL wants them.
     fn conversion(self) -> [[f32; 3]; 3] {
         let [red, green, blue] = self.shares();
-        // From black to white, and from the least of a colour to the most.
-        let (y, c) = (255.0 / 219.0, 255.0 / 224.0);
+        let Levels { luma: y, chroma: c, .. } = self.levels();
         let (cb, cr) = (2.0 * (1.0 - blue) * c, 2.0 * (1.0 - red) * c);
         let columns: [[f64; 3]; 3] = [[y; 3], [0.0, -cb * blue / green, cb], [cr, -cr * red / green, 0.0]];
         columns.map(|column| column.map(|coefficient| coefficient as f32))
@@ -557,7 +588,7 @@ impl Pass {
                 gl.Uniform2f(nv12.chroma_scale, scale[0], scale[1]);
                 let conversion = source.matrix.conversion();
                 gl.UniformMatrix3fv(nv12.conversion, 1, gl::FALSE, conversion.as_flattened().as_ptr());
-                let [y, cb, cr] = Matrix::OFFSET;
+                let [y, cb, cr] = source.matrix.offset();
                 gl.Uniform3f(nv12.offset, y, cb, cr);
             }
         }
@@ -1184,7 +1215,7 @@ pub mod tests {
 
         /// A pass for each version of OpenGL ES there is. The one for 2.0 works with the others
         /// as well.
-        fn passes(&self) -> Vec<Pass> {
+        pub(super) fn passes(&self) -> Vec<Pass> {
             let versions = if self.es3 { vec![false, true] } else { vec![false] };
             // SAFETY: the context is current, and `es3` only if it is.
             versions.into_iter().map(|es3| unsafe { Pass::with_version(self.gl.clone(), es3) }.unwrap()).collect()
@@ -1323,7 +1354,7 @@ pub mod tests {
             (self.left + x * (self.right - self.left), self.top + y * (self.bottom - self.top))
         }
 
-        fn corners(self, orientation: Orientation, (width, height): (u32, u32)) -> Corners {
+        pub(super) fn corners(self, orientation: Orientation, (width, height): (u32, u32)) -> Corners {
             [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| {
                 let (x, y) = self.point(orientation, u, v);
                 (x / f64::from(width), y / f64::from(height))
@@ -1854,7 +1885,7 @@ pub mod tests {
         }
 
         /// One colour all over.
-        fn plain([y, cb, cr]: [u8; 3], matrix: Matrix) -> Self {
+        pub(super) fn plain([y, cb, cr]: [u8; 3], matrix: Matrix) -> Self {
             Self { matrix, ..Self::new((4, 4), |_, _| y, |_, _| [cb, cr]) }
         }
 
@@ -1880,11 +1911,15 @@ pub mod tests {
     }
 
     /// The conversion with the numbers usually given for it, from 0 to 255.
-    fn rgb([y, cb, cr]: [f64; 3], matrix: Matrix) -> [f64; 3] {
-        let (y, cb, cr) = ((y - 16.0) * 255.0 / 219.0, (cb - 128.0) * 255.0 / 224.0, (cr - 128.0) * 255.0 / 224.0);
+    pub(super) fn rgb([y, cb, cr]: [f64; 3], matrix: Matrix) -> [f64; 3] {
+        let (cb, cr) = (cb - 128.0, cr - 128.0);
+        let (y, cb, cr) = match matrix {
+            Matrix::Bt601 | Matrix::Bt709 => ((y - 16.0) * 255.0 / 219.0, cb * 255.0 / 224.0, cr * 255.0 / 224.0),
+            Matrix::Bt601Full | Matrix::Bt709Full => (y, cb, cr),
+        };
         let color = match matrix {
-            Matrix::Bt601 => [y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb],
-            Matrix::Bt709 => [y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb],
+            Matrix::Bt601 | Matrix::Bt601Full => [y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb],
+            Matrix::Bt709 | Matrix::Bt709Full => [y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb],
         };
         color.map(|value| value.clamp(0.0, 255.0))
     }
@@ -1896,7 +1931,7 @@ pub mod tests {
     }
 
     impl Context {
-        fn nv12_source(&self, picture: &Nv12Picture) -> Nv12Source {
+        pub(super) fn nv12_source(&self, picture: &Nv12Picture) -> Nv12Source {
             let luma: Vec<u8> = picture.luma.pixels.iter().map(|pixel| pixel[0]).collect();
             let chroma: Vec<u8> = picture.chroma.pixels.iter().flat_map(|pixel| [pixel[0], pixel[1]]).collect();
             Nv12Source {
@@ -1907,7 +1942,13 @@ pub mod tests {
             }
         }
 
-        fn copy_nv12(&self, pass: &Pass, source: &Nv12Source, corners: &Corners, size: (u32, u32)) -> Picture {
+        pub(super) fn copy_nv12(
+            &self,
+            pass: &Pass,
+            source: &Nv12Source,
+            corners: &Corners,
+            size: (u32, u32),
+        ) -> Picture {
             let mut targets = Targets::default();
             // SAFETY: the context is current, and the source is made of textures of this test.
             unsafe {
@@ -1971,6 +2012,11 @@ pub mod tests {
     /// Cr are off by one each, which is up to 2.1 after the conversion.
     const NV12_NEIGHBOUR_STEP: f64 = 2.1;
 
+    /// How far the colours of a picture in one colour may be off. More than one step, as the
+    /// driver of the STM32MP257F-DK, which computes them in medium precision, was off by up to
+    /// 1.041 (64 of 32768 pixels were above 1.0, commit 145ff82).
+    pub(super) const NV12_PLAIN: f64 = 1.1;
+
     #[test]
     fn nv12_colours() {
         let Some(context) = Context::new() else { return };
@@ -1981,7 +2027,8 @@ pub mod tests {
             for pass in &passes {
                 let copy = context.copy_nv12(pass, &source, &corners, (4, 4));
                 for color in copy.pixels {
-                    assert_close(color, expected, 1.0, &format!("{ycbcr:?}, {matrix:?}, OpenGL ES 3: {}", pass.es3));
+                    let what = format!("{ycbcr:?}, {matrix:?}, OpenGL ES 3: {}", pass.es3);
+                    assert_close(color, expected, NV12_PLAIN, &what);
                 }
             }
             for texture in [source.luma, source.chroma] {
@@ -2597,3 +2644,8 @@ pub mod tests {
         }
     }
 }
+
+/// Full range, beside what [`tests`] has for limited range.
+#[cfg(test)]
+#[path = "nv12_range_tests.rs"]
+mod nv12_range_tests;
