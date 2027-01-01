@@ -3,7 +3,6 @@
 
 use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 
 use smithay::reexports::wayland_server::Display;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -106,7 +105,7 @@ fn looked_at(count: i32) -> [usize; 2] {
     let mut display = Display::<State>::new().unwrap();
     let mut state = State::new(display.handle());
     let (ours, theirs) = UnixStream::pair().unwrap();
-    display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+    state.insert_test_client(ours, ClientState::default());
     let client = std::thread::spawn(move || show(theirs, count));
     let mut shown = Some(serve(&mut display, &mut state, client));
     state.refresh();
@@ -128,7 +127,9 @@ fn looked_at(count: i32) -> [usize; 2] {
         assert_eq!(state.toplevels[0].window.geometry().size, Size::from((4 * count, 4)));
         state.looked_at.get() - before
     };
-    [turn(), turn()]
+    let looked_at = [turn(), turn()];
+    crate::tear_down(&mut display, &mut state);
+    looked_at
 }
 
 #[test]

@@ -550,27 +550,33 @@ struct Inner {
 }
 
 impl Drop for Inner {
-    /// Disconnects the clients while there still is a state to tell about it. Dropping the
-    /// display alone calls no `destroyed()`, and only there does smithay break the cycle that
-    /// keeps a surface, with its buffer and the shared memory of that. The seat, with the file of
-    /// the keymap, is in cycles as well. The events this makes are not delivered.
     fn drop(&mut self) {
-        // What a panic left behind may make this panic as well, which would end the process.
-        if std::thread::panicking() {
-            return;
-        }
         let Core { display, state } = self.core.get_mut();
-        if let Some(client) = state.disconnect_clients() {
-            // Calls the destructors, of all clients. With the backend that does not use
-            // libwayland, `dispatch_clients()` does that only if there is something to read.
-            // Nothing the client sent is handled anymore, which is reported as an error.
-            let _ = display.backend().dispatch_single_client(state, client);
-        }
-        // As after every request: a drag or a menu that goes on keeps the seat, which has it.
-        state.refresh();
-        let handle = display.handle();
-        selection::forget_devices_for_good(state, &handle);
+        tear_down(display, state);
     }
+}
+
+/// Disconnects the clients while there still is a state to tell about it. Dropping the
+/// display alone calls no `destroyed()`, and only there does smithay break the cycle that
+/// keeps a surface, with its buffer and the shared memory of that. The seat, with the file of
+/// the keymap, is in cycles as well. The events this makes are not delivered.
+///
+/// For [`Inner`], and for unit tests that have a state without one.
+fn tear_down(display: &mut Display<State>, state: &mut State) {
+    // What a panic left behind may make this panic as well, which would end the process.
+    if std::thread::panicking() {
+        return;
+    }
+    if let Some(client) = state.disconnect_clients() {
+        // Calls the destructors, of all clients. With the backend that does not use
+        // libwayland, `dispatch_clients()` does that only if there is something to read.
+        // Nothing the client sent is handled anymore, which is reported as an error.
+        let _ = display.backend().dispatch_single_client(state, client);
+    }
+    // As after every request: a drag or a menu that goes on keeps the seat, which has it.
+    state.refresh();
+    let handle = display.handle();
+    selection::forget_devices_for_good(state, &handle);
 }
 
 impl Inner {

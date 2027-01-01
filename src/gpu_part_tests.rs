@@ -6,7 +6,6 @@
 use std::fs::File;
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 
 use smithay::backend::allocator::dmabuf::DmabufFlags;
 use smithay::backend::allocator::{Fourcc, Modifier};
@@ -67,6 +66,12 @@ struct Fixture {
     _client: (wayland_client::EventQueue<Picture>, wayland_client::protocol::wl_surface::WlSurface),
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        crate::tear_down(&mut self.display, &mut self.state);
+    }
+}
+
 impl Fixture {
     /// A surface that shows a buffer in shared memory. `None` without OpenGL.
     fn new() -> Option<Self> {
@@ -78,7 +83,7 @@ impl Fixture {
         state.importer = Some(importer.unwrap());
 
         let (ours, theirs) = UnixStream::pair().unwrap();
-        display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        state.insert_test_client(ours, ClientState::default());
         let client = std::thread::spawn(move || show(theirs));
         let client = serve(&mut display, &mut state, client);
         let surface = state.committed.0[0].clone();
@@ -344,7 +349,7 @@ mod menu {
 fn a_resting_pointer_gets_a_popup_that_is_shown_later() {
     let Some(mut f) = Fixture::new() else { return };
     let (ours, theirs) = UnixStream::pair().unwrap();
-    f.display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+    f.state.insert_test_client(ours, ClientState::default());
     let client = std::thread::spawn(move || menu::show(theirs));
     let _client = serve(&mut f.display, &mut f.state, client);
     f.state.refresh();
@@ -1084,7 +1089,7 @@ impl Window {
         let mut f = Fixture::new()?;
         f.state.has_handler = true;
         let (ours, theirs) = UnixStream::pair().unwrap();
-        f.display.handle().insert_client(ours, Arc::new(ClientState::default())).unwrap();
+        f.state.insert_test_client(ours, ClientState::default());
         let client = std::thread::spawn(move || {
             let connection = Connection::from_socket(theirs).unwrap();
             let (globals, mut queue) = registry_queue_init::<Picture>(&connection).unwrap();

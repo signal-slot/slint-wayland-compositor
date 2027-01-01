@@ -170,7 +170,6 @@ impl Dispatch<ZxdgOutputV1, Option<WeakOutput>> for State {
 mod tests {
     use std::io::{Read as _, Write as _};
     use std::os::unix::net::UnixStream;
-    use std::sync::Arc;
 
     use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
     use smithay::reexports::wayland_server::Display;
@@ -216,6 +215,12 @@ mod tests {
         read: Vec<Message>,
     }
 
+    impl Drop for Server {
+        fn drop(&mut self) {
+            crate::tear_down(&mut self.display, &mut self.state);
+        }
+    }
+
     impl Server {
         fn new() -> Self {
             let display = Display::new().unwrap();
@@ -232,8 +237,8 @@ mod tests {
         fn connect(&mut self, output_version: u32, manager_version: u32) -> TestClient {
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
-            let data = Arc::new(ClientState::new(&server));
-            let server = self.display.handle().insert_client(server, data).unwrap();
+            let data = ClientState::new(&server);
+            let server = self.state.insert_test_client(server, data);
             let mut client = TestClient { client: server, stream, read: Vec::new() };
             client.send(1, 1, &[REGISTRY]);
             let globals = self.dispatch(&mut client);
