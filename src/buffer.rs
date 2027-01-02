@@ -848,6 +848,8 @@ mod tests {
         assert_eq!(part(30.1, 40.6, 0.2, 0.2), area(30, 40, 31, 41));
         assert_eq!(part(99.9, 59.9, 0.1, 0.1), area(99, 59, 100, 60));
         assert_eq!(part(0.0, 0.0, 0.004, 0.004), area(0, 0, 1, 1));
+        // Across an edge, and less than half of either pixel: the one that its middle is in.
+        assert_eq!(part(30.6, 40.9, 0.5, 0.5), area(30, 41, 31, 42));
     }
 
     #[test]
@@ -994,6 +996,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_is_not_all_there_or_too_large_is_not_read() {
+        let format = wl_shm::Format::Argb8888;
+        let is_read = |len, (width, height), offset, stride| {
+            extent(len, &BufferData { offset, width, height, stride, format }).is_some()
+        };
+        // Rows of 28 bytes that begin 32 bytes apart, the first one after 12: 168 in all.
+        assert!(is_read(168, (7, 5), 12, 32));
+        assert!(!is_read(167, (7, 5), 12, 32));
+        assert!(!is_read(168, (7, 5), 13, 32));
+        assert!(is_read(200, (7, 5), 12, 28));
+        assert!(!is_read(200, (7, 5), 12, 27), "rows that overlap");
+        assert!(!is_read(200, (0, 5), 0, 32) && !is_read(200, (7, 0), 0, 32) && !is_read(200, (-7, 5), 0, 32));
+
+        // As many pixels as there can be, and one row more. Nothing is read here.
+        let largest = |height: usize| {
+            let width = MAX_SHM_PIXELS / 4096;
+            is_read(width * height * 4, (width as i32, height as i32), 0, width as i32 * 4)
+        };
+        assert!(largest(4096));
+        assert!(!largest(4097));
     }
 
     #[test]
