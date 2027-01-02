@@ -409,3 +409,13 @@ pub fn submenu_without_content_leaves_the_keyboard_to_its_menu() {
         expect_window_has_the_keyboard(&two);
     }
 }
+
+/// The submenu could be shown, but nobody would know what it belongs to.
+pub fn menu_that_is_refused_closes_its_submenu() {
+    let two = Two::new();
+    let menu = open_menus(&two, 2).remove(0);
+    // Wider than anything that is shown.
+    two.second.run(move |state, qh| state.paint_on(qh, &menu, (20000, 1), |_, _| RED));
+    two.fixture.wait("the menus to be closed", || two.second.log(|log| log.popups_done == 2));
+    expect_window_has_the_keyboard(&two);
+}

@@ -231,6 +231,21 @@ pub fn refusal_after_being_minimized() {
     assert_eq!(scene.asked(), [(90, 80); 2]);
 }
 
+/// What will not be shown does not count until it is looked at, which takes up to a second here.
+pub fn too_large_subsurface_of_a_minimized_window() {
+    let scene = Scene::new();
+    scene.draw([None, Some(SMALL)]);
+    scene.fixture.compositor.set_minimized(scene.window().id, true);
+    scene.fixture.settle();
+    // The first picture is converted at once, the next one is not.
+    scene.draw([None, Some(SMALL)]);
+    let before = scene.window();
+    assert_eq!((before.views.len(), size_of(&before)), (2, (60.0, 50.0)));
+    let held = scene.draw([None, Some((20000, 1))]);
+    assert_eq!((held.views.len(), size_of(&held)), (2, (60.0, 50.0)));
+    scene.fixture.wait_for_toplevel("one", |t| t.views.len() == 1);
+}
+
 /// A subsurface that was refused gets room in the commit that shrinks the other one.
 pub fn refused_subsurface_gets_room() {
     let scene = Scene::nearly_full();

@@ -650,6 +650,45 @@ mod tests {
         assert_eq!(f.released(), 0, "the client has heard of nothing");
     }
 
+    /// Only a frame frees them, and nothing else may ask for one.
+    #[test]
+    fn it_is_told_when_buffers_are_not_needed_anymore() {
+        let mut f = Fixture::new();
+        let sort_out = |f: &mut Fixture| {
+            f.connection.flush().unwrap();
+            f.display.dispatch_clients(&mut f.server).unwrap();
+            f.server.waiting.sort_out(&mut f.server.dead)
+        };
+        f.commit_and_destroy(&f.child);
+        assert!(!sort_out(&mut f), "it is needed");
+        assert!(f.server.dead.is_empty());
+        assert!(!sort_out(&mut f), "it still is");
+        f.parent.commit();
+        assert!(sort_out(&mut f), "the commit does not wait anymore");
+        assert_eq!(f.server.dead.len(), 1);
+        assert!(!sort_out(&mut f), "that was told already");
+    }
+
+    /// As when the OpenGL context goes: the buffers that commits wait with then are not known to
+    /// the next one.
+    #[test]
+    fn nothing_is_remembered_once_all_is_cleared() {
+        let mut f = Fixture::new();
+        f.commit_and_destroy(&f.child);
+        assert_eq!((f.frame(), f.kept()), (0, 1));
+        f.server.waiting.clear();
+        assert!(f.server.waiting.surfaces.is_empty());
+        assert_eq!(f.kept(), 0);
+        f.child.destroy();
+        assert_eq!((f.frame(), f.kept()), (0, 0));
+
+        // The next ones are kept as before.
+        let next = f.compositor.create_surface(&f.queue.handle(), ());
+        f.subcompositor.get_subsurface(&next, &f.parent, &f.queue.handle(), ());
+        f.commit_and_destroy(&next);
+        assert_eq!((f.frame(), f.kept()), (0, 1));
+    }
+
     #[test]
     fn no_more_is_remembered_than_waits() {
         let mut f = Fixture::new();

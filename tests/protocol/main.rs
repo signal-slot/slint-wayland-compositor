@@ -108,6 +108,7 @@ mod event_handler;
 mod fifo;
 mod frame_callbacks;
 mod gaps;
+mod gaps_buffers;
 mod gaps_focus;
 mod gaps_late;
 mod gaps_more;
@@ -4773,6 +4774,7 @@ const TESTS: &[(&str, fn())] = &[
         "submenu_without_content_leaves_the_keyboard_to_its_menu",
         minimized_use::submenu_without_content_leaves_the_keyboard_to_its_menu,
     ),
+    ("menu_that_is_refused_closes_its_submenu", minimized_use::menu_that_is_refused_closes_its_submenu),
     ("menu_switch_closed_window_hands_on_the_keys", menu_switch::closed_window_hands_on_the_keys),
     (
         "menu_switch_closed_window_that_leaves_its_menu_hands_on_the_keys",
@@ -5579,6 +5581,21 @@ const TESTS: &[(&str, fn())] = &[
         "gaps_late_a_size_the_client_chose_outlasts_a_lower_limit",
         gaps_late::a_size_the_client_chose_outlasts_a_lower_limit,
     ),
+    ("gaps_buffers_a_window_that_is_hidden_makes_room", gaps_buffers::a_window_that_is_hidden_makes_room),
+    ("gaps_buffers_a_window_that_gets_too_large_makes_room", gaps_buffers::a_window_that_gets_too_large_makes_room),
+    ("gaps_buffers_a_limit_that_is_just_met_refuses_nothing", gaps_buffers::a_limit_that_is_just_met_refuses_nothing),
+    (
+        "gaps_buffers_a_buffer_that_can_be_read_in_part_is_not_said_to_lack_room",
+        gaps_buffers::a_buffer_that_can_be_read_in_part_is_not_said_to_lack_room,
+    ),
+    (
+        "gaps_buffers_nothing_is_kept_for_refused_surfaces_that_are_gone",
+        gaps_buffers::nothing_is_kept_for_refused_surfaces_that_are_gone,
+    ),
+    (
+        "gaps_buffers_an_opaque_region_that_hardly_changes_counts_without_a_new_buffer",
+        gaps_buffers::an_opaque_region_that_hardly_changes_counts_without_a_new_buffer,
+    ),
     (
         "gaps_focus_activating_the_active_window_again_releases_no_key",
         gaps_focus::activating_the_active_window_again_releases_no_key,
@@ -5682,6 +5699,10 @@ const TESTS: &[(&str, fn())] = &[
     ("window_measure_refusal_after_a_configure", window_measure::refusal_after_a_configure),
     ("window_measure_refusal_that_never_came", window_measure::refusal_that_never_came),
     ("window_measure_refusal_after_being_minimized", window_measure::refusal_after_being_minimized),
+    (
+        "window_measure_too_large_subsurface_of_a_minimized_window",
+        window_measure::too_large_subsurface_of_a_minimized_window,
+    ),
     ("window_measure_refused_subsurface_gets_room", window_measure::refused_subsurface_gets_room),
     ("window_measure_refusal_with_a_request_to_be_maximized", window_measure::refusal_with_a_request_to_be_maximized),
     ("window_measure_refusal_as_a_resize_begins", window_measure::refusal_as_a_resize_begins),
