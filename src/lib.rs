@@ -513,6 +513,8 @@ struct Inner {
     deliveries: std::cell::Cell<usize>,
     /// Events that may take another frame to be seen went to the handler since this was last reset.
     delivered: std::cell::Cell<bool>,
+    /// Another frame is asked for once the events at hand are delivered, whatever they change in the UI.
+    frame_follows: Rc<Cell<bool>>,
     /// Makes the window the compositor is bound to render again.
     redraw: RefCell<Option<Box<dyn Fn()>>>,
     /// Called when a toplevel has another place or size, appears or goes, see `resting_pointer`.
@@ -603,7 +605,14 @@ impl Inner {
             }
             None => {}
         }
+        if redraw {
+            self.frame_follows.set(true);
+        }
         self.deliver_events();
+        // Called by a handler, what is left is delivered by the call that runs it.
+        if self.deliveries.get() == 0 {
+            self.frame_follows.set(false);
+        }
         if redraw {
             if let Some(redraw) = &*self.redraw.borrow() {
                 redraw();
@@ -942,6 +951,7 @@ impl Compositor {
             undelivered: RefCell::new(VecDeque::new()),
             deliveries: std::cell::Cell::new(0),
             delivered: std::cell::Cell::new(false),
+            frame_follows: Rc::default(),
             redraw: RefCell::new(None),
             window_changed: RefCell::new(None),
             socket_name,
@@ -1680,7 +1690,9 @@ impl ToplevelRow {
     /// Shows other views. All that were there and stay are in the frame Slint may be about to
     /// render, see `view_rows`. Returns whether more than pictures changed: a picture of another
     /// size than before, like the first one of a view, counts as more.
-    fn update(&mut self, views: &[View], surfaces: Vec<ObjectId>) -> bool {
+    ///
+    /// Rows that stay as they are are only written with `write_all`, as Slint draws for each.
+    fn update(&mut self, views: &[View], surfaces: Vec<ObjectId>, write_all: bool) -> bool {
         let mut changed = self.surfaces != surfaces;
         for row in rows_only_in(&self.surfaces, &surfaces).into_iter().rev() {
             self.views.remove(row);
@@ -1704,7 +1716,9 @@ impl ToplevelRow {
                     }
                     before != view
                 });
-                self.views.set_row_data(row, view);
+                if write_all || self.views.row_data(row).as_ref() != Some(&view) {
+                    self.views.set_row_data(row, view);
+                }
             }
         }
         // Only if a surface was there twice, which should not be.
@@ -1733,6 +1747,8 @@ struct ToplevelModel {
     drag: RefCell<Option<DragSetter>>,
     /// Shows it at another place.
     drag_position: RefCell<Option<DragPositionSetter>>,
+    /// That of [`Inner`].
+    frame_follows: Rc<Cell<bool>>,
 }
 
 impl ToplevelModel {
@@ -1751,6 +1767,13 @@ impl ToplevelModel {
         let mut needs_frame = true;
         match event {
             Event::ToplevelChanged(toplevel) => {
+                // Slint draws for a row that is set to what it was, too, and clients may commit at any rate
+                // without changing anything. But a picture on the GPU that waits for a frame changes its
+                // row only in `BeforeRendering`. An `if` of the UI that goes by the row is looked at again
+                // when the next frame begins, and Slint 1.19 then asks for one more after that, unless it
+                // knows already that the window has changed. For it to know, the row is also set before
+                // such a frame, which is asked for anyway.
+                let write_all = self.frame_follows.get();
                 // Rows and their models stay what they are, so that the items showing them
                 // survive every update, with all the state they have.
                 let known = rows.iter().position(|row| row.id == toplevel.id);
@@ -1758,7 +1781,7 @@ impl ToplevelModel {
                     rows.push(ToplevelRow { id: toplevel.id, views: Default::default(), surfaces: Vec::new() });
                     rows.len() - 1
                 });
-                let views_changed = rows[row].update(&toplevel.views, surfaces);
+                let views_changed = rows[row].update(&toplevel.views, surfaces, write_all);
 
                 let data = ui::WaylandToplevel {
                     id: toplevel.id as i32,
@@ -1785,8 +1808,11 @@ impl ToplevelModel {
                 match known {
                     Some(row) => {
                         // `views` is the same model as before, whatever is in it.
-                        needs_frame = views_changed || self.toplevels.row_data(row).as_ref() != Some(&data);
-                        self.toplevels.set_row_data(row, data);
+                        let changed = self.toplevels.row_data(row).as_ref() != Some(&data);
+                        needs_frame = views_changed || changed;
+                        if changed || write_all {
+                            self.toplevels.set_row_data(row, data);
+                        }
                     }
                     None => self.toplevels.push(data),
                 }
@@ -2162,7 +2188,7 @@ impl Compositor {
             }
         };
 
-        let model = ToplevelModel::default();
+        let model = ToplevelModel { frame_follows: self.inner.frame_follows.clone(), ..Default::default() };
         global.set_toplevels(model.toplevels.clone().into());
         let nudge = Rc::new(CursorNudge::default());
         let weak = component.as_weak();

@@ -391,6 +391,90 @@ fn a_commit_without_anything_new_asks_for_no_frame() {
     }
 }
 
+/// What the UI is told, row by row, as `Inner::with()` has it told by [`crate::ToplevelModel`].
+struct Told {
+    model: crate::ToplevelModel,
+    /// How often the row of a view or of the window was set.
+    written: std::rc::Rc<std::cell::Cell<usize>>,
+    /// They look at each row that is set.
+    _watching: Vec<Box<dyn std::any::Any>>,
+}
+
+impl Told {
+    /// After a first frame, which has told of the window.
+    fn of(w: &mut Window) -> Self {
+        use slint::{Model as _, ModelExt as _};
+        let mut told = Self { model: Default::default(), written: Default::default(), _watching: Vec::new() };
+        w.f.state.has_handler = true;
+        w.f.state.mark_all_dirty();
+        w.f.state.refresh();
+        told.deliver(w);
+        let toplevels = told.model.toplevels.clone();
+        let views = toplevels.row_data(0).expect("the window").views;
+        let counts = || {
+            let written = told.written.clone();
+            move || {
+                written.set(written.get() + 1);
+                true
+            }
+        };
+        let (count_toplevel, count_view) = (counts(), counts());
+        let toplevels = toplevels.filter(move |_| count_toplevel());
+        let views = views.filter(move |_| count_view());
+        // They only follow the models once somebody has looked.
+        assert_eq!((toplevels.row_count(), views.row_count()), (1, 2));
+        told._watching = vec![Box::new(toplevels), Box::new(views)];
+        told.written.set(0);
+        told
+    }
+
+    /// Returns how many rows were set, and whether the UI asks for a further frame for what it was told.
+    fn deliver(&mut self, w: &mut Window) -> (usize, bool) {
+        self.model.frame_follows.set(w.f.state.needs_redraw);
+        let mut needs_frame = false;
+        for event in std::mem::take(&mut w.f.state.events) {
+            needs_frame |= self.model.handle(event);
+        }
+        self.model.frame_follows.set(false);
+        (self.written.take(), needs_frame)
+    }
+}
+
+/// Slint draws for each row that is set. One whose picture waits is set before the frame as well, which is
+/// asked for anyway, or Slint would draw twice for a picture that it first hears of in the frame.
+#[test]
+fn rows_are_set_for_new_pictures_and_not_for_other_commits() {
+    for is_copy in [false, true] {
+        let Some((mut w, _part, buffers)) = Window::with_subsurface(is_copy) else { return };
+        let mut told = Told::of(&mut w);
+        let another = w.living_buffer(3);
+        for buffer in [&another, &buffers[0], &another] {
+            for _ in 0..3 {
+                w.main.client.commit();
+                w.dispatch();
+                w.f.state.refresh();
+                assert!(!w.f.state.needs_redraw, "copies: {is_copy}");
+                assert_eq!(told.deliver(&mut w), (0, false), "nothing has changed, copies: {is_copy}");
+            }
+            w.set_up(&w.main(), buffer, is_copy);
+            w.f.state.refresh();
+            assert!(w.f.state.needs_redraw);
+            assert!(told.deliver(&mut w).0 > 0, "Slint does not know before the frame, copies: {is_copy}");
+
+            w.f.state.needs_redraw = false;
+            w.f.state.before_rendering();
+            w.f.state.needs_redraw = false;
+            w.f.state.refresh();
+            // A copy is another picture than the one before. Only its row is set, which needs no more frames.
+            assert_eq!(told.deliver(&mut w), (usize::from(is_copy), false), "in the frame");
+            w.f.state.free_dead_buffers();
+            w.f.state.refresh();
+            assert!(!w.f.state.needs_redraw);
+            assert_eq!(told.deliver(&mut w), (0, false), "after the frame, copies: {is_copy}");
+        }
+    }
+}
+
 /// What is kept for a destroyed buffer cannot be freed while a surface shows it, so a frame is of no use
 /// before that shows something else.
 #[test]
