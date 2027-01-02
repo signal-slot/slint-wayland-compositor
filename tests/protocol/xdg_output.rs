@@ -1,7 +1,7 @@
 //! xdg-output: the logical position and size clients are told. The client binds through a registry
 //! of its own here, with a `wl_output` whose `done` it notes.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -55,7 +55,7 @@ impl Dispatch<WlRegistry, Probe> for State {
         let wl_registry::Event::Global { name, interface, version } = event else { return };
         let mut seen = probe.lock().unwrap();
         if interface == WlOutput::interface().name {
-            seen.output = Some(registry.bind(name, version.min(4), qh, probe.clone()));
+            seen.output = Some(registry.bind(name, version.min(4), qh, Arc::downgrade(probe)));
         } else if interface == ZxdgOutputManagerV1::interface().name {
             seen.version = Some(version);
             seen.manager = Some(registry.bind(name, version.min(3), qh, ()));
@@ -63,20 +63,25 @@ impl Dispatch<WlRegistry, Probe> for State {
     }
 }
 
-impl Dispatch<WlOutput, Probe> for State {
+/// Weak, as `Seen` keeps the output: with the `Probe` itself, neither would ever be freed.
+impl Dispatch<WlOutput, Weak<Mutex<Seen>>> for State {
     fn event(
         _: &mut Self,
         _: &WlOutput,
         event: wl_output::Event,
-        probe: &Probe,
+        probe: &Weak<Mutex<Seen>>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        match event {
-            wl_output::Event::Geometry { .. } => probe.lock().unwrap().told.push(Told::Geometry),
-            wl_output::Event::Mode { width, height, .. } => probe.lock().unwrap().told.push(Told::Mode(width, height)),
-            wl_output::Event::Done => probe.lock().unwrap().told.push(Told::Done),
-            _ => {}
+        let told = match event {
+            wl_output::Event::Geometry { .. } => Told::Geometry,
+            wl_output::Event::Mode { width, height, .. } => Told::Mode(width, height),
+            wl_output::Event::Done => Told::Done,
+            _ => return,
+        };
+        // A test that has let go of its `Probe` looks at nothing anymore.
+        if let Some(probe) = probe.upgrade() {
+            probe.lock().unwrap().told.push(told);
         }
     }
 }
