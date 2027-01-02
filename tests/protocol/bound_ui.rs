@@ -195,3 +195,31 @@ pub fn negative_numbers_for_text_fields() {
     global.invoke_set_preedit_text("ab".into(), -1);
     wait_for_text_input(&fixture, &client, &["delete 1 0", "done 2", "preedit \"ab\" -1 -1", "done 2"]);
 }
+
+/// The UI answers a change of its window with sizes for the clients before there is a frame.
+pub fn sizes_come_with_the_bounds_of_the_window() {
+    let fixture = Fixture::new();
+    let (client, toplevel) = fixture.client_with_window("one", 50, 50, RED);
+    let ui = bound(&fixture);
+    let configures = || client.log(|log| log.configures.len());
+    let bounds = || client.log(|log| log.bounds.last().map(|&(_, width, height)| (width, height)));
+    let resize = |ui: &ui::DragIcon, width, height| {
+        ui.global::<ui::WaylandCompositor>().invoke_resize(toplevel.id as i32, width, height);
+    };
+    let before = configures();
+    ui.window().set_size(PhysicalSize::new(480, 320));
+    resize(&ui, 480.0, 300.0);
+    fixture.wait("a configure", || configures() > before);
+    assert_eq!(bounds(), Some((480, 320)));
+
+    let before = configures();
+    resize(&ui, 480.0, 300.0);
+    fixture.settle();
+    assert_eq!(configures(), before, "nothing has changed");
+
+    // The UI bound before may still ask for sizes, but its window is not the screen anymore.
+    let _second = bound(&fixture);
+    resize(&ui, 400.0, 200.0);
+    fixture.wait("a configure", || configures() > before);
+    assert_eq!(bounds(), Some((800, 600)));
+}

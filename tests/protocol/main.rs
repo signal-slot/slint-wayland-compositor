@@ -5325,6 +5325,7 @@ const TESTS: &[(&str, fn())] = &[
     ("bound_ui_rows_tell_what_the_window_is_like", bound_ui::rows_tell_what_the_window_is_like),
     ("bound_ui_callbacks_reach_the_clients", bound_ui::callbacks_reach_the_clients),
     ("bound_ui_negative_numbers_for_text_fields", bound_ui::negative_numbers_for_text_fields),
+    ("bound_ui_sizes_come_with_the_bounds_of_the_window", bound_ui::sizes_come_with_the_bounds_of_the_window),
     ("app_calls_sizes_are_rounded_and_limited", app_calls::sizes_are_rounded_and_limited),
     ("app_calls_output_is_what_the_bound_window_is", app_calls::output_is_what_the_bound_window_is),
     ("app_calls_starting_a_program_changes_nothing_here", app_calls::starting_a_program_changes_nothing_here),
