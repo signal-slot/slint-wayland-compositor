@@ -121,7 +121,10 @@ fn from_memfd(size: u64) -> Option<OwnedFd> {
 }
 
 fn check(extensions: &[String]) -> Result<(), String> {
-    if !extensions.iter().any(|extension| extension == EXTENSION) {
+    let takes_modifiers = extensions.iter().any(|extension| extension == EXTENSION);
+    #[cfg(test)]
+    let takes_modifiers = takes_modifiers || tests::EGL_STANDS_ASIDE.get();
+    if !takes_modifiers {
         return Err(format!("EGL has no {EXTENSION}"));
     }
     // smithay panics when it calls a function that is missing.
@@ -165,7 +168,8 @@ fn attributes(plane: &Plane<'_>, format: Fourcc) -> Result<[i32; 17], String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::cell::Cell;
     use std::num::NonZeroU32;
     use std::os::fd::{AsFd, BorrowedFd};
     use std::os::unix::fs::FileExt;
@@ -175,6 +179,12 @@ mod tests {
 
     use super::*;
     use crate::gpu_pass::tests::Context;
+
+    thread_local! {
+        /// Has the display pass for one with [`EXTENSION`], for tests on this thread that put functions of
+        /// their own in the place of those for images. Software renderers other than llvmpipe may lack it.
+        pub static EGL_STANDS_ASIDE: Cell<bool> = const { Cell::new(false) };
+    }
 
     const MAX: u32 = i32::MAX as u32;
 

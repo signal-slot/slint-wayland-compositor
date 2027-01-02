@@ -3,6 +3,7 @@
 //! and say so where there is none. An ordinary texture stands in for that of a dmabuf, as making
 //! one of those takes a driver. The surface is one of a client, what it commits is made up here.
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
@@ -236,8 +237,9 @@ fn assert_same(copy: &Pixels, content: &Pixels, part: PartOf, orientation: Orien
         let fraction = |place: u32, length: u32| (f64::from(place) + 0.5) / f64::from(length);
         let (left, top) = part.point(orientation, fraction(x, size.0), fraction(y, size.1));
         let expected = content.interpolated(left, top, part);
-        // OpenGL may interpolate in steps of 1/256, in both directions.
-        let is_close = color.iter().zip(expected).all(|(color, expected)| (f64::from(*color) - expected).abs() < 2.6);
+        // OpenGL may interpolate in steps of 1/256, in both directions. The driver of the STM32MP257F-DK
+        // (Vivante GCNANOULTRA31_VIP2, OpenGL ES 3.1 V6.4.21.1.1058597) was seen 2.698 off.
+        let is_close = color.iter().zip(expected).all(|(color, expected)| (f64::from(*color) - expected).abs() < 2.8);
         assert!(is_close, "pixel {x},{y} of {size:?}: {color:?} instead of {expected:?}");
     }
 }
@@ -1618,7 +1620,15 @@ fn the_device_is_known_after_somebody_asked_for_the_display_again() {
     let Some(f) = Fixture::new() else { return };
     let device = || f.importer().device().map(|device| device.get_device_handle());
     let before = device();
-    assert!(before.is_some(), "EGL does not name the device");
+    if before.is_none() {
+        // The driver of the STM32MP257F-DK names none. Mesa names one for a display that nobody has asked
+        // for again.
+        // SAFETY: the context is current, and the string stays.
+        let version = unsafe { CStr::from_ptr(f.context.gl.GetString(gl::VERSION).cast()) };
+        assert!(!version.to_string_lossy().contains("Mesa"), "EGL does not name the device");
+        eprintln!("SKIPPED, EGL names no device");
+        return;
+    }
     // SAFETY: this asks for the display the context was made with.
     let display =
         unsafe { egl::GetPlatformDisplayEXT(egl::PLATFORM_SURFACELESS_MESA, std::ptr::null_mut(), std::ptr::null()) };
