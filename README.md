@@ -239,6 +239,56 @@ passed there, and a few protocol tests failed for faults of the tests, which are
 [docs/releasing.md](https://github.com/signal-slot/slint-wayland-compositor/blob/main/docs/releasing.md#ci-and-tests).
 Nothing was run on 32-bit hardware or a 32-bit kernel.
 
+## Showing the windows
+
+`ShellSurfaceItem` can go where other elements go, with these rules:
+
+- **Overviews.** For small pictures of the windows, draw an `Image` for each of `toplevel.views`,
+  scaled: such pictures take no input and disturb nothing. If the small windows are to be used too,
+  show them in second `ShellSurfaceItem`s with `focus-on-create: false`, or each activates its window
+  as it is made. When the item that has the keyboard goes, the keys that are down are released and no
+  other item takes the keyboard by itself: call `activate()` of one that stays.
+- **Scaling and rotating.** Put `transform-scale` and `transform-rotation` on an element around the
+  item, not on the item itself. Clicks, menus, moving and resizing then work. Dragging something into
+  or out of such a window does not, menus can be placed wrongly near the edges of the output, and a
+  cursor the client names while the pointer rests is shown with the next movement.
+- **Scrolling.** In a `Flickable`, set `mouse-drag-pan-enabled: false`, or dragging with the mouse in
+  a window can scroll instead (`ScrollView` has it off already). A press that the `Flickable` takes
+  over to scroll is not a click for the client. The wheel over a window goes to the client. Slint
+  scrolls a window into view when it gets the keyboard, and one that is scrolled out keeps it. Menus
+  are cut off at the edge of the `Flickable`.
+- **Clipping.** `clip: true` around an item cuts off its menus and shadows as well. Rounded corners
+  cut the picture only: the pointer still reaches the client there.
+- **Closing.** An item goes with the row of its toplevel, so there is no time for a closing animation
+  of the window.
+- **One Slint window.** A compositor serves the window given to `bind()` last. In windows of other
+  components `WaylandCompositor.toplevels` is empty. Do not put a `ShellSurfaceItem` in a
+  `PopupWindow`: clicks and keys work there, but menus, drags and cursors go wrong.
+- **Tabs.** Make only the item of the window that is shown, and follow `activated`, as the compositor
+  activates another window when one closes:
+
+```slint excerpt
+// In MainWindow
+property <int> current;
+
+for toplevel in WaylandCompositor.toplevels: Rectangle {
+    property <bool> activated: toplevel.activated;
+    changed activated => {
+        if self.activated {
+            root.current = toplevel.id;
+        }
+    }
+    init => { root.current = toplevel.id; }
+    if toplevel.id == root.current: ShellSurfaceItem { toplevel: toplevel; }
+}
+```
+
+  A window without an item goes on drawing at full speed, and something dragged can still be dropped
+  into it where its item last was. `set-minimized()` ends both, but the compositor never activates a
+  minimized window, so your UI then has to choose what to show when the shown one closes. With
+  `visible` instead of `if`, set `focus-on-create: false` and call the item's `activate()` when the
+  tab changes.
+
 ## Sorting and filtering the windows
 
 `WaylandCompositor.toplevels` works with Slint's model adapters. Make them in a pure callback of
@@ -313,6 +363,32 @@ feature is off. To use winit all the same, call
 `slint::BackendSelector::new().backend_name("winit".into()).select()?` before you create your window,
 or set `SLINT_BACKEND=winit`, which the programs the compositor starts inherit.
 `SLINT_DEBUG_PERFORMANCE=refresh_lazy,console` prints which backend runs.
+
+The crate turns Slint's default features on, so `default-features = false` in your project has no
+effect. You can add renderers to them. With Slint's `renderer-femtovg-wgpu`, `renderer-vello` and
+software renderers, clients use shared memory only, and so they do when Skia renders through wgpu,
+which `renderer-skia` does where it can use Vulkan. Skia on wgpu also does not tell when it has
+rendered (unless Slint's `unstable-wgpu-29` or `unstable-wgpu-30` feature is on): frame callbacks then
+come from a timer, and no commit is said to have been shown. Choose `renderer-skia-opengl` instead of
+`renderer-skia`, or start with `SLINT_BACKEND=winit-skia-opengl`.
+`Compositor::gpu_buffers_unavailable_reason()` says why clients have to use shared memory.
+
+## Screen readers
+
+Screen readers find each `ShellSurfaceItem` as a group named by the window's title (or its app id),
+which they can activate. Give your own title bars and task bar an `accessible-role` and an
+`accessible-label`. Clients with accessibility of their own appear beside the compositor, without
+their positions on the screen.
+
+## Clients in containers and sandboxes
+
+A client in a container or sandbox connects like any other, once it can reach the socket,
+`$XDG_RUNTIME_DIR/` followed by `socket_name()`: mount it into the container and set
+`WAYLAND_DISPLAY` to where it is there. Who can connect is a matter of file permissions: the socket
+gets its own from your umask (with 022 only your user may write to it, which connecting needs), and
+`XDG_RUNTIME_DIR` is usually closed to other users. Root connects all the same, also from a
+container. `Toplevel::pid` is 0 for a client the compositor cannot see, as it is outside of the
+compositor's PID namespace. Shared memory in a file can be refused, see [What does not](#what-does-not).
 
 ## Try it
 
@@ -617,10 +693,13 @@ HEVC decoder gives a format that is not taken (see below).
   tell the page that it is. Mouse look in games does not work: Slint can neither lock the pointer
   nor tell how far the mouse moved.
 - There is no tearing-control: Vulkan programs get the present modes FIFO and MAILBOX, not IMMEDIATE.
-- Shared memory has to be in memory, as with `memfd_create()` or a tmpfs, or in a file on a mount
-  that the compositor sees and that is not FUSE. A client that makes a pool of a file on a FUSE
-  filesystem, or of another mount namespace, is disconnected: such a filesystem could stop the
-  compositor for good. So is a client whose pool is in huge pages (`memfd_create()` with
+- Shared memory has to be in memory, as with `memfd_create()` or a tmpfs, or in a file on a
+  filesystem that is mounted where the compositor runs and is not FUSE: a FUSE filesystem could stop
+  the compositor for good, so a client that makes a pool of a file on one is disconnected. A file of
+  another mount namespace, as of a container or a sandbox, is accepted if its filesystem is mounted
+  where the compositor runs too. It is still refused on btrfs, on an overlay that is not mounted
+  there, and on Linux before 5.10. Where `/proc/self/mountinfo` cannot be read, every file that is
+  not in memory is refused. So is a client whose pool is in huge pages (`memfd_create()` with
   `MFD_HUGETLB`, or a file on hugetlbfs), or that makes or resizes one to more memory than the kernel
   would grant the compositor at that moment (`RLIMIT_DATA` counts, too): if the client then made the
   file smaller, smithay could not put other memory in its place, which would end the compositor.
