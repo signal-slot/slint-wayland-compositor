@@ -290,8 +290,9 @@ release**. If it does, stay on the last version that worked: keep your `Cargo.lo
 that version exactly in your own `Cargo.toml` (`slint = "=1.19.1"` and `slint-build = "=1.19.1"`).
 
 A [weekly job](https://github.com/signal-slot/slint-wayland-compositor/blob/main/.github/workflows/slint-latest.yml)
-builds the workspace and runs the protocol tests, the unit tests of the library and the tests of the
-examples with the newest published Slint to notice such a break. It runs
+builds the workspace and runs the protocol tests, the unit tests of the library, the tests of the
+examples and those that render without a screen with the newest published Slint to notice such a
+break. It runs
 [`scripts/test-latest-slint.sh`](https://github.com/signal-slot/slint-wayland-compositor/blob/main/scripts/test-latest-slint.sh),
 which you can run yourself; it leaves `Cargo.lock` as it was.
 
