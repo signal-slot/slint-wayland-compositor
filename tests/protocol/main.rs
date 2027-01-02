@@ -4312,6 +4312,10 @@ const TESTS: &[(&str, fn())] = &[
     ("xdg_output_is_offered", xdg_output::global_is_offered),
     ("xdg_output_follows_the_output", xdg_output::logical_position_and_size_follow_the_output),
     ("xdg_output_logical_size_comes_after_the_mode", xdg_output::logical_size_comes_after_the_mode),
+    (
+        "xdg_output_logical_size_comes_after_a_change_of_the_scale",
+        xdg_output::logical_size_comes_after_a_change_of_the_scale,
+    ),
     ("xdg_output_geometry_is_told_once", xdg_output::geometry_is_told_once),
     ("xdg_output_client_with_too_many_is_disconnected", xdg_output::client_with_too_many_is_disconnected),
     ("scale_window_enters_the_output_with_its_content", scale::window_enters_the_output_with_its_content),
