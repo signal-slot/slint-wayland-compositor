@@ -59,6 +59,7 @@ mod xdg_requests;
 mod activation;
 mod backlog;
 mod buffer;
+mod color_representation;
 // Stands in for `delegate_dmabuf!` of smithay.
 mod dmabuf_requests;
 mod drag_press;

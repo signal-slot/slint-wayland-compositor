@@ -40,7 +40,7 @@ use smithay::reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_surfa
 use smithay::reexports::wayland_server::{Dispatch, DisplayHandle, Resource};
 use smithay::wayland::compositor::{
     add_pre_commit_hook, is_sync_subsurface, with_states, with_surface_tree_upward, BufferAssignment,
-    SurfaceAttributes, TraversalAction,
+    SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 
@@ -1214,6 +1214,7 @@ impl GpuImporter {
     pub fn part_to_draw(
         &self,
         buffer: &ObjectId,
+        states: &SurfaceData,
         surface: &smithay::backend::renderer::utils::RendererSurfaceState,
         scale: f64,
     ) -> Option<GpuPart> {
@@ -1221,7 +1222,8 @@ impl GpuImporter {
         let part = match texture.content {
             // Whether there is to be a copy does not depend on how large the surface is shown.
             Content::Rgb { reads_alpha: false, .. } => GpuPart::of(surface, texture.size),
-            Content::Rgb { reads_alpha: true, .. } | Content::Nv12 { .. } => GpuPart::or_whole(surface, texture.size),
+            Content::Rgb { reads_alpha: true, .. } => GpuPart::or_whole(surface, texture.size),
+            Content::Nv12 { .. } => GpuPart::or_whole(surface, texture.size).map(|part| part.in_nv12(states)),
         };
         part.map(|part| part.as_large_as_shown(surface, scale))
     }
@@ -1261,8 +1263,8 @@ impl GpuImporter {
                             pass.draw(&source, &corners, targets, (width, height))
                         }
                         Content::Nv12 { luma, chroma } => {
-                            // That of the video does not change with the part of it that is shown.
-                            let source = Nv12Source { luma, chroma, size, matrix: Matrix::for_size(size) };
+                            let matrix = part.matrix().unwrap_or_else(|| Matrix::for_size(size));
+                            let source = Nv12Source { luma, chroma, size, matrix };
                             pass.draw_nv12(&source, &corners, targets, (width, height))
                         }
                     }

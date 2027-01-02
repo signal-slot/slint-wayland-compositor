@@ -27,6 +27,10 @@ use crate::gpu_pass::Matrix;
 #[path = "nv12_random_damage_tests.rs"]
 pub(super) mod nv12_random_damage_tests;
 
+/// Pictures whose client says how they are to be converted.
+#[path = "nv12_shm_representation_tests.rs"]
+mod nv12_shm_representation_tests;
+
 /// What the client was told.
 #[derive(Default)]
 struct Told {
@@ -194,9 +198,14 @@ impl Picture {
 
 /// What a pixel in limited range is in RGB, by BT.709 or BT.601.
 fn reference(y: u8, cb: u8, cr: u8, is_high_definition: bool) -> [f64; 3] {
-    let (red_share, blue_share) = if is_high_definition { (0.2126, 0.0722) } else { (0.299, 0.114) };
     let y = (f64::from(y) - 16.0) / 219.0;
     let (cb, cr) = ((f64::from(cb) - 128.0) / 224.0, (f64::from(cr) - 128.0) / 224.0);
+    rgb_of([y, cb, cr], is_high_definition)
+}
+
+/// The same with the brightness from 0 to 1 and the two values of colour from -0.5 to 0.5.
+fn rgb_of([y, cb, cr]: [f64; 3], is_high_definition: bool) -> [f64; 3] {
+    let (red_share, blue_share) = if is_high_definition { (0.2126, 0.0722) } else { (0.299, 0.114) };
     let red = y + 2.0 * (1.0 - red_share) * cr;
     let blue = y + 2.0 * (1.0 - blue_share) * cb;
     let green = (y - red_share * red - blue_share * blue) / (1.0 - red_share - blue_share);
@@ -627,7 +636,7 @@ impl Fixture {
         let surface = WlSurface::from_id(&self.display.handle(), surface).unwrap();
         with_states(&surface, |states| {
             let data = states.data_map.get::<RendererSurfaceStateUserData>().unwrap().lock().unwrap();
-            (WlBuffer::clone(data.buffer().unwrap()), shm_layout(&data).unwrap())
+            (WlBuffer::clone(data.buffer().unwrap()), shm_layout(states, &data).unwrap())
         })
     }
 }

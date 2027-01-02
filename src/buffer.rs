@@ -18,6 +18,9 @@ use smithay::wayland::compositor::{
 use smithay::wayland::shm::{with_buffer_contents, BufferData};
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
+use crate::color_representation::Representation;
+use crate::gpu_pass::Matrix;
+
 /// Buffers in NV12, which get here as ones in a format that stands in for it.
 #[path = "nv12_shm.rs"]
 pub mod nv12_shm;
@@ -98,6 +101,8 @@ pub struct ShmLayout {
     transform: Transform,
     /// The client has said that all of the surface is opaque, see [`is_opaque_all_over`].
     opaque: bool,
+    /// What NV12 is converted by. `None` for RGB.
+    matrix: Option<Matrix>,
 }
 
 impl ShmLayout {
@@ -107,8 +112,9 @@ impl ShmLayout {
     }
 }
 
-/// The layout of the buffer a surface shows, or `None` if that is not a wl_shm buffer.
-pub fn shm_layout(surface: &RendererSurfaceState) -> Option<ShmLayout> {
+/// The layout of the buffer a surface shows, or `None` if that is not a wl_shm buffer. `surface` is what
+/// `states` has of the renderer.
+pub fn shm_layout(states: &SurfaceData, surface: &RendererSurfaceState) -> Option<ShmLayout> {
     with_buffer_contents(surface.buffer()?, |_, _, data: BufferData| ShmLayout {
         width: data.width,
         height: data.height,
@@ -116,8 +122,16 @@ pub fn shm_layout(surface: &RendererSurfaceState) -> Option<ShmLayout> {
         part: shown_part(data.width, data.height, source_in_buffer(surface, (data.width, data.height))),
         transform: surface.buffer_transform(),
         opaque: is_opaque_all_over(surface),
+        matrix: (data.format == nv12_shm::STAND_IN)
+            .then(|| matrix_of(states, (data.width.unsigned_abs(), data.height.unsigned_abs()))),
     })
     .ok()
+}
+
+/// What a buffer of this size is converted by if it is in NV12: what the client says, or else what its size
+/// suggests.
+fn matrix_of(states: &SurfaceData, size: (u32, u32)) -> Matrix {
+    Representation::current(states).matrix().unwrap_or_else(|| Matrix::for_size(size))
 }
 
 /// Whether the opaque region of a surface covers all of it, so that whatever alpha its pixels
@@ -235,6 +249,8 @@ pub struct GpuPart {
     transform: Transform,
     /// The width and height of the copy, upright: those of the part, or less.
     copy: (u32, u32),
+    /// What NV12 is converted by. `None` for RGB.
+    matrix: Option<Matrix>,
 }
 
 impl GpuPart {
@@ -269,7 +285,17 @@ impl GpuPart {
         // Not more than those of the buffer.
         let (width, height) = (part.width() as u32, part.height() as u32);
         let copy = if is_turned(transform) { (height, width) } else { (width, height) };
-        (!is_empty).then_some(Self { buffer: size, part, transform, copy })
+        (!is_empty).then_some(Self { buffer: size, part, transform, copy, matrix: None })
+    }
+
+    /// The same of a buffer in NV12, converted as the client of the surface says.
+    pub fn in_nv12(self, states: &SurfaceData) -> Self {
+        Self { matrix: Some(matrix_of(states, self.buffer)), ..self }
+    }
+
+    /// What the buffer is to be converted by if it is in NV12.
+    pub fn matrix(&self) -> Option<Matrix> {
+        self.matrix
     }
 
     /// The same with a copy no larger than the surface is on an output with this scale. In a
@@ -506,7 +532,7 @@ pub fn image_from_buffer(buffer: &WlBuffer, layout: &ShmLayout, previous: Option
             // memory: the pointer is not null and `len` bytes can be read from it. The client can
             // write to them meanwhile, see below.
             let src = unsafe { std::slice::from_raw_parts(ptr, len) };
-            return nv12_shm::image(src, &data, part, layout.transform, previous);
+            return nv12_shm::image(src, &data, part, layout.transform, layout.matrix?, previous);
         }
         let mut extent = extent(len, &data)?;
         extent.opaque |= layout.opaque;
@@ -805,6 +831,7 @@ mod tests {
                         part,
                         transform: Transform::Normal,
                         opaque,
+                        matrix: None,
                     };
                     let image = image_from_buffer(buffer, &layout, None).unwrap();
                     let alpha = if opaque || !has_alpha { 255 } else { 0 };

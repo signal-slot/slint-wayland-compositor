@@ -45,6 +45,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::Proxy;
 use wayland_protocols::wp::{
+    color_representation::v1::client::wp_color_representation_manager_v1::WpColorRepresentationManagerV1,
     cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
     fifo::v1::client::wp_fifo_manager_v1::WpFifoManagerV1,
     fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
@@ -102,6 +103,7 @@ fn globals() -> Vec<(Known, u32)> {
         known::<WpSinglePixelBufferManagerV1>(1),
         known::<WpPresentation>(2),
         known::<WpFifoManagerV1>(1),
+        known::<WpColorRepresentationManagerV1>(1),
         known::<ZwpPrimarySelectionDeviceManagerV1>(1),
         known::<ZwpIdleInhibitManagerV1>(1),
         known::<ZwpTextInputManagerV3>(1),
@@ -828,6 +830,7 @@ impl Author {
         let (manager, request, on) = self.random.pick(&[
             ("wp_fractional_scale_manager_v1", "get_fractional_scale", "wl_surface"),
             ("wp_fifo_manager_v1", "get_fifo", "wl_surface"),
+            ("wp_color_representation_manager_v1", "get_surface", "wl_surface"),
             ("zwp_idle_inhibit_manager_v1", "create_inhibitor", "wl_surface"),
             ("zxdg_decoration_manager_v1", "get_toplevel_decoration", "xdg_toplevel"),
             ("wp_cursor_shape_manager_v1", "get_pointer", "wl_pointer"),
@@ -974,6 +977,16 @@ impl Author {
                 args[2..].fill_with(|| Arg::Fixed(self.random.pick(&lengths)));
             }
             ("zxdg_toplevel_decoration_v1", "set_mode") => args[0] = Arg::Uint(1 + self.random.below(2) as u32),
+            ("wp_color_representation_surface_v1", "set_alpha_mode") => args[0] = Arg::Uint(0),
+            // Mostly identity with full range: nobody is offered NV12 here, and the others are an error
+            // with content in RGB.
+            ("wp_color_representation_surface_v1", "set_coefficients_and_range") => {
+                let pair = self.random.pick(&[[1, 1], [1, 1], [1, 1], [2, 1], [2, 2], [4, 1], [4, 2]]);
+                args.clone_from_slice(&pair.map(Arg::Uint));
+            }
+            ("wp_color_representation_surface_v1", "set_chroma_location") => {
+                args[0] = Arg::Uint(1 + self.random.below(6) as u32)
+            }
             ("wp_cursor_shape_device_v1", "set_shape") => args[1] = Arg::Uint(1 + self.random.below(34) as u32),
             _ => {}
         }
