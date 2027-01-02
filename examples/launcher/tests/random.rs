@@ -37,11 +37,17 @@
 //! LAUNCHER_RANDOM_REPLAY=1234 cargo test -p launcher --test random
 //! ```
 //!
+//! With `LAUNCHER_RANDOM_FINGERS` set, all of these are about the sequences of `random/fingers.rs`, whose
+//! seeds mean something else: there fingers are put down, moved and lifted.
+//!
 //! A failure prints the seed and its operations up to the one that failed. Time is that of the testing
 //! backend, so that a busy machine changes nothing. A seed means the same only as long as this file
 //! stays the same.
 
 slint::include_modules!();
+
+#[path = "random/fingers.rs"]
+mod fingers;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -146,6 +152,8 @@ enum Op {
     Screen(Pair),
     InputMethod(bool),
     Wait(u64),
+    /// Not among the operations of `write()`.
+    Touch(fingers::Act),
     Rest,
 }
 
@@ -270,6 +278,7 @@ struct World {
     moved: bool,
     /// Where the size of a window that is being resized began.
     resized_from: (f32, f32),
+    fingers: fingers::Fingers,
 }
 
 /// A window that is shown stays alive, and time would go by for it as well.
@@ -303,10 +312,10 @@ impl World {
         on!(on_activate, world, (id), world.activate(Some(id)));
         on!(on_close, world, (id), world.leave(id));
         on!(on_resize, world, (id, width, height), world.ask_for_size(id, width, height));
-        on!(on_set_fullscreen, world, (id, on), world.change(id, |toplevel| toplevel.fullscreen = on));
-        on!(on_set_maximized, world, (id, on), world.change(id, |toplevel| toplevel.maximized = on));
+        on!(on_set_fullscreen, world, (id, on), world.set_filling(id, |toplevel| toplevel.fullscreen = on));
+        on!(on_set_maximized, world, (id, on), world.set_filling(id, |toplevel| toplevel.maximized = on));
         on!(on_set_minimized, world, (id, _on), world.minimize(id));
-        on!(on_pointer_moved, world, (id, _x, _y), world.pointer = Some(id));
+        on!(on_pointer_moved, world, (id, x, y), world.pointer_moved(id, x, y));
         on!(on_pointer_left, world, (), world.pointer = None);
         on!(on_pointer_button, world, (button, pressed), world.button(button, pressed));
         on!(on_resize_dragged, world, (id, x, y), world.resize_by(id, x, y));
@@ -347,6 +356,7 @@ impl World {
             has_keys: false,
             moved: false,
             resized_from: (0.0, 0.0),
+            fingers: Default::default(),
         }
     }
 
@@ -361,6 +371,11 @@ impl World {
         let mut toplevel = self.toplevels.row_data(row).unwrap();
         change(&mut toplevel);
         self.toplevels.set_row_data(row, toplevel);
+    }
+
+    fn set_filling(&mut self, id: i32, change: impl FnOnce(&mut WaylandToplevel)) {
+        self.place_anew();
+        self.change(id, change);
     }
 
     fn client(&mut self, id: i32) -> Option<&mut Client> {
@@ -403,6 +418,7 @@ impl World {
             self.clients.push(client);
         }
         if before != id {
+            self.activation_changed();
             if let Some(before) = before {
                 self.close_popup(before);
                 self.change(before, |toplevel| toplevel.activated = false);
@@ -422,6 +438,7 @@ impl World {
         if self.pointer == Some(id) {
             self.pointer = None;
             self.buttons.clear();
+            self.end_press();
         }
         if self.active().is_some_and(|active| active.id == id) {
             let usable = |other: &i32| {
@@ -433,11 +450,17 @@ impl World {
     }
 
     fn minimize(&mut self, id: i32) {
+        if self.is_dragged_from(id) {
+            return;
+        }
         self.hand_on(id);
         self.change(id, |toplevel| toplevel.minimized = true);
     }
 
     fn leave(&mut self, id: i32) {
+        if self.is_dragged_from(id) {
+            return;
+        }
         self.hand_on(id);
         self.clients.retain(|client| client.id != id);
         if let Some(row) = self.toplevels.iter().position(|toplevel| toplevel.id == id) {
@@ -505,6 +528,7 @@ impl World {
 
     fn ask_for_size(&mut self, id: i32, width: f32, height: f32) {
         let now = self.now;
+        self.note_asked(id, height);
         if let Some(client) = self.client(id) {
             client.asked.push((now + client.delay, width, height));
         }
@@ -512,10 +536,14 @@ impl World {
 
     fn button(&mut self, button: i32, pressed: bool) {
         if !pressed {
-            self.buttons.remove(&button);
+            if self.buttons.remove(&button) {
+                self.button_changed(button, false);
+            }
             return;
         }
-        self.buttons.insert(button);
+        if self.buttons.insert(button) {
+            self.button_changed(button, true);
+        }
         let active = self.active().map(|active| active.id);
         self.has_keys |= active.is_some() && self.pointer == active;
         // A press beside a menu closes it, and one in it chooses something.
@@ -559,6 +587,7 @@ impl World {
             }
             let calls = self.calls.take();
             if calls.is_empty() {
+                self.check_fingers();
                 return;
             }
             calls.into_iter().for_each(|call| call(self));
@@ -640,12 +669,16 @@ impl World {
             return;
         }
         self.send(WindowEvent::PointerMoved { position });
-        // It leaves the list free where there is room for that.
-        let keyboard_left = self.screen.0 - (self.screen.0 - BESIDE_LIST).max(560.0);
-        self.typing = position.x >= keyboard_left && self.keyboard_top().is_some_and(|top| position.y >= top);
+        self.typing = self.on_keyboard(position);
         self.held = Some(position);
         self.note_launcher_used(position);
         self.send(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+    }
+
+    fn on_keyboard(&self, position: LogicalPosition) -> bool {
+        // It leaves the list free where there is room for that.
+        let left = self.screen.0 - (self.screen.0 - BESIDE_LIST).max(560.0);
+        position.x >= left && self.keyboard_top().is_some_and(|top| position.y >= top)
     }
 
     fn drag_to(&mut self, position: LogicalPosition) {
@@ -700,6 +733,11 @@ impl World {
         if matches!(op, Drag(..) | DragTitle(..) | TapAt(_) | TapLabel(..) | TapTitle(_) | TapWindow(..)) {
             // First, as that can move what is to be pressed next.
             self.release();
+        }
+        self.note_operation(op);
+        if matches!(op, Op::Screen(_)) {
+            // One could be beyond the edge of a smaller screen.
+            self.lift_all();
         }
         match *op {
             Op::Open { size, least, decorated, input_method, delay } => {
@@ -821,7 +859,9 @@ impl World {
                 }
             }
             Op::Wait(duration) => self.wait(duration),
+            Op::Touch(act) => self.touch(act),
             Op::Rest => {
+                self.lift_all();
                 self.release();
                 self.wait(REST);
                 self.check();
@@ -881,7 +921,7 @@ impl World {
         let global = self.ui.global::<WaylandCompositor>();
         let Some(bottom) = self.keyboard_top() else { return };
         assert!(!global.get_input_method_connected(), "keys: a keyboard beside an input method");
-        if !global.get_text_input_active() || has_popup || self.moved {
+        if !global.get_text_input_active() || has_popup || self.moved || self.is_cursor_doubted(active.id) {
             return;
         }
         let top = match self.fills(active) {
@@ -916,7 +956,8 @@ fn play(ops: &[Op]) -> Result<(), (usize, String)> {
 
 /// The name of a rule, or `panic` for whatever else ended a sequence.
 fn rule(what: &str) -> &str {
-    let names = ["hidden", "below", "lost", "place", "field", "down", "keys", "restless"];
+    #[rustfmt::skip]
+    let names = ["hidden", "below", "lost", "place", "field", "down", "keys", "restless", "moved", "stuck", "phantom", "drag", "late", "size"];
     what.split(':').next().filter(|name| names.contains(name)).unwrap_or("panic")
 }
 
@@ -961,21 +1002,25 @@ fn main() {
 
     let replay = setting("REPLAY");
     let seconds = setting("SECONDS").filter(|_| replay.is_none());
-    let seeds: Box<dyn Iterator<Item = u64>> = match (replay, seconds) {
-        (Some(seed), _) => Box::new(std::iter::once(seed)),
-        (_, Some(_)) => Box::new(setting("SEED").unwrap_or(0)..),
-        _ => Box::new(DEFAULT_SEEDS.into_iter()),
+    // With the seeds whether they are for fingers.
+    let fingers = setting("FINGERS").is_some();
+    let seeds: Box<dyn Iterator<Item = (bool, u64)>> = match (replay, seconds) {
+        (Some(seed), _) => Box::new(std::iter::once((fingers, seed))),
+        (_, Some(_)) => Box::new((setting("SEED").unwrap_or(0)..).map(move |seed| (fingers, seed))),
+        _ => Box::new(
+            DEFAULT_SEEDS.map(|seed| (false, seed)).into_iter().chain(fingers::DEFAULT_SEEDS.map(|seed| (true, seed))),
+        ),
     };
     let began = Instant::now();
     let mut broken = BTreeMap::<String, Vec<u64>>::new();
     let mut played = Vec::new();
     let mut rests = 0;
-    for seed in seeds {
+    for (fingers, seed) in seeds {
         if seconds.is_some_and(|seconds| began.elapsed() >= Duration::from_secs(seconds)) {
             break;
         }
         played.push(seed);
-        let ops = write(seed);
+        let ops = if fingers { fingers::write(seed) } else { write(seed) };
         if replay.is_some() {
             print(seed, "is played", &ops);
         }
