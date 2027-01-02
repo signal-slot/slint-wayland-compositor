@@ -38,3 +38,7 @@ harness = false
 [[test]]
 name = "random_input"
 harness = false
+
+[[test]]
+name = "random_clients"
+harness = false
