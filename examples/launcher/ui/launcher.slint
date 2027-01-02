@@ -1714,15 +1714,6 @@ component ClientWindow inherits Rectangle {
             root.covering = toplevel.id;
         }
     }
-    // A window that is larger than the area covers it from the start, and a `changed` handler is not
-    // called for the first value.
-    Timer {
-        interval: 1ms;
-        running: root.covers && root.covering != toplevel.id;
-        triggered => {
-            root.covering = toplevel.id;
-        }
-    }
     Timer {
         interval: 500ms;
         running: root.fill-mode && toplevel.activated && !root.covers;
@@ -1742,6 +1733,13 @@ component ClientWindow inherits Rectangle {
         running: root.fresh;
         triggered => {
             root.fresh = false;
+            // A window that is larger than the area covers it from the start, and a `changed` handler is
+            // not called for the first value. Not a timer that runs while this is to be told: Slint does
+            // not stop one that another timer's end started and a `changed` handler made needless in the
+            // same pass, and it would go on every millisecond.
+            if root.covers {
+                root.covering = toplevel.id;
+            }
         }
     }
     property <bool> out-of-the-way: root.fill-mode && !root.visible && !root.fresh && WaylandCompositor.drag-active;
