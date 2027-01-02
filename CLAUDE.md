@@ -45,7 +45,7 @@ cargo build -p launcher --features backend-linuxkms-noseat,renderer-skia
   - The README's program starts `weston-terminal`: a script of that name in its `PATH` (needs `python3`) asks the compositor for a `wl_display.sync`, and the program has to be running 2 s after the answer.
   - As that program does not end by itself, a second binary of the crate (`src/bin/`, the script's own) uses `MainWindow` of the README's `.slint` file, quits the event loop at once and has to exit with status 0.
 - `ci.yml` also runs `cargo test --test second_window` and `cargo test --test rendered_frames`, with `REQUIRE_GPU_PASS_TESTS` as well. Of the tests of `examples/minimal` it does not run `random_input` (`tests/random_input.rs`).
-- `scripts/test-latest-slint.sh` builds the workspace and runs the protocol tests, the unit tests of the library and the tests of `examples/minimal` and `examples/launcher` against the newest published Slint (not the unit tests of the client `nv12-window`), and puts `Cargo.lock` back afterwards. `.github/workflows/slint-latest.yml` runs it weekly. It needs `curl` and `jq`.
+- `scripts/test-latest-slint.sh` builds the workspace and runs the protocol tests, the unit tests of the library, the tests of `examples/minimal` and `examples/launcher`, `rendered_frames` and `second_window` against the newest published Slint (not the unit tests of the client `nv12-window`), and puts `Cargo.lock` back afterwards. `.github/workflows/slint-latest.yml` runs it weekly. It needs `curl` and `jq`.
 
 ### Tests
 
@@ -295,7 +295,7 @@ smithay 0.7.0 panics over some values a client can send, and a panic in a reques
 
 ### What a client can pile up on its surfaces (`src/limits.rs`)
 
-smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces recursively. `src/limits.rs` has the limits as constants; `src/requests.rs`, the `Dispatch` for `wp_presentation` in `src/presentation.rs` (which takes the place of `delegate_presentation!`), `src/objects.rs`, `src/selection.rs`, `src/xdg_requests.rs` and `src/fifo.rs` ask it. A client that goes beyond one is disconnected. The tests are in `tests/protocol/hostile_limits.rs`, `hostile_objects.rs`, `hostile_devices.rs`, `hostile_configures.rs`, `hostile_piles.rs` and `kept_offers.rs` and repeat the numbers.
+smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces recursively. `src/limits.rs` has the limits as constants; `src/requests.rs`, the `Dispatch` for `wp_presentation` in `src/presentation.rs` (which takes the place of `delegate_presentation!`), `src/objects.rs`, `src/selection.rs`, `src/xdg_requests.rs`, `src/fifo.rs` and `src/dmabuf_requests.rs` ask it. A client that goes beyond one is disconnected. The tests are in `tests/protocol/hostile_limits.rs`, `hostile_objects.rs`, `hostile_devices.rs`, `hostile_configures.rs`, `hostile_piles.rs` and `kept_offers.rs` and repeat the numbers.
 
 | Limit | Constant | Value | Error |
 |---|---|---|---|
