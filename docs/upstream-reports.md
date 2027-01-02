@@ -29,6 +29,10 @@ Entry 18, one of winit, was added on 2027-01-01, with rustc 1.100.1 on Linux 6.8
 Its programs ran with winit 0.30.13, that of `Cargo.lock`, with 0.31.0-beta.5, the newest release,
 and with `master` at `c96635f1` (2027-01-01).
 
+Entry 19, another of wayland-rs, was added on 2027-01-02, with rustc 1.100.1 on Linux 6.8 and
+libwayland 1.22.0. Its program ran with wayland-backend 0.3.17, wayland-server 0.31.14 and
+wayland-sys 0.31.11, and with the `master` of wayland-rs that it names.
+
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
 Their entries here have facts and programs only: **write the text yourself**, and do not paste what
@@ -65,6 +69,7 @@ about others.
 | 16 | Slint | Skia keeps textures of images that are gone, up to 256 MiB | low to medium (memory, small boards) |
 | 17 | smithay | Destroyed xdg-output objects are never forgotten (fixed on `master`, not released) | low (worked around here) |
 | 18 | winit | X11: no redraw while user events keep coming (0.30; 0.31 has no user events) | medium (X11 only) |
+| 19 | wayland-rs | With libwayland-server, every `Display` leaks its timer (88 bytes) | very low |
 
 ## 1. wayland-rs: panic over a client of another PID namespace
 
@@ -2252,3 +2257,102 @@ runs empty, is under way and not in the code at commit `58cbf07`.
 **Importance: medium, on X11 only** for an application whose user events can arrive faster than it
 handles them: its window stops changing although it is still busy drawing. 0.30 is what Slint 1.19.0
 uses.
+
+## 19. wayland-rs: with libwayland-server, every `Display` leaks its timer
+
+**Versions.** wayland-backend 0.3.17 (the newest release, of 2026-08-14), its `system` implementation
+of the server, with libwayland 1.22.0. The branch of the 0.3 releases, `v0.31.x` at `a76035e4`
+(2026-09-24), and `master` at `6034b4fa` (2026-12-28) have the same code (line numbers there: timer
+added at 358 and 388, display destroyed at 451 and 477). `master` was run, `v0.31.x` only read.
+
+**What happens.** `InnerBackend::new()` in `src/sys/server_impl/mod.rs` adds a timer to the display's
+event loop (line 356 of 0.3.17), and nothing removes it: `Drop for State` destroys the clients, the
+globals and the display. `wl_display_destroy()` destroys the loop, and `wl_event_loop_destroy()` frees
+only the sources that were removed before (`src/event-loop.c`). Its documentation, in 1.22.0: "one must
+call wl_event_source_remove() on all event sources before destroying the event loop context".
+
+**Expected.** Dropping a `Display` frees what creating it allocated.
+
+**Program** (`wayland-server = { version = "=0.31.14", features = ["system"] }`, and for a backtrace
+with line numbers `debug = true` in `[profile.release]`):
+
+```rust
+//! `timerleak N` makes and drops N displays, one after the other.
+use wayland_server::Display;
+
+fn main() {
+    let n: usize = std::env::args().nth(1).map_or(1000, |n| n.parse().unwrap());
+    for _ in 0..n {
+        drop(Display::<()>::new().unwrap());
+    }
+    println!("{n} displays made and dropped");
+}
+```
+
+Run with GCC's LeakSanitizer, preloaded, as it needs no nightly compiler:
+
+```sh
+cargo build --release
+LD_PRELOAD=$(gcc -print-file-name=liblsan.so.0) target/release/timerleak 1000
+```
+
+Before the fix, 1000 displays (backtrace cut after the frame of wayland-backend; the exit status
+is 23):
+
+```text
+1000 displays made and dropped
+
+=================================================================
+==4752==ERROR: LeakSanitizer: detected memory leaks
+
+Direct leak of 88000 byte(s) in 1000 object(s) allocated from:
+    #0 0x735ebaa17f77 in calloc ../../../../src/libsanitizer/lsan/lsan_interceptors.cpp:90
+    #1 0x735ebb01e213 in wl_event_loop_add_timer (/lib/x86_64-linux-gnu/libwayland-server.so.0+0xa213)
+    #2 0x5fd7d843e070 in [...]InnerBackend[...]new [...]/wayland-backend-0.3.17/src/sys/server_impl/mod.rs:356
+    [...]
+
+SUMMARY: LeakSanitizer: 88000 byte(s) leaked in 1000 allocation(s).
+```
+
+The leak grows with the number of displays:
+
+| Displays made and dropped | 1 | 100 | 1000 | 10000 |
+|---|---|---|---|---|
+| Bytes leaked, 0.3.17 | 88 | 8800 | 88000 | 880000 |
+| Bytes leaked, with the fix | 0 | 0 | 0 | 0 |
+
+`master` (wayland-server as a `path` dependency on a clone, which builds wayland-backend from it),
+without the fix: 88 bytes for 1 display and 88000 for 1000, from line 386.
+
+**Fix.** Remove the source before the display is destroyed. Tried in a copy of 0.3.17, put in place
+with `[patch.crates-io]`; wayland-rs's tests were not run, nor was the fix tried on `master`:
+
+```diff
+         unsafe {
++            // libwayland frees an event source only if it was removed before its loop is destroyed
++            ffi_dispatch!(wayland_server_handle(), wl_event_source_remove, self.timer_source);
+             ffi_dispatch!(wayland_server_handle(), wl_display_destroy, self.display);
+         }
+```
+
+After it, with 1000 displays the program printed only this and exited with 0:
+
+```text
+1000 displays made and dropped
+```
+
+`InnerBackend::new()` does not check that `wl_event_loop_add_timer()` returned a source. It returns
+NULL when it cannot make one, which the added line would pass on (from reading; the existing
+`wl_event_source_timer_update()` would too).
+
+**Known upstream?** No issue or pull request about this was found (2027-01-02: GitHub's search for
+`wl_event_source_remove`, `wl_event_loop_add_timer` and "timer leak", the titles of the open pull
+requests and of what a search for "leak" lists, and a web search).
+[wayland-rs#448](https://github.com/Smithay/wayland-rs/issues/448), a closed audit with valgrind, names
+no timer.
+
+**This crate.** With `bind-wayland-display`, every `Compositor` that is made and dropped leaks these 88
+bytes (found with LeakSanitizer at commit `77da4f1`). It has no workaround.
+
+**Importance: very low.** It matters little to a program with one compositor, which loses 88 bytes
+once. It takes a program that keeps making displays, and it shows in leak checks.
