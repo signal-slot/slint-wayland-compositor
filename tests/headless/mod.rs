@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::ffi::{c_void, CStr};
 use std::num::NonZeroU32;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use slint::platform::femtovg_renderer::{FemtoVGRenderer, OpenGLInterface};
 use slint::platform::{EventLoopProxy, Platform, Renderer, WindowAdapter};
@@ -141,6 +143,11 @@ impl Platform for Headless {
 /// says so.
 static TASKS: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
 
+/// The event loop takes no more tasks, as one that has ended.
+static IS_OVER: AtomicBool = AtomicBool::new(false);
+/// How many it did not take because of that.
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
 struct Tasks;
 
 impl EventLoopProxy for Tasks {
@@ -149,9 +156,29 @@ impl EventLoopProxy for Tasks {
     }
 
     fn invoke_from_event_loop(&self, task: Box<dyn FnOnce() + Send>) -> Result<(), EventLoopError> {
+        if IS_OVER.load(Ordering::SeqCst) {
+            drop(task);
+            REFUSED.fetch_add(1, Ordering::SeqCst);
+            return Err(EventLoopError::EventLoopTerminated);
+        }
         TASKS.lock().unwrap().push(task);
         Ok(())
     }
+}
+
+/// Says whether the event loop is over from now on.
+pub fn set_over(is_over: bool) {
+    IS_OVER.store(is_over, Ordering::SeqCst);
+}
+
+/// How many tasks were woken in vain so far, as the event loop was over.
+pub fn refused_tasks() -> usize {
+    REFUSED.load(Ordering::SeqCst)
+}
+
+/// How many tasks wait to be run.
+pub fn waiting_tasks() -> usize {
+    TASKS.lock().unwrap().len()
 }
 
 /// Runs the tasks that were woken by now, which is how a compositor handles requests.
@@ -159,6 +186,37 @@ pub fn run_tasks() {
     // They may wake others, which have to wait for the next time.
     let tasks = std::mem::take(&mut *TASKS.lock().unwrap());
     tasks.into_iter().for_each(|task| task());
+}
+
+/// Runs the task that has waited for longest. Returns whether there was one.
+pub fn run_task() -> bool {
+    let task = {
+        let mut tasks = TASKS.lock().unwrap();
+        (!tasks.is_empty()).then(|| tasks.remove(0))
+    };
+    task.map(|task| task()).is_some()
+}
+
+/// Runs one task after the other, each followed by the timers, as winit does on X11, which renders
+/// only once none waits. Returns whether that came to be before the deadline, after a task at least.
+pub fn run_tasks_until_none_waits(deadline: Instant) -> bool {
+    let mut ran = false;
+    let mut looks = 0;
+    while Instant::now() < deadline {
+        if run_task() {
+            ran = true;
+            looks = 0;
+            run_timers();
+        } else if ran {
+            // On a busy machine the thread of async-io can be late to wake the next one.
+            looks += 1;
+            if looks == 2 {
+                return true;
+            }
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    false
 }
 
 /// Runs the timers that are due.

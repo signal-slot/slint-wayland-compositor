@@ -759,6 +759,16 @@ async fn readable(weak: &Weak<Inner>, source: fn(&Inner) -> &Async<std::os::fd::
     .await
 }
 
+/// For how long the task that handles requests goes on before it pauses for [`BREATHER`], which it
+/// does only between two rounds of requests. Half a frame at 60 Hz.
+const BUSY: Duration = Duration::from_millis(8);
+
+/// How long that task then leaves the event loop alone. On X11, winit 0.30 renders only once no
+/// task waits to be run. A client that commits faster than its pictures are converted wakes this
+/// task again before it is done, so that there would be no frame for seconds. Long enough for the
+/// event loop to find nothing to do, and short beside a frame.
+const BREATHER: Duration = Duration::from_millis(1);
+
 /// How long no client is accepted after accepting one failed.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
@@ -952,11 +962,27 @@ impl Compositor {
 
         let weak = Rc::downgrade(&inner);
         let requests = slint::spawn_local(async move {
+            // When the event loop was last left alone. Time in which nobody asked for anything
+            // counts as well, as Slint does not tell whether it could render meanwhile. So there
+            // is a pause after the first requests in a while, too, but those are handled by then.
+            let mut let_go = Instant::now();
             while let Some(inner) = readable(&weak, |inner| &inner.display_ready).await {
                 inner.with(|display, state| {
                     // Fails for misbehaving clients only, which get disconnected.
                     let _ = display.dispatch_clients(state);
                 });
+                // The compositor can be dropped during the pause, and everything goes with it then.
+                drop(inner);
+                if let_go.elapsed() >= BUSY {
+                    // Not a `slint::Timer`: Slint runs those after every task, so the pause would be
+                    // over before the event loop gets to render. This one wakes the task from the
+                    // thread of async-io, also when the compositor is gone, and the task then ends. It
+                    // belongs to the task, not to `Inner`: it has the task's waker, so that the task
+                    // is never dropped on that thread. If the event loop is over by then, what is left
+                    // of the task, which is only its memory, stays.
+                    async_io::Timer::after(BREATHER).await;
+                    let_go = Instant::now();
+                }
             }
         })
         .map_err(Error::EventLoop)?;

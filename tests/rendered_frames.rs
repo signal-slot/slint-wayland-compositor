@@ -16,12 +16,15 @@ mod client;
 mod headless;
 
 use std::cell::Cell;
+use std::collections::HashSet;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, Model};
-use slint_wayland_compositor::{ui, Compositor};
+use slint_wayland_compositor::{ui, Compositor, Event};
 use wayland_client::protocol::{wl_callback, wl_surface::WlSurface};
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
 use wayland_protocols::wp::fifo::v1::client::{wp_fifo_manager_v1::WpFifoManagerV1, wp_fifo_v1::WpFifoV1};
@@ -694,6 +697,119 @@ fn frame_ends_the_wait_for_it() {
     wait_with_timers("the callback while minimized", || told(&other).len() == 1);
 }
 
+/// A client that goes on asking for things, faster than they are done, leaves the event loop time to
+/// render all the same: winit does that on X11 only once no task waits.
+fn busy_client_leaves_time_to_render() {
+    let compositor = Compositor::new().expect("a compositor");
+    let changes = Rc::new(Cell::new(0));
+    let count = changes.clone();
+    compositor.set_event_handler(move |event| {
+        if matches!(event, Event::ToplevelChanged(_)) {
+            count.set(count.get() + 1);
+            // As if a large picture was converted.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let client = Client::connect(compositor.socket_name());
+    client.run(|state, qh| state.show(qh, "one", 50, 50, RED));
+    wait("the window", || changes.get() > 0);
+
+    let (stop, is_stopped) = channel::<()>();
+    let connection = client.connection.clone();
+    client.run(move |state, _| {
+        for title in 0.. {
+            // Also when the test has panicked.
+            if is_stopped.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) {
+                break;
+            }
+            state.toplevel().set_title(title.to_string());
+            connection.flush().expect("room for the requests");
+            // So that the next one comes before the event loop has been seen to have nothing to do.
+            std::thread::sleep(Duration::from_micros(300));
+        }
+    });
+    let before = changes.get();
+    wait("the first title", || changes.get() > before);
+    let before = changes.get();
+    let chances =
+        (0..20).take_while(|_| headless::run_tasks_until_none_waits(Instant::now() + Duration::from_millis(500)));
+    let chances = chances.count();
+    let handled = changes.get() - before;
+    drop(stop);
+    assert_eq!(chances, 20, "a task waited for 500 ms on end");
+    assert!(handled > 0, "the client was not busy");
+}
+
+/// The file descriptors of this process.
+fn descriptors() -> HashSet<i32> {
+    let listed = std::fs::read_dir("/proc/self/fd").unwrap();
+    listed.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok()).collect()
+}
+
+/// Asks for a `wl_display.sync` and has it handled, by one task and not more.
+fn have_a_request_handled(mut stream: &UnixStream, callback: u32) {
+    let request = [1, 12 << 16, callback].map(u32::to_ne_bytes).concat();
+    stream.write_all(&request).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        headless::run_task();
+        match stream.read(&mut [0; 256]) {
+            Ok(length) => return assert!(length > 0, "the client was disconnected"),
+            Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for the answer");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A compositor that is dropped while the task that handles requests pauses is gone at once. What
+/// wakes the task afterwards, from another thread, does no harm, whether the event loop goes on or not.
+fn dropped_while_requests_pause() {
+    // The first one of a process has async-io open descriptors, which stay.
+    drop(Compositor::new().expect("a compositor"));
+    for is_over in [false, true, false] {
+        // Of compositors before this one.
+        wait("nothing to do", || {
+            std::thread::sleep(Duration::from_millis(20));
+            headless::waiting_tasks() == 0
+        });
+        let before = descriptors();
+        let compositor = Compositor::new().expect("a compositor");
+        let path = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap()).join(compositor.socket_name());
+        let mut stream = UnixStream::connect(&path).unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let ours = std::os::fd::AsRawFd::as_raw_fd(&stream);
+        have_a_request_handled(&stream, 2);
+        // For longer than the task goes on without a pause.
+        std::thread::sleep(Duration::from_millis(20));
+        headless::run_tasks();
+        std::thread::sleep(Duration::from_millis(20));
+        have_a_request_handled(&stream, 3);
+
+        let opened: HashSet<i32> = descriptors().difference(&before).copied().filter(|fd| *fd != ours).collect();
+        assert!(opened.len() >= 3, "the display, the socket and the client have {opened:?}");
+        let refused = headless::refused_tasks();
+        headless::set_over(is_over);
+        drop(compositor);
+        let left: Vec<i32> = descriptors().intersection(&opened).copied().collect();
+        assert_eq!(left, [], "file descriptors that are still open");
+        assert!(!path.exists());
+        assert!(matches!(stream.read(&mut [0; 256]), Ok(0)), "the client is still connected");
+
+        // Only the end of the pause wakes a task now.
+        let deadline = Instant::now() + PATIENCE;
+        while headless::waiting_tasks() == 0 && headless::refused_tasks() == refused {
+            assert!(Instant::now() < deadline, "there was no pause");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        headless::set_over(false);
+        assert_eq!(headless::refused_tasks() > refused, is_over);
+        assert_eq!(headless::run_task(), !is_over);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!headless::run_task(), "the task goes on without its compositor");
+    }
+}
+
 const TESTS: &[(&str, fn())] = &[
     ("callbacks_come_with_the_frame", callbacks_come_with_the_frame),
     ("barriers_are_cleared_with_the_frame", barriers_are_cleared_with_the_frame),
@@ -707,6 +823,8 @@ const TESTS: &[(&str, fn())] = &[
     ("frames_do_not_answer_for_the_ui", frames_do_not_answer_for_the_ui),
     ("compositor_sleeps_while_nothing_is_due", compositor_sleeps_while_nothing_is_due),
     ("frame_ends_the_wait_for_it", frame_ends_the_wait_for_it),
+    ("busy_client_leaves_time_to_render", busy_client_leaves_time_to_render),
+    ("dropped_while_requests_pause", dropped_while_requests_pause),
 ];
 
 fn main() {
