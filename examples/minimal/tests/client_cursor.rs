@@ -786,7 +786,56 @@ fn picture_of_the_cursor_stays_at_the_pointer() {
     }
 }
 
+/// A minimized window has drawn what does not fit into the memory limit, and the compositor has held that
+/// back. What an item tells it may have it look at that, and takes the row of the window out of the model:
+/// Slint 1.19 panics if that happens while the items of other windows are being made.
+fn window_that_is_refused_when_its_item_is_made() {
+    // The item of the minimized window activates it, which ends its being minimized: what was held back is
+    // looked at right away. Any other call looks at it once a second is over.
+    for (focus_on_create, pause) in [(true, Duration::ZERO), (false, Duration::from_millis(1100))] {
+        // What is to be held back is not anymore if the machine was too slow.
+        let held_back = (0..20).any(|_| {
+            let all_there = refused_while_items_are_made(focus_on_create, pause);
+            hide_windows();
+            all_there
+        });
+        assert!(held_back, "the machine is too slow, focus-on-create {focus_on_create}");
+    }
+}
+
+/// One try. False if the window was refused before the items were made.
+fn refused_while_items_are_made(focus_on_create: bool, pause: Duration) -> bool {
+    let compositor = Compositor::new().unwrap();
+    // Enough for the small windows, and not for one of 300x300.
+    compositor.set_shm_memory_limit(300_000);
+    let client = Client::start(&compositor);
+    let (ui, window) = resize_frames::rendering_window(&compositor);
+    // No item is made before the frame at the end, that of the minimized window included.
+    ui.set_focus_on_create(focus_on_create);
+    let toplevels = || ui.global::<WaylandCompositor>().get_toplevels();
+    let minimized = toplevels().row_data(0).unwrap().id;
+    ui.global::<WaylandCompositor>().invoke_set_minimized(minimized, true);
+    *client.size.lock().unwrap() = Some((WIDTH + 1, HEIGHT));
+    wait("the first picture", || toplevels().iter().any(|toplevel| toplevel.width == (WIDTH + 1) as f32));
+    // By the second time the compositor has read the first.
+    for _ in 0..2 {
+        *client.size.lock().unwrap() = Some((300, 300));
+        wait("the client to draw", || client.size.lock().unwrap().is_none());
+    }
+    let _others = [Client::start(&compositor), Client::start(&compositor)];
+    wait("the other windows", || toplevels().iter().filter(|toplevel| toplevel.id != minimized).count() == 2);
+    if toplevels().row_count() != 3 {
+        return false;
+    }
+    std::thread::sleep(pause);
+    window.render();
+    let left: Vec<_> = toplevels().iter().map(|toplevel| toplevel.id).collect();
+    assert!(left.len() == 2 && !left.contains(&minimized), "focus-on-create {focus_on_create}: {left:?} are left");
+    true
+}
+
 const TESTS: &[(&str, fn())] = &[
+    ("window_that_is_refused_when_its_item_is_made", window_that_is_refused_when_its_item_is_made),
     ("picture_of_the_cursor_stays_at_the_pointer", picture_of_the_cursor_stays_at_the_pointer),
     ("scaled_item_keeps_the_pointer", scaled_item_keeps_the_pointer),
     ("item_with_a_twin_keeps_the_pointer", item_with_a_twin_keeps_the_pointer),

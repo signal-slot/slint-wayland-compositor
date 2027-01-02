@@ -314,6 +314,12 @@ global OwnKey {
 global Items {
     // How many there have been. Each has the number it was made with.
     in-out property <int> count;
+    // The same number once the elements that were due are all made, for what a new item tells the
+    // compositor, see `introduced`.
+    out property <int> settled;
+    changed count => {
+        self.settled = self.count;
+    }
     // The one that reported the pointer last, zero once that was told to have left. Slint tells an
     // item that the pointer has left it only after the item it went to was told about the pointer,
     // which has it by then.
@@ -1236,13 +1242,26 @@ export component ShellSurfaceItem {
         if Items.activated == root.toplevel.id {
             Items.activated = 0;
         }
-        root.tell-position();
-        root.tell-stacking();
-        if root.focus-on-create {
-            root.activate();
-        }
         // The `changed` handler of the scope is not called for what is so from the start.
         root.reaches-out = scope.has-focus;
+        // Nothing here may call WaylandCompositor, see `introduced`.
+    }
+
+    // The item has told the compositor about itself. That waits until the elements that are due are all
+    // made, which is still before the item is drawn: any call can have the compositor find that the
+    // picture of a minimized window is refused, and take the row of that window out of the model. Slint
+    // 1.19 panics if that happens while it makes the elements for the rows, as in `init`.
+    property <bool> introduced;
+    property <int> settled: Items.settled;
+    changed settled => {
+        if !root.introduced {
+            root.introduced = true;
+            root.tell-position();
+            root.tell-stacking();
+            if root.focus-on-create {
+                root.activate();
+            }
+        }
     }
 
     // A window that is resized by its left or top edge grows to the left or to the top.
