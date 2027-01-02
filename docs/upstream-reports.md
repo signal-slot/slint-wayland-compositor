@@ -29,6 +29,9 @@ Entry 18, one of winit, was added on 2027-01-01, with rustc 1.100.1 on Linux 6.8
 Its programs ran with winit 0.30.13, that of `Cargo.lock`, with 0.31.0-beta.5, the newest release,
 and with `master` at `c96635f1` (2027-01-01).
 
+Entry 19, one of Slint, was added on 2027-01-02, with rustc 1.100.1 on Linux 6.8. Its program ran with
+Slint 1.19.0 and with 1.19.1, the newest release. "master" there is `7fe9d64` (2027-01-01), read only.
+
 **AI policies.** smithay and wayland-rs ask people not to use generative AI to write comments or
 descriptions on their issue tracker ([AI.md](https://github.com/Smithay/smithay/blob/master/AI.md)).
 Their entries here have facts and programs only: **write the text yourself**, and do not paste what
@@ -65,6 +68,7 @@ about others.
 | 16 | Slint | Skia keeps textures of images that are gone, up to 256 MiB | low to medium (memory, small boards) |
 | 17 | smithay | Destroyed xdg-output objects are never forgotten (fixed on `master`, not released) | low (worked around here) |
 | 18 | winit | X11: no redraw while user events keep coming (0.30; 0.31 has no user events) | medium (X11 only) |
+| 19 | Slint | A timer can go on firing although its `running` is false | medium |
 
 ## 1. wayland-rs: panic over a client of another PID namespace
 
@@ -2252,3 +2256,133 @@ runs empty, is under way and not in the code at commit `58cbf07`.
 **Importance: medium, on X11 only** for an application whose user events can arrive faster than it
 handles them: its window stops changing although it is still busy drawing. 0.30 is what Slint 1.19.0
 uses.
+
+## 19. Slint: a timer can go on firing although its `running` is false
+
+**Versions.** 1.19.0 and 1.19.1 (the newest release): run, with the same output. The source files
+named below are the same in both (compared); line numbers are of 1.19.0.
+`master` at `7fe9d64` (2027-01-01) has the same two change callbacks and the same `update_timers()`
+(read, not run).
+
+**What happens.** A `Timer` whose `running` is a binding can be started and never be stopped: its
+`triggered` goes on being called while `running` reads false. It takes three things in one pass of the
+`changed` handlers:
+
+1. another timer of the same component changes its `running` or `interval`, which has Slint set all
+   timers of that component from their `running`;
+2. this happens while the `running` of the timer in question is true;
+3. a `changed` handler that runs after that makes it false again.
+
+**Expected.** A timer whose `running` is false does not fire.
+
+**Program** (`slint = "=1.19.0"` and `i-slint-backend-testing = "=1.19.0"`, and the same with
+`=1.19.1`):
+
+```rust
+use std::time::Duration;
+
+slint::slint! {
+    #[edition = "1.19"]
+    export component Demo inherits Window {
+        in property <bool> px; in property <bool> py; property <bool> done;
+        out property <int> fired; out property <bool> b-running: b.running;
+        changed py => { root.done = root.py; }
+        a := Timer { interval: 3600s; running: root.px; triggered => {} }
+        b := Timer { interval: 1ms; running: root.py && !root.done; triggered => { root.fired += 1; } }
+    }
+}
+
+/// Lets 50 ms of mock time pass in steps of 1 ms, running timers and `changed` handlers.
+fn pass(ui: &Demo, what: &str) {
+    let before = ui.get_fired();
+    for _ in 0..50 {
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+    }
+    println!("{what}: b.running = {}, b fired {} times in 50 ms", ui.get_b_running(), ui.get_fired() - before);
+}
+
+fn main() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Demo::new().unwrap();
+    pass(&ui, "start");
+    ui.set_py(true);
+    pass(&ui, "py = true");
+    ui.set_py(false);
+    pass(&ui, "py = false");
+    ui.set_py(true);
+    ui.set_px(true);
+    pass(&ui, "py = true, px = true");
+    pass(&ui, "later");
+}
+```
+
+Its output with 1.19.0:
+
+```text
+start: b.running = false, b fired 0 times in 50 ms
+py = true: b.running = false, b fired 0 times in 50 ms
+py = false: b.running = false, b fired 0 times in 50 ms
+py = true, px = true: b.running = false, b fired 49 times in 50 ms
+later: b.running = false, b fired 50 times in 50 ms
+```
+
+and with 1.19.1:
+
+```text
+start: b.running = false, b fired 0 times in 50 ms
+py = true: b.running = false, b fired 0 times in 50 ms
+py = false: b.running = false, b fired 0 times in 50 ms
+py = true, px = true: b.running = false, b fired 49 times in 50 ms
+later: b.running = false, b fired 50 times in 50 ms
+```
+
+**Other cases**, changes of the program run with 1.19.0:
+
+- `px` set before `py`: `b` never fires. The order decides which `changed` handler runs first, see below.
+- `a` running from the start and stopped (`px = false`) together with `py = true`: the fault, 999
+  calls in 1 s. So it is with `a.interval` bound to a property that is changed together with
+  `py = true`, while `a` never runs.
+- After the fault of the program, `px = false`: `b` fires once more and stops.
+
+**Cause** (read in the source; the cases above agree with it).
+
+- `internal/compiler/passes/lower_timers.rs:96-98` gives every `Timer` a change callback for `running`
+  and one for `interval`. Both call `UpdateTimers`, which is about all timers of the component, not
+  that one.
+- `internal/compiler/generator/rust.rs:1993-2018` generates it: `update_timers()` reads the `running`
+  of every timer of the generated component, starts those that are to run and do not, and calls
+  `stop()` on the others (line 2014). It is also called once at initialization. The timers of inlined
+  components are among them (`passes/inlining.rs:437`).
+- A change callback is a `ChangeTracker`, which calls its handler only if the value differs from the
+  one it saw last (`internal/core/properties/change_tracker.rs:131`).
+- Trackers that were marked are run in one round, the one marked last first
+  (`run_change_handlers_once()`, `change_tracker.rs:248`; `append()` puts a node at the front,
+  `internal/core/properties.rs:189`).
+
+In the program `done` is false before the last step. `py = true` marks the trackers of `changed py` and
+of `b.running`, then `px = true` marks that of `a.running`, which therefore runs first: its
+`update_timers()` finds `py && !done` true and starts `b`. Then `changed py` sets `done`. The tracker
+of `b.running` was last told false and reads false, so it calls nothing. Nothing stops `b` until
+`update_timers()` is called again, by a change of `running` or `interval` of some timer of the
+component, or `b.running` is seen to be true and then false.
+
+**Possible fix** (not written or compiled). One change tracker for each timer, over the pair of its
+`running` and `interval`, whose handler starts, restarts or stops that timer alone. Then nothing but
+that tracker starts the timer after initialization, so the value it saw last is the one the timer was
+set from, and a handler that changes it back later in the pass marks it again and it sees the
+difference. Giving each timer its own update function but keeping the two trackers would not be enough:
+a change of `interval` while `running` is true for the moment would still start a timer that the
+tracker of `running` does not know of.
+
+**Known upstream?** No issue about this was found (Slint's issues and pull requests searched by
+keywords, "Timer running false", "Timer keeps firing" and "update_timers changed", on 2027-01-02 with
+GitHub's search, titles of the first 30 results read).
+
+**This crate.** `examples/launcher` had such a timer: one of 1 ms that ran while a window that covers
+the area from the start was not noted yet. In full screen mode it could be started when another timer
+of the window ended, and went on every millisecond. It does that work in a one-time timer now (commit
+`afccffb`).
+
+**Importance: medium.** It takes a particular order, but then `triggered` is called although the
+program says it is not to be, and a short interval keeps the processor busy without anything to show
+for it.
