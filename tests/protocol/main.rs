@@ -4694,6 +4694,14 @@ const TESTS: &[(&str, fn())] = &[
         menu_activation::of_another_window_does_not_undo_a_click_elsewhere,
     ),
     (
+        "menu_activation_of_a_window_minimized_since_does_not_bring_it_back",
+        menu_activation::of_a_window_minimized_since_does_not_bring_it_back,
+    ),
+    (
+        "menu_activation_of_a_window_hidden_since_does_not_undo_a_choice",
+        menu_activation::of_a_window_hidden_since_does_not_undo_a_choice,
+    ),
+    (
         "menu_activation_of_another_window_outlasts_a_click_in_the_same_one",
         menu_activation::of_another_window_outlasts_a_click_in_the_same_one,
     ),

@@ -300,7 +300,8 @@ struct ToplevelEntry {
     /// The UI has been told about this toplevel, which happens once it has content.
     announced: bool,
     /// When the UI was first told about it, or told again after it was gone from there: the
-    /// UI shows the toplevels in this order. Counts only while `announced`.
+    /// UI shows the toplevels in this order, which counts only while `announced`. Zero if it was
+    /// never told.
     appeared: u64,
     /// The toplevel was left because its buffer is refused, and its client was not looked at for
     /// that since, see `leave_what_is_refused()`.
@@ -1137,7 +1138,7 @@ impl State {
             scrolled: (None, [0.0; 2]),
             toplevels: Vec::new(),
             next_id: 1,
-            next_appearance: 0,
+            next_appearance: 1,
             images: HashMap::new(),
             committed: Default::default(),
             shm_memory: ShmMemory::default(),
@@ -4292,7 +4293,7 @@ impl State {
         let before = self.activation.focused_toplevel();
         self.activate_toplevel(id);
         let is_new = before != Some(id) && self.activation.focused_toplevel() == Some(id);
-        if is_new && self.activation.requested().is_some_and(|requested| self.has_image(requested)) {
+        if is_new && self.activation.requested().is_some_and(|requested| self.has_shown(requested)) {
             self.activation.done();
         }
     }
@@ -4366,9 +4367,7 @@ impl State {
         let Some(client) = surface.and_then(|surface| surface.client()) else { return };
         let waiting = self.activation.requested().and_then(|id| self.entry(id));
         let gives_way = waiting.is_some_and(|entry| {
-            !entry.input_method
-                && self.images.contains_key(&entry.surface().id())
-                && entry.surface().client().as_ref() != Some(&client)
+            !entry.input_method && self.has_shown(entry.id) && entry.surface().client().as_ref() != Some(&client)
         });
         if gives_way && !ClientState::is_input_method(&client) {
             self.activation.done();
@@ -4378,6 +4377,12 @@ impl State {
     /// Whether a toplevel has something to show.
     fn has_image(&self, id: u32) -> bool {
         self.entry(id).is_some_and(|entry| self.images.contains_key(&entry.surface().id()))
+    }
+
+    /// Whether a toplevel has something to show or had before, as one that its client has hidden.
+    /// Otherwise it is that of a program that is starting.
+    fn has_shown(&self, id: u32) -> bool {
+        self.has_image(id) || self.entry(id).is_some_and(|entry| entry.appeared != 0)
     }
 
     /// Activates the toplevel a client asked for with a valid token, once it has something to
@@ -4452,6 +4457,10 @@ impl State {
         }
         if minimized {
             let surface = entry.surface().clone();
+            // It was put aside after a client asked for it, and is not to come back for that.
+            if self.activation.requested() == Some(id) {
+                self.activation.done();
+            }
             self.deactivate(id, None);
             // One that was not active can have a menu with the keyboard, too.
             self.close_menu_of(|toplevel| *toplevel == surface);

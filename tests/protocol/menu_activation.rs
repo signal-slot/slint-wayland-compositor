@@ -137,3 +137,61 @@ pub fn of_a_started_program_outlasts_a_click_elsewhere() {
     handover.fixture.wait("the keyboard focus", || program.log(|log| log.keyboard_focus));
     type_into(&handover, &program);
 }
+
+/// The second window is minimized after its activation was asked for: by the user, or by its client.
+pub fn of_a_window_minimized_since_does_not_bring_it_back() {
+    for by_client in [false, true] {
+        let (handover, token) = with_menu();
+        let Handover { fixture, first, second, two, .. } = &handover;
+        handover.activate_second(token);
+        fixture.settle();
+        if by_client {
+            second.run(|state, _| state.toplevel().set_minimized());
+        } else {
+            fixture.compositor.set_minimized(two.id, true);
+        }
+        fixture.wait_for_toplevel("two", |t| t.minimized);
+        first.run(|state, _| state.close_popup());
+        fixture.settle();
+        assert!(fixture.toplevel("two").unwrap().minimized, "minimized by its client: {by_client}");
+        handover.expect_first_active();
+    }
+}
+
+/// The second window is hidden by its client after its activation was asked for, and shown again after
+/// the user has turned to a third one, which the UI activates or which is only pressed. It is not that
+/// of a program that is starting.
+pub fn of_a_window_hidden_since_does_not_undo_a_choice() {
+    for by_press in [false, true] {
+        let (handover, token) = with_menu();
+        let Handover { fixture, first, second, .. } = &handover;
+        let (third, three) = fixture.client_with_window("three", 200, 100, BLUE);
+        handover.activate_second(token);
+        fixture.settle();
+        second.run(|state, _| {
+            state.withhold_content();
+            state.surface().attach(None, 0, 0);
+            state.commit();
+        });
+        fixture.wait("the window to go", || fixture.toplevel("two").is_none());
+        let (active, client) = if by_press { ("one", first) } else { ("three", &third) };
+        if by_press {
+            fixture.compositor.pointer_motion(three.id, 10.0, 10.0);
+            fixture.compositor.pointer_button(BTN_LEFT, true);
+            fixture.compositor.pointer_button(BTN_LEFT, false);
+        } else {
+            fixture.compositor.activate(three.id);
+        }
+        wait_for_closed_menu(&handover);
+        fixture.wait_for_toplevel(active, |t| t.activated);
+
+        let configures = second.log(|log| log.configures.len());
+        second.run(|state, _| state.commit());
+        fixture.wait("the configure", || second.log(|log| log.configures.len()) > configures);
+        second.run(|state, qh| state.paint(qh, 200, 100, BLUE));
+        fixture.wait_for_toplevel("two", |t| !t.views.is_empty());
+        fixture.settle();
+        assert!(fixture.toplevel(active).unwrap().activated, "only pressed: {by_press}");
+        assert!(client.log(|log| log.keyboard_focus) && !second.log(|log| log.keyboard_focus));
+    }
+}
