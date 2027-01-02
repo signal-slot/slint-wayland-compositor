@@ -575,6 +575,8 @@ smithay 0.7.0 keeps everything a client piles up, and walks trees of surfaces re
 
 As of December 2026, smithay's main branch has fixed several of the faults that `src/requests.rs`, `src/xdg_requests.rs` and the selection code work around, but none of that is released (0.7.1 has none of it): keep the workarounds for 0.7.x. Positioners and huge damage still overflow on main, so those limits stay with the next release as well.
 
+smithay compares a configure that was left unanswered while 2^31 further serials were used the wrong way round (`ack_configure()` in `wayland/shell/xdg/mod.rs`). It needs a client that hangs for weeks, so there is no workaround.
+
 ## Things that are easy to get wrong
 
 - What comes from the UI or the application is validated where it enters, in `src/lib.rs`: lengths go through `pixels()` (not finite counts as zero, clamped to `MAX_SIZE`), positions that are not finite are dropped. What comes from clients is checked with checked arithmetic.
