@@ -87,6 +87,20 @@ global Style {
     out property <color> card: Palette.background.mix(Palette.foreground, 0.88);
 }
 
+// Tells new windows when the elements that were due are all made, which is still before they are drawn. What
+// a window calls in WaylandCompositor because it is new waits for that: any call can have the compositor
+// refuse the picture of a minimized window and take its row out of the model, and Slint 1.19 panics if that
+// happens while it makes the elements for the rows, as in `init`.
+global NewWindows {
+    // How many there have been.
+    in-out property <int> count;
+    // The same number once they are made.
+    out property <int> settled;
+    changed count => {
+        self.settled = self.count;
+    }
+}
+
 // Whether the keys of the list are in use, for the selected entry to be marked. A finger has no
 // use for the mark: Tab or an arrow key brings it, and a tap takes it away. Only what is marked is
 // started by a key.
@@ -1640,8 +1654,7 @@ component ClientWindow inherits Rectangle {
     // A binding, so that the frame in which `fill` changes is part of the transition
     // already: `changed` handlers run only after that frame.
     //
-    // The binding is for a new window, until `init` ends it: the item within activates the window
-    // before that, which can move the area, and that is no switch.
+    // The binding is for a new window, until `init` ends it: what it fills from the start is no switch.
     property <bool> settled-fill: root.fill;
     property <bool> settling;
     property <bool> transitioning: root.fill != root.settled-fill || root.settling;
@@ -1766,13 +1779,9 @@ component ClientWindow inherits Rectangle {
             root.float-width = toplevel.width;
             root.float-height = toplevel.height;
         }
-        // A floating window that is larger than the launcher's could not be moved up to reach its
-        // lower end, so it is asked to be no larger. One with a minimum size of its own may not follow.
+        // The size `fit-screen` is about to ask for. One with a minimum size of its own may not follow.
         let client-width = min(toplevel.width, root.screen-width);
         let client-height = min(toplevel.height, root.screen-height - (toplevel.server-decorated ? 48px : 0px));
-        if !root.fill && (client-width < toplevel.width || client-height < toplevel.height) {
-            WaylandCompositor.resize(toplevel.id, client-width, client-height);
-        }
         // With the title bar it floats with, which can be wider than the client's part.
         let width = max(client-width, toplevel.server-decorated ? root.least-bar-width : 0px);
         let height = client-height + (toplevel.server-decorated ? 48px : 0px);
@@ -1805,14 +1814,25 @@ component ClientWindow inherits Rectangle {
         self.settled-fill = self.fill;
         self.appear = 1;
         root.decorated-before = toplevel.server-decorated;
+        NewWindows.count += 1;
+        // Nothing here may call WaylandCompositor, see `NewWindows`.
+    }
+    // What the window asks for because it is new.
+    property <bool> introduced;
+    property <int> settled: NewWindows.settled;
+    changed settled => {
+        if root.introduced {
+            return;
+        }
+        root.introduced = true;
+        // A floating window that is larger than the launcher's could not be moved up to reach its
+        // lower end, so it is asked to be no larger.
+        root.fit-screen();
         root.tell-mode();
         if root.fill {
             root.apply-mode();
         }
         root.refuse-area();
-        // The item has told where it was before all this, and a position that changes before the
-        // `changed` handlers have run once is not told.
-        WaylandCompositor.item-moved(toplevel.id, surface.absolute-position.x, surface.absolute-position.y);
     }
     // Clients drop their decoration for the mode, and get it back when it ends. Not those that draw
     // their own: GTK has the buttons of a dialog in its title bar, and the name field of a file dialog,

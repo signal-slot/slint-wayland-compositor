@@ -31,7 +31,8 @@ use i_slint_core::lengths::LogicalPoint;
 use i_slint_core::platform::InternalEvent;
 use i_slint_core::window::WindowInner;
 use slint::platform::{PointerEventButton, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, Model};
+use slint::{ComponentHandle, LogicalPosition, Model, ModelRc};
+use slint_wayland_compositor::ui::WaylandToplevel;
 use slint_wayland_compositor::Compositor;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_pointer, wl_registry, wl_seat,
@@ -45,6 +46,11 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 
 // Written by the build script, apart from the UI of the example.
 include!(concat!(env!("OUT_DIR"), "/shell_surface_item.rs"));
+
+/// The UI of the example.
+mod example {
+    slint::include_modules!();
+}
 
 /// The size of the client's window.
 const WIDTH: i32 = 200;
@@ -806,36 +812,78 @@ fn window_that_is_refused_when_its_item_is_made() {
 /// One try. False if the window was refused before the items were made.
 fn refused_while_items_are_made(focus_on_create: bool, pause: Duration) -> bool {
     let compositor = Compositor::new().unwrap();
-    // Enough for the small windows, and not for one of 300x300.
-    compositor.set_shm_memory_limit(300_000);
     let client = Client::start(&compositor);
     let (ui, window) = resize_frames::rendering_window(&compositor);
     // No item is made before the frame at the end, that of the minimized window included.
     ui.set_focus_on_create(focus_on_create);
-    let toplevels = || ui.global::<WaylandCompositor>().get_toplevels();
-    let minimized = toplevels().row_data(0).unwrap().id;
-    ui.global::<WaylandCompositor>().invoke_set_minimized(minimized, true);
+    let toplevels = ui.global::<WaylandCompositor>().get_toplevels();
+    refused_in_the_next_frame(&compositor, &client, &toplevels, &window, pause, |_| ())
+}
+
+/// The same for the windows of the example, which have a size to ask for when they are made if they fill
+/// the screen.
+fn window_that_is_refused_when_the_example_makes_its_windows() {
+    let held_back = (0..20).any(|_| {
+        let compositor = Compositor::new().unwrap();
+        let client = Client::start(&compositor);
+        let (ui, window) = resize_frames::rendering(example::MainWindow::new);
+        compositor.bind(&ui);
+        ui.show().unwrap();
+        let toplevels = ui.global::<example::WaylandCompositor>().get_toplevels();
+        wait("the window of the client", || toplevels.row_count() == 1);
+        let maximize = |id| compositor.set_maximized(id, true);
+        let pause = Duration::from_millis(1100);
+        let all_there = refused_in_the_next_frame(&compositor, &client, &toplevels, &window, pause, maximize);
+        ui.hide().unwrap();
+        all_there
+    });
+    assert!(held_back, "the machine is too slow");
+}
+
+/// Minimizes the only window, has its client draw what is refused, opens two others and renders the first
+/// frame. `prepare` is called with the id of each of the others before that. False if the window was
+/// refused before the frame.
+fn refused_in_the_next_frame(
+    compositor: &Compositor,
+    client: &Shared,
+    toplevels: &ModelRc<WaylandToplevel>,
+    window: &resize_frames::RenderingWindow,
+    pause: Duration,
+    prepare: impl Fn(u32),
+) -> bool {
+    // Enough for the small windows, and not for one of 300x300.
+    compositor.set_shm_memory_limit(300_000);
+    let minimized = toplevels.row_data(0).unwrap().id;
+    compositor.set_minimized(minimized as u32, true);
     *client.size.lock().unwrap() = Some((WIDTH + 1, HEIGHT));
-    wait("the first picture", || toplevels().iter().any(|toplevel| toplevel.width == (WIDTH + 1) as f32));
+    wait("the first picture", || toplevels.iter().any(|toplevel| toplevel.width == (WIDTH + 1) as f32));
     // By the second time the compositor has read the first.
     for _ in 0..2 {
         *client.size.lock().unwrap() = Some((300, 300));
         wait("the client to draw", || client.size.lock().unwrap().is_none());
     }
-    let _others = [Client::start(&compositor), Client::start(&compositor)];
-    wait("the other windows", || toplevels().iter().filter(|toplevel| toplevel.id != minimized).count() == 2);
-    if toplevels().row_count() != 3 {
+    let clients = [Client::start(compositor), Client::start(compositor)];
+    let others = || toplevels.iter().map(|toplevel| toplevel.id).filter(|id| *id != minimized).collect::<Vec<_>>();
+    wait("the other windows", || others().len() == 2);
+    // None of them is to draw in a size it is asked for, which could be refused as well.
+    clients.iter().for_each(|client| client.ignores_configures.store(true, SeqCst));
+    others().into_iter().for_each(|id| prepare(id as u32));
+    if toplevels.row_count() != 3 {
         return false;
     }
     std::thread::sleep(pause);
     window.render();
-    let left: Vec<_> = toplevels().iter().map(|toplevel| toplevel.id).collect();
-    assert!(left.len() == 2 && !left.contains(&minimized), "focus-on-create {focus_on_create}: {left:?} are left");
+    let left: Vec<_> = toplevels.iter().map(|toplevel| toplevel.id).collect();
+    assert!(left.len() == 2 && !left.contains(&minimized), "{left:?} are left, {minimized} was minimized");
     true
 }
 
 const TESTS: &[(&str, fn())] = &[
     ("window_that_is_refused_when_its_item_is_made", window_that_is_refused_when_its_item_is_made),
+    (
+        "window_that_is_refused_when_the_example_makes_its_windows",
+        window_that_is_refused_when_the_example_makes_its_windows,
+    ),
     ("picture_of_the_cursor_stays_at_the_pointer", picture_of_the_cursor_stays_at_the_pointer),
     ("scaled_item_keeps_the_pointer", scaled_item_keeps_the_pointer),
     ("item_with_a_twin_keeps_the_pointer", item_with_a_twin_keeps_the_pointer),
