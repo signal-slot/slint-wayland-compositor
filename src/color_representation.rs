@@ -10,8 +10,8 @@
 //! of it. It has to be told all the same, as has identity with full range: GTK does without the protocol,
 //! or stops handing over buffers, where one of them is missing.
 //!
-//! Nothing offers the global yet. Whoever does has to call [`create_global()`], and [`track_surface()`]
-//! for every new surface, and has to go by [`Representation::current()`].
+//! Matrix and range count for buffers in NV12, see [`Representation::matrix()`]. Where the chroma samples
+//! are is taken from every client and has no effect yet.
 
 use std::sync::Mutex;
 
@@ -34,6 +34,7 @@ use smithay::wayland::shm::with_buffer_contents;
 use smithay::wayland::single_pixel_buffer::get_single_pixel_buffer;
 
 use crate::buffer::nv12_shm;
+use crate::gpu_pass::Matrix;
 use crate::state::State;
 
 /// The matrices and ranges that are offered.
@@ -65,12 +66,23 @@ impl Cacheable for Representation {
 
 impl Representation {
     /// That of the last commit of a surface that was applied.
-    // Only tests call this so far: whoever offers the protocol removes the mark.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the protocol is not offered yet"))]
     pub fn current(states: &SurfaceData) -> Self {
         match states.cached_state.has::<Self>() {
             true => *states.cached_state.get::<Self>().current(),
             false => Self::default(),
+        }
+    }
+
+    /// What YCbCr is to be converted by, or `None` if the client has not said: then the size of the buffer
+    /// decides, see [`Matrix::for_size()`].
+    pub fn matrix(&self) -> Option<Matrix> {
+        match self.coefficients? {
+            (Coefficients::Bt601, Range::Limited) => Some(Matrix::Bt601),
+            (Coefficients::Bt601, Range::Full) => Some(Matrix::Bt601Full),
+            (Coefficients::Bt709, Range::Limited) => Some(Matrix::Bt709),
+            (Coefficients::Bt709, Range::Full) => Some(Matrix::Bt709Full),
+            // Identity, which is for RGB. The others are not offered.
+            _ => None,
         }
     }
 
@@ -129,7 +141,6 @@ struct Object(Mutex<Option<Weak<WpColorRepresentationSurfaceV1>>>);
 
 /// Has to be called for every new surface, before its first commit: ends a client whose commit has
 /// content that does not go with what was said about it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the protocol is not offered yet"))]
 pub fn track_surface(surface: &WlSurface) {
     add_pre_commit_hook::<State, _>(surface, |state, _, surface| {
         // This is no commit of the client, and has nothing new.
@@ -156,7 +167,6 @@ pub fn track_surface(surface: &WlSurface) {
 }
 
 /// Offers `wp_color_representation_manager_v1` to the clients of a display. The global stays for good.
-#[cfg_attr(not(test), expect(dead_code, reason = "the protocol is not offered yet"))]
 pub fn create_global(display: &DisplayHandle) {
     display.create_global::<State, WpColorRepresentationManagerV1, _>(1, ());
 }
@@ -324,7 +334,6 @@ mod tests {
             let display = Display::<State>::new().unwrap();
             let mut state = State::new(display.handle());
             state.nv12_in_shm = true;
-            create_global(&display.handle());
             let (stream, server) = UnixStream::pair().unwrap();
             stream.set_nonblocking(true).unwrap();
             let data = ClientState::new(&server);
@@ -424,7 +433,6 @@ mod tests {
             let surface = self.new_id();
             self.send(COMPOSITOR, 0, &[surface]);
             self.dispatch();
-            track_surface(&self.server_surface(surface));
             surface
         }
 

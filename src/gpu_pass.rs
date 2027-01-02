@@ -158,10 +158,8 @@ pub enum Matrix {
     /// BT.709 in limited range.
     Bt709,
     /// BT.601 in full range.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no client can ask for full range yet"))]
     Bt601Full,
     /// BT.709 in full range.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no client can ask for full range yet"))]
     Bt709Full,
 }
 

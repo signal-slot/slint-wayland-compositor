@@ -10,6 +10,10 @@ use super::*;
 use crate::gpu_pass::tests::{assert_close, Nv12Picture, Orientation, Part, ORIENTATIONS};
 use crate::gpu_pass::Matrix;
 
+/// Pictures whose client says how they are to be converted.
+#[path = "nv12_representation_tests.rs"]
+mod nv12_representation_tests;
+
 const SIZE: (u32, u32) = (WIDTH, HEIGHT);
 
 /// The transforms, in the order of [`ORIENTATIONS`].

@@ -17,6 +17,7 @@ mod brackets;
 mod broken_stderr;
 mod client;
 mod client_size;
+mod color_representation;
 mod commit_cost;
 mod cursor_scale;
 mod damage_limit;
@@ -4309,6 +4310,28 @@ const TESTS: &[(&str, fn())] = &[
     ("scale_leaves_other_buffers_at_their_logical_size", scale::other_buffers_keep_their_logical_size),
     ("scale_change_is_followed_without_a_commit", scale::change_is_followed_without_a_commit),
     ("scale_output_geometry_is_told_once", scale::geometry_is_told_once),
+    ("color_representation_says_what_is_supported", color_representation::says_what_is_supported),
+    (
+        "color_representation_second_object_ends_only_the_client",
+        color_representation::second_object_ends_only_the_client,
+    ),
+    (
+        "color_representation_unsupported_value_ends_only_the_client",
+        color_representation::unsupported_value_ends_only_the_client,
+    ),
+    (
+        "color_representation_unknown_chroma_location_ends_only_the_client",
+        color_representation::unknown_chroma_location_ends_only_the_client,
+    ),
+    (
+        "color_representation_request_without_the_surface_ends_only_the_client",
+        color_representation::request_without_the_surface_ends_only_the_client,
+    ),
+    (
+        "color_representation_commit_of_rgb_as_video_ends_only_the_client",
+        color_representation::commit_of_rgb_as_video_ends_only_the_client,
+    ),
+    ("color_representation_of_rgb_changes_nothing", color_representation::of_rgb_changes_nothing),
     ("xdg_output_is_offered", xdg_output::global_is_offered),
     ("xdg_output_follows_the_output", xdg_output::logical_position_and_size_follow_the_output),
     ("xdg_output_logical_size_comes_after_the_mode", xdg_output::logical_size_comes_after_the_mode),

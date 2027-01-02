@@ -72,6 +72,7 @@ use crate::buffer::{
     attached_buffers, has_whole_source, image_from_buffer, image_from_single_pixel, is_showable, is_small_enough,
     note_transforms, shm_layout, GpuPart, Previous, ShmLayout, ShmMemory, DEFAULT_SHM_MEMORY_LIMIT, SHM_FORMATS,
 };
+use crate::color_representation;
 use crate::dmabuf_requests::DmabufPlanes;
 use crate::drag_press::DragPress;
 use crate::drag_targets::{can_take_drags, tell_own_client, DragOrigin};
@@ -257,7 +258,7 @@ struct Source {
     /// What tells whether the client can have drawn into that buffer since.
     drawings: Option<Drawings>,
     /// If the image is a copy of a part of that buffer, or upright unlike the buffer, or if that is
-    /// in NV12: what was drawn.
+    /// in NV12: what was drawn, and by which matrix.
     drawn: Option<GpuPart>,
 }
 
@@ -1027,6 +1028,8 @@ impl State {
         // tried depends on its place here: next to the output, which a client then knows by the
         // time it is told of the manager. The manager hands out nothing per seat.
         objects::xdg_output::create_global(dh);
+        // Belongs to no seat, so its place is free.
+        color_representation::create_global(dh);
 
         let mut state = Self {
             clients: Vec::new(),
@@ -1285,7 +1288,8 @@ impl State {
         let Some(buffer) = data.buffer() else { return false };
         match buffer_type(buffer) {
             Some(BufferType::Shm) => {
-                let size = shm_layout(&data).and_then(|layout| layout.bytes()).filter(|_| is_small_enough(buffer));
+                let size =
+                    shm_layout(states, &data).and_then(|layout| layout.bytes()).filter(|_| is_small_enough(buffer));
                 // Others may be about to need less, as with the same commit, so what they take now says
                 // little. One that is refused after all is taken out by `measure_again()`, and
                 // `settle_size()` puts the size that is asked for right. If it was refused before, it may
@@ -2293,7 +2297,7 @@ impl State {
                     // Commits that waited for the parent are applied as one, so those in between
                     // are not seen here, and smithay takes the damage of all of them for that of
                     // the last, in its coordinates.
-                    if seen.shm != shm_layout(&data) || (waited && seen.shm.is_some()) {
+                    if seen.shm != shm_layout(states, &data) || (waited && seen.shm.is_some()) {
                         seen.commit = None;
                     }
                 }
@@ -2317,7 +2321,7 @@ impl State {
         surfaces.sort_by_cached_key(|surface| {
             let size = with_states(surface, |states| {
                 let data = states.data_map.get::<RendererSurfaceStateUserData>()?;
-                shm_layout(&data.lock().unwrap())?.bytes()
+                shm_layout(states, &data.lock().unwrap())?.bytes()
             });
             size.unwrap_or(0) > self.shm_memory.of(surface)
         });
@@ -2404,12 +2408,12 @@ impl State {
                 // Of a buffer that has no texture yet it is not known what is to be drawn, but it is
                 // another one then. Nor is it known whether that takes less memory.
                 let importer = self.importer.as_ref()?;
-                let part = importer.part_to_draw(&importer.content_of(buffer.id()), &data, self.scale);
+                let part = importer.part_to_draw(&importer.content_of(buffer.id()), states, &data, self.scale);
                 let is_new = is_new || part != seen.drawn || seen.drawings != Some(Drawings::of(states));
                 return is_new.then_some(NewerPicture::AsLarge);
             }
             let before = seen.shm?;
-            let layout = shm_layout(&data)?;
+            let layout = shm_layout(states, &data)?;
             let is_newer = layout != before || is_new;
             let is_smaller = layout.bytes() < before.bytes();
             is_newer.then_some(if is_smaller { NewerPicture::Smaller } else { NewerPicture::AsLarge })
@@ -2459,7 +2463,7 @@ impl State {
             let content = importer.as_ref().map_or_else(|| buffer.id(), |importer| importer.content_of(buffer.id()));
             let mut source = Source {
                 commit: Some(data.current_commit()),
-                shm: shm_layout(&data),
+                shm: shm_layout(states, &data),
                 gpu: on_gpu.then(|| content.clone()),
                 drawings: on_gpu.then(|| Drawings::of(states)),
                 drawn: None,
@@ -2501,7 +2505,7 @@ impl State {
                 };
                 if let Some(importer) = importer {
                     // Only of a surface that does not show all of its buffer the way it is, or NV12.
-                    let part = importer.part_to_draw(&content, &data, *scale);
+                    let part = importer.part_to_draw(&content, states, &data, *scale);
                     source.drawn = part;
                     // Nothing new, as when the parent has committed or an idle client goes on
                     // committing: a frame would show the same. What has no image, or was to be a copy
@@ -4994,6 +4998,7 @@ impl CompositorHandler for State {
         fifo::track_surface(surface);
         AnsweredConfigure::track_surface(surface);
         uncommitted::track_surface(surface);
+        color_representation::track_surface(surface);
         // Before the next hook, which is about buffers that something is kept for.
         crate::gpu::hold_committed_buffers(surface, |state: &mut Self, buffer| {
             if let Some(importer) = &mut state.importer {

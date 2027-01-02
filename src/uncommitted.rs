@@ -45,12 +45,9 @@ use smithay::wayland::fifo::FifoCachedState;
 use smithay::wayland::presentation::PresentationFeedbackCachedState;
 use smithay::wayland::viewporter::ViewportCachedState;
 
+use crate::color_representation::Representation;
 use crate::limits::{has_waiting_commits, Kept, KeptRegions, Sent};
 use crate::state::State;
-
-// Here only until the protocol is offered: then it moves to `src/lib.rs`, where the other modules are.
-#[path = "color_representation.rs"]
-mod color_representation;
 
 /// The states that requests of a client change before the commit they are for. One that only
 /// changes while its surface commits, in a hook, has nothing in it that is not committed.
@@ -59,7 +56,7 @@ const STATES: [CachedState; 7] = [
     CachedState::of::<ViewportCachedState>(),
     CachedState::of::<PresentationFeedbackCachedState>(),
     CachedState::of::<FifoCachedState>(),
-    CachedState::of::<color_representation::Representation>(),
+    CachedState::of::<Representation>(),
     // Counts along with the others, frame callbacks and feedback that were asked for included.
     CachedState::of::<Sent>(),
     // Counts the regions in the attributes.

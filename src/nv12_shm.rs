@@ -12,8 +12,8 @@
 //! the format of a wl_shm buffer has to know that the stand-in means NV12: clients cannot make
 //! buffers in the stand-in itself.
 //!
-//! The colours are those of the pass on the GPU (`crate::gpu_pass`): limited range, and the
-//! matrix that [`Matrix::for_size`] names for the size of the buffer. Unlike there, the two
+//! The colours are those of the pass on the GPU (`crate::gpu_pass`), by the matrix and range that the
+//! client names (`crate::color_representation`), or else by [`Matrix::for_size`]. Unlike there, the two
 //! values of colour of a pixel are those of its pair, with nothing in between.
 
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
@@ -235,10 +235,10 @@ fn pixels(
     planes: &Planes,
     part: Area,
     transform: Transform,
+    matrix: Matrix,
     previous: Option<Previous>,
 ) -> SharedPixelBuffer<Rgba8Pixel> {
-    // Neither is more than `MAX_DIMENSION`.
-    let factors = Factors::of(Matrix::for_size((planes.width as u32, planes.height as u32)));
+    let factors = Factors::of(matrix);
     let (width, height) = (part.width(), part.height());
     let all = Area { left: 0, top: 0, right: width, bottom: height };
     let base = previous.filter(|_| transform == Transform::Normal).and_then(|previous| {
@@ -280,17 +280,18 @@ fn pixels(
 /// `src` is the pool. `None` if the buffer is larger than what is shown of wl_shm buffers, or not
 /// within the pool.
 ///
-/// With a previous image, only the damage is converted, as in [`super::image_from_buffer`].
+/// With a previous image, which has to be by the same matrix, only the damage is converted, as in [`super::image_from_buffer`].
 pub(super) fn image(
     src: &[u8],
     data: &BufferData,
     part: Area,
     transform: Transform,
+    matrix: Matrix,
     previous: Option<Previous>,
 ) -> Option<Image> {
     let planes = shown(src.len(), data)?;
     if part.right > planes.width || part.bottom > planes.height || part.width() == 0 || part.height() == 0 {
         return None;
     }
-    Some(Image::from_rgba8_premultiplied(pixels(src, &planes, part, transform, previous)))
+    Some(Image::from_rgba8_premultiplied(pixels(src, &planes, part, transform, matrix, previous)))
 }
