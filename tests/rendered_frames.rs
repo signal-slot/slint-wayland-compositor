@@ -15,7 +15,7 @@
 mod client;
 mod headless;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, Model};
+use slint::{ComponentHandle, Model, ModelExt, ModelRc};
 use slint_wayland_compositor::{ui, Compositor, Event};
 use wayland_client::protocol::{wl_callback, wl_surface::WlSurface};
 use wayland_client::{delegate_noop, Connection, Dispatch, QueueHandle};
@@ -583,6 +583,148 @@ fn another_ui_or_handler_gets_its_frames() {
     }
 }
 
+slint::slint! {
+    #[edition = "1.19"]
+    export struct Picture { x: length, y: length, width: length, height: length, image: image, popup: bool }
+
+    // Shows the views of a window like `ShellSurfaceItem`, and goes by single rows, as `examples/launcher`
+    // does. Slint then takes each row that is set for a change, also if it is set to what it was.
+    export component Viewer inherits Window {
+        in property <[string]> titles;
+        in property <[Picture]> views;
+        if titles[0] == "" || views[views.length - 1].popup: Rectangle { }
+        for view in views: Image {
+            x: view.x;
+            y: view.y;
+            width: view.width;
+            height: view.height;
+            source: view.image;
+        }
+    }
+}
+
+thread_local! {
+    /// The global for the next [`Viewer`]. That has none of its own, as `slint!` cannot import
+    /// `@wayland_compositor`.
+    static GLOBAL_OF_VIEWER: RefCell<slint::Weak<ui::WaylandCompositor<'static>>> = RefCell::default();
+}
+
+impl<'a> slint::Global<'a, Viewer> for ui::WaylandCompositor<'a> {
+    type StaticSelf = ui::WaylandCompositor<'static>;
+
+    fn get(_: &'a Viewer) -> Self {
+        GLOBAL_OF_VIEWER.with_borrow(|global| global.unwrap())
+    }
+
+    fn as_weak(&self) -> slint::Weak<Self::StaticSelf> {
+        slint::Global::<ui::DragIcon>::as_weak(self)
+    }
+}
+
+/// Binds the compositor of a screen to a [`Viewer`] of its first window, which uses the global of the screen.
+fn view_first_window(screen: &Screen) -> Shown<Viewer> {
+    GLOBAL_OF_VIEWER.set(slint::Global::<ui::DragIcon>::as_weak(&screen.global()));
+    let viewer = Shown::of(Viewer::new().unwrap());
+    screen.compositor.bind(&viewer.component);
+    let toplevels = screen.global().get_toplevels();
+    let views = toplevels.row_data(0).expect("a window").views;
+    viewer.component.set_titles(ModelRc::new(toplevels.map(|toplevel| toplevel.title)));
+    viewer.component.set_views(ModelRc::new(views.map(|view| Picture {
+        x: view.x,
+        y: view.y,
+        width: view.width,
+        height: view.height,
+        image: view.image,
+        popup: view.popup,
+    })));
+    // The setup is told from a timer.
+    for _ in 0..3 {
+        viewer.render();
+        screen.catch_up();
+        headless::run_timers();
+    }
+    viewer.take_redraw_request();
+    viewer
+}
+
+/// Whether a frame was asked for by now, or is by a timer.
+fn asks_for_a_frame(screen: &Screen, viewer: &Shown<Viewer>) -> bool {
+    screen.catch_up();
+    headless::run_timers();
+    viewer.take_redraw_request()
+}
+
+/// Programs were seen to commit many times per second while nothing happens. What they wait for comes from
+/// the timer then.
+fn commits_that_change_nothing_ask_for_no_frame() {
+    let screen = Screen::new();
+    let (client, _) = screen.client_with_window();
+    client.run(|state, qh| state.add_subsurface(qh, 0, 0, 10, 10, BLUE));
+    wait("the view", || screen.toplevels()[0].views.row_count() == 2);
+    let viewer = view_first_window(&screen);
+    for _ in 0..3 {
+        client.run(|state, _| state.commit());
+        assert!(!asks_for_a_frame(&screen, &viewer), "for a commit of the window");
+        client.run(|state, _| {
+            state.subsurface().commit();
+            state.commit();
+        });
+        assert!(!asks_for_a_frame(&screen, &viewer), "for one of the subsurface as well");
+    }
+
+    let started = Instant::now();
+    client.run(|state, qh| {
+        ask(qh, state.surface(), 0);
+        state.commit();
+    });
+    wait_with_timers("the callback", || told(&client) == [(0, true)]);
+    assert!(started.elapsed() >= WITHOUT_FRAME, "after {:?}", started.elapsed());
+
+    client.run(|state, qh| {
+        let manager: WpFifoManagerV1 = state.bind_again(qh, 1);
+        let fifo = manager.get_fifo(state.surface(), qh, ());
+        for label in 1..4 {
+            ask(qh, state.surface(), label);
+            fifo.wait_barrier();
+            fifo.set_barrier();
+            state.commit();
+        }
+    });
+    wait_with_timers("the commits that take turns", || told(&client).len() == 4);
+
+    client.run(|state, qh| {
+        state.ask_for_feedback(qh, 4);
+        state.commit();
+    });
+    wait_with_timers("the feedback", || told(&client).len() == 5);
+    assert_eq!(told(&client)[4], (4, false), "nothing was presented");
+    assert!(!viewer.take_redraw_request(), "for what came from the timer");
+}
+
+/// The frame is asked for by the picture, and nothing asks for another one.
+fn a_new_picture_gets_one_frame() {
+    let screen = Screen::new();
+    let (client, _) = screen.client_with_window();
+    client.run(|state, qh| state.add_subsurface(qh, 0, 0, 10, 10, BLUE));
+    wait("the view", || screen.toplevels()[0].views.row_count() == 2);
+    let viewer = view_first_window(&screen);
+    for color in [BLUE, RED, BLUE] {
+        for is_part in [false, true] {
+            client.run(move |state, qh| {
+                if is_part {
+                    state.paint_subsurface(qh, 10, 10, color);
+                    state.commit();
+                } else {
+                    state.paint(qh, 50, 50, color);
+                }
+            });
+            assert!(asks_for_a_frame(&screen, &viewer), "nobody asks for the frame, subsurface: {is_part}");
+            viewer.render();
+            assert!(!asks_for_a_frame(&screen, &viewer), "a frame too many, subsurface: {is_part}");
+        }
+    }
+}
+
 /// What a client asks for is up to the UI to answer, which it does in a `changed` callback that may
 /// run only after a frame was rendered. However many frames there are, it takes the timer to give up on
 /// that.
@@ -820,6 +962,8 @@ const TESTS: &[(&str, fn())] = &[
     ("what_appears_during_a_frame_is_presented_with_the_next", what_appears_during_a_frame_is_presented_with_the_next),
     ("new_pictures_ask_for_no_further_frame", new_pictures_ask_for_no_further_frame),
     ("another_ui_or_handler_gets_its_frames", another_ui_or_handler_gets_its_frames),
+    ("commits_that_change_nothing_ask_for_no_frame", commits_that_change_nothing_ask_for_no_frame),
+    ("a_new_picture_gets_one_frame", a_new_picture_gets_one_frame),
     ("frames_do_not_answer_for_the_ui", frames_do_not_answer_for_the_ui),
     ("compositor_sleeps_while_nothing_is_due", compositor_sleeps_while_nothing_is_due),
     ("frame_ends_the_wait_for_it", frame_ends_the_wait_for_it),

@@ -225,14 +225,20 @@ pub fn run_timers() {
 }
 
 /// A small window that is shown.
-pub struct Shown {
-    pub component: ui::DragIcon,
+pub struct Shown<C = ui::DragIcon> {
+    pub component: C,
     adapter: Rc<Adapter>,
 }
 
 impl Shown {
     pub fn new() -> Self {
-        let component = ui::DragIcon::new().unwrap();
+        Self::of(ui::DragIcon::new().unwrap())
+    }
+}
+
+impl<C: ComponentHandle> Shown<C> {
+    /// The window of a component that was made last.
+    pub fn of(component: C) -> Self {
         component.show().unwrap();
         let adapter = NEWEST.take().expect("a window");
         let shown = Self { component, adapter };

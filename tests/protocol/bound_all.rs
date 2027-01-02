@@ -63,8 +63,11 @@ pub fn the_row_that_goes_is_that_of_the_window() {
     let fixture = Fixture::new();
     let (_first, _) = fixture.client_with_window("first", 200, 100, RED);
     let (_second, _) = fixture.client_with_window("second", 200, 100, BLUE);
-    let (third, _) = fixture.client_with_window("third", 200, 100, RED);
+    let (third, last) = fixture.client_with_window("third", 200, 100, RED);
     let ui = bound(&fixture);
+    // Rows are only written when they differ: with the active window gone, another becomes active.
+    fixture.compositor.activate(last.id);
+    wait_for_row(&fixture, &ui, |t| t.title == "third" && t.activated);
     let titles_in = |rows: &ModelRc<ui::WaylandToplevel>| rows.iter().map(|t| t.title.to_string()).collect::<Vec<_>>();
     assert_eq!(titles_in(&toplevels(&ui)), ["first", "second", "third"]);
     // The filter is asked about every row that changes, right after that. Later changes in the

@@ -3,10 +3,12 @@
 //! there and stays has to be in the model all along, and only a new one may get a new row.
 
 use std::cell::RefCell;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::mpsc::channel;
 
-use slint::{ComponentHandle, FilterModel, Model, ModelRc, PhysicalSize};
+use slint::private_unstable_api::re_exports::{ModelChangeListener, ModelChangeListenerContainer};
+use slint::{ComponentHandle, Model, ModelRc, PhysicalSize};
 use slint_wayland_compositor::ui;
 use wayland_client::protocol::{wl_subsurface::WlSubsurface, wl_surface::WlSurface};
 use wayland_client::QueueHandle;
@@ -15,7 +17,6 @@ use crate::client::{Client, State};
 use crate::{Fixture, BLUE, RED};
 
 type Subsurface = (WlSurface, WlSubsurface);
-type Filter = Box<dyn Fn(&ui::WaylandView) -> bool>;
 
 /// Views are told apart by how far from the left they are.
 type Places = Vec<i32>;
@@ -30,10 +31,44 @@ struct Scene {
     client: Client,
     subsurfaces: Vec<Subsurface>,
     views: ModelRc<ui::WaylandView>,
-    /// What was in the model each time a row had been put in or changed, the same only once in a
-    /// row. That a row was removed shows with the next change, as every update changes the window.
+    /// What was in the model after each change of it, the same only once in a row.
     steps: Rc<RefCell<Vec<Places>>>,
-    _watching: (ui::DragIcon, FilterModel<ModelRc<ui::WaylandView>, Filter>),
+    _component: ui::DragIcon,
+    _watching: Pin<Box<ModelChangeListenerContainer<Watching>>>,
+}
+
+/// Is told of every row that comes, goes or is set, right after that. Nothing that is public in Slint hears
+/// of rows that go.
+struct Watching {
+    views: ModelRc<ui::WaylandView>,
+    steps: Rc<RefCell<Vec<Places>>>,
+}
+
+impl Watching {
+    fn note(&self) {
+        let (mut steps, now) = (self.steps.borrow_mut(), places(&self.views));
+        if steps.last() != Some(&now) {
+            steps.push(now);
+        }
+    }
+}
+
+impl ModelChangeListener for Watching {
+    fn row_changed(self: Pin<&Self>, _: usize) {
+        self.note();
+    }
+
+    fn row_added(self: Pin<&Self>, _: usize, _: usize) {
+        self.note();
+    }
+
+    fn row_removed(self: Pin<&Self>, _: usize, _: usize) {
+        self.note();
+    }
+
+    fn reset(self: Pin<&Self>) {
+        self.note();
+    }
 }
 
 /// Shows a subsurface once the window commits.
@@ -58,21 +93,12 @@ impl Scene {
         component.window().set_size(PhysicalSize::new(800, 600));
         fixture.compositor.bind(&component);
         let views = component.global::<ui::WaylandCompositor>().get_toplevels().row_data(0).unwrap().views;
-        // The filter is asked about every row that is put in or changed, right after that.
         let steps = Rc::new(RefCell::new(Vec::new()));
-        let (seen, model) = (steps.clone(), views.clone());
-        let filter = move |_: &ui::WaylandView| {
-            let (mut seen, now) = (seen.borrow_mut(), places(&model));
-            if seen.last() != Some(&now) {
-                seen.push(now);
-            }
-            true
-        };
-        let watching = FilterModel::new(views.clone(), Box::new(filter) as Filter);
-        // It only follows the model once somebody has looked.
-        assert_eq!(watching.row_count(), 4);
-        assert_eq!(*steps.borrow(), [[0, 10, 20, 30]]);
-        Self { fixture, client, subsurfaces: receiver.recv().unwrap(), views, steps, _watching: (component, watching) }
+        let watching = Watching { views: views.clone(), steps: steps.clone() };
+        let watching = Box::pin(ModelChangeListenerContainer::new(watching));
+        views.model_tracker().attach_peer(watching.as_ref().model_peer());
+        let subsurfaces = receiver.recv().unwrap();
+        Self { fixture, client, subsurfaces, views, steps, _component: component, _watching: watching }
     }
 
     /// Has the client change something in one go, and tells what the model went through.
@@ -81,7 +107,7 @@ impl Scene {
         expected: &[i32],
         change: impl FnOnce(&State, &QueueHandle<State>, Vec<Subsurface>) + Send + 'static,
     ) -> Vec<Places> {
-        self.steps.borrow_mut().truncate(1);
+        self.steps.replace(vec![places(&self.views)]);
         let subsurfaces = self.subsurfaces.clone();
         self.fixture.run_at_once(&self.client, move |state, qh| {
             change(state, qh, subsurfaces);
@@ -123,7 +149,6 @@ pub fn added_below_a_popup() {
     let scene = Scene::new();
     scene.client.run(|state, qh| state.open_popup(qh, 50, 0, 5, 5, BLUE));
     scene.fixture.wait("the popup", || places(&scene.views) == [0, 10, 20, 30, 50]);
-    scene.steps.borrow_mut().clear();
     let steps = scene.steps_of(&[0, 10, 20, 30, 40, 50], |state, qh, _| {
         add(state, qh, 40);
     });
