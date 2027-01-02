@@ -431,8 +431,10 @@ The launcher also runs without a windowing system on Slint's linuxkms backend, s
 - An output that follows the size and scale of the Slint window. Clients can draw for scales that
   are not whole numbers (fractional-scale and viewporter), and learn the output's logical position
   and size (xdg-output). Tried under Xvfb at scales 1, 1.5 and 2, Qt 5 and 6, SDL 3 and GTK 4 got
-  the right screen size (commit df479d4), and GTK 3 at 1.5 also after the compositor's window was resized (commit 0f21521);
-  after a change of the scale down to 1, GTK 3 can take half the size (commit 145ff82).
+  the right screen size (commit df479d4), and GTK 3 also when the window or the scale changed
+  (commit 93ee83c). Chromium 159 gets it at 1.5 because of this (commit 145ff82). On the reTerminal
+  at 1.5, GTK 3, GTK 4 and Qt 6 got it (commit e4579e4). Some programs do not follow a change of
+  the scale while they run, see `docs/releasing.md`.
 - Clients draw at the pace Slint renders at: they get their frame callbacks after a frame was
   rendered, or after a moment if there is none, and about once per second while minimized. With
   renderers of Slint that do not tell when they have rendered, a timer of about 60 Hz does it.
@@ -684,9 +686,9 @@ HEVC decoder gives a format that is not taken (see below).
   HEVC decoder of the Raspberry Pi 5 hands over only NV12 and 10-bit P030 in columns (SAND128), so
   its frames are not taken: players have to convert them themselves, on the GPU or on the CPU.
 - Clients cannot say which matrix and range a video has (`wp_color_representation_manager_v1` is not
-  offered). The matrix goes by the size of the buffer and limited range is assumed, so full range
-  video, as of many MJPEG cameras, and high definition video scaled down to standard definition show
-  wrong colours.
+  offered; by their sources mpv, GStreamer 1.28, GTK 4.20 and Firefox 143 would use it). The matrix
+  goes by the size of the buffer and limited range is assumed, so full range video, as of many MJPEG
+  cameras, and high definition video scaled down to standard definition show wrong colours.
 - mpv's `--vo=dmabuf-wayland` needs version 4 of linux-dmabuf, which a driver that does not name its
   device, like that of the STM32MP257F-DK, is not offered (it gets version 3). This was read in mpv's
   source, not run.

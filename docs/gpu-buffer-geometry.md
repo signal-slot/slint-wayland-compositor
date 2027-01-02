@@ -186,6 +186,9 @@ The frame rates are in full screen mode (`--fill`), of a client whose pictures a
   turned); Skia stayed at 60. FemtoVG takes 11 ms per frame without the pass, so prefer Skia.
 - **Memory:** descriptors and dmabufs were given back after 100 clients and 200 sizes, and GPU memory once
   another window had opened.
+- **Damage alone:** at e4579e4 (2027-01-01, both renderers, ten placeholder scripts, scale factor 1.5), all
+  56 pictures of a 600x400 dmabuf client, tiled and linear, were right (exact on Skia, within 2 of 255 on
+  FemtoVG), a cropped buffer redrawn with only damage among them. Before 145ff82 that one kept the old picture.
 
 **STM32MP257F-DK** (Vivante), commit db18da8, `bind-wayland-display`, buffers of the `wl_viv` protocol:
 

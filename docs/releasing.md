@@ -356,8 +356,12 @@ on boards, with Slint 1.19.0, on Skia and on FemtoVG:
   - **Memory checkers:** AddressSanitizer (120 quits on Skia and FemtoVG, leak detection off) and
     valgrind 3.22 (five quits) found no memory error in this crate. With leak detection on, each of
     16 rounds found 104 bytes that wayland-backend 0.3.17 and the crate `input` keep. Valgrind also
-    reported what is in the driver, and uninitialised reads with this crate or smithay innermost,
-    probably from optimised code (not proven).
+    reported what is in the driver, and uninitialised reads in `new_toplevel` and in comparisons of
+    `WaylandToplevel`. Those come from optimised code, which reads an `Option`'s value before its tag
+    and then masks the result: reproduced without the board with the launcher of that commit under
+    memcheck on aarch64 (qemu), and shown from its machine code. Memcheck found no uninitialised read
+    in this crate in debug builds on x86-64 (library tests, `rendered_frames`, 292 protocol tests,
+    `145ff82`).
   - **Client starts:** 300 of 300 full-size clients were shown per renderer at 1280x720, every third
     one killed, and at 1920x1080 on Skia. Descriptors and GPU memory levelled off and no buffer was
     refused.
@@ -367,11 +371,12 @@ on boards, with Slint 1.19.0, on Skia and on FemtoVG:
 Nothing was run on a board or a GPU for this list itself. The latest board checks `CLAUDE.md` and
 `docs/gpu-buffer-geometry.md` record include those of cropped and turned buffers (reTerminal at
 `20782ec` and `b9ab86a`, STM32MP257F-DK at `db18da8`, `a2a6a0b` and `df479d4`), of exits and client
-starts (`4855dea`), of frame callbacks and presentation-time (Raspberry Pi 5, `145ff82`) and of
-32-bit ARM (the launcher at `88e9d8e` and the tests at `145ff82`, as 32-bit processes on the
-reTerminal's 64-bit kernel, not 32-bit hardware). Of these, only the 32-bit tests at `145ff82`
-covered the damage limit (`e811e32`) and the fixes to drags and menus made by then, through the
-protocol tests, with no screen or real input. The other checks named here were not about them.
+starts (`4855dea`), of frame callbacks and presentation-time (Raspberry Pi 5, `145ff82`), of
+xdg-output and idle clients (reTerminal, `e4579e4`) and of 32-bit ARM (the launcher at `88e9d8e` and
+the tests at `145ff82`, as 32-bit processes on the reTerminal's 64-bit kernel, not 32-bit hardware).
+Of these, only the 32-bit tests at `145ff82` covered the damage limit (`e811e32`) and the fixes to
+drags and menus made by then, through the protocol tests, with no screen or real input. The other
+checks named here were not about them.
 
 ### Decide: Slint's default features
 
@@ -512,10 +517,10 @@ It does not have these:
   made, as it does not remove a timer of its event loop (valgrind, commit `7464fd3`, which found no
   memory error).
 - After a drag that ends where no window is, the pointer can keep the shape it had until it moves.
-- GTK 3 can take half the size of the screen after a change of the scale down to 1, as it divides the
-  output's mode by the scale it had before (GTK 3.24.41, `145ff82`: 960x600 for 1920x1200 after 1.25
-  to 1). `0f21521`, which tells the logical size again after the mode, does that at fractional scales
-  only.
+- After the output's scale changes, some programs stay as they were, for faults of their own
+  (`145ff82`, Xvfb, shared memory): Qt 6.4.2 and `weston-terminal` 13 stay blurry at a larger scale
+  (Qt 6.12.1 does not), GTK 4.14.5 reports a wrong screen size after 1.25 to 1, and SDL 2.30.0 keeps
+  the screen size it began with.
 - A compositor once stopped answering as a drag started. An agent's handoff note puts it down to
   waiting for pages of memory (`filemap_fault` in `/proc/<pid>/stack`) on a machine short of memory
   or with a slow disk, not to the drag. It was not reproduced.
@@ -638,10 +643,10 @@ It does not have these:
     as the fifo tests do; not reproduced.
 - AddressSanitizer found no memory error at `1c8de48` on Mesa's llvmpipe: the unit tests with and
   without `bind-wayland-display`, `rendered_frames`, `second_window`, the tests with real dmabufs
-  and ten minutes of `random_gpu` (seeds 130000000 to 130002678). With leak detection on, four unit
-  tests failed (five with the feature), mostly over what their fixtures leak as they do not take the
-  compositor down as `Drop for Inner` does; the rest is kept by wayland-client, wayland-backend and
-  fontconfig. No real driver took part, and it does not find reads of uninitialised memory.
+  and ten minutes of `random_gpu` (seeds 130000000 to 130002678). No real driver took part, and it
+  does not find reads of uninitialised memory. With leak detection on, the unit tests, which now take
+  their compositor down as `Drop for Inner` does (`ce0f27c`), all pass, and what is left is 1056 bytes
+  of a test's wayland-client and, with the feature, the timer of wayland-backend, which is suppressed.
 - The end of `cursor_follows_the_client` (`examples/minimal/tests/client_cursor.rs`) waits only
   100 ms before it checks that the cursor did not change. *Holds up: no* (on a stalled machine it
   can pass wrongly, but it does not fail wrongly).
