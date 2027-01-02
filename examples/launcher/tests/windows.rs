@@ -2210,7 +2210,7 @@ fn input_method_window_does_not_get_the_area() {
     let fixture = Fixture::new(&[1]);
     fixture.open(WaylandToplevel { fullscreen: true, ..input_method(2) });
     let refused = [SetFullscreen(2, false), SetMaximized(2, false)];
-    assert_eq!(requests(fixture.take()), [&refused[..], &[Activate(2)]].concat());
+    assert_eq!(requests(fixture.take()), [&[Activate(2)], &refused[..]].concat());
     fixture.change(2, |toplevel| toplevel.fullscreen = false);
     assert_eq!(fixture.take(), []);
     let start = fixture.at(2, 0.0, 0.0);

@@ -2498,6 +2498,8 @@ dependencies = [
  "slint",
  "slint-build",
  "slint-wayland-compositor",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

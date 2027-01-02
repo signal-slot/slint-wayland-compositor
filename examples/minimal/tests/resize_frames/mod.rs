@@ -83,6 +83,15 @@ pub fn rendering_window(compositor: &Compositor) -> (TestWindow, Rc<RenderingWin
     (ui, MADE.take().expect("a window that renders"))
 }
 
+/// The same for any component, which is not bound to a compositor yet.
+pub fn rendering<C: ComponentHandle>(make: impl FnOnce() -> Result<C, PlatformError>) -> (C, Rc<RenderingWindow>) {
+    WANTED.set(true);
+    let ui = make().unwrap();
+    // Slint makes the window adapter when it is first asked for.
+    ui.window();
+    (ui, MADE.take().expect("a window that renders"))
+}
+
 /// Where the picture of the client is in the window.
 #[derive(Debug, PartialEq)]
 pub struct Shown {

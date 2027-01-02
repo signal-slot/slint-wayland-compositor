@@ -31,6 +31,9 @@ slint-build = { workspace = true }
 # i-slint-core comes with slint anyway, which requires exactly its own version of it.
 i-slint-backend-testing = "1.19"
 i-slint-core = { version = "1.19", default-features = false }
+# For the clients of tests/real_clients.rs.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
 
 # One process can set up the Slint testing backend only once, so the tests bring their own runner.
 [[test]]
@@ -43,4 +46,8 @@ harness = false
 
 [[test]]
 name = "random"
+harness = false
+
+[[test]]
+name = "real_clients"
 harness = false

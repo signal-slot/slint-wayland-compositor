@@ -34,6 +34,20 @@ global Presses {
     }
 }
 
+// Tells new windows when the elements that were due are all made, which is still before they are drawn. What
+// a window calls in WaylandCompositor because it is new waits for that: any call can have the compositor
+// refuse the picture of a minimized window and take its row out of the model, and Slint 1.19 panics if that
+// happens while it makes the elements for the rows, as in `init`.
+global NewWindows {
+    // How many there have been.
+    in-out property <int> count;
+    // The same number once they are made.
+    out property <int> settled;
+    changed count => {
+        self.settled = self.count;
+    }
+}
+
 // For what can be tapped beside the windows and the keyboard. Whatever handles `pointer-event` by
 // itself calls Presses.begin() as well.
 component TapArea inherits TouchArea {
@@ -163,9 +177,23 @@ component Frame inherits Rectangle {
             root.y = 0;
             // The compositor has told the client the size of the screen before there was this item.
             root.note-filled({ width: round(root.desk-width / 1px) * 1px, height: round(root.screen-height / 1px) * 1px, slack: 1px });
-            root.fill();
+            root.fill-due = true;
         } else {
             root.place-new();
+        }
+        NewWindows.count += 1;
+        // Nothing here may call WaylandCompositor, see `NewWindows`.
+    }
+    // It filled the screen from the start and has not been asked for the size of that yet.
+    property <bool> fill-due;
+    property <int> settled: NewWindows.settled;
+    changed settled => {
+        if root.fill-due {
+            root.fill-due = false;
+            // If it floats by now, `changed filling` sees to its size.
+            if root.filling {
+                root.fill();
+            }
         }
     }
     changed filling => {
