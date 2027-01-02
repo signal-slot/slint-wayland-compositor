@@ -527,6 +527,14 @@ HEVC decoder gives a format that is not taken (see below).
 
 ## What does not
 
+- **Any client that can connect can end a default build, and all its clients with it**, by sending
+  certain malformed messages: wayland-backend 0.3.17, which parses them before any code of this crate
+  runs, panics (on 32-bit targets a wrong length does it as well), and no release of it has a fix
+  (2027-01-02).
+  Where clients are not trusted, turn on the feature `bind-wayland-display`
+  (`slint-wayland-compositor = { version = "0.1", features = ["bind-wayland-display"] }`), with which
+  libwayland-server reads the messages: the machine that runs the compositor then needs
+  `libwayland-server.so.0` (Debian's `libwayland-server0`), or `Compositor::new()` returns an error.
 - Translucent parts of buffers on the GPU come out too dark, with the FemtoVG and with the Skia
   renderer: both take borrowed textures for not premultiplied. Buffers in shared memory are right. On
   the Raspberry Pi 5 colours were up to 64 of 255 too dark with both (2026-12-24, commit 3cbe5ee,
