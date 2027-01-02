@@ -1515,6 +1515,33 @@ fn client_that_draws_its_title_bar_keeps_it_in_full_screen_mode() {
     assert!([1, 2].iter().all(|id| !left(*id).maximized && !left(*id).fullscreen));
 }
 
+/// Both windows cover the area from the start, and one is chosen again as the other appears.
+fn large_window_that_is_active_again_comes_to_rest() {
+    let fixture = Fixture::new(&[]);
+    fixture.ui.set_fill_mode(true);
+    fixture.settle();
+    let large = |id, activated| {
+        let mut toplevel = WaylandToplevel { activated, ..toplevel(id) };
+        resize(&mut toplevel, (1300.0, 900.0));
+        toplevel
+    };
+    fixture.toplevels.push(large(1, true));
+    mock_elapsed_time(Duration::ZERO);
+    let activate = |activated| {
+        let mut toplevel = fixture.toplevels.row_data(0).unwrap();
+        toplevel.activated = activated;
+        fixture.toplevels.set_row_data(0, toplevel);
+    };
+    activate(false);
+    mock_elapsed_time(Duration::ZERO);
+    fixture.toplevels.push(large(2, false));
+    activate(true);
+    mock_elapsed_time(Duration::from_millis(1));
+    fixture.settle();
+    let next = i_slint_core::platform::duration_until_next_timer_update();
+    assert!(next.is_none_or(|next| next > Duration::from_millis(1)), "a timer goes on: {next:?}");
+}
+
 /// What a client asked for itself before the mode is not ended with the mode, and the size it had
 /// before that is still the one to go back to.
 fn client_that_was_maximized_stays_so_after_full_screen_mode() {
@@ -4604,6 +4631,7 @@ const TESTS: &[(&str, fn())] = &[
     ("finger_sees_which_key_is_on", finger_sees_which_key_is_on),
     ("finger_reaches_the_keys_on_all_widths", finger_reaches_the_keys_on_all_widths),
     ("finger_keys_are_above_windows_and_below_the_list", finger_keys_are_above_windows_and_below_the_list),
+    ("large_window_that_is_active_again_comes_to_rest", large_window_that_is_active_again_comes_to_rest),
     ("title_bar_stays_on_the_screen", title_bar_stays_on_the_screen),
     ("restore_ends_filling", restore_ends_filling),
     ("program_that_does_not_close_can_be_ended", program_that_does_not_close_can_be_ended),
