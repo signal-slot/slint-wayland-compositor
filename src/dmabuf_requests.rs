@@ -1536,6 +1536,7 @@ pub mod tests {
         }
         ANY_FILE_IS_A_DMABUF.set(true);
         let Some(context) = crate::gpu_pass::tests::Context::new() else { return };
+        crate::egl_planes::tests::EGL_STANDS_ASIDE.set(true);
         egl::CreateImageKHR::load_with(|_| create as *const c_void);
         egl::DestroyImageKHR::load_with(|_| destroy as *const c_void);
         let mut server = nv12_server(&context);

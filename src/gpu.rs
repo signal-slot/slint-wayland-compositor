@@ -2663,35 +2663,49 @@ mod offer_tests {
         unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) }.unwrap()
     }
 
-    /// Whether EGL tells which formats are external only. llvmpipe of Mesa 25.0.7 leaves the memory for
-    /// that as it was, which smithay does not initialize: its list of the others then is a matter of chance.
-    /// 25.2.8 tells.
-    fn tells_what_is_external_only(importer: &GpuImporter) -> bool {
+    /// The modifiers EGL lists for a format, each with what it says to whether it is external only. That
+    /// is `before` where it does not say. The display has to have the extension for modifiers.
+    fn listed(importer: &GpuImporter, code: Fourcc, before: egl::types::EGLBoolean) -> Vec<(u64, u32)> {
         const MOST: usize = 64;
-        // Without the extension there is nothing to ask, and the list has no part in the answer.
-        if egl_planes::can_import_planes(&importer.egl).is_err() {
-            return true;
-        }
         let display = **importer.egl.get_display_handle();
-        let answer = |code: Fourcc, before: egl::types::EGLBoolean| {
-            let (mut modifiers, mut external_only, mut count) = ([0; MOST], [before; MOST], 0);
-            let (first, flags) = (modifiers.as_mut_ptr(), external_only.as_mut_ptr());
-            // SAFETY: the display is initialized and has the extension, and there is room for `MOST`.
-            unsafe { egl::QueryDmaBufModifiersEXT(display, code as i32, MOST as i32, first, flags, &mut count) };
-            external_only[..count as usize].to_vec()
-        };
-        [Fourcc::R8, Fourcc::Gr88].into_iter().all(|code| answer(code, egl::FALSE) == answer(code, egl::TRUE))
+        let (mut modifiers, mut external_only, mut count) = ([0; MOST], [before; MOST], 0);
+        let (first, flags) = (modifiers.as_mut_ptr(), external_only.as_mut_ptr());
+        // SAFETY: the display is initialized and has the extension, and there is room for `MOST`.
+        unsafe { egl::QueryDmaBufModifiersEXT(display, code as i32, MOST as i32, first, flags, &mut count) };
+        modifiers.into_iter().zip(external_only).take(count as usize).collect()
     }
 
-    /// What [`GpuImporter::nv12_support`] says. Where EGL does not tell which formats are external only,
-    /// it is asked with a list that has both planes, and all the rest as it is.
-    fn nv12_support(importer: &GpuImporter) -> Result<(), String> {
-        if tells_what_is_external_only(importer) {
-            return importer.nv12_support();
+    /// Why what EGL says of the planes cannot be gone by on this machine, asked of EGL itself. `None` with
+    /// llvmpipe from Mesa 25.2.8 on, where the importer has to come to the right answer by itself.
+    fn says_nothing_of_planes(importer: &GpuImporter) -> Option<&'static str> {
+        // Softpipe without a DRM device lacks it.
+        let extensions = importer.egl.extensions();
+        if !extensions.iter().any(|extension| extension == "EGL_EXT_image_dma_buf_import_modifiers") {
+            return Some("EGL takes no modifiers");
         }
-        eprintln!("LEFT OUT, the formats of this driver were not looked at: EGL does not tell what is external only");
+        let linear = u64::from(Modifier::Linear);
+        for code in [Fourcc::R8, Fourcc::Gr88] {
+            let answer = listed(importer, code, egl::FALSE);
+            // llvmpipe of Mesa 25.0.7 leaves the memory for that as it was, which smithay does not
+            // initialize: its list of the others then is a matter of chance.
+            if answer != listed(importer, code, egl::TRUE) {
+                return Some("EGL does not tell what is external only");
+            }
+            // Softpipe, and zink on lavapipe, where they have the extension.
+            if !answer.iter().any(|(modifier, _)| *modifier == linear) {
+                return Some("EGL lists no linear planes");
+            }
+        }
+        None
+    }
+
+    /// What [`GpuImporter::nv12_support`] says. Where EGL says nothing of the planes that could be gone by,
+    /// it is asked as if both could be imported, and all the rest as it is.
+    fn nv12_support(importer: &GpuImporter) -> Result<(), String> {
+        let Some(why) = says_nothing_of_planes(importer) else { return importer.nv12_support() };
+        eprintln!("LEFT OUT, the formats of this driver were not looked at: {why}");
         let textures = plane_formats().into_iter().collect();
-        Nv12Facts { textures: &textures, ..importer.nv12_facts() }.check()
+        Nv12Facts { planes: Ok(()), textures: &textures, ..importer.nv12_facts() }.check()
     }
 
     #[test]

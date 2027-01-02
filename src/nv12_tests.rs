@@ -1102,6 +1102,18 @@ fn each_plane_is_an_image_of_its_own() {
     static CREATED: Mutex<Vec<([i32; 5], u64)>> = Mutex::new(Vec::new());
     static DESTROYED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     static REFUSED: Mutex<Option<Fourcc>> = Mutex::new(None);
+    /// What OpenGL was asked to make textures of.
+    static TARGETED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// `glEGLImageTargetTexture2DOES` for images that are none: it raises an error and makes no texture,
+    /// as Mesa does. A driver may follow the pointer instead, as that of the STM32MP257F-DK, and crash.
+    unsafe extern "system" fn target_texture(_: u32, image: *const c_void) {
+        TARGETED.lock().unwrap().push(image as usize);
+        type Enable = unsafe extern "system" fn(u32);
+        let enable = egl::GetProcAddress(c"glEnable".as_ptr());
+        // Zero is nothing that can be enabled.
+        std::mem::transmute::<*const c_void, Enable>(enable.cast())(0);
+    }
 
     /// Returns the number of the image, from 1 on, or nothing for the format that is refused.
     unsafe extern "system" fn create(
@@ -1153,6 +1165,7 @@ fn each_plane_is_an_image_of_its_own() {
         return;
     }
     let Some(mut f) = Fixture::new() else { return };
+    crate::egl_planes::tests::EGL_STANDS_ASIDE.set(true);
     egl::CreateImageKHR::load_with(|_| create as *const c_void);
     egl::DestroyImageKHR::load_with(|_| destroy as *const c_void);
 
@@ -1188,7 +1201,7 @@ fn each_plane_is_an_image_of_its_own() {
     }
 
     // They are made again if rendering ended since, and go although the buffer was destroyed long ago.
-    // OpenGL makes no texture of what is no image.
+    // OpenGL makes no texture of what is no image, see `target_texture`.
     *REFUSED.lock().unwrap() = None;
     let buffer = f.wl_buffer(dmabuf.clone());
     f.state.importer.as_mut().unwrap().register_dmabuf(buffer.id(), images, &dmabuf);
@@ -1197,12 +1210,18 @@ fn each_plane_is_an_image_of_its_own() {
     f.state.refresh();
     DESTROYED.lock().unwrap().clear();
     // SAFETY: the context is current, and these are its functions.
-    let importer = unsafe { GpuImporter::new(&|name| egl::GetProcAddress(name.as_ptr()).cast()) };
+    let importer = unsafe {
+        GpuImporter::new(&|name| match name.to_bytes() {
+            b"glEGLImageTargetTexture2DOES" => target_texture as *const _,
+            _ => egl::GetProcAddress(name.as_ptr()).cast(),
+        })
+    };
     f.state.importer = Some(importer.unwrap());
     f.state.look_at_lost();
     assert!(CREATED.lock().unwrap().is_empty(), "before there is a frame");
     f.frame();
     assert_eq!(std::mem::take(&mut *CREATED.lock().unwrap()), [luma, chroma]);
+    assert_eq!(TARGETED.lock().unwrap().first(), Some(&1), "no texture was asked for");
     f.commit(|attributes, _| attributes.buffer = Some(BufferAssignment::Removed));
     f.frame();
     assert_eq!(std::mem::take(&mut *DESTROYED.lock().unwrap()), [1, 2]);
