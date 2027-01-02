@@ -44,6 +44,168 @@ Then look:
 
 ## 2. Before publishing
 
+### Decide: messages that end a default build
+
+In the default build any client that can connect can end the compositor with all its clients:
+wayland-backend 0.3.17's own server panics over certain malformed messages, on 32-bit targets also
+over a wrong length. No code of this crate runs before a message is parsed, so it cannot prevent
+that. With `bind-wayland-display`, libwayland-server parses, and the messages known on 64-bit end at
+most the client that sent them. On 32-bit, libwayland-server was only tried with a small server of
+its own and not for every case, never with this crate. 0.3.17 (2026-08-14) was still the newest
+release on crates.io on 2027-01-02, and the faults were still on wayland-rs's `master` on 2026-12-29.
+
+| Choice | What it costs |
+|---|---|
+| **(a)** Keep the default; `README.md` names the risk and recommends the feature (done) | Nothing breaks. Whoever does not read it or turn it on stays open to it |
+| **(b)** Make the feature a default (**recommended**) | Running needs `libwayland-server.so.0`, without which `Compositor::new()` returns an error; 2 file descriptors per client instead of 1 |
+| **(c)** Wait for a fixed wayland-backend before publishing | No date. `master` has breaking changes, so the fix has to come in a 0.3.x release for smithay 0.7 to take it |
+| **(d)** Check the messages in this crate | Not complete without a relay between client and compositor, an estimated several hundred lines, not built. Catching the panic does not cover every case |
+
+**Recommended: (b), before 0.1.0.** It is the one choice that closes this for everybody now, CI
+already runs the unit and protocol tests with that backend, and removing a default feature later
+would break users. It also ends the fault of section 3 that a client which sends without a break
+keeps others from being served. Besides, libwayland prints a line on standard error when it ends a
+client, and where Slint uses EGL the driver's own buffer protocol is tried (not run on a GPU as a
+default). Anybody can opt out with `default-features = false`, unless another crate of theirs uses
+the defaults.
+
+**It conflicts with "Slint's default features" below.** Today Slint's winit backend has
+libwayland-server loaded at run time. With both changes, a build without winit links it, and fails
+where `libwayland-dev` is missing. A dependency of this crate on `wayland-sys` with its `dlopen`
+feature might solve that; it was not tried.
+
+The diff for (b). Only the hunk of `Cargo.toml` changes what users get; the others let the examples
+opt out and keep the other backend tested:
+
+```diff
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 09c6fa8..2d73b17 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -28,12 +28,12 @@ jobs:
+         env:
+           # The tests of src/gpu_pass.rs fail instead of being skipped where nothing can be drawn.
+           REQUIRE_GPU_PASS_TESTS: 1
+-      - run: cargo test --lib --features bind-wayland-display
++      - run: cargo test --lib --no-default-features
+         env:
+           REQUIRE_GPU_PASS_TESTS: 1
+       - run: cargo test --test protocol
+-      # The build for drivers' own buffers, with libwayland-server: wayland-backend behaves differently there.
+-      - run: cargo test --test protocol --features bind-wayland-display
++      # Without libwayland-server, for who opts out: wayland-backend behaves differently there.
++      - run: cargo test --test protocol --no-default-features
+       - run: cargo test -p minimal --test shell_surface_item
+       - run: cargo test -p minimal --test client_cursor
+       - run: cargo test -p minimal --test windows
+diff --git a/Cargo.toml b/Cargo.toml
+index 6069bf5..850f684 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -33,6 +33,8 @@ repository.workspace = true
+ targets = ["x86_64-unknown-linux-gnu"]
+ 
+ [features]
++default = ["bind-wayland-display"]
++
+ ## Show the GPU buffers of clients whose driver hands them over with a protocol of its own
+ ## (`EGL_WL_bind_wayland_display`), like the drivers of Vivante GPUs do. This uses the
+ ## system's libwayland-server, which is what such a driver talks to. It is loaded when the
+diff --git a/examples/launcher/Cargo.toml b/examples/launcher/Cargo.toml
+index 14326b0..64e3e9c 100644
+--- a/examples/launcher/Cargo.toml
++++ b/examples/launcher/Cargo.toml
+@@ -7,6 +7,7 @@ publish = false
+ description = "The Slint demo launcher as a Wayland compositor: the demos it starts show up inside its window"
+ 
+ [features]
++default = ["bind-wayland-display"]
+ ## Own the screen, without a windowing system: `SLINT_BACKEND=linuxkms`
+ backend-linuxkms = ["slint/backend-linuxkms"]
+ ## The same without libseat, for when the launcher runs as root
+@@ -19,7 +20,7 @@ bind-wayland-display = ["slint-wayland-compositor/bind-wayland-display"]
+ 
+ [dependencies]
+ slint = { workspace = true }
+-slint-wayland-compositor = { path = "../.." }
++slint-wayland-compositor = { path = "../..", default-features = false }
+ # To end a demo that hangs, and no other process that has its id by then.
+ rustix = { version = "1", features = ["process"] }
+ 
+diff --git a/examples/minimal/Cargo.toml b/examples/minimal/Cargo.toml
+index eb32ec1..b7280a5 100644
+--- a/examples/minimal/Cargo.toml
++++ b/examples/minimal/Cargo.toml
+@@ -5,9 +5,14 @@ edition.workspace = true
+ license.workspace = true
+ publish = false
+ 
++[features]
++default = ["bind-wayland-display"]
++## Serve clients with the system's libwayland-server, as the library does by default
++bind-wayland-display = ["slint-wayland-compositor/bind-wayland-display"]
++
+ [dependencies]
+ slint = { workspace = true }
+-slint-wayland-compositor = { path = "../.." }
++slint-wayland-compositor = { path = "../..", default-features = false }
+ 
+ [build-dependencies]
+ slint-build = { workspace = true }
+diff --git a/scripts/test-latest-slint.sh b/scripts/test-latest-slint.sh
+index 010e127..3388365 100755
+--- a/scripts/test-latest-slint.sh
++++ b/scripts/test-latest-slint.sh
+@@ -4,7 +4,7 @@
+ # rendered_frames and second_window. None of them needs a screen, but the last two render with
+ # OpenGL ES on EGL (Mesa's software rasterizer will do). Where nothing can be drawn they print SKIPPED
+ # and pass, unless REQUIRE_GPU_PASS_TESTS is set, which makes them fail, and with them the unit tests
+-# that draw with OpenGL ES. Not run: the smoke test, the tests with --features bind-wayland-display and
++# that draw with OpenGL ES. Not run: the smoke test, the tests with --no-default-features and
+ # the unit tests of the client examples/minimal/examples/nv12-window.rs.
+ #
+ # Only slint, slint-build and i-slint-backend-testing are updated. Slint's internal crates require
+diff --git a/scripts/test-real-dmabufs.sh b/scripts/test-real-dmabufs.sh
+index 57392aa..e149c16 100755
+--- a/scripts/test-real-dmabufs.sh
++++ b/scripts/test-real-dmabufs.sh
+@@ -52,10 +52,10 @@ trap 'exit 130' INT
+ trap 'exit 143' TERM
+ 
+ left_out=
+-for features in "" bind-wayland-display; do
+-    with=${features:-no features}
++for features in --no-default-features ""; do
++    with=${features:-default features}
+     echo "Tests with real dmabufs, $with:"
+-    set -- test --locked -p slint-wayland-compositor --lib ${features:+--features "$features"}
++    set -- test --locked -p slint-wayland-compositor --lib ${features:+"$features"}
+ 
+     # $filters is split into one argument for each.
+     list=$(cargo "$@" -- --list $filters) || fail "could not list the tests ($with)"
+```
+
+`cargo check --locked --workspace --all-targets` passed with it on 2027-01-02, and without default
+features for the three crates; `Cargo.lock` stays. The changes to the manifests were also tested at
+`cecc425` on x86_64 Ubuntu 24.04 (2026-12-29): unit and protocol tests, the item, cursor and window
+tests of `minimal`, the launcher's unit, window and keyboard tests, the smoke test and the package
+check passed with the feature as default, and all but the package check without it. The changed lines
+of CI and the scripts were not run. If you take it, also
+move `libwayland-server0` in `README.md` to what is always needed at run time, name the opt-out and
+its risk there, say in the documentation of `Compositor::new()` that it fails without the library, and
+change the commands in `CLAUDE.md` and in this file that use `--features bind-wayland-display`.
+
+**Whatever you choose, send the report to wayland-rs.** An agent prepared a private report, with a
+reproduction and a patch. Keep both out of this repository until a release has a fix. The text is in
+the session of the connected agent `01a2bf32-d819-772d-9552-bba618737c9f` (plan 124, item
+`upstream-panic-text`); the final report that connected shows for it has the results of the runs and
+the recipients but not the text itself, so take it from the session or ask that agent to repeat it.
+Send it to Ian Douglas Scott (System76), cc Elinor Berger, the maintainers of wayland-rs: GitHub's
+private reporting is off there. No existing issue or advisory covered these faults on 2026-12-29.
+wayland-rs asks people not to use generative AI to write comments or issues
+([upstream-reports.md](upstream-reports.md)), so take the report as facts to check and write it in
+your own words.
+
 ### Decide: update the lock file
 
 `Cargo.lock` ships in the package, and `cargo package` warns about six yanked versions in it. These
@@ -476,6 +638,12 @@ It does not have these:
 
 - `Compositor::new()` returns an error when the two threads of async-io and smithay cannot be
   started, but panics if others take the last threads between its check and their start.
+- Memory for a shared memory pool is only tried when the pool is created or resized. If it runs out
+  later, as it can with strict overcommit, a client that then makes its file smaller can still end
+  the compositor.
+- The library ignores that standard error cannot be written, but wayland-backend's own server, with
+  `WAYLAND_DEBUG` set, prints with `eprint!`, which panics then, for instance on a pipe whose reader
+  is gone.
 - There is no limit on connections per program.
 - A pool that its client shrank is reported as `RefusalReason::TooLarge`; a reason of its own would
   be new API.
