@@ -475,6 +475,11 @@ Nothing here has to be decided or done before publishing.
 ### Questions for you
 
 - Should shared memory pools in regular files be refused? Reading them can wait for the disk.
+- Should `MAX_TREE_SURFACES` (`src/limits.rs`, 1024) be lowered to 256 or 128? That would bound the
+  cost of commits in a window with many subsurfaces (see below), but a program beyond the limit is
+  disconnected. The most seen in one tree in the programs that were tried was 5, by Firefox
+  (2026-12-24, a debug build of `examples/minimal` on Xvfb, shared memory only; the report names no
+  commit).
 - Is 8192x8192 pixels a good limit for shared memory buffers?
 
 ### Known faults that stay
@@ -541,6 +546,16 @@ It does not have these:
 - The popups of one client cost the square of their number in steps: an agent measured about 0.3 s
   for 2000 in a release build. The limits of 4096 toplevels and popups and of 4096 surfaces and
   other listed objects per client bound them.
+- Commits of a window with very many subsurfaces are slow. 1000 empty commits of the window in one
+  go held the event loop for 1.6 s with 1023 desynchronized subsurfaces, 5.7 s with synchronized
+  ones and 6 ms without any (medians at `3667c2a`, release build, 8-core virtual machine, Rust
+  backend). `ba8f742` measures a window once per turn when its subsurfaces commit, not when the
+  window itself does: when all of 1023 desynchronized subsurfaces commit, the longest gap in the
+  event loop fell from about 265 ms to 25 ms (release builds on an idle machine, its branch before
+  and after). A further change was tried that, with `ba8f742`, brought the 1.6 s and 5.7 s to 62 ms
+  and 0.57 s. It was left out of 0.1.0, as it changes how every commit is followed and was tried
+  with neither real programs nor buffers on the GPU. Its diff is in the report of item
+  `window-commit-cost` of connected plan 124 (agent `01a2bef5-69cc-7658-b9ae-bce5ffff42e6`).
 - With Mesa before 26.2.4 clients get no dmabufs, and use shared memory, if another window of the
   application was created before the first one that is bound has rendered, as Mesa forgets the
   device of its display (fixed there in `996dfc21d3d6`). Seen on Mesa's software renderer only.
@@ -659,6 +674,10 @@ It does not have these:
   repairs a fault of the application's own (measured): at such a fault after that first buffer,
   smithay 0.7.0 puts the handler back for good, and the next client that shrinks its pool ends the
   compositor.
+- The times of events are milliseconds in 32 bits (`State::time()`), which wrap after 49.7 days, as
+  the protocol allows. The protocol tests, with the clock started shortly before the wrap in a
+  scratch build (`3667c2a`, x86_64, debug builds), showed no harm to the compositor. No real toolkit
+  was tried across the wrap.
 
 ### Upstream
 
