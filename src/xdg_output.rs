@@ -10,10 +10,13 @@
 //! not counted.
 //!
 //! [`tell_size()`] has to be called before every change of the output's mode or scale, as smithay
-//! then ends with `wl_output.done`, which has to come after what is told here. At a fractional scale
-//! [`tell_size_again()`] has to follow the change: GTK 3.24 takes the mode divided by the whole
-//! number of `wl_output.scale` for the size of the output, also where it has an xdg-output, so the
-//! logical size has to come after the mode as well. At whole scales the two are the same.
+//! then ends with `wl_output.done`, which has to come after what is told here.
+//! [`tell_size_again()`] has to follow a change at a fractional scale and every change of the scale:
+//! GTK 3.24 takes the mode divided by the whole number of `wl_output.scale` for the size of the
+//! output, also where it has an xdg-output, so the logical size has to come after the mode as well.
+//! That number is another one than the scale at a fractional scale, and while the scale changes it
+//! is still the one of the scale before, as the mode comes first. Only a change of nothing but the
+//! size at a whole scale needs no second time.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -373,7 +376,7 @@ mod tests {
             let messages = server.dispatch(&mut client);
             assert_eq!(size(&messages), (1920, 1080));
             server.state.set_output_size(800, 600);
-            // At a fractional scale the size is told twice.
+            // With a new scale the size is told twice.
             server.state.set_output_scale(1.5);
             let messages = [messages, server.dispatch(&mut client)].concat();
             assert_eq!(size(&messages), (800, 600));
@@ -388,13 +391,15 @@ mod tests {
             let mut client = server.connect(4, version);
             client.get_xdg_output(XDG_OUTPUT);
             server.dispatch(&mut client);
-            // And how often: at a fractional scale once more, after the mode.
-            let changes: [Change; 5] = [
+            // And how often: at a fractional scale and with a new scale once more, after the mode.
+            let changes: [Change; 7] = [
                 (|server| server.state.set_output_size(1280, 800), [1280, 800], 1),
                 (|server| server.state.set_output_scale(1.5), [1280, 800], 2),
                 (|server| server.state.set_output_size(1000, 650), [1000, 650], 2),
                 (|server| server.state.set_output_size(1000, 650), [1000, 650], 0),
-                (|server| server.state.set_output_scale(1.0), [1000, 650], 1),
+                (|server| server.state.set_output_scale(1.0), [1000, 650], 2),
+                (|server| server.state.set_output_scale(2.0), [1000, 650], 2),
+                (|server| server.state.set_output_size(1280, 800), [1280, 800], 1),
             ];
             for (change, size, times) in changes {
                 change(&mut server);

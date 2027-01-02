@@ -1563,13 +1563,14 @@ impl State {
         let scale =
             if self.scale.fract() == 0.0 { Scale::Integer(self.scale as i32) } else { Scale::Fractional(self.scale) };
         let previous = self.output.current_mode().filter(|previous| *previous != mode);
+        let scale_changes = self.output.current_scale().fractional_scale() != self.scale;
         // First, as smithay ends what follows with wl_output.done.
         objects::xdg_output::tell_size(&self.output, width, height);
         // No transform and no location: smithay would send wl_output.geometry again for them, over
         // which SDL 2.30 crashes. The output starts with the ones it keeps.
         self.output.change_current_state(Some(mode), None, Some(scale), None);
         // Again after the mode, which GTK 3 takes for the size otherwise, see `xdg_output`.
-        if self.scale.fract() != 0.0 {
+        if scale_changes || self.scale.fract() != 0.0 {
             objects::xdg_output::tell_size_again(&self.output);
         }
         self.output.set_preferred(mode);
