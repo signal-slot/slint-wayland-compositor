@@ -1923,8 +1923,10 @@ impl State {
         self.end_keyboard_grab(&popup);
         popup.ungrab(PopupUngrabStrategy::All);
         let Some(pointer) = self.seat.get_pointer() else { return };
-        let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
-        pointer.unset_grab(self, serial, time);
+        if !self.keep_press() {
+            let (serial, time) = (SERIAL_COUNTER.next_serial(), self.time());
+            pointer.unset_grab(self, serial, time);
+        }
         pointer.frame(self);
         // Its views go with it, and the pointer may be on one of them.
         self.mark_all_dirty();
@@ -3406,7 +3408,7 @@ impl State {
     fn motion_target(&self) -> Option<(WlSurface, bool)> {
         let pointer = self.seat.get_pointer()?;
         let grab = |_, grab: &dyn PointerGrab<Self>| {
-            (grab.downcast_ref::<DnDGrab<Self>>().is_some(), grab.downcast_ref::<ClickGrab<Self>>().is_some())
+            (grab.downcast_ref::<DnDGrab<Self>>().is_some(), pressed_surface(grab).is_some())
         };
         // During a drag no surface has the pointer.
         match pointer.with_grab(grab) {
@@ -3473,9 +3475,7 @@ impl State {
         let surface = focus.as_ref().map(|(surface, _)| surface.clone());
         pointer.motion(self, focus.clone(), &event);
         // While a button is down, the pointer stays with what got the press, and where that was.
-        let pressed = pointer.with_grab(|_, grab| {
-            grab.downcast_ref::<ClickGrab<Self>>().map(|grab| PointerGrab::<Self>::start_data(grab).focus.clone())
-        });
+        let pressed = pointer.with_grab(|_, grab| pressed_surface(grab));
         self.pointer_origins = [pressed.flatten().unwrap_or_else(|| focus.clone()), focus.clone()];
         self.used_with_pointer.moved(&pointer);
         pointer.frame(self);
@@ -3626,7 +3626,23 @@ impl State {
             self.end_keyboard_grab(&popup);
             // The client can have kept a popup whose window is gone, which smithay would still count.
             popup.ungrab(PopupUngrabStrategy::All);
+            // Otherwise the pointer's part ends with the next motion or button.
+            self.keep_press();
         }
+    }
+
+    /// Puts a grab for the press that is going on in the place of that of a menu that is closed, as any
+    /// other press has one: the pointer stays with the window that has it until the button is up, and
+    /// comes to nobody if it was in the menu or has left the client. Tells whether there is a press.
+    fn keep_press(&mut self) -> bool {
+        let (Some(pointer), Some(serial)) = (self.seat.get_pointer(), self.press_serial) else { return false };
+        let Some(&button) = self.buttons_down.iter().next() else { return false };
+        let pressed = self.pressed_toplevel.and_then(|id| self.entry(id)).map(|entry| entry.surface().clone());
+        let on = pointer.current_focus().filter(|on| pressed.as_ref() == Some(&root_surface(on)));
+        let focus = self.pointer_origins.iter().flatten().find(|(surface, _)| on.as_ref() == Some(surface)).cloned();
+        let press = GrabStartData { focus, button, location: pointer.current_location() };
+        pointer.set_grab(self, DragPress::after_menu(press), serial, Focus::Keep);
+        true
     }
 
     /// Gives the keyboard back when a client has closed a popup of the menu that is open: to the
@@ -4655,9 +4671,7 @@ impl State {
         }
         self.pressed_toplevel = None;
         let (is_press, is_drag) = pointer
-            .with_grab(|_, grab| {
-                (grab.downcast_ref::<ClickGrab<Self>>().is_some(), grab.downcast_ref::<DnDGrab<Self>>().is_some())
-            })
+            .with_grab(|_, grab| (pressed_surface(grab).is_some(), grab.downcast_ref::<DnDGrab<Self>>().is_some()))
             .unwrap_or_default();
         let over = self.pointer_over;
         // After a drag that was given up nobody has the pointer until the button is up.
@@ -4844,6 +4858,13 @@ impl State {
 /// The message, unless it is the one that was `last` printed.
 fn news(last: &mut Option<String>, message: String) -> Option<String> {
     (last.as_ref() != Some(&message)).then(|| last.insert(message).clone())
+}
+
+/// What the pointer stays on while the grab is that of a press, `None` if it is another one.
+#[allow(clippy::option_option)]
+fn pressed_surface(grab: &dyn PointerGrab<State>) -> Option<Option<(WlSurface, Point<f64, Logical>)>> {
+    let is_press = grab.downcast_ref::<ClickGrab<State>>().is_some() || grab.downcast_ref::<DragPress>().is_some();
+    is_press.then(|| grab.start_data().focus.clone())
 }
 
 /// Whether the client of a toplevel committed a minimum and a maximum size that allow one size only.
@@ -5326,9 +5347,18 @@ impl XdgShellHandler for State {
         let keyboard_is_taken = keyboard.as_ref().is_some_and(|keyboard| {
             keyboard.is_grabbed() && !(keyboard.has_grab(serial) || keyboard.has_grab(previous))
         });
-        let pointer_is_taken = pointer
-            .as_ref()
-            .is_some_and(|pointer| pointer.is_grabbed() && !(pointer.has_grab(serial) || pointer.has_grab(previous)));
+        // An input method can open one during a press in a menu that has closed, see `keep_press()`.
+        let nobody_has_press = |_, grab: &dyn PointerGrab<State>| {
+            grab.downcast_ref::<DragPress>().is_some_and(|press| press.start_data().focus.is_none())
+        };
+        let is_press = |_, grab: &dyn PointerGrab<State>| grab.downcast_ref::<DragPress>().is_some();
+        let pointer_is_taken = pointer.as_ref().is_some_and(|pointer| {
+            pointer.is_grabbed()
+                && !pointer.has_grab(serial)
+                // Not a press that is left of the menu with that serial.
+                && !(pointer.has_grab(previous) && pointer.with_grab(is_press) == Some(false))
+                && !(for_typing && pointer.with_grab(nobody_has_press) == Some(true))
+        });
         // Both or none: the grab of the keyboard ends with that of the pointer.
         if keyboard_is_taken || pointer_is_taken {
             grab.ungrab(PopupUngrabStrategy::All);

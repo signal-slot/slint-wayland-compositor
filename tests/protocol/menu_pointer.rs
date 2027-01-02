@@ -231,8 +231,8 @@ pub fn stays_with_an_input_method() {
     fixture.compositor.activate(two.id);
     fixture.wait("the menu to be closed", || first.log(|log| log.popups_done == 1));
     close_popup(fixture, first, "one");
-    // Closing the menu tells the position once more.
-    assert_eq!(told(fixture, &typist), [Motion(10.0, 20.0)]);
+    // The press goes on where it is, and the client is told nothing it knows.
+    assert_eq!(told(fixture, &typist), []);
     fixture.compositor.pointer_button(BTN_LEFT, false);
     assert_eq!(told(fixture, &typist), [RELEASE]);
     assert!(!typist.log(|log| log.keyboard_focus));

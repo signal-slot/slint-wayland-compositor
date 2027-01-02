@@ -127,6 +127,7 @@ mod pointer_late;
 mod pointer_order;
 mod popup_edges;
 mod popup_order;
+mod press_after_menu;
 mod program_start;
 mod random_bounds;
 mod random_requests;
@@ -4717,6 +4718,13 @@ const TESTS: &[(&str, fn())] = &[
     ("menu_pointer_stays_away_after_a_move", menu_pointer::stays_away_after_a_move),
     ("menu_pointer_goes_to_the_window_it_is_over", menu_pointer::goes_to_the_window_it_is_over),
     ("menu_pointer_stays_where_a_click_closed_the_menu", menu_pointer::stays_where_a_click_closed_the_menu),
+    ("press_after_menu_is_released_where_it_began", press_after_menu::is_released_where_it_began),
+    ("press_after_menu_is_not_released_to_another_client", press_after_menu::is_not_released_to_another_client),
+    (
+        "press_after_menu_in_the_menu_is_not_released_to_another_client",
+        press_after_menu::in_the_menu_is_not_released_to_another_client,
+    ),
+    ("press_after_menu_can_become_a_drag", press_after_menu::can_become_a_drag),
     ("menu_pointer_returns_without_the_keyboard", menu_pointer::returns_without_the_keyboard),
     ("menu_pointer_stays_with_an_input_method", menu_pointer::stays_with_an_input_method),
     ("menu_pointer_click_is_good_for_a_late_token", menu_pointer::click_is_good_for_a_late_token),
