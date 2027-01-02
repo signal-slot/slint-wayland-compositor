@@ -2082,6 +2082,7 @@ impl Compositor {
         component.window().request_redraw();
 
         let weak = Rc::downgrade(&self.inner);
+        let follow = follow_window.clone();
         let notifier = move |rendering: slint::RenderingState, api: &slint::GraphicsAPI<'_>| {
             let Some(inner) = weak.upgrade() else { return };
             // A window that was bound before still renders, but shows no client anymore. What
@@ -2116,7 +2117,7 @@ impl Compositor {
                     inner.delivered.set(false);
                     inner.with(|display, state| {
                         state.begin_frame();
-                        follow_window(state);
+                        follow(state);
                         // What clients have drawn since the last frame belongs into this
                         // one, also when the event loop did not get to read it yet. Not while a
                         // size may come that an item has to move by: it would move too late for
@@ -2280,11 +2281,11 @@ impl Compositor {
             slint::Timer::single_shot(Duration::ZERO, move || {
                 let (Some(inner), Some(component)) = (inner.upgrade(), component.upgrade()) else { return };
                 if inner.bindings.get() == binding {
-                    Compositor { inner }.connect(&component, notifier, nudge, resting);
+                    Compositor { inner }.connect(&component, notifier, nudge, resting, follow_window);
                 }
             });
         } else {
-            self.connect(component, notifier, nudge, resting);
+            self.connect(component, notifier, nudge, resting, follow_window);
         }
     }
 
@@ -2297,6 +2298,7 @@ impl Compositor {
         notifier: impl FnMut(slint::RenderingState, &slint::GraphicsAPI<'_>) + 'static,
         nudge: Rc<CursorNudge>,
         resting: Rc<RestingPointer>,
+        follow_window: Rc<dyn Fn(&mut State)>,
     ) where
         C: slint::ComponentHandle + 'static,
         for<'a> ui::WaylandCompositor<'a>: slint::Global<'a, C>,
@@ -2329,7 +2331,18 @@ impl Compositor {
         let c = self.clone();
         global.on_item_stacked(move |id, z| c.set_item_stacking(id as u32, z));
         let c = self.clone();
-        global.on_resize(move |id, width, height| c.resize(id as u32, width, height));
+        let window: *const slint::Window = component.window();
+        global.on_resize(move |id, width, height| {
+            c.inner.with(|_, state| {
+                // A UI that is given another size asks for new sizes before it is rendered in it:
+                // clients are to be told the bounds that go with those. Not those of a window
+                // that was bound before.
+                if c.inner.bound_window.get() == window {
+                    follow_window(state);
+                }
+                state.resize(id as u32, pixels(width), pixels(height));
+            });
+        });
         let (c, pointer, at_rest) = (self.clone(), nudge.clone(), resting.clone());
         let ui = component.as_weak();
         global.on_pointer_moved(move |id, x, y| {
