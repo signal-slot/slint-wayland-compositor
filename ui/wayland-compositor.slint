@@ -1375,7 +1375,9 @@ export component ShellSurfaceItem {
             // Only another tap on this item takes the place of a leave that waits.
             if event.kind == PointerEventKind.down && event.touch-finger-id != 0 && Items.leaving == root.number {
                 Items.leaving = 0;
-            } else {
+            } else if event.kind != PointerEventKind.move || event.touch-finger-id == 0 || Items.leaving != root.number
+                || self.x + self.mouse-x != root.pointer-x || self.y + self.mouse-y != root.pointer-y {
+                // Not for the move to the same place that Slint makes of the release of a finger.
                 Items.tell-waiting-leave();
             }
             // Slint follows the release of a finger with a move of that finger, which changes nothing here.
@@ -1505,6 +1507,12 @@ export component ShellSurfaceItem {
                 // until the press is over.
                 if was-down && !root.is-any-down() && Items.pointer-on != root.number {
                     Items.seek-pointer();
+                }
+                // Slint does not always take the hover away with the finger: not while it keeps a press of
+                // another one for a Flickable, which has that finger on an empty part. If it does, `has-hover`
+                // tells whether the pointer leaves at once.
+                if event.touch-finger-id != 0 && event.touch-finger-id == ButtonsDown.left-finger && !root.is-any-down() && Items.pointer-on == root.number {
+                    Items.leaving = root.number;
                 }
             } else if event.kind == PointerEventKind.cancel {
                 // It is no click either, as when a Flickable around the item takes the press to pan. A
